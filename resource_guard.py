@@ -1,0 +1,512 @@
+"""
+System Resource Guard & Hang-Protection Watchdog for Magic Mirror.
+
+Reads Linux kernel sysfs (/sys/class/drm/card*/device/*) and /proc/meminfo directly:
+  - < 0.5 ms per poll
+  - ZERO ROCm / HIP / CUDA context initialization (cannot trigger GPU ring hangs!)
+  - Sees system-wide GPU VRAM, GTT spillover, GPU busy %, temperature, and System RAM
+    across ALL processes on the machine.
+
+Provides:
+  1) Pre-flight admission checks before model load, image gen, video gen, 3D scan, or snippet batches.
+  2) Constant background polling (~750 ms) for live UI health meters.
+  3) Emergency Watchdog auto-abort when VRAM/RAM/GTT crosses critical thresholds mid-run.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+
+@dataclass
+class GuardPolicy:
+    """Configurable safety reserves (in GiB) to protect desktop compositor & Linux kernel."""
+
+    enabled: bool = True
+    # Pre-flight minimum free headroom required AFTER estimated job cost (or before starting)
+    min_vram_free_gb: float = 2.0
+    min_ram_avail_gb: float = 4.0
+    # Strict background auto-resolve gate (defers if another workstream is active)
+    bg_min_vram_free_gb: float = 3.2
+    bg_max_gpu_busy_pct: int = 60
+    # Contention warning/block when another process is hammering the GPU before a new heavy job
+    max_other_gpu_busy_pct: int = 88
+    # Emergency mid-run abort thresholds (sustained for `emergency_strikes` consecutive polls)
+    emergency_vram_free_gb: float = 0.85
+    emergency_ram_avail_gb: float = 2.0
+    emergency_gtt_spill_gb: float = 4.5
+    emergency_strikes: int = 2
+    # PyTorch per-process VRAM ceiling fraction (raises clean Python OOM before starving compositor)
+    process_vram_fraction: float = 0.88
+
+
+@dataclass
+class ResourceSnapshot:
+    timestamp: float
+    vram_total_gb: float | None = None
+    vram_used_gb: float | None = None
+    vram_free_gb: float | None = None
+    gtt_total_gb: float | None = None
+    gtt_used_gb: float | None = None
+    gpu_busy_pct: int | None = None
+    gpu_temp_c: float | None = None
+    ram_total_gb: float = 0.0
+    ram_avail_gb: float = 0.0
+    ram_used_gb: float = 0.0
+    swap_total_gb: float = 0.0
+    swap_used_gb: float = 0.0
+    health: str = "ok"  # "ok" | "warn" | "critical"
+    warnings: list[str] = field(default_factory=list)
+    source: str = "sysfs"
+
+    def compact_label(self) -> str:
+        parts: list[str] = []
+        if self.vram_used_gb is not None and self.vram_total_gb is not None:
+            parts.append(f"VRAM {self.vram_used_gb:.1f}/{self.vram_total_gb:.0f}G")
+        if self.gtt_used_gb is not None and self.gtt_used_gb >= 1.0:
+            parts.append(f"GTT {self.gtt_used_gb:.1f}G")
+        parts.append(f"RAM {self.ram_avail_gb:.0f}G free")
+        if self.gpu_busy_pct is not None:
+            parts.append(f"GPU {self.gpu_busy_pct}%")
+        if self.gpu_temp_c is not None:
+            parts.append(f"{int(round(self.gpu_temp_c))}°C")
+        return "  ·  ".join(parts)
+
+
+@dataclass
+class PreflightDecision:
+    allowed: bool
+    severity: str  # "ok" | "warn" | "block"
+    reason: str
+    suggestion: str = ""
+    estimated_vram_gb: float = 0.0
+    estimated_ram_gb: float = 0.0
+    snapshot: ResourceSnapshot | None = None
+
+
+def _read_int_file(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="ascii").strip())
+    except Exception:
+        return None
+
+
+def _discover_drm_gpu_device() -> tuple[Path | None, Path | None]:
+    """
+    Find the discrete GPU sysfs directory under /sys/class/drm/card*/device
+    by picking the card with the largest mem_info_vram_total.
+    Returns (device_dir, temp_file).
+    """
+    drm = Path("/sys/class/drm")
+    if not drm.is_dir():
+        return None, None
+    best_dev: Path | None = None
+    best_vram = -1
+    for card in sorted(drm.glob("card[0-9]*")):
+        dev = card / "device"
+        vt_file = dev / "mem_info_vram_total"
+        if not vt_file.is_file():
+            continue
+        vt = _read_int_file(vt_file)
+        if vt is not None and vt > best_vram:
+            best_vram = vt
+            best_dev = dev
+    if best_dev is None:
+        return None, None
+
+    temp_file: Path | None = None
+    hwmon_dir = best_dev / "hwmon"
+    if hwmon_dir.is_dir():
+        for tf in sorted(hwmon_dir.glob("hwmon*/temp1_input")):
+            if tf.is_file():
+                temp_file = tf
+                break
+    return best_dev, temp_file
+
+
+def _read_proc_meminfo() -> dict[str, float]:
+    out: dict[str, float] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    key = parts[0][:-1]
+                    if key in ("MemTotal", "MemAvailable", "MemFree", "SwapTotal", "SwapFree"):
+                        # /proc/meminfo reports KiB -> convert to GiB
+                        out[key] = int(parts[1]) / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return out
+
+
+class ResourceGuard:
+    """
+    Centralized resource monitor, pre-flight admission gate, and mid-run emergency watchdog.
+    """
+
+    def __init__(self, policy: GuardPolicy | None = None) -> None:
+        self.policy = policy or GuardPolicy()
+        self._gpu_dev, self._temp_file = _discover_drm_gpu_device()
+        self._lock = threading.Lock()
+        self._latest: ResourceSnapshot = self.sample_now()
+        self._strike_count: int = 0
+        self._emergency_reason: str = ""
+        self._job_active: bool = False
+        self._abort_callbacks: list[Callable[[str, ResourceSnapshot], None]] = []
+        self._snapshot_callbacks: list[Callable[[ResourceSnapshot], None]] = []
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def set_job_active(self, active: bool) -> None:
+        with self._lock:
+            self._job_active = active
+            if not active:
+                self._strike_count = 0
+                self._emergency_reason = ""
+
+    def register_abort_callback(self, fn: Callable[[str, ResourceSnapshot], None]) -> None:
+        self._abort_callbacks.append(fn)
+
+    def register_snapshot_callback(self, fn: Callable[[ResourceSnapshot], None]) -> None:
+        self._snapshot_callbacks.append(fn)
+
+    def start_polling(self, interval_s: float = 0.75) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_ev.clear()
+
+        def _loop() -> None:
+            while not self._stop_ev.is_set():
+                snap = self.sample_now()
+                self._evaluate_watchdog(snap)
+                for cb in list(self._snapshot_callbacks):
+                    try:
+                        cb(snap)
+                    except Exception:
+                        pass
+                self._stop_ev.wait(interval_s)
+
+        self._thread = threading.Thread(target=_loop, name="ResourceGuardPoll", daemon=True)
+        self._thread.start()
+
+    def stop_polling(self) -> None:
+        self._stop_ev.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def latest(self) -> ResourceSnapshot:
+        with self._lock:
+            return self._latest
+
+    def is_emergency(self) -> bool:
+        with self._lock:
+            return bool(self._emergency_reason)
+
+    def emergency_reason(self) -> str:
+        with self._lock:
+            return self._emergency_reason
+
+    def sample_now(self) -> ResourceSnapshot:
+        """Read current VRAM, GTT, GPU busy %, temp, and System RAM with zero GPU context overhead."""
+        now = time.time()
+        mem = _read_proc_meminfo()
+        ram_total = mem.get("MemTotal", 0.0)
+        ram_avail = mem.get("MemAvailable", mem.get("MemFree", 0.0))
+        ram_used = max(0.0, ram_total - ram_avail)
+        swap_total = mem.get("SwapTotal", 0.0)
+        swap_used = max(0.0, swap_total - mem.get("SwapFree", swap_total))
+
+        vram_total: float | None = None
+        vram_used: float | None = None
+        vram_free: float | None = None
+        gtt_total: float | None = None
+        gtt_used: float | None = None
+        gpu_busy: int | None = None
+        gpu_temp: float | None = None
+        source = "sysfs"
+
+        if self._gpu_dev is not None:
+            vt_b = _read_int_file(self._gpu_dev / "mem_info_vram_total")
+            vu_b = _read_int_file(self._gpu_dev / "mem_info_vram_used")
+            gt_b = _read_int_file(self._gpu_dev / "mem_info_gtt_total")
+            gu_b = _read_int_file(self._gpu_dev / "mem_info_gtt_used")
+            gb = _read_int_file(self._gpu_dev / "gpu_busy_percent")
+            if vt_b is not None and vt_b > 0:
+                vram_total = vt_b / (1024.0**3)
+            if vu_b is not None:
+                vram_used = vu_b / (1024.0**3)
+            if vram_total is not None and vram_used is not None:
+                vram_free = max(0.0, vram_total - vram_used)
+            if gt_b is not None and gt_b > 0:
+                gtt_total = gt_b / (1024.0**3)
+            if gu_b is not None:
+                gtt_used = gu_b / (1024.0**3)
+            gpu_busy = gb
+            if self._temp_file is not None:
+                t_mc = _read_int_file(self._temp_file)
+                if t_mc is not None:
+                    gpu_temp = t_mc / 1000.0
+        else:
+            source = "proc"
+
+        # Classify health state
+        p = self.policy
+        warnings: list[str] = []
+        health = "ok"
+
+        if vram_free is not None:
+            if vram_free < p.emergency_vram_free_gb:
+                health = "critical"
+                warnings.append(f"Critical VRAM: only {vram_free:.2f} GB free")
+            elif vram_free < p.min_vram_free_gb:
+                health = "warn"
+                warnings.append(f"Low VRAM headroom: {vram_free:.2f} GB free")
+
+        if gtt_used is not None and vram_free is not None:
+            if gtt_used >= p.emergency_gtt_spill_gb and vram_free < (p.min_vram_free_gb + 0.5):
+                health = "critical"
+                warnings.append(f"Heavy GPU→RAM GTT spillover ({gtt_used:.1f} GB)")
+            elif gtt_used >= 2.5 and vram_free < p.min_vram_free_gb:
+                if health == "ok":
+                    health = "warn"
+                warnings.append(f"GTT spillover rising ({gtt_used:.1f} GB)")
+
+        if ram_total > 0:
+            if ram_avail < p.emergency_ram_avail_gb:
+                health = "critical"
+                warnings.append(f"Critical System RAM: only {ram_avail:.1f} GB available")
+            elif ram_avail < p.min_ram_avail_gb:
+                if health == "ok":
+                    health = "warn"
+                warnings.append(f"Low System RAM: {ram_avail:.1f} GB available")
+
+        snap = ResourceSnapshot(
+            timestamp=now,
+            vram_total_gb=vram_total,
+            vram_used_gb=vram_used,
+            vram_free_gb=vram_free,
+            gtt_total_gb=gtt_total,
+            gtt_used_gb=gtt_used,
+            gpu_busy_pct=gpu_busy,
+            gpu_temp_c=gpu_temp,
+            ram_total_gb=ram_total,
+            ram_avail_gb=ram_avail,
+            ram_used_gb=ram_used,
+            swap_total_gb=swap_total,
+            swap_used_gb=swap_used,
+            health=health,
+            warnings=warnings,
+            source=source,
+        )
+        with self._lock:
+            self._latest = snap
+        return snap
+
+    def _evaluate_watchdog(self, snap: ResourceSnapshot) -> None:
+        if not self.policy.enabled:
+            return
+        should_abort = False
+        reason = ""
+        with self._lock:
+            if not self._job_active:
+                self._strike_count = 0
+                return
+            if snap.health == "critical":
+                self._strike_count += 1
+                if self._strike_count >= self.policy.emergency_strikes and not self._emergency_reason:
+                    reason = "; ".join(snap.warnings) or "Critical VRAM/RAM pressure"
+                    self._emergency_reason = reason
+                    should_abort = True
+            else:
+                self._strike_count = max(0, self._strike_count - 1)
+
+        if should_abort:
+            for cb in list(self._abort_callbacks):
+                try:
+                    cb(reason, snap)
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Pre-Flight Admission Checks (call BEFORE launching any GPU job!)
+    # ------------------------------------------------------------------
+
+    def check_preflight(
+        self,
+        action: str,
+        *,
+        model_path: str | None = None,
+        model_loaded: bool = False,
+        width: int = 512,
+        height: int = 512,
+        grid: int = 1,
+        num_frames: int = 1,
+        is_video: bool = False,
+        is_background: bool = False,
+        snippet_count: int = 1,
+    ) -> PreflightDecision:
+        """
+        Estimate VRAM & System RAM needed for `action` and compare against live system headroom.
+        actions: "load_model" | "image_gen" | "video_gen" | "scan_3d" | "resolve_snippets" | "rebuild_lora"
+        """
+        snap = self.sample_now()
+        p = self.policy
+        if not p.enabled:
+            return PreflightDecision(True, "ok", "Safety Guard disabled", snapshot=snap)
+
+        # 1) Universal System RAM floor
+        if snap.ram_total_gb > 0 and snap.ram_avail_gb < p.min_ram_avail_gb:
+            return PreflightDecision(
+                False,
+                "block",
+                f"Blocked: System RAM is too low ({snap.ram_avail_gb:.1f} GB available, safety floor {p.min_ram_avail_gb:.1f} GB).",
+                suggestion="Close other memory-heavy apps or free RAM before running.",
+                snapshot=snap,
+            )
+
+        # 2) Strict background gate (auto-resolve 3D snippets never fight another GPU workload!)
+        if is_background:
+            if snap.gpu_busy_pct is not None and snap.gpu_busy_pct >= p.bg_max_gpu_busy_pct:
+                return PreflightDecision(
+                    False,
+                    "block",
+                    f"Paused background 3D previews: GPU is busy ({snap.gpu_busy_pct}%).",
+                    suggestion="Background previews will resume once GPU usage drops.",
+                    snapshot=snap,
+                )
+            if snap.vram_free_gb is not None and snap.vram_free_gb < p.bg_min_vram_free_gb:
+                return PreflightDecision(
+                    False,
+                    "block",
+                    f"Paused background 3D previews: only {snap.vram_free_gb:.1f} GB VRAM free (need {p.bg_min_vram_free_gb:.1f} GB).",
+                    snapshot=snap,
+                )
+
+        # 3) External GPU contention guard (another workstream is already hammering the GPU!)
+        if (
+            not self._job_active
+            and snap.gpu_busy_pct is not None
+            and snap.gpu_busy_pct >= p.max_other_gpu_busy_pct
+            and snap.vram_free_gb is not None
+            and snap.vram_free_gb < (p.min_vram_free_gb + 2.0)
+        ):
+            return PreflightDecision(
+                False,
+                "block",
+                f"Blocked: Another process is heavily using the GPU ({snap.gpu_busy_pct}% busy, {snap.vram_free_gb:.1f} GB VRAM free).",
+                suggestion="Wait for the other GPU workload to finish to prevent an AMD ROCm ring hang.",
+                snapshot=snap,
+            )
+
+        # 4) Action-specific VRAM & RAM cost estimates
+        est_vram = 0.0
+        est_ram = 0.0
+
+        if action == "load_model":
+            file_gb = 4.0
+            if model_path:
+                mp = Path(model_path)
+                if mp.is_file():
+                    file_gb = mp.stat().st_size / (1024.0**3)
+            # Native backend keeps weights on CPU RAM first and stages DiT/TE/VAE to GPU cleanly
+            est_ram = max(2.5, file_gb * 1.35 + 2.0)
+            # Active GPU working set: DiT checkpoint + activations (or offload chunk)
+            est_vram = min(file_gb * 1.12 + 0.8, 11.0)
+            if snap.ram_total_gb > 0 and (snap.ram_avail_gb - est_ram) < p.min_ram_avail_gb:
+                return PreflightDecision(
+                    False,
+                    "block",
+                    f"Blocked model load: needs ~{est_ram:.1f} GB RAM, only {snap.ram_avail_gb:.1f} GB available.",
+                    suggestion="Free system RAM before loading this checkpoint.",
+                    estimated_vram_gb=est_vram,
+                    estimated_ram_gb=est_ram,
+                    snapshot=snap,
+                )
+            # If another process is already occupying a huge chunk of VRAM, block before load
+            if snap.vram_free_gb is not None and snap.vram_total_gb is not None:
+                needed_vram = min(est_vram, max(4.5, snap.vram_total_gb * 0.45))
+                if not model_loaded and (snap.vram_free_gb - needed_vram) < p.min_vram_free_gb:
+                    return PreflightDecision(
+                        False,
+                        "block",
+                        f"Blocked model load: only {snap.vram_free_gb:.1f} GB VRAM free (needs ~{needed_vram:.1f} GB + {p.min_vram_free_gb:.1f} GB desktop reserve).",
+                        suggestion="Stop other GPU processes first to avoid an AMD driver freeze.",
+                        estimated_vram_gb=est_vram,
+                        estimated_ram_gb=est_ram,
+                        snapshot=snap,
+                    )
+            return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, estimated_ram_gb=est_ram, snapshot=snap)
+
+        if action == "image_gen":
+            batch = max(1, int(grid) * int(grid))
+            mpix = (max(256, int(width)) * max(256, int(height))) / (1024.0 * 1024.0)
+            # Activation + attention + VAE decode footprint for batch at (width, height)
+            est_vram = 0.55 + batch * (0.42 + 1.15 * mpix)
+            if not model_loaded:
+                est_vram += 4.5
+            if snap.vram_free_gb is not None and (snap.vram_free_gb - est_vram) < p.min_vram_free_gb:
+                return PreflightDecision(
+                    False,
+                    "block",
+                    f"Blocked image run ({grid}×{grid} @ {width}×{height}): needs ~{est_vram:.1f} GB additional VRAM, only {snap.vram_free_gb:.1f} GB free (reserve {p.min_vram_free_gb:.1f} GB).",
+                    suggestion="Reduce Grid size (e.g. 1×1 or 2×2) or Resolution (512–768px) so it fits safely.",
+                    estimated_vram_gb=est_vram,
+                    snapshot=snap,
+                )
+            return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
+
+        if action == "video_gen":
+            frames = max(5, int(num_frames))
+            mpix = (max(256, int(width)) * max(256, int(height))) / (1024.0 * 1024.0)
+            # 5D DiT temporal attention + 3D Causal VAE decode scales strongly with frames * pixels
+            est_vram = 1.1 + (frames / 17.0) * (1.8 + 2.6 * mpix)
+            if not model_loaded:
+                est_vram += 4.5
+            if snap.vram_free_gb is not None and (snap.vram_free_gb - est_vram) < p.min_vram_free_gb:
+                return PreflightDecision(
+                    False,
+                    "block",
+                    f"Blocked video run ({frames}f @ {width}×{height}): needs ~{est_vram:.1f} GB VRAM, only {snap.vram_free_gb:.1f} GB free (reserve {p.min_vram_free_gb:.1f} GB).",
+                    suggestion="Lower Frame count (e.g. 17 or 9) or Resolution (640×384) to stay safely inside VRAM.",
+                    estimated_vram_gb=est_vram,
+                    snapshot=snap,
+                )
+            return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
+
+        if action in ("scan_3d", "resolve_snippets", "rebuild_lora"):
+            est_vram = 0.8 if action != "resolve_snippets" else (0.7 + 0.35 * min(2, max(1, snippet_count)))
+            if snap.vram_free_gb is not None and (snap.vram_free_gb - est_vram) < p.min_vram_free_gb:
+                return PreflightDecision(
+                    False,
+                    "block",
+                    f"Blocked {action.replace('_', ' ')}: only {snap.vram_free_gb:.1f} GB VRAM free (reserve {p.min_vram_free_gb:.1f} GB).",
+                    suggestion="Wait for GPU memory to clear before running.",
+                    estimated_vram_gb=est_vram,
+                    snapshot=snap,
+                )
+            return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
+
+        return PreflightDecision(True, "ok", "Preflight OK", snapshot=snap)
+
+
+def apply_safe_vram_ceiling(fraction: float = 0.88) -> bool:
+    """
+    Ask PyTorch to cap per-process VRAM allocation at `fraction` of physical VRAM
+    so Python raises a clean OOM instead of starving the Linux desktop compositor.
+    Safe no-op if CUDA/ROCm is unavailable.
+    """
+    try:
+        import torch
+
+        if torch.cuda.is_available() and hasattr(torch.cuda, "set_per_process_memory_fraction"):
+            frac = max(0.50, min(0.95, float(fraction)))
+            torch.cuda.set_per_process_memory_fraction(frac, 0)
+            return True
+    except Exception:
+        pass
+    return False

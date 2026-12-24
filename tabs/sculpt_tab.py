@@ -1,0 +1,289 @@
+"""Dedicated Negative Sculpt / LoRA workspace tab."""
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+)
+
+from xray import SuppressionRule
+
+from .common import BaseWorkspaceTab
+
+
+class SculptTab(BaseWorkspaceTab):
+    """Manage closed-form Negative Concept LoRA rules and strictly-negative attention head dampening."""
+
+    tab_id = "sculpt"
+    tab_title = "Negative Sculpt"
+
+    rebuild_requested = Signal()
+    save_lora_requested = Signal(str)
+    load_lora_requested = Signal(str)
+    compare_in_image_requested = Signal()
+    sculpt_changed = Signal()
+
+    def __init__(self, engine: Any, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.engine = engine
+        self._busy = False
+        self._build_ui()
+        self.refresh_view()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(10)
+
+        # 1) Add Suppression Rule Card
+        add_card = QFrame()
+        add_card.setObjectName("SectionCard")
+        al = QGridLayout(add_card)
+        al.setContentsMargins(14, 12, 14, 12)
+        al.setSpacing(8)
+
+        hdr = QLabel("Closed-Form Negative Concept LoRA — Subtract Concepts Without Training")
+        hdr.setObjectName("SectionTitle")
+        al.addWidget(hdr, 0, 0, 1, 6)
+
+        self.edit_erase = QLineEdit()
+        self.edit_erase.setPlaceholderText("Concept(s) to erase (e.g. watermark, text, blurry, fog)")
+        self.edit_target = QLineEdit()
+        self.edit_target.setPlaceholderText("Optional: smooth toward safe neighbor (leave blank for neutral)")
+        self.edit_preserve = QLineEdit()
+        self.edit_preserve.setPlaceholderText("Optional: lock concepts in place (e.g. face, eyes, sunset)")
+
+        self.spin_strength = QDoubleSpinBox()
+        self.spin_strength.setRange(0.1, 1.5)
+        self.spin_strength.setSingleStep(0.1)
+        self.spin_strength.setValue(1.0)
+
+        self.spin_rank = QSpinBox()
+        self.spin_rank.setRange(2, 32)
+        self.spin_rank.setValue(8)
+
+        self.btn_add = QPushButton("Add & Apply Rule")
+        self.btn_add.setObjectName("EraseBtn")
+        self.btn_add.clicked.connect(self._on_add_rule)
+
+        al.addWidget(QLabel("Erase"), 1, 0)
+        al.addWidget(self.edit_erase, 1, 1, 1, 3)
+        al.addWidget(QLabel("Strength"), 1, 4)
+        al.addWidget(self.spin_strength, 1, 5)
+
+        al.addWidget(QLabel("Smooth Toward"), 2, 0)
+        al.addWidget(self.edit_target, 2, 1, 1, 3)
+        al.addWidget(QLabel("Rank"), 2, 4)
+        al.addWidget(self.spin_rank, 2, 5)
+
+        al.addWidget(QLabel("Preserve"), 3, 0)
+        al.addWidget(self.edit_preserve, 3, 1, 1, 3)
+        al.addWidget(self.btn_add, 3, 4, 1, 2)
+        root.addWidget(add_card)
+
+        # 2) Active Rules & Faded Heads Split
+        mid = QHBoxLayout()
+        mid.setSpacing(10)
+
+        # Left: Active Concept Rules
+        rules_card = QFrame()
+        rules_card.setObjectName("SectionCard")
+        rl = QVBoxLayout(rules_card)
+        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setSpacing(8)
+        r_hdr = QHBoxLayout()
+        r_lbl = QLabel("Active Suppression Rules")
+        r_lbl.setObjectName("SectionTitle")
+        self.btn_remove_rule = QPushButton("Remove Selected")
+        self.btn_remove_rule.setObjectName("GhostBtn")
+        self.btn_remove_rule.clicked.connect(self._on_remove_selected)
+        self.btn_clear_rules = QPushButton("Clear All")
+        self.btn_clear_rules.setObjectName("GhostBtn")
+        self.btn_clear_rules.clicked.connect(self._on_clear_rules)
+        r_hdr.addWidget(r_lbl)
+        r_hdr.addStretch(1)
+        r_hdr.addWidget(self.btn_remove_rule)
+        r_hdr.addWidget(self.btn_clear_rules)
+        rl.addLayout(r_hdr)
+
+        self.list_rules = QListWidget()
+        rl.addWidget(self.list_rules, 1)
+        mid.addWidget(rules_card, 3)
+
+        # Right: Faded Attention Heads
+        heads_card = QFrame()
+        heads_card.setObjectName("SectionCard")
+        hl = QVBoxLayout(heads_card)
+        hl.setContentsMargins(12, 10, 12, 10)
+        hl.setSpacing(8)
+        h_hdr = QHBoxLayout()
+        h_lbl = QLabel("Faded Attention Heads (From 3D Layers)")
+        h_lbl.setObjectName("SectionTitle")
+        self.btn_reset_heads = QPushButton("Restore All Heads")
+        self.btn_reset_heads.setObjectName("GhostBtn")
+        self.btn_reset_heads.clicked.connect(self._on_reset_heads)
+        h_hdr.addWidget(h_lbl)
+        h_hdr.addStretch(1)
+        h_hdr.addWidget(self.btn_reset_heads)
+        hl.addLayout(h_hdr)
+
+        self.list_heads = QListWidget()
+        hl.addWidget(self.list_heads, 1)
+        mid.addWidget(heads_card, 2)
+
+        root.addLayout(mid, 1)
+
+        # 3) Bottom LoRA Export / Global Scale Bar
+        bar = QFrame()
+        bar.setObjectName("BottomBar")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(12, 8, 12, 8)
+        bl.setSpacing(10)
+
+        self.lbl_scale = QLabel("Global Erase Strength: 100%")
+        self.lbl_scale.setObjectName("MutedText")
+        self.lbl_scale.setFixedWidth(168)
+        self.slider_scale = QSlider(Qt.Orientation.Horizontal)
+        self.slider_scale.setRange(0, 150)
+        self.slider_scale.setValue(100)
+        self.slider_scale.valueChanged.connect(self._on_scale_changed)
+
+        self.btn_rebuild = QPushButton("Rebuild LoRA")
+        self.btn_rebuild.setObjectName("TealBtn")
+        self.btn_rebuild.clicked.connect(self.rebuild_requested.emit)
+
+        self.btn_save = QPushButton("Export .safetensors…")
+        self.btn_save.setObjectName("PrimaryBtn")
+        self.btn_save.clicked.connect(self._on_save_clicked)
+
+        self.btn_load = QPushButton("Load .safetensors…")
+        self.btn_load.setObjectName("GhostBtn")
+        self.btn_load.clicked.connect(self._on_load_clicked)
+
+        self.btn_compare = QPushButton("Compare A/B → Image Tab")
+        self.btn_compare.setObjectName("GhostBtn")
+        self.btn_compare.clicked.connect(self.compare_in_image_requested.emit)
+
+        bl.addWidget(self.lbl_scale)
+        bl.addWidget(self.slider_scale, 1)
+        bl.addWidget(self.btn_rebuild)
+        bl.addWidget(self.btn_load)
+        bl.addWidget(self.btn_save)
+        bl.addWidget(self.btn_compare)
+        root.addWidget(bar)
+
+    def on_busy_changed(self, busy: bool) -> None:
+        self._busy = busy
+        for b in (self.btn_add, self.btn_remove_rule, self.btn_clear_rules, self.btn_rebuild, self.btn_save, self.btn_load):
+            b.setEnabled(not busy)
+
+    def refresh_view(self) -> None:
+        sc = self.engine.sculptor
+        self.list_rules.clear()
+        if not sc.rules:
+            it = QListWidgetItem("No suppression rules yet — add one above or click Erase in Model Viewer.")
+            it.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.list_rules.addItem(it)
+        else:
+            for idx, r in enumerate(sc.rules):
+                name = r.label or r.erase or "carved SVD axis"
+                extra = f" → {r.target}" if r.target else " (neutral)"
+                pres = f" · keep [{r.preserve}]" if r.preserve else ""
+                item = QListWidgetItem(f"{idx + 1}.  − {name}{extra}   (str {r.strength:.1f}, r={r.rank}){pres}")
+                item.setData(Qt.ItemDataRole.UserRole, idx)
+                self.list_rules.addItem(item)
+
+        self.list_heads.clear()
+        if not sc.head_scales:
+            it = QListWidgetItem("No attention heads faded — click any layer orb in 3D Layers to fade.")
+            it.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.list_heads.addItem(it)
+        else:
+            for (li, hi), val in sorted(sc.head_scales.items()):
+                self.list_heads.addItem(QListWidgetItem(f"Layer {li + 1} · Head #{hi + 1}   →  {int(val * 100)}% strength"))
+
+        pct = int(round(sc.global_lora_scale * 100))
+        self.slider_scale.blockSignals(True)
+        self.slider_scale.setValue(max(0, min(150, pct)))
+        self.slider_scale.blockSignals(False)
+        self.lbl_scale.setText(f"Global Erase Strength: {pct}%")
+
+    def _on_add_rule(self) -> None:
+        erase = self.edit_erase.text().strip()
+        if not erase:
+            self.edit_erase.setFocus()
+            return
+        rule = SuppressionRule(
+            erase=erase,
+            target=self.edit_target.text().strip(),
+            preserve=self.edit_preserve.text().strip(),
+            strength=float(self.spin_strength.value()),
+            rank=int(self.spin_rank.value()),
+            enabled=True,
+            label=erase,
+        )
+        self.engine.sculptor.rules.append(rule)
+        self.edit_erase.clear()
+        self.edit_target.clear()
+        self.refresh_view()
+        self.sculpt_changed.emit()
+        self.rebuild_requested.emit()
+
+    def _on_remove_selected(self) -> None:
+        item = self.list_rules.currentItem()
+        if item is None:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if idx is None or not (0 <= idx < len(self.engine.sculptor.rules)):
+            return
+        self.engine.sculptor.rules.pop(idx)
+        self.refresh_view()
+        self.sculpt_changed.emit()
+        self.rebuild_requested.emit()
+
+    def _on_clear_rules(self) -> None:
+        if not self.engine.sculptor.rules:
+            return
+        self.engine.sculptor.rules.clear()
+        self.refresh_view()
+        self.sculpt_changed.emit()
+        self.rebuild_requested.emit()
+
+    def _on_reset_heads(self) -> None:
+        if not self.engine.sculptor.head_scales:
+            return
+        self.engine.sculptor.reset_head_scales()
+        self.refresh_view()
+        self.sculpt_changed.emit()
+
+    def _on_scale_changed(self, val: int) -> None:
+        self.engine.sculptor.global_lora_scale = val / 100.0
+        self.lbl_scale.setText(f"Global Erase Strength: {val}%")
+
+    def _on_save_clicked(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Negative LoRA", "magic_mirror_negative.safetensors", "SafeTensors (*.safetensors)"
+        )
+        if path:
+            self.save_lora_requested.emit(path)
+
+    def _on_load_clicked(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Negative LoRA", "", "SafeTensors (*.safetensors)"
+        )
+        if path:
+            self.load_lora_requested.emit(path)

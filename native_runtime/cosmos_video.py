@@ -1,0 +1,386 @@
+"""
+Standalone pure-PyTorch NVIDIA Cosmos-Predict2 2B Video2World DiT + FLOW_COSMOS video sampler.
+Reuses our optimized DiTBlock (fused self-attn QKV + pre-split 3D RoPE + TeaCache) from cosmos_dit.py.
+"""
+from __future__ import annotations
+
+import math
+import time
+from typing import Any, Callable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file as safetensors_load_file
+
+from gpu_accel import has_active_hooks
+
+from .cosmos_dit import (
+    DiTBlock,
+    FinalLayer,
+    PatchEmbed,
+    SimpleRMSNorm,
+    TimestepEmbedding,
+    Timesteps,
+    VideoRopePosition3DEmb,
+    _BlockSegment,
+)
+from .sampler import CancelledError, _make_seeded_noise
+
+
+class CosmosPredict2VideoDiT(nn.Module):
+    """
+    Standalone Cosmos-Predict2 2B Video2World DiT (17 input channels = 16 Wan21 latent + 1 I2V mask,
+    plus 1 padding mask = 18 channels -> x_embedder 72).
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 17,
+        out_channels: int = 16,
+        model_channels: int = 2048,
+        num_blocks: int = 28,
+        num_heads: int = 16,
+        crossattn_emb_channels: int = 1024,
+        patch_spatial: int = 2,
+        patch_temporal: int = 1,
+        concat_padding_mask: bool = True,
+        adaln_lora_dim: int = 256,
+    ) -> None:
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.model_channels = model_channels
+        self.patch_spatial = patch_spatial
+        self.patch_temporal = patch_temporal
+        self.concat_padding_mask = concat_padding_mask
+
+        rope_hw = 3.0 if model_channels == 2048 else 2.0
+        rope_t = 1.0 if model_channels == 2048 else (10.0 / 12.0)
+
+        self.x_embedder = PatchEmbed(patch_spatial, patch_temporal, in_channels + int(concat_padding_mask), model_channels)
+        self.t_embedder = nn.Sequential(Timesteps(model_channels), TimestepEmbedding(model_channels, model_channels, use_adaln_lora=True))
+        self.t_embedding_norm = SimpleRMSNorm(model_channels, eps=1e-6)
+        self.pos_embedder = VideoRopePosition3DEmb(
+            head_dim=model_channels // num_heads,
+            h_extrapolation_ratio=rope_hw,
+            w_extrapolation_ratio=rope_hw,
+            t_extrapolation_ratio=rope_t,
+        )
+        self.blocks = nn.ModuleList([DiTBlock(model_channels, crossattn_emb_channels, num_heads, 4.0, adaln_lora_dim) for _ in range(num_blocks)])
+        self.final_layer = FinalLayer(model_channels, patch_spatial, patch_temporal, out_channels, adaln_lora_dim)
+        self._rope_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._compiled_segments: dict[tuple[int, int], Any] = {}
+        self._compile_enabled: bool = False
+        self._compile_mode: str = "default"
+        self._compile_dynamic: bool = True
+
+    def prepare_for_inference(self) -> None:
+        for blk in self.blocks:
+            blk.self_attn.prepare_fused_qkv()
+
+    def enable_compile(self, mode: str = "default", dynamic: bool = True) -> None:
+        self.prepare_for_inference()
+        self._compile_mode = mode
+        self._compile_dynamic = dynamic
+        self._compile_enabled = True
+        self._compiled_segments.clear()
+
+    def disable_compile(self) -> None:
+        self._compile_enabled = False
+        self._compiled_segments.clear()
+
+    def _run_block_range(
+        self,
+        start: int,
+        end: int,
+        h: torch.Tensor,
+        t_emb: torch.Tensor,
+        context: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor],
+        adaln_lora: torch.Tensor,
+        use_compiled: bool,
+    ) -> torch.Tensor:
+        if use_compiled:
+            key = (start, end)
+            runner = self._compiled_segments.get(key)
+            if runner is None:
+                seg = _BlockSegment(list(self.blocks[start:end]))
+                runner = torch.compile(seg, mode=self._compile_mode, dynamic=self._compile_dynamic)
+                self._compiled_segments[key] = runner
+            return runner(h, t_emb, context, rope[0], rope[1], adaln_lora)
+        for bi in range(start, end):
+            h = self.blocks[bi](h, t_emb, context, rope, adaln_lora)
+        return h
+
+    def unpatchify(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, h, w, _ = x.shape
+        p1, p2, pt = self.patch_spatial, self.patch_spatial, self.patch_temporal
+        c = x.shape[-1] // (p1 * p2 * pt)
+        return (
+            x.reshape(b, t, h, w, p1, p2, pt, c)
+            .permute(0, 7, 1, 6, 2, 4, 3, 5)
+            .reshape(b, c, t * pt, h * p1, w * p2)
+        )
+
+    def _get_rope(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (h.shape[1], h.shape[2], h.shape[3], str(h.device), str(h.dtype))
+        cached = self._rope_cache.get(key)
+        if cached is not None:
+            return cached
+        rope = self.pos_embedder(h).unsqueeze(1).unsqueeze(0)
+        cos = rope[..., 0, 0].to(dtype=h.dtype).contiguous()
+        sin = rope[..., 1, 0].to(dtype=h.dtype).contiguous()
+        pair = (cos, sin)
+        if len(self._rope_cache) > 16:
+            self._rope_cache.clear()
+        self._rope_cache[key] = pair
+        return pair
+
+    def forward(
+        self,
+        x_lat: torch.Tensor,
+        timesteps: torch.Tensor,
+        context: torch.Tensor,
+        cond_mask_inv: torch.Tensor | None = None,
+        *,
+        cache_state: dict[str, Any] | None = None,
+        use_cache: bool = False,
+        cache_range: tuple[int, int] = (4, 24),
+    ) -> torch.Tensor:
+        """
+        x_lat: (B, 16, T, H, W) scaled model input
+        timesteps: (B, T) or (B,) per-frame flow timesteps in [0, 1]
+        cond_mask_inv: (B, 1, T, H, W) where 1.0 = conditioned input frame, 0.0 = generated frame
+        """
+        orig_t, orig_h, orig_w = x_lat.shape[2], x_lat.shape[3], x_lat.shape[4]
+        pad_h = (self.patch_spatial - (orig_h % self.patch_spatial)) % self.patch_spatial
+        pad_w = (self.patch_spatial - (orig_w % self.patch_spatial)) % self.patch_spatial
+        pad_t = (self.patch_temporal - (orig_t % self.patch_temporal)) % self.patch_temporal
+        if pad_h or pad_w or pad_t:
+            x_lat = F.pad(x_lat, (0, pad_w, 0, pad_h, 0, pad_t))
+
+        b, _, t_p, h_p, w_p = x_lat.shape
+        parts = [x_lat]
+        if self.in_channels == 17:
+            if cond_mask_inv is None:
+                m = torch.zeros((b, 1, t_p, h_p, w_p), dtype=x_lat.dtype, device=x_lat.device)
+            else:
+                m = cond_mask_inv.to(device=x_lat.device, dtype=x_lat.dtype)
+                if pad_h or pad_w or pad_t:
+                    m = F.pad(m, (0, pad_w, 0, pad_h, 0, pad_t))
+            parts.append(m)
+        if self.concat_padding_mask:
+            parts.append(torch.zeros((b, 1, t_p, h_p, w_p), dtype=x_lat.dtype, device=x_lat.device))
+        x_in = torch.cat(parts, dim=1)
+
+        h = self.x_embedder(x_in)
+        rope = self._get_rope(h)
+
+        t_in = timesteps.unsqueeze(1) if timesteps.ndim == 1 else timesteps  # (B, T)
+        t_emb, adaln_lora = self.t_embedder[1](self.t_embedder[0](t_in).to(h.dtype))
+        t_emb = self.t_embedding_norm(t_emb)
+
+        if h.dtype == torch.float16:
+            h = h.float()
+
+        n_b = len(self.blocks)
+        c_start = max(1, min(n_b - 2, int(cache_range[0])))
+        c_end = max(c_start + 1, min(n_b - 1, int(cache_range[1])))
+        use_compiled = self._compile_enabled and (h.device.type == "cuda") and (not has_active_hooks(self.blocks))
+
+        if cache_state is not None:
+            h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, use_compiled)
+            h_mid_in = h
+            prev_delta = cache_state.get("delta")
+            if use_cache and isinstance(prev_delta, torch.Tensor) and prev_delta.shape == h.shape:
+                h = h_mid_in + prev_delta
+            else:
+                h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, use_compiled)
+                cache_state["delta"] = (h - h_mid_in).detach()
+            h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, use_compiled)
+        elif use_compiled:
+            h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, True)
+            h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, True)
+            h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, True)
+        else:
+            for blk in self.blocks:
+                h = blk(h, t_emb, context, rope, adaln_lora)
+
+        out = self.final_layer(h.to(context.dtype), t_emb, adaln_lora)
+        return self.unpatchify(out)[:, :, :orig_t, :orig_h, :orig_w]
+
+
+def load_cosmos_video_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> CosmosPredict2VideoDiT:
+    """Load cosmos_predict2_2B_video2world_*.safetensors purely with PyTorch."""
+    sd = safetensors_load_file(path, device="cpu")
+    clean_sd: dict[str, torch.Tensor] = {}
+    for k, v in sd.items():
+        if k.endswith("_extra_state"):
+            continue
+        nk = k
+        for pref in ("model.diffusion_model.", "net."):
+            if nk.startswith(pref):
+                nk = nk[len(pref) :]
+        clean_sd[nk] = v
+
+    model_channels = int(clean_sd["x_embedder.proj.1.weight"].shape[0])
+    in_ch = int(clean_sd["x_embedder.proj.1.weight"].shape[1]) // 4 - 1
+    num_heads = 40 if model_channels == 5120 else (model_channels // 128)
+    blk_ids = {int(k.split(".")[1]) for k in clean_sd if k.startswith("blocks.")}
+    num_blocks = max(blk_ids) + 1 if blk_ids else 28
+
+    with torch.device("meta"):
+        model = CosmosPredict2VideoDiT(
+            in_channels=in_ch,
+            out_channels=16,
+            model_channels=model_channels,
+            num_blocks=num_blocks,
+            num_heads=num_heads,
+        )
+    missing, _ = model.load_state_dict(clean_sd, strict=False, assign=True)
+    real_missing = [m for m in missing if not m.endswith(("dim_spatial_range", "dim_temporal_range", "seq"))]
+    if real_missing:
+        raise RuntimeError(f"CosmosPredict2VideoDiT missing weights ({len(real_missing)}): {real_missing[:5]}")
+
+    # Materialize non-persistent RoPE buffers on CPU
+    hd = model_channels // num_heads
+    dim_h = hd // 6 * 2
+    dim_t = hd - 2 * dim_h
+    model.pos_embedder.register_buffer("dim_spatial_range", torch.arange(0, dim_h, 2)[: (dim_h // 2)].float() / dim_h, persistent=False)
+    model.pos_embedder.register_buffer("dim_temporal_range", torch.arange(0, dim_t, 2)[: (dim_t // 2)].float() / dim_t, persistent=False)
+    model.to(dtype=dtype).eval()
+    model.prepare_for_inference()
+    return model
+
+
+def build_cosmos_sigmas(steps: int, sigma_max: float = 80.0, sigma_min: float = 0.002, rho: float = 7.0) -> torch.Tensor:
+    """EDM Karras sigma schedule for Cosmos-Predict2 FLOW_COSMOS."""
+    steps = max(1, int(steps))
+    ramp = torch.linspace(0.0, 1.0, steps, dtype=torch.float32)
+    min_inv = sigma_min ** (1.0 / rho)
+    max_inv = sigma_max ** (1.0 / rho)
+    sigs = (max_inv + ramp * (min_inv - max_inv)) ** rho
+    return torch.cat([sigs, torch.zeros(1, dtype=torch.float32)])
+
+
+def sample_cosmos_video_streaming(
+    dit: CosmosPredict2VideoDiT,
+    cond_pos: torch.Tensor,
+    cond_neg: torch.Tensor,
+    seeds: list[int],
+    width: int,
+    height: int,
+    num_frames: int,
+    steps: int,
+    cfg: float,
+    cfg_cutoff: float,
+    half_step_cfg: bool,
+    use_teacache: bool,
+    device: torch.device,
+    dtype: torch.dtype,
+    cancel_event: Any,
+    emit_video_preview: Callable[[torch.Tensor, float, str, int, int], None],
+    cond_frame0_lat_in: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Pure-PyTorch FLOW_COSMOS sampler for Cosmos-Predict2 2B Video2World (T2V & I2V).
+    Returns final denoised 5D latent (B, 16, T_lat, H//8, W//8) in Wan21 process_in space.
+    """
+    batch_size = len(seeds)
+    t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
+    lh, lw = height // 8, width // 8
+    sigmas = build_cosmos_sigmas(steps)
+    cutoff_step = int(math.ceil(steps * max(0.0, min(1.0, cfg_cutoff))))
+
+    init_noise = _make_seeded_noise((batch_size, 16, t_lat, lh, lw), seeds, offset=0).to(device=device, dtype=torch.float32)
+    # COSMOS_RFLOW noise_scaling: x_start = sigma_max * noise
+    x = init_noise * float(sigmas[0])
+
+    # Build I2V conditioning mask (frame 0 = 1.0 conditioned, frames 1..T-1 = 0.0 generated)
+    has_i2v = cond_frame0_lat_in is not None
+    cond_mask_inv: torch.Tensor | None = None
+    frame0_clean: torch.Tensor | None = None
+    if has_i2v:
+        assert cond_frame0_lat_in is not None
+        frame0_clean = cond_frame0_lat_in[:, :, :1].to(device=device, dtype=torch.float32)
+        cond_mask_inv = torch.zeros((batch_size, 1, t_lat, lh, lw), device=device, dtype=dtype)
+        cond_mask_inv[:, :, 0] = 1.0
+        x[:, :, :1] = frame0_clean
+
+    emit_video_preview(init_noise, 0, "noise", width, height)
+
+    cache_pos: dict[str, Any] = {}
+    cache_neg: dict[str, Any] = {}
+    has_distinct_cond = bool((cond_pos.float() - cond_neg.float()).abs().max().item() > 1e-6)
+
+    with torch.inference_mode():
+        for step_i in range(steps):
+            if cancel_event.is_set():
+                raise CancelledError("Cancelled")
+
+            sigma = float(sigmas[step_i])
+            sigma_next = float(sigmas[step_i + 1])
+            t_flow = sigma / (sigma + 1.0)
+
+            # Build per-frame timesteps (B, T_lat): 0.0 on I2V frame 0, t_flow on generated frames
+            t_vec = torch.full((batch_size, t_lat), t_flow, device=device, dtype=torch.float32)
+            x_model_in = x * (1.0 - t_flow)
+            if has_i2v and frame0_clean is not None:
+                t_vec[:, 0] = 0.0
+                x_model_in[:, :, :1] = frame0_clean
+
+            is_final_polish = step_i >= steps - 2
+            can_cache = use_teacache and (not is_final_polish) and (step_i >= 2) and (step_i % 2 == 1)
+
+            v_pos = dit(
+                x_model_in.to(dtype=dtype),
+                t_vec,
+                cond_pos,
+                cond_mask_inv=cond_mask_inv,
+                cache_state=(cache_pos if use_teacache else None),
+                use_cache=can_cache,
+            ).float()
+            x0_pos = x * (1.0 - t_flow) - v_pos * t_flow
+            if has_i2v and frame0_clean is not None:
+                x0_pos[:, :, :1] = frame0_clean
+
+            allow_cfg = has_distinct_cond and cfg > 1.01 and step_i < cutoff_step
+            if allow_cfg:
+                if half_step_cfg and step_i < steps:
+                    emit_video_preview(x0_pos, step_i + 0.5, "vid·½", width, height)
+                if cancel_event.is_set():
+                    raise CancelledError("Cancelled")
+                v_neg = dit(
+                    x_model_in.to(dtype=dtype),
+                    t_vec,
+                    cond_neg,
+                    cond_mask_inv=cond_mask_inv,
+                    cache_state=(cache_neg if use_teacache else None),
+                    use_cache=can_cache,
+                ).float()
+                x0_neg = x * (1.0 - t_flow) - v_neg * t_flow
+                if has_i2v and frame0_clean is not None:
+                    x0_neg[:, :, :1] = frame0_clean
+                denoised = x0_neg + cfg * (x0_pos - x0_neg)
+            else:
+                denoised = x0_pos
+
+            if has_i2v and frame0_clean is not None:
+                denoised[:, :, :1] = frame0_clean
+
+            # Deterministic Euler step on EDM sigmas
+            if sigma_next <= 1e-6:
+                x = denoised
+            else:
+                d = (x - denoised) / max(sigma, 1e-6)
+                x = x + d * (sigma_next - sigma)
+                if has_i2v and frame0_clean is not None:
+                    x[:, :, :1] = frame0_clean
+
+            step_done = step_i + 1
+            if step_done < steps:
+                tag = "vid·⚡" if can_cache else "vid·tae"
+                emit_video_preview(denoised, step_done, tag, width, height)
+
+    return x

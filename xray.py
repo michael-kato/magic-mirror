@@ -1,0 +1,804 @@
+from __future__ import annotations
+
+import inspect
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from safetensors.torch import load_file as load_safetensors
+from safetensors.torch import save_file as save_safetensors
+
+
+@dataclass
+class CrossAttnLayerInfo:
+    index: int
+    name: str
+    module: torch.nn.Module
+    to_q: torch.nn.Linear | None
+    to_k: torch.nn.Linear
+    to_v: torch.nn.Linear
+    to_k_path: str
+    to_v_path: str
+    num_heads: int
+    head_dim: int
+    in_features: int
+    out_features: int
+
+
+@dataclass
+class ConceptXRayResult:
+    search_word: str
+    baseline_word: str
+    layer_names: list[str]
+    layer_heads: list[int]
+    scores_norm: np.ndarray  # [num_layers, max_heads] in [0, 1]
+    scores_raw: np.ndarray  # [num_layers, max_heads]
+    layer_scores: np.ndarray  # [num_layers] in [0, 1]
+    top_regions: list[dict[str, Any]]
+
+
+@dataclass
+class SuppressionRule:
+    erase: str = ""  # comma-separated unwanted word(s) / concept(s)
+    target: str = ""  # neutral "" or safe neighbor concept to smooth toward
+    preserve: str = ""  # optional comma-separated concepts to lock in place
+    strength: float = 1.0  # 0.0 .. 1.5
+    rank: int = 8
+    regularization: float = 0.25
+    target_layers: list[int] | None = None  # None = all cross-attn layers
+    enabled: bool = True
+    axis_vector: list[float] | None = None  # optional raw SVD unit vector from reverse_lens.py
+    label: str = ""  # human-readable label for raw axis rules
+
+
+def _get_denoiser(pipe: Any) -> torch.nn.Module | None:
+    return getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+
+
+def _get_module_device_and_dtype(mod: torch.nn.Module) -> tuple[torch.device, torch.dtype]:
+    for p in mod.parameters():
+        return p.device, p.dtype
+    return torch.device("cpu"), torch.float32
+
+
+def _extract_tokens(pipe: Any, text: str) -> tuple[list[str], list[bool]]:
+    tokenizer = getattr(pipe, "tokenizer", None)
+    if tokenizer is None:
+        words = text.split() or ["<empty>"]
+        return words, [True] * len(words)
+    try:
+        enc = tokenizer(
+            text,
+            padding="max_length",
+            max_length=min(getattr(tokenizer, "model_max_length", 77), 256),
+            truncation=True,
+            return_tensors="pt",
+        )
+        ids = enc["input_ids"][0].tolist()
+        special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+        raw_tokens = tokenizer.convert_ids_to_tokens(ids)
+        clean_tokens: list[str] = []
+        valid_mask: list[bool] = []
+        for tid, tok in zip(ids, raw_tokens):
+            tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
+            is_special = tid in special_ids or tok_str in ("", "<|endoftext|>", "<|startoftext|>", "<pad>", "</s>", "<s>")
+            clean_tokens.append(tok_str if tok_str else str(tok))
+            valid_mask.append(not is_special)
+        return clean_tokens, valid_mask
+    except Exception:
+        words = text.split() or ["<empty>"]
+        return words, [True] * len(words)
+
+
+@torch.inference_mode()
+def encode_text_embeddings(
+    pipe: Any,
+    text: str,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, list[str], list[bool]]:
+    """Universally encode a text string across SD 1.5, SDXL, Wan 2.x, PixArt, Sana, SD3, FLUX."""
+    if not hasattr(pipe, "encode_prompt"):
+        raise ValueError(f"{pipe.__class__.__name__} has no text encoder (encode_prompt).")
+
+    sig = inspect.signature(pipe.encode_prompt).parameters
+    kwargs: dict[str, Any] = {"prompt": text}
+    if "device" in sig and device is not None:
+        kwargs["device"] = torch.device(device)
+    if "num_images_per_prompt" in sig:
+        kwargs["num_images_per_prompt"] = 1
+    if "num_videos_per_prompt" in sig:
+        kwargs["num_videos_per_prompt"] = 1
+    if "do_classifier_free_guidance" in sig:
+        kwargs["do_classifier_free_guidance"] = False
+    if "max_sequence_length" in sig:
+        kwargs["max_sequence_length"] = min(256, int(sig["max_sequence_length"].default or 256))
+
+    out = pipe.encode_prompt(**kwargs)
+    embeds = out[0] if isinstance(out, tuple) else out
+    if embeds.ndim == 2:
+        embeds = embeds.unsqueeze(0)
+
+    tokens, valid_mask = _extract_tokens(pipe, text)
+    seq_len = embeds.shape[1]
+    if len(tokens) < seq_len:
+        tokens = tokens + [""] * (seq_len - len(tokens))
+        valid_mask = valid_mask + [False] * (seq_len - len(valid_mask))
+    else:
+        tokens = tokens[:seq_len]
+        valid_mask = valid_mask[:seq_len]
+    return embeds.detach(), tokens, valid_mask
+
+
+def discover_cross_attn_layers(pipe: Any, text_dim: int | None = None) -> list[CrossAttnLayerInfo]:
+    """Find every text cross-attention block (UNet attn2, Wan/PixArt/Sana attn2, MMDiT add_k/v_proj)."""
+    denoiser = _get_denoiser(pipe)
+    if denoiser is None:
+        return []
+
+    found: list[CrossAttnLayerInfo] = []
+    for name, mod in denoiser.named_modules():
+        # Case A: Classic cross-attention (SD 1.5, SDXL, Wan 2.1/2.2, PixArt, Sana, AuraFlow, Hunyuan)
+        # Case B: MMDiT (SD3 / FLUX) joint attention (add_k_proj, add_v_proj)
+        # Case C: Cosmos DiT cross_attn (k_proj, v_proj, q_proj, n_heads)
+        # Case D: Krea 2 single-stream MMDiT (wk, wv, wq, kvheads/heads)
+        leaf = name.split(".")[-1]
+        is_explicit_cross = leaf in ("attn2", "cross_attn") or ".attn2" in leaf
+        to_k = getattr(mod, "to_k", None)
+        to_v = getattr(mod, "to_v", None)
+        to_q = getattr(mod, "to_q", None)
+        add_k = getattr(mod, "add_k_proj", None)
+        add_v = getattr(mod, "add_v_proj", None)
+        k_proj = getattr(mod, "k_proj", None)
+        v_proj = getattr(mod, "v_proj", None)
+        q_proj = getattr(mod, "q_proj", None)
+        wk = getattr(mod, "wk", None)
+        wv = getattr(mod, "wv", None)
+        wq = getattr(mod, "wq", None)
+
+        k_mod: torch.nn.Linear | None = None
+        v_mod: torch.nn.Linear | None = None
+        q_mod: torch.nn.Linear | None = to_q if isinstance(to_q, torch.nn.Linear) else None
+        k_suffix = ""
+        v_suffix = ""
+
+        if isinstance(add_k, torch.nn.Linear) and isinstance(add_v, torch.nn.Linear):
+            if text_dim is None or add_k.in_features == text_dim:
+                k_mod, v_mod = add_k, add_v
+                k_suffix, v_suffix = "add_k_proj", "add_v_proj"
+        elif isinstance(to_k, torch.nn.Linear) and isinstance(to_v, torch.nn.Linear):
+            if is_explicit_cross or (text_dim is not None and to_k.in_features == text_dim and getattr(mod, "is_cross_attention", False)):
+                if text_dim is None or to_k.in_features == text_dim:
+                    k_mod, v_mod = to_k, to_v
+                    k_suffix, v_suffix = "to_k", "to_v"
+        elif is_explicit_cross and isinstance(k_proj, torch.nn.Linear) and isinstance(v_proj, torch.nn.Linear):
+            if text_dim is None or k_proj.in_features == text_dim:
+                k_mod, v_mod = k_proj, v_proj
+                q_mod = q_proj if isinstance(q_proj, torch.nn.Linear) else None
+                k_suffix, v_suffix = "k_proj", "v_proj"
+        elif isinstance(wk, torch.nn.Linear) and isinstance(wv, torch.nn.Linear):
+            if text_dim is None or wk.in_features == text_dim:
+                k_mod, v_mod = wk, wv
+                q_mod = wq if isinstance(wq, torch.nn.Linear) else None
+                k_suffix, v_suffix = "wk", "wv"
+
+        if k_mod is None or v_mod is None:
+            continue
+
+        num_heads = int(getattr(mod, "kvheads", None) or getattr(mod, "n_heads", None) or getattr(mod, "heads", None) or 8)
+        out_f = int(k_mod.out_features)
+        if out_f % num_heads != 0:
+            num_heads = 8 if out_f % 8 == 0 else 4 if out_f % 4 == 0 else 1
+        head_dim = out_f // num_heads
+
+        short = name.replace("transformer_blocks.", "B").replace("blocks.", "B").replace("down_blocks.", "D").replace("mid_block.", "M.").replace("up_blocks.", "U")
+        found.append(
+            CrossAttnLayerInfo(
+                index=len(found),
+                name=short,
+                module=mod,
+                to_q=q_mod,
+                to_k=k_mod,
+                to_v=v_mod,
+                to_k_path=f"{name}.{k_suffix}",
+                to_v_path=f"{name}.{v_suffix}",
+                num_heads=num_heads,
+                head_dim=head_dim,
+                in_features=int(k_mod.in_features),
+                out_features=out_f,
+            )
+        )
+    return found
+
+
+@torch.inference_mode()
+def scan_concept_xray(
+    pipe: Any,
+    search_word: str,
+    baseline_word: str = "",
+    device: str = "cuda",
+) -> ConceptXRayResult:
+    """
+    Visually search inside the loaded diffusion model to see which layers and attention heads
+    respond most strongly to `search_word` relative to `baseline_word`.
+    """
+    search_word = search_word.strip()
+    if not search_word:
+        raise ValueError("Enter a search word to X-Ray inside the model.")
+
+    emb_word, _, mask_word = encode_text_embeddings(pipe, search_word, device=device)
+    emb_base, _, mask_base = encode_text_embeddings(pipe, baseline_word, device=device)
+
+    text_dim = int(emb_word.shape[-1])
+    layers = discover_cross_attn_layers(pipe, text_dim=text_dim)
+    if not layers:
+        raise ValueError(f"No text cross-attention layers found in {pipe.__class__.__name__}.")
+
+    # Pool meaningful content tokens for the search word; align baseline length
+    idx_word = [i for i, ok in enumerate(mask_word) if ok]
+    if not idx_word:
+        idx_word = [min(1, emb_word.shape[1] - 1)]
+    c_word = emb_word[0, idx_word, :].float()  # [m, D]
+
+    idx_base = [i for i, ok in enumerate(mask_base) if ok]
+    if idx_base:
+        c_base_pool = emb_base[0, idx_base, :].float().mean(dim=0, keepdim=True).expand_as(c_word)
+    else:
+        # Compare against the same positions in the unconditional/empty prompt embedding
+        c_base_pool = emb_base[0, idx_word, :].float()
+
+    max_heads = max(layer.num_heads for layer in layers)
+    scores_raw = np.zeros((len(layers), max_heads), dtype=np.float32)
+
+    for li, layer in enumerate(layers):
+        k_dev, k_dtype = _get_module_device_and_dtype(layer.to_k)
+        cw = c_word.to(device=k_dev, dtype=k_dtype)
+        cb = c_base_pool.to(device=k_dev, dtype=k_dtype)
+
+        kw = layer.to_k(cw).float().view(-1, layer.num_heads, layer.head_dim)
+        kb = layer.to_k(cb).float().view(-1, layer.num_heads, layer.head_dim)
+
+        v_dev, v_dtype = _get_module_device_and_dtype(layer.to_v)
+        cw_v = c_word.to(device=v_dev, dtype=v_dtype)
+        cb_v = c_base_pool.to(device=v_dev, dtype=v_dtype)
+        vw = layer.to_v(cw_v).float().view(-1, layer.num_heads, layer.head_dim)
+        vb = layer.to_v(cb_v).float().view(-1, layer.num_heads, layer.head_dim)
+
+        # Normalized concept delta energy per head
+        dk = (kw - kb).norm(dim=-1).mean(dim=0)  # [H]
+        dv = (vw - vb).norm(dim=-1).mean(dim=0)  # [H]
+        bk = kb.norm(dim=-1).mean(dim=0) + 1e-4
+        bv = vb.norm(dim=-1).mean(dim=0) + 1e-4
+        head_energy = ((dk / bk) + (dv / bv)).cpu().numpy()
+        scores_raw[li, : layer.num_heads] = head_energy
+
+    # Robust 5th–99th percentile normalization so hot spots pop visually
+    nonzero = scores_raw[scores_raw > 0]
+    if nonzero.size > 0:
+        lo = float(np.percentile(nonzero, 5))
+        hi = float(np.percentile(nonzero, 99))
+        denom = max(hi - lo, 1e-6)
+        scores_norm = np.clip((scores_raw - lo) / denom, 0.0, 1.0)
+    else:
+        scores_norm = np.zeros_like(scores_raw)
+
+    layer_scores = np.array(
+        [float(scores_norm[i, : layers[i].num_heads].mean()) for i in range(len(layers))],
+        dtype=np.float32,
+    )
+
+    flat_regions: list[dict[str, Any]] = []
+    for li, layer in enumerate(layers):
+        for hi_idx in range(layer.num_heads):
+            flat_regions.append(
+                {
+                    "layer_idx": li,
+                    "layer_name": layer.name,
+                    "head_idx": hi_idx,
+                    "score": float(scores_norm[li, hi_idx]),
+                    "raw": float(scores_raw[li, hi_idx]),
+                }
+            )
+    flat_regions.sort(key=lambda r: r["score"], reverse=True)
+
+    return ConceptXRayResult(
+        search_word=search_word,
+        baseline_word=baseline_word,
+        layer_names=[l.name for l in layers],
+        layer_heads=[l.num_heads for l in layers],
+        scores_norm=scores_norm,
+        scores_raw=scores_raw,
+        layer_scores=layer_scores,
+        top_regions=flat_regions[:24],
+    )
+
+
+class SpatialAttentionCapture:
+    """
+    Lightweight DAAM-style cross-attention attribution hook.
+    Captures word-to-pixel spatial heatmaps for each token in the active prompt during generation.
+    """
+
+    def __init__(self, pipe: Any, prompt: str, batch_size: int = 1, map_size: int = 32) -> None:
+        self.pipe = pipe
+        self.prompt = prompt
+        self.batch_size = max(1, batch_size)
+        self.map_size = map_size
+        self.tokens, self.valid_mask = _extract_tokens(pipe, prompt)
+        self._handles: list[Any] = []
+        self._q_cache: dict[int, torch.Tensor] = {}
+        self._accum: np.ndarray | None = None  # [batch, seq_k, map_size, map_size]
+        self._count: int = 0
+
+    def __enter__(self) -> "SpatialAttentionCapture":
+        layers = discover_cross_attn_layers(self.pipe)
+        # Sample up to 10 middle/representative layers to keep overhead negligible
+        if len(layers) > 10:
+            step = max(1, len(layers) // 10)
+            chosen = layers[::step][:10]
+        else:
+            chosen = layers
+
+        for layer in chosen:
+            if layer.to_q is None:
+                continue
+            li = layer.index
+            num_heads = layer.num_heads
+            head_dim = layer.head_dim
+
+            def make_q_hook(idx: int):
+                def _q_hook(_mod: Any, _inp: Any, out: torch.Tensor) -> None:
+                    if isinstance(out, torch.Tensor) and out.ndim == 3:
+                        # Take conditional slice if CFG doubled batch
+                        b = out.shape[0]
+                        q_cond = out[b - self.batch_size :] if b >= self.batch_size else out
+                        self._q_cache[idx] = q_cond.detach()
+                return _q_hook
+
+            def make_k_hook(idx: int, n_h: int, d_h: int):
+                def _k_hook(_mod: Any, _inp: Any, out: torch.Tensor) -> None:
+                    q_cond = self._q_cache.pop(idx, None)
+                    if q_cond is None or not isinstance(out, torch.Tensor) or out.ndim != 3:
+                        return
+                    try:
+                        b = out.shape[0]
+                        k_cond = out[b - self.batch_size :] if b >= self.batch_size else out
+                        if q_cond.shape[0] != k_cond.shape[0]:
+                            return
+                        bs, seq_q, dim = q_cond.shape
+                        seq_k = k_cond.shape[1]
+                        if dim != n_h * d_h or seq_q < 4:
+                            return
+                        # Skip huge video sequences (>16k tokens) to keep GPU memory tiny
+                        if seq_q * seq_k > 16384 * 128:
+                            return
+
+                        qh = q_cond.float().view(bs, seq_q, n_h, d_h).transpose(1, 2)
+                        kh = k_cond.float().view(bs, seq_k, n_h, d_h).transpose(1, 2)
+                        scale = 1.0 / math.sqrt(d_h)
+                        logits = torch.matmul(qh, kh.transpose(-1, -2)) * scale
+                        probs = torch.softmax(logits, dim=-1).mean(dim=1)  # [bs, seq_q, seq_k]
+
+                        side = int(round(math.sqrt(seq_q)))
+                        if side * side != seq_q:
+                            return
+                        # [bs, seq_k, side, side] -> interpolate to [bs, seq_k, map_size, map_size]
+                        maps = probs.transpose(1, 2).reshape(bs, seq_k, side, side)
+                        maps = torch.nn.functional.interpolate(
+                            maps,
+                            size=(self.map_size, self.map_size),
+                            mode="bilinear",
+                            align_corners=False,
+                        )
+                        arr = maps.cpu().numpy()
+                        if self._accum is None:
+                            self._accum = arr
+                        elif self._accum.shape == arr.shape:
+                            self._accum += arr
+                        self._count += 1
+                    except Exception:
+                        pass
+                return _k_hook
+
+            self._handles.append(layer.to_q.register_forward_hook(make_q_hook(li)))
+            self._handles.append(layer.to_k.register_forward_hook(make_k_hook(li, num_heads, head_dim)))
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        self._q_cache.clear()
+
+    def build_token_maps(self) -> list[dict[str, Any]]:
+        """Return list of {token, token_idx, maps: [batch, H, W] normalized 0..1}."""
+        if self._accum is None or self._count == 0:
+            return []
+        avg = self._accum / float(self._count)  # [B, seq_k, H, W]
+        seq_k = avg.shape[1]
+        out: list[dict[str, Any]] = []
+        for ti in range(min(seq_k, len(self.tokens))):
+            if not self.valid_mask[ti]:
+                continue
+            word = self.tokens[ti]
+            m = avg[:, ti, :, :]  # [B, H, W]
+            # Normalize per tile for clean overlay rendering
+            normed = np.zeros_like(m, dtype=np.float32)
+            for bi in range(m.shape[0]):
+                lo = float(m[bi].min())
+                hi = float(m[bi].max())
+                normed[bi] = (m[bi] - lo) / max(hi - lo, 1e-6)
+            out.append({"token": word, "token_idx": ti, "maps": normed})
+        return out
+
+
+class NegativeLoRASculptor:
+    """
+    Combines:
+      1) Closed-form Woodbury UCE Negative Concept LoRA (ΔW = B @ A, exportable as .safetensors)
+      2) Interactive Strictly-Negative Head/Region Dampening (scale in [0, 1], zero or smooth-to-neighbors)
+    Attached non-destructively via PyTorch forward hooks so base weights are never corrupted.
+    """
+
+    def __init__(self) -> None:
+        self.rules: list[SuppressionRule] = []
+        self.lora_weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}  # module_path -> (A [r, in], B [out, r])
+        self.global_lora_scale: float = 1.0
+        self.lora_enabled: bool = True
+
+        # Strictly negative head dampening: (layer_idx, head_idx) -> scale in [0.0, 1.0]
+        self.head_scales: dict[tuple[int, int], float] = {}
+        self.dampen_mode: str = "neighbors"  # "neighbors" (smooth toward sibling heads) | "zero"
+        self.dampen_enabled: bool = True
+
+        self._attached_pipe: Any = None
+        self._handles: list[Any] = []
+        self._layers_cache: list[CrossAttnLayerInfo] = []
+
+    def clear_hooks(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        self._attached_pipe = None
+
+    def set_head_scale(self, layer_idx: int, head_idx: int, scale: float) -> None:
+        # Strictly negative enforcement: clamp to [0.0, 1.0]
+        s = max(0.0, min(1.0, float(scale)))
+        if s >= 0.999:
+            self.head_scales.pop((layer_idx, head_idx), None)
+        else:
+            self.head_scales[(layer_idx, head_idx)] = s
+
+    def reset_head_scales(self) -> None:
+        self.head_scales.clear()
+
+    def auto_shrink_hot_regions(self, xray: ConceptXRayResult, top_percent: float = 12.0, target_scale: float = 0.2) -> int:
+        """Strictly shrink the hottest X-Ray heads to `target_scale` in [0, 1]."""
+        target_scale = max(0.0, min(1.0, float(target_scale)))
+        all_cells: list[tuple[float, int, int]] = []
+        for li, n_h in enumerate(xray.layer_heads):
+            for hi in range(n_h):
+                all_cells.append((float(xray.scores_norm[li, hi]), li, hi))
+        all_cells.sort(reverse=True)
+        k = max(1, int(round(len(all_cells) * (top_percent / 100.0))))
+        for _, li, hi in all_cells[:k]:
+            self.set_head_scale(li, hi, target_scale)
+        return k
+
+    @torch.inference_mode()
+    def rebuild_negative_lora(self, pipe: Any, device: str = "cuda") -> dict[str, Any]:
+        """
+        Compute exact closed-form low-rank Negative LoRA via orthogonal concept subspace projection.
+        Guarantees zero distortion on BOS/EOS, neutral language anchors, and user-preserved concepts:
+          - Neutral erasure (target == ""): ΔW = -α (W U) U^T  (strictly negative rank-r contraction)
+          - Neighbor smooth (target != ""): ΔW =  α (W (c_tgt - c_bad)) u^T / (u^T c_bad)
+        Runs in < 1 second with zero training loop.
+        """
+        self.lora_weights.clear()
+        active_rules = [r for r in self.rules if r.enabled and (r.erase.strip() or r.axis_vector is not None)]
+        if not active_rules:
+            self.attach(pipe)
+            return {"num_layers": 0, "num_tensors": 0, "active_rules": 0}
+
+        # Build default neutral anchor bank so BOS/EOS and general language stay in the nullspace of ΔW
+        neutral_prompts = ["", "a", "the", "photo", "image", "object", "scene", "background", "light", "texture"]
+        anchor_vecs: list[torch.Tensor] = []
+        text_dim: int | None = None
+        for nprompt in neutral_prompts:
+            emb_n, _, mask_n = encode_text_embeddings(pipe, nprompt, device=device)
+            text_dim = int(emb_n.shape[-1])
+            if nprompt == "":
+                # Include BOS (idx 0) and EOS/pad (idx 1 and last) of empty prompt
+                anchor_vecs.append(emb_n[0, 0:2, :].float().cpu())
+                anchor_vecs.append(emb_n[0, -1:, :].float().cpu())
+            else:
+                idx_n = [i for i, ok in enumerate(mask_n) if ok]
+                if idx_n:
+                    anchor_vecs.append(emb_n[0, idx_n, :].float().cpu())
+                # Also include EOS summary token of neutral prompt
+                eos_i = min(emb_n.shape[1] - 1, (idx_n[-1] + 1) if idx_n else 1)
+                anchor_vecs.append(emb_n[0, eos_i : eos_i + 1, :].float().cpu())
+        base_anchors = torch.cat(anchor_vecs, dim=0)  # [M_anchor, D]
+
+        encoded_rules: list[dict[str, Any]] = []
+        for rule in active_rules:
+            erase_terms = [t.strip() for t in rule.erase.split(",") if t.strip()]
+            preserve_terms = [t.strip() for t in rule.preserve.split(",") if t.strip()]
+            target_text = rule.target.strip()
+
+            pres_vecs = [base_anchors]
+            for pterm in preserve_terms:
+                emb_p, _, mask_p = encode_text_embeddings(pipe, pterm, device=device)
+                idx_p = [i for i, ok in enumerate(mask_p) if ok]
+                if idx_p:
+                    pres_vecs.append(emb_p[0, idx_p, :].float().cpu())
+                    eos_p = min(emb_p.shape[1] - 1, idx_p[-1] + 1)
+                    pres_vecs.append(emb_p[0, eos_p : eos_p + 1, :].float().cpu())
+            P_mat = torch.cat(pres_vecs, dim=0)  # [N_p, D]
+            # Orthonormal basis Q_pres [D, k_p] spanning preserved + neutral subspace
+            _, s_p, vh_p = torch.linalg.svd(P_mat, full_matrices=False)
+            keep_p = int((s_p > 1e-3 * s_p[0]).sum().item()) or 1
+            Q_pres = vh_p[:keep_p, :].T  # [D, k_p]
+
+            if rule.axis_vector is not None:
+                raw_ax = torch.tensor(rule.axis_vector, dtype=torch.float32).view(1, -1).cpu()
+                if text_dim is not None and raw_ax.shape[1] != text_dim:
+                    continue
+                ax_perp = raw_ax - (raw_ax @ Q_pres) @ Q_pres.T
+                ax_norm = ax_perp.norm()
+                if float(ax_norm.item()) < 1e-5:
+                    ax_perp = raw_ax
+                    ax_norm = ax_perp.norm().clamp(min=1e-6)
+                u_bad = (ax_perp / ax_norm).T  # [D, 1]
+                encoded_rules.append(
+                    {
+                        "rule": rule,
+                        "U_bad": u_bad,
+                        "C_bad_mean": u_bad.T,
+                        "tgt_vec": None,
+                    }
+                )
+                continue
+
+            tgt_vec: torch.Tensor | None = None
+            if target_text:
+                emb_t, _, mask_t = encode_text_embeddings(pipe, target_text, device=device)
+                idx_t = [i for i, ok in enumerate(mask_t) if ok]
+                tgt_vec = (
+                    emb_t[0, idx_t, :].float().cpu().mean(dim=0, keepdim=True)
+                    if idx_t
+                    else emb_t[0, 1:2, :].float().cpu()
+                )  # [1, D]
+
+            bad_vecs: list[torch.Tensor] = []
+            for term in erase_terms:
+                emb_e, _, mask_e = encode_text_embeddings(pipe, term, device=device)
+                idx_e = [i for i, ok in enumerate(mask_e) if ok]
+                if not idx_e:
+                    idx_e = [min(1, emb_e.shape[1] - 1)]
+                bad_vecs.append(emb_e[0, idx_e, :].float().cpu())
+                # Include EOS summary vector of the erased concept (orthogonalized against neutral EOS)
+                eos_e = min(emb_e.shape[1] - 1, idx_e[-1] + 1)
+                bad_vecs.append(emb_e[0, eos_e : eos_e + 1, :].float().cpu())
+            C_bad = torch.cat(bad_vecs, dim=0)  # [m, D]
+
+            # Project C_bad orthogonal to Q_pres so preserved/neutral tokens are completely untouched
+            C_perp = C_bad - (C_bad @ Q_pres) @ Q_pres.T  # [m, D]
+            _, s_b, vh_b = torch.linalg.svd(C_perp, full_matrices=False)
+            keep_b = min(int(rule.rank), int((s_b > 1e-2 * s_b[0]).sum().item()) or 1, vh_b.shape[0])
+            U_bad = vh_b[:keep_b, :].T  # [D, r_b] orthonormal columns, U_bad^T Q_pres == 0
+
+            encoded_rules.append(
+                {
+                    "rule": rule,
+                    "U_bad": U_bad,  # [D, r_b]
+                    "C_bad_mean": C_bad.mean(dim=0, keepdim=True),  # [1, D]
+                    "tgt_vec": tgt_vec,  # [1, D] or None
+                }
+            )
+
+        layers = discover_cross_attn_layers(pipe, text_dim=text_dim)
+        if not layers:
+            raise ValueError(f"No cross-attention projections found in {pipe.__class__.__name__}.")
+
+        for layer in layers:
+            for proj_mod, proj_path in ((layer.to_k, layer.to_k_path), (layer.to_v, layer.to_v_path)):
+                matching = [
+                    er
+                    for er in encoded_rules
+                    if er["rule"].target_layers is None or layer.index in er["rule"].target_layers
+                ]
+                if not matching:
+                    continue
+
+                W = proj_mod.weight.detach().float().cpu()  # [d_out, d_in]
+                d_out, d_in = W.shape
+                delta_W = torch.zeros_like(W)
+                max_rank = 4
+
+                for er in matching:
+                    rule: SuppressionRule = er["rule"]
+                    max_rank = max(max_rank, int(rule.rank))
+                    U_bad: torch.Tensor = er["U_bad"]  # [d_in, r_b]
+                    if U_bad.shape[0] != d_in:
+                        continue
+                    alpha = float(rule.strength)
+                    tgt_vec = er["tgt_vec"]
+
+                    if tgt_vec is None:
+                        # Strictly negative contraction on the orthogonal concept subspace:
+                        # (W + ΔW) u = (1 - α) W u, while (W + ΔW) c_pres = W c_pres identically!
+                        delta_W += -alpha * ((W @ U_bad) @ U_bad.T)
+                    else:
+                        # Smooth neighbor steering: push the unique orthogonal concept direction toward target
+                        u0 = U_bad[:, 0:1]  # primary orthogonal direction [d_in, 1]
+                        c_mean = er["C_bad_mean"]  # [1, d_in]
+                        proj_mag = float((c_mean @ u0).item())
+                        if abs(proj_mag) < 1e-4:
+                            proj_mag = 1.0 if proj_mag >= 0 else -1.0
+                        diff_out = W @ (tgt_vec - c_mean).T  # [d_out, 1]
+                        # Clamp step scale so it stays well-conditioned and smooth
+                        denom = math.copysign(max(abs(proj_mag), 1.0), proj_mag)
+                        delta_W += alpha * (diff_out @ (u0.T / denom))
+
+                if float(delta_W.abs().max()) < 1e-7:
+                    continue
+                U, S, Vh = torch.linalg.svd(delta_W, full_matrices=False)
+                r = min(max_rank, int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
+                sqrt_S = torch.sqrt(S[:r])
+                lora_B = (U[:, :r] * sqrt_S.unsqueeze(0)).contiguous()  # [d_out, r]
+                lora_A = (sqrt_S.unsqueeze(1) * Vh[:r, :]).contiguous()  # [r, d_in]
+                self.lora_weights[proj_path] = (lora_A, lora_B)
+
+        self.attach(pipe)
+        return {
+            "num_layers": len(layers),
+            "num_tensors": len(self.lora_weights),
+            "active_rules": len(active_rules),
+        }
+
+    def attach(self, pipe: Any) -> None:
+        """Attach non-destructive forward hooks for Negative LoRA + Head Dampening."""
+        self.clear_hooks()
+        if pipe is None:
+            return
+        self._attached_pipe = pipe
+        self._layers_cache = discover_cross_attn_layers(pipe)
+        denoiser = _get_denoiser(pipe)
+        if denoiser is None:
+            return
+
+        mod_by_path = dict(denoiser.named_modules())
+
+        # 1) Negative Concept LoRA hooks on every targeted Linear projection
+        for path, (lora_A, lora_B) in self.lora_weights.items():
+            mod = mod_by_path.get(path)
+            if mod is None:
+                continue
+
+            cached_ab: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+            def make_lora_hook(a_cpu: torch.Tensor, b_cpu: torch.Tensor, cache: dict[str, Any]):
+                def _hook(_m: Any, inp: tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
+                    if not self.lora_enabled or abs(self.global_lora_scale) < 1e-6 or not inp:
+                        return out
+                    x = inp[0]
+                    if not isinstance(x, torch.Tensor):
+                        return out
+                    key = f"{x.device}_{x.dtype}"
+                    pair = cache.get(key)
+                    if pair is None:
+                        pair = (
+                            a_cpu.to(device=x.device, dtype=x.dtype),
+                            b_cpu.to(device=x.device, dtype=x.dtype),
+                        )
+                        cache[key] = pair
+                    a_d, b_d = pair
+                    delta = torch.matmul(torch.matmul(x, a_d.T), b_d.T)
+                    return out + (self.global_lora_scale * delta)
+                return _hook
+
+            self._handles.append(mod.register_forward_hook(make_lora_hook(lora_A, lora_B, cached_ab)))
+
+        # 2) Strictly-Negative Head Dampening hooks on each cross-attn `to_v`
+        for layer in self._layers_cache:
+            li = layer.index
+            n_h = layer.num_heads
+            d_h = layer.head_dim
+
+            def make_dampen_hook(layer_i: int, num_h: int, head_d: int):
+                def _dh(_m: Any, _inp: Any, out: torch.Tensor) -> torch.Tensor:
+                    if not self.dampen_enabled or not self.head_scales:
+                        return out
+                    scales_for_layer = [self.head_scales.get((layer_i, h), 1.0) for h in range(num_h)]
+                    if all(s >= 0.999 for s in scales_for_layer):
+                        return out
+                    if not isinstance(out, torch.Tensor) or out.shape[-1] != num_h * head_d:
+                        return out
+                    orig_shape = out.shape
+                    v = out.view(*orig_shape[:-1], num_h, head_d)
+                    s_vec = torch.tensor(scales_for_layer, device=v.device, dtype=v.dtype).view(
+                        *([1] * (v.ndim - 2)), num_h, 1
+                    )
+                    if self.dampen_mode == "neighbors":
+                        # Smooth shrunk heads toward the weighted mean of healthy sibling heads in the same layer
+                        weights = s_vec.clamp(min=0.05)
+                        neighbor_mean = (v * weights).sum(dim=-2, keepdim=True) / weights.sum(dim=-2, keepdim=True)
+                        v_new = v * s_vec + neighbor_mean * (1.0 - s_vec)
+                    else:
+                        v_new = v * s_vec
+                    return v_new.reshape(orig_shape)
+                return _dh
+
+            self._handles.append(layer.to_v.register_forward_hook(make_dampen_hook(li, n_h, d_h)))
+
+    def save_lora(self, path: str | Path, model_id: str = "", bake_head_dampening: bool = True) -> Path:
+        """Export the active Negative Concept LoRA (+ optional baked head dampening) as .safetensors."""
+        out_path = Path(path)
+        if out_path.suffix.lower() != ".safetensors":
+            out_path = out_path.with_suffix(".safetensors")
+
+        tensors: dict[str, torch.Tensor] = {}
+        for mod_path, (a, b) in self.lora_weights.items():
+            tensors[f"{mod_path}.lora_A.weight"] = a.float().cpu().contiguous()
+            tensors[f"{mod_path}.lora_B.weight"] = (b.float() * self.global_lora_scale).cpu().contiguous()
+
+        # Optionally bake strictly-negative head shrinkage into low-rank to_v LoRA matrices
+        if bake_head_dampening and self.head_scales and self._layers_cache:
+            for layer in self._layers_cache:
+                scales = [self.head_scales.get((layer.index, h), 1.0) for h in range(layer.num_heads)]
+                if all(s >= 0.999 for s in scales):
+                    continue
+                W_v = layer.to_v.weight.detach().float().cpu()  # [H*d_h, d_in]
+                shrink = torch.zeros_like(W_v)
+                for h, s in enumerate(scales):
+                    if s < 0.999:
+                        r0, r1 = h * layer.head_dim, (h + 1) * layer.head_dim
+                        shrink[r0:r1, :] = -(1.0 - s) * W_v[r0:r1, :]
+                # Combine with existing to_v LoRA if present
+                k_a = f"{layer.to_v_path}.lora_A.weight"
+                k_b = f"{layer.to_v_path}.lora_B.weight"
+                if k_a in tensors and k_b in tensors:
+                    shrink = shrink + (tensors[k_b] @ tensors[k_a])
+                U, S, Vh = torch.linalg.svd(shrink, full_matrices=False)
+                r = min(32, int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
+                sq = torch.sqrt(S[:r])
+                tensors[k_b] = (U[:, :r] * sq.unsqueeze(0)).contiguous()
+                tensors[k_a] = (sq.unsqueeze(1) * Vh[:r, :]).contiguous()
+
+        if not tensors:
+            raise ValueError("No active Negative LoRA rules or shrunk X-Ray regions to export.")
+
+        metadata = {
+            "format": "magic-mirror-negative-lora-v1",
+            "model_id": model_id,
+            "rules": json.dumps([asdict(r) for r in self.rules]),
+            "dampen_mode": self.dampen_mode,
+            "head_scales": json.dumps({f"{k[0]}:{k[1]}": v for k, v in self.head_scales.items()}),
+        }
+        save_safetensors(tensors, str(out_path), metadata=metadata)
+        return out_path
+
+    def load_lora(self, path: str | Path, pipe: Any) -> dict[str, Any]:
+        """Load a previously exported Negative Concept LoRA .safetensors file and attach it."""
+        in_path = Path(path)
+        tensors = load_safetensors(str(in_path))
+        self.lora_weights.clear()
+        pairs: dict[str, dict[str, torch.Tensor]] = {}
+        for key, tensor in tensors.items():
+            if key.endswith(".lora_A.weight"):
+                base = key[: -len(".lora_A.weight")]
+                pairs.setdefault(base, {})["A"] = tensor.float().cpu()
+            elif key.endswith(".lora_B.weight"):
+                base = key[: -len(".lora_B.weight")]
+                pairs.setdefault(base, {})["B"] = tensor.float().cpu()
+        for base, d in pairs.items():
+            if "A" in d and "B" in d:
+                self.lora_weights[base] = (d["A"], d["B"])
+        self.global_lora_scale = 1.0
+        self.lora_enabled = True
+        self.attach(pipe)
+        return {"loaded_modules": len(self.lora_weights), "path": str(in_path)}

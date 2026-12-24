@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""
+Magic Mirror — Modular Tabbed Diffusion Studio & 3D Model Viewer
+
+Top-level workspace tabs (extensible via `tabs/`):
+  1) Image Generation  — Full-canvas live streaming image studio (1x1..NxN grid, word glow, A/B compare)
+  2) Video Generation  — Dedicated temporal diffusion studio (Frames, FPS, I2V start frame, MP4/GIF)
+  3) Model Viewer 3D   — Real-time 3D word-search heatmap + progressive resolving image-snippet billboards
+  4) Negative Sculpt   — Closed-form Negative Concept LoRA & attention-head dampening
+  5) Labs & Future     — Diagnostics, local caches, and modular slot for future features & requests
+"""
+
+from __future__ import annotations
+
+import os
+
+from gpu_accel import configure_gpu_env
+
+configure_gpu_env()
+
+from logging_utils import configure_logging, configure_logging_env, install_qt_log_handler
+
+configure_logging_env()
+configure_logging()
+
+import json
+import random
+import sys
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QDoubleSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from engine import DiffusionEngine, GenerateRequest
+from model_atlas import (
+    EmbeddingAtlas,
+    SnippetResolver,
+    build_or_load_embedding_atlas,
+    query_embedding_atlas,
+)
+from resource_guard import GuardPolicy, ResourceGuard, ResourceSnapshot, apply_safe_vram_ceiling
+from reverse_lens import (
+    ConceptGalaxyLayout,
+    ModelDictionaryResult,
+    compute_3d_galaxy_layout,
+    decode_model_dictionary,
+)
+from native_runtime.consistent_char import run_consistent_cosmos_panels
+from native_runtime.sampler import CancelledError
+from tabs import (
+    MAGIC_MIRROR_STYLE,
+    BaseWorkspaceTab,
+    ComicTab,
+    ImageGenTab,
+    LabsTab,
+    ModelViewerTab,
+    SculptTab,
+    TabSpec,
+    VideoGenTab,
+)
+from xray import ConceptXRayResult, SuppressionRule, scan_concept_xray
+from prompt_probe import probe_model_text_activations
+
+SETTINGS_PATH = Path(__file__).resolve().parent / "model_settings.json"
+
+
+# ---------------------------------------------------------------------------
+# Background GPU Worker (shared cleanly across all tabs)
+# ---------------------------------------------------------------------------
+
+class MirrorWorker(QObject):
+    status_msg = Signal(str)
+    model_loaded = Signal(object)
+    stream_ev = Signal(str, object)                         # (target_tab_id, ev)
+    ab_ev = Signal(str, object)                             # (side, ev)
+    ab_done = Signal()
+    scan_3d_done = Signal(object, object, object, object)   # (atlas, dict_res, galaxy, cached_snippets)
+    heatmap_done = Signal(object, object)                   # (heat_res, xray_res)
+    snippet_ready = Signal(str, str, object, int)           # (key, tier, PIL, elapsed_ms)
+    lora_rebuilt = Signal(object)
+    lora_saved = Signal(str)
+    lora_loaded = Signal(object)
+    video_exported = Signal(str)
+    comic_ev = Signal(object)
+    probe_done = Signal(object)
+    error = Signal(str)
+    busy_done = Signal()
+
+    def __init__(self, engine: DiffusionEngine, guard: ResourceGuard) -> None:
+        super().__init__()
+        self.engine = engine
+        self.guard = guard
+        self.resolver = SnippetResolver()
+        self.active_atlas: EmbeddingAtlas | None = None
+        self.snippet_cancel = threading.Event()
+
+    @Slot(str, str, object, object)
+    def load_model(self, model_id: str, offload: str, te_path: str | None, vae_path: str | None) -> None:
+        try:
+            self.snippet_cancel.set()
+            self.active_atlas = None
+            self.status_msg.emit(f"Loading {Path(model_id).name}…")
+            st = self.engine.load_model(
+                model_id,
+                emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
+                offload_mode=offload,
+                text_encoder_path=te_path,
+                vae_path=vae_path,
+            )
+            self.model_loaded.emit(st)
+        except Exception as exc:
+            self.error.emit(f"Couldn't load model: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(str, object)
+    def generate(self, target_tab: str, kw: dict[str, Any]) -> None:
+        try:
+            self.snippet_cancel.set()
+            req = GenerateRequest(**kw)
+            self.engine.generate_stream(req, emit=lambda ev: self.stream_ev.emit(target_tab, ev))
+        except Exception as exc:
+            self.error.emit(f"Generation failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(object)
+    def compare_ab(self, kw: dict[str, Any]) -> None:
+        try:
+            self.snippet_cancel.set()
+            base_id = uuid.uuid4().hex[:8]
+            seed = int(kw.get("seed", -1))
+            if seed < 0:
+                seed = random.randint(0, 999999)
+
+            b_kw = dict(kw, run_id=f"{base_id}_a", seed=seed, grid=1, bypass_sculptor=True)
+            cancelled = False
+
+            def _emit_a(ev: dict[str, Any]) -> None:
+                nonlocal cancelled
+                if ev.get("type") == "cancelled":
+                    cancelled = True
+                self.ab_ev.emit("base", ev)
+
+            self.engine.generate_stream(GenerateRequest(**b_kw), emit=_emit_a)
+            if cancelled:
+                self.ab_done.emit()
+                return
+
+            s_kw = dict(kw, run_id=f"{base_id}_b", seed=seed, grid=1, bypass_sculptor=False)
+            self.engine.generate_stream(
+                GenerateRequest(**s_kw), emit=lambda ev: self.ab_ev.emit("edited", ev)
+            )
+            self.ab_done.emit()
+        except Exception as exc:
+            self.error.emit(f"Compare failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot()
+    def scan_3d(self) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                raise RuntimeError("Load a model first.")
+            key = str(self.engine.model_id or "model")
+
+            # 1) Build or load dense 3D Embedding Atlas + weight energies
+            self.status_msg.emit("Building 3D embedding & weight heatmap atlas…")
+            atlas = build_or_load_embedding_atlas(
+                pipe,
+                model_key=key,
+                device=self.engine.device,
+                status_cb=lambda m: self.status_msg.emit(m),
+            )
+            self.active_atlas = atlas
+
+            # 2) Decode attention-head dictionary for 3D Layers mode (best-effort)
+            dict_res: ModelDictionaryResult | None = None
+            galaxy: ConceptGalaxyLayout | None = None
+            try:
+                self.status_msg.emit("Mapping cross-attention layers & heads…")
+                dict_res = decode_model_dictionary(
+                    pipe, model_key=key, mode="concept_atlas", top_axes=3, top_words=5, device=self.engine.device
+                )
+                galaxy = compute_3d_galaxy_layout(pipe, dict_res, model_key=key, device=self.engine.device)
+            except Exception:
+                dict_res = None
+                galaxy = None
+
+            # 3) Load any previously disk-cached 3D image snippets for instant 60 FPS recall!
+            cached = self.resolver.load_all_cached_for_model(key, atlas.words)
+            self.scan_3d_done.emit(atlas, dict_res, galaxy, cached)
+        except Exception as exc:
+            self.error.emit(f"3D model scan failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(str, str)
+    def search_heatmap(self, query: str, heat_mode: str) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                raise RuntimeError("Load a model first.")
+            key = str(self.engine.model_id or "model")
+            if self.active_atlas is None:
+                self.active_atlas = build_or_load_embedding_atlas(pipe, model_key=key, device=self.engine.device)
+
+            self.status_msg.emit(f"Searching 3D heatmap for “{query}”…" if query else "Refreshing weight heatmap…")
+            heat_res = query_embedding_atlas(
+                pipe,
+                self.active_atlas,
+                query=query,
+                mode=heat_mode,
+                device=self.engine.device,
+            )
+            xray_res: ConceptXRayResult | None = None
+            if query.strip():
+                try:
+                    xray_res = scan_concept_xray(pipe, search_word=query, baseline_word="", device=self.engine.device)
+                except Exception:
+                    xray_res = None
+            self.heatmap_done.emit(heat_res, xray_res)
+        except Exception as exc:
+            self.error.emit(f"3D heatmap search failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(object, str)
+    def resolve_snippets(self, items: list[dict[str, Any]], tier: str) -> None:
+        try:
+            if getattr(self.engine, "pipe", None) is None or not items:
+                return
+            self.snippet_cancel.clear()
+            self.status_msg.emit(f"Resolving {len(items)} 3D image snippet(s) ({tier})…")
+            self.resolver.resolve_items(
+                self.engine,
+                items=items,
+                tier=tier,
+                cancel_event=self.snippet_cancel,
+                on_snippet=lambda k, t, im, ms: self.snippet_ready.emit(k, t, im, ms),
+                guard=self.guard,
+            )
+        except Exception as exc:
+            self.error.emit(f"Snippet preview failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot()
+    def rebuild_lora(self) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                return
+            summary = self.engine.sculptor.rebuild_negative_lora(pipe, device=self.engine.device)
+            self.lora_rebuilt.emit(summary)
+        except Exception as exc:
+            self.error.emit(f"Couldn't update Negative LoRA: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(str, str)
+    def save_lora(self, path: str, model_id: str) -> None:
+        try:
+            saved = self.engine.sculptor.save_lora(path, model_id=model_id, bake_head_dampening=True)
+            self.lora_saved.emit(str(saved))
+        except Exception as exc:
+            self.error.emit(f"Save LoRA failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(str)
+    def load_lora(self, path: str) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                raise RuntimeError("Load a model first.")
+            info = self.engine.sculptor.load_lora(path, pipe)
+            self.lora_loaded.emit(info)
+        except Exception as exc:
+            self.error.emit(f"Load LoRA failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(str, int, str, int)
+    def export_video(self, run_id: str, tile_idx: int, path: str, fps: int) -> None:
+        try:
+            out = self.engine.export_video(run_id, tile_idx, path, fps=fps)
+            self.video_exported.emit(out)
+        except Exception as exc:
+            self.error.emit(f"Video export failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(object)
+    def generate_comic(self, kw: dict[str, Any]) -> None:
+        try:
+            self.snippet_cancel.set()
+            self.engine._cancel_event.clear()
+            mid = str(kw.get("model_id") or "")
+            if mid and (getattr(self.engine, "pipe", None) is None or str(self.engine.model_id or "") != mid):
+                self.status_msg.emit(f"Loading {Path(mid).name}…")
+                st = self.engine.load_model(
+                    mid,
+                    emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
+                    offload_mode="auto",
+                )
+                self.model_loaded.emit(st)
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                raise RuntimeError("Load a native Cosmos Image model first.")
+            final_pils = run_consistent_cosmos_panels(
+                pipe,
+                panel_prompts=list(kw["panel_prompts"]),
+                character_prompt=str(kw.get("character_prompt", "")),
+                negative_prompt=str(kw.get("negative_prompt", "")),
+                seeds=list(kw["seeds"]),
+                width=int(kw.get("width", 512)),
+                height=int(kw.get("height", 512)),
+                steps=int(kw.get("steps", 16)),
+                cfg=float(kw.get("cfg", 4.5)),
+                consistency=float(kw.get("consistency", 0.65)),
+                style=str(kw.get("style", "concat_rope")),
+                reference_pil=kw.get("reference_pil"),
+                chunk_size=2,
+                cancel_event=self.engine._cancel_event,
+                emit=lambda ev: self.comic_ev.emit(ev),
+                run_id=str(kw.get("run_id", "comic")),
+            )
+            if final_pils and not self.engine._cancel_event.is_set():
+                self.comic_ev.emit({
+                    "type": "step",
+                    "run_id": str(kw.get("run_id", "comic")),
+                    "step": int(kw.get("steps", 16)),
+                    "total_steps": int(kw.get("steps", 16)),
+                    "stage": "final",
+                    "decoder": "vae",
+                    "step_ms": 0,
+                    "pil_images": final_pils,
+                })
+        except CancelledError:
+            self.status_msg.emit("Comic panel run cancelled")
+        except Exception as exc:
+            self.error.emit(f"Comic panel generation failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot()
+    def probe_activations(self) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                raise RuntimeError("Load an image or video model first.")
+            st = self.engine.get_status()
+            rep = probe_model_text_activations(
+                pipe,
+                model_id=str(st.get("model_id") or ""),
+                family=str(st.get("family") or "custom"),
+                use_cache=False,
+                status_cb=lambda m: self.status_msg.emit(m),
+            )
+            self.probe_done.emit(rep)
+        except Exception as exc:
+            self.error.emit(f"Prompt activation probe failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+
+# ---------------------------------------------------------------------------
+# Main Window — Modular Tabbed Shell
+# ---------------------------------------------------------------------------
+
+class MagicMirrorWindow(QMainWindow):
+    sig_load = Signal(str, str, object, object)
+    sig_generate = Signal(str, object)
+    sig_compare = Signal(object)
+    sig_scan_3d = Signal()
+    sig_search_heatmap = Signal(str, str)
+    sig_resolve_snippets = Signal(object, str)
+    sig_rebuild_lora = Signal()
+    sig_save_lora = Signal(str, str)
+    sig_load_lora = Signal(str)
+    sig_export_video = Signal(str, int, str, int)
+    sig_generate_comic = Signal(object)
+    sig_probe_activations = Signal()
+    sig_telemetry = Signal(object)       # ResourceSnapshot from background poller
+    sig_guard_abort = Signal(str, object)  # (reason, ResourceSnapshot)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Magic Mirror — Diffusion Studio & 3D Model Viewer")
+        self.resize(1520, 920)
+        self.setMinimumSize(1160, 720)
+
+        self.guard = ResourceGuard(GuardPolicy())
+        apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
+
+        self.engine = DiffusionEngine()
+        self._local_assets = self.engine.list_local_assets()
+        self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
+        self._busy = False
+        self._pending_auto_scan = False
+        self._tab_specs: list[TabSpec] = []
+        self._tab_by_id: dict[str, BaseWorkspaceTab] = {}
+
+        # Single background GPU worker thread shared across all tabs
+        self._thread = QThread(self)
+        self._worker = MirrorWorker(self.engine, self.guard)
+        self._worker.moveToThread(self._thread)
+
+        self.sig_load.connect(self._worker.load_model)
+        self.sig_generate.connect(self._worker.generate)
+        self.sig_compare.connect(self._worker.compare_ab)
+        self.sig_scan_3d.connect(self._worker.scan_3d)
+        self.sig_search_heatmap.connect(self._worker.search_heatmap)
+        self.sig_resolve_snippets.connect(self._worker.resolve_snippets)
+        self.sig_rebuild_lora.connect(self._worker.rebuild_lora)
+        self.sig_save_lora.connect(self._worker.save_lora)
+        self.sig_load_lora.connect(self._worker.load_lora)
+        self.sig_export_video.connect(self._worker.export_video)
+        self.sig_generate_comic.connect(self._worker.generate_comic)
+        self.sig_probe_activations.connect(self._worker.probe_activations)
+
+        self._worker.status_msg.connect(self._set_status_text)
+        self._worker.model_loaded.connect(self._on_model_loaded)
+        self._worker.stream_ev.connect(self._on_stream_ev)
+        self._worker.ab_ev.connect(self._on_ab_ev)
+        self._worker.ab_done.connect(lambda: self._set_status_text("Compare complete — Original vs Sculpted"))
+        self._worker.scan_3d_done.connect(self._on_scan_3d_done)
+        self._worker.heatmap_done.connect(self._on_heatmap_done)
+        self._worker.snippet_ready.connect(self._on_snippet_ready)
+        self._worker.lora_rebuilt.connect(self._on_lora_rebuilt)
+        self._worker.lora_saved.connect(lambda p: QMessageBox.information(self, "Magic Mirror", f"Saved Negative LoRA:\n{p}"))
+        self._worker.lora_loaded.connect(self._on_lora_loaded)
+        self._worker.video_exported.connect(lambda p: self._show_toast(f"Saved video: {Path(p).name}"))
+        self._worker.comic_ev.connect(self._on_comic_ev)
+        self._worker.probe_done.connect(self._on_probe_done)
+        self._worker.error.connect(self._on_error)
+        self._worker.busy_done.connect(self._on_busy_done)
+        self._thread.start()
+
+        self._build_ui()
+        self._setup_toast()
+        self._setup_shortcuts()
+        self._refresh_hw_pill()
+
+        # Connect zero-GPU-context sysfs/proc resource poller + emergency watchdog
+        self.sig_telemetry.connect(self._on_telemetry_snapshot)
+        self.sig_guard_abort.connect(self._on_guard_emergency_abort)
+        self.guard.register_snapshot_callback(lambda snap: self.sig_telemetry.emit(snap))
+        self.guard.register_abort_callback(lambda reason, snap: self.sig_guard_abort.emit(reason, snap))
+        self.guard.start_polling(interval_s=0.75)
+
+        for btn in self.findChildren(QPushButton):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    # ------------------------------------------------------------------
+    # Settings Persistence
+    # ------------------------------------------------------------------
+
+    def _load_settings_file(self) -> dict[str, dict[str, Any]]:
+        try:
+            if SETTINGS_PATH.is_file():
+                return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {}
+
+    def _save_settings_file(self) -> None:
+        try:
+            SETTINGS_PATH.write_text(json.dumps(self._model_settings, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # UI Construction & Modular Tab Registration
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(8)
+
+        # 1) Minimal Global Header Bar
+        top = QFrame()
+        top.setObjectName("TopBar")
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(14, 7, 14, 7)
+        tl.setSpacing(10)
+
+        brand = QLabel("◈ MAGIC <span style='color:#46e0cd'>MIRROR</span>")
+        brand.setObjectName("BrandLabel")
+        brand.setTextFormat(Qt.TextFormat.RichText)
+
+        self.lbl_active_model = QLabel("No model loaded yet")
+        self.lbl_active_model.setObjectName("CardSub")
+
+        self.pill_health = QLabel("🛡 Guard Active")
+        self.pill_health.setObjectName("StatusPill")
+        self.pill_health.setToolTip("Live system-wide VRAM, GTT spillover, RAM, GPU %, and temperature (polled every 750 ms)")
+
+        self.pill_status = QLabel("Local-only · Ready")
+        self.pill_status.setObjectName("StatusPill")
+
+        self.btn_help = QPushButton("? Shortcuts")
+        self.btn_help.setObjectName("GhostBtn")
+        self.btn_help.clicked.connect(self._show_shortcuts_dialog)
+
+        tl.addWidget(brand)
+        tl.addSpacing(12)
+        tl.addWidget(self.lbl_active_model, 1)
+        tl.addWidget(self.pill_health)
+        tl.addWidget(self.pill_status)
+        tl.addWidget(self.btn_help)
+        root.addWidget(top)
+
+        # 2) Top-Level Workspace Tabs
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("MainTabs")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        self.image_tab = ImageGenTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
+        self.video_tab = VideoGenTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
+        self.comic_tab = ComicTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
+        self.viewer_tab = ModelViewerTab(self.engine)
+        self.sculpt_tab = SculptTab(self.engine)
+        self.labs_tab = LabsTab(self.engine, self.guard)
+
+        self.register_tab(TabSpec("image_gen", "🖼 Image Generation", self.image_tab))
+        self.register_tab(TabSpec("video_gen", "🎬 Video Generation", self.video_tab))
+        self.register_tab(TabSpec("comic_sheet", "📖 Comic & Sheet", self.comic_tab))
+        self.register_tab(TabSpec("model_viewer", "🧠 Model Viewer 3D", self.viewer_tab))
+        self.register_tab(TabSpec("sculpt", "✂ Negative Sculpt", self.sculpt_tab))
+        self.register_tab(TabSpec("labs", "🧪 Labs & Future", self.labs_tab))
+
+        self._wire_tab_signals()
+        root.addWidget(self.tabs, 1)
+
+    def register_tab(self, spec: TabSpec) -> None:
+        """Register any BaseWorkspaceTab cleanly (supports future tabs & feature plugins)."""
+        self._tab_specs.append(spec)
+        self._tab_by_id[spec.tab_id] = spec.widget
+        self.tabs.addTab(spec.widget, spec.title)
+
+    def switch_to_tab(self, tab_id: str) -> None:
+        w = self._tab_by_id.get(tab_id)
+        if w is not None:
+            idx = self.tabs.indexOf(w)
+            if idx >= 0:
+                self.tabs.setCurrentIndex(idx)
+
+    def _wire_tab_signals(self) -> None:
+        # Image Generation tab
+        self.image_tab.load_model_requested.connect(self._start_load_model)
+        self.image_tab.generate_requested.connect(lambda kw: self._start_generate("image_gen", kw))
+        self.image_tab.compare_requested.connect(self._start_compare)
+        self.image_tab.cancel_requested.connect(self._cancel_active)
+        self.image_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
+        self.image_tab.toast_requested.connect(self._show_toast)
+
+        # Video Generation tab
+        self.video_tab.load_model_requested.connect(self._start_load_model)
+        self.video_tab.generate_requested.connect(lambda kw: self._start_generate("video_gen", kw))
+        self.video_tab.cancel_requested.connect(self._cancel_active)
+        self.video_tab.export_video_requested.connect(self._start_export_video)
+        self.video_tab.grab_from_image_requested.connect(self._grab_image_for_video)
+        self.video_tab.toast_requested.connect(self._show_toast)
+
+        # Comic & Character Sheet tab
+        self.comic_tab.load_model_requested.connect(self._start_load_model)
+        self.comic_tab.generate_comic_requested.connect(self._start_generate_comic)
+        self.comic_tab.cancel_requested.connect(self._cancel_active)
+        self.comic_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
+        self.comic_tab.toast_requested.connect(self._show_toast)
+
+        # Model Viewer 3D tab
+        self.viewer_tab.scan_requested.connect(self._start_scan_3d)
+        self.viewer_tab.search_heatmap_requested.connect(self._start_search_heatmap)
+        self.viewer_tab.resolve_snippets_requested.connect(self._start_resolve_snippets)
+        self.viewer_tab.send_to_image_requested.connect(self._handoff_prompt_to_image)
+        self.viewer_tab.send_to_video_requested.connect(self._handoff_prompt_to_video)
+        self.viewer_tab.erase_word_requested.connect(self._on_erase_word)
+        self.viewer_tab.carve_axis_requested.connect(self._on_carve_axis)
+        self.viewer_tab.shrink_head_requested.connect(self._on_shrink_head)
+        self.viewer_tab.restore_head_requested.connect(self._on_restore_head)
+        self.viewer_tab.toast_requested.connect(self._show_toast)
+
+        # Negative Sculpt tab
+        self.sculpt_tab.rebuild_requested.connect(self._start_rebuild_lora)
+        self.sculpt_tab.save_lora_requested.connect(self._start_save_lora)
+        self.sculpt_tab.load_lora_requested.connect(self._start_load_lora)
+        self.sculpt_tab.compare_in_image_requested.connect(self._handoff_compare_in_image)
+        self.sculpt_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
+
+        # Labs & Future tab
+        self.labs_tab.cache_cleared.connect(self._on_cache_cleared)
+        self.labs_tab.probe_model_requested.connect(self._start_probe_activations)
+        self.labs_tab.apply_recommended_neg_requested.connect(self._on_apply_probed_neg)
+        self.labs_tab.apply_recommended_combo_requested.connect(self._on_apply_probed_combo)
+
+    # ------------------------------------------------------------------
+    # Toast & Shortcuts
+    # ------------------------------------------------------------------
+
+    def _setup_toast(self) -> None:
+        self._toast = QLabel("", self)
+        self._toast.setObjectName("ToastPill")
+        self._toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._toast.hide)
+
+    def _show_toast(self, message: str, duration_ms: int = 1800) -> None:
+        self._toast.setText(message)
+        self._toast.adjustSize()
+        self._toast.move((self.width() - self._toast.width()) // 2, 54)
+        self._toast.raise_()
+        self._toast.show()
+        self._toast_timer.start(duration_ms)
+
+    def _is_typing_focus(self) -> bool:
+        return isinstance(QApplication.focusWidget(), (QLineEdit, QSpinBox, QDoubleSpinBox))
+
+    def _setup_shortcuts(self) -> None:
+        def bind(seq: str, fn: Any, skip_if_typing: bool = False) -> None:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            if skip_if_typing:
+                sc.activated.connect(lambda f=fn: None if self._is_typing_focus() else f())
+            else:
+                sc.activated.connect(fn)
+
+        for idx in range(6):
+            bind(f"Ctrl+{idx + 1}", lambda i=idx: self.tabs.setCurrentIndex(i) if i < self.tabs.count() else None)
+        bind("Ctrl+Return", self._shortcut_generate)
+        bind("Ctrl+R", self.image_tab.trigger_next_seeds)
+        bind("Ctrl+D", self._handoff_compare_in_image)
+        bind("Ctrl+Z", self._on_undo_sculpt)
+        bind("Ctrl+S", self.image_tab.save_png)
+        bind("Ctrl+F", lambda: (self.switch_to_tab("model_viewer"), self.viewer_tab.edit_search.setFocus(), self.viewer_tab.edit_search.selectAll()))
+        bind("Escape", self._on_escape)
+        bind("F1", self._show_shortcuts_dialog)
+        for i in range(4):
+            bind(f"Alt+{i + 1}", lambda idx=i: (self.switch_to_tab("image_gen"), self.image_tab.apply_preset_index(idx)))
+
+    def _shortcut_generate(self) -> None:
+        cur = self.tabs.currentWidget()
+        if cur is self.video_tab:
+            self.video_tab._on_generate_clicked()
+        elif cur is self.comic_tab:
+            self.comic_tab._on_generate_clicked()
+        elif cur is self.viewer_tab:
+            self.viewer_tab._on_search_submit()
+        else:
+            self.image_tab.trigger_generate()
+
+    def _on_escape(self) -> None:
+        if self._busy:
+            self._cancel_active()
+            self._show_toast("Stopping…")
+
+    def _show_shortcuts_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Magic Mirror — Controls & Shortcuts")
+        dlg.setMinimumWidth(460)
+        dlg.setStyleSheet(MAGIC_MIRROR_STYLE)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        hdr = QLabel("<b>Workspace Shortcuts & 3D Controls</b>")
+        hdr.setStyleSheet("font-size:15px; color:#f3f6ff;")
+        lay.addWidget(hdr)
+
+        rows = [
+            ("Ctrl + 1 .. 5", "Switch tabs (Image, Video, Model Viewer 3D, Sculpt, Labs)"),
+            ("Ctrl + Enter", "Generate (or Stop) in active tab"),
+            ("Ctrl + F", "Jump to Model Viewer 3D word-search heatmap"),
+            ("Ctrl + R  /  Ctrl + D", "New Random image batch  /  A/B Compare"),
+            ("Ctrl + S  /  Ctrl + Z", "Save PNG  /  Undo last erased concept"),
+            ("Alt + 1 .. 4", "Image presets (Draft, Survey 3×3, Balanced, Detail)"),
+            ("3D Drag / Right-Drag / Wheel", "Orbit / Pan / Zoom in Model Viewer 3D"),
+            ("3D Shift + Click", "Drop a 3D Space Probe between words to blend & preview"),
+            ("Esc", "Cancel active generation or snippet resolution"),
+        ]
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(6)
+        for r, (k, desc) in enumerate(rows):
+            lk = QLabel(f"<span style='color:#46e0cd; font-family:monospace'><b>{k}</b></span>")
+            ld = QLabel(desc)
+            ld.setStyleSheet("color:#cbd5ec;")
+            grid.addWidget(lk, r, 0)
+            grid.addWidget(ld, r, 1)
+        lay.addLayout(grid)
+        btn_ok = QPushButton("Close")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.clicked.connect(dlg.accept)
+        lay.addWidget(btn_ok, alignment=Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
+
+    # ------------------------------------------------------------------
+    # Busy & Status Coordination
+    # ------------------------------------------------------------------
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self.guard.set_job_active(busy)
+        for spec in self._tab_specs:
+            spec.widget.on_busy_changed(busy)
+
+    @Slot(object)
+    def _on_telemetry_snapshot(self, snap: ResourceSnapshot) -> None:
+        icon = "🟢" if snap.health == "ok" else ("🟠" if snap.health == "warn" else "🔴")
+        self.pill_health.setText(f"{icon} {snap.compact_label()}")
+        if snap.health == "critical":
+            self.pill_health.setStyleSheet(
+                "background-color:#381620; border:1px solid #ef5369; border-radius:11px; padding:4px 11px; font-size:11px; color:#ffd0d7; font-weight:700;"
+            )
+        elif snap.health == "warn":
+            self.pill_health.setStyleSheet(
+                "background-color:#2f2414; border:1px solid #e6a84c; border-radius:11px; padding:4px 11px; font-size:11px; color:#ffe2a8; font-weight:600;"
+            )
+        else:
+            self.pill_health.setStyleSheet("")
+        self.labs_tab.update_telemetry(snap)
+
+    @Slot(str, object)
+    def _on_guard_emergency_abort(self, reason: str, _snap: ResourceSnapshot) -> None:
+        self._cancel_active()
+        self.viewer_tab.clear_pending_resolving()
+        self._set_status_text("🛡 Safety Abort — freed GPU")
+        self._show_toast(f"🛡 Safety Guard aborted run to prevent PC freeze: {reason}", duration_ms=5000)
+
+    def _preflight_or_notify(self, action: str, is_background: bool = False, **kwargs: Any) -> bool:
+        dec = self.guard.check_preflight(
+            action,
+            model_loaded=(getattr(self.engine, "pipe", None) is not None),
+            is_background=is_background,
+            **kwargs,
+        )
+        if dec.allowed:
+            return True
+        if is_background:
+            self._set_status_text(dec.reason[:54])
+            return False
+        msg = dec.reason + (f"\n\nTip: {dec.suggestion}" if dec.suggestion else "")
+        QMessageBox.warning(self, "Safety Guard — Insufficient VRAM / RAM", msg)
+        return False
+
+    def _set_status_text(self, text: str) -> None:
+        if text:
+            self.pill_status.setText(text[:54])
+
+    def _refresh_hw_pill(self) -> None:
+        st = self.engine.get_status()
+        mid = st.get("model_id")
+        if mid:
+            arch = (st.get("capabilities") or {}).get("arch", st.get("family", ""))
+            self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
+        else:
+            self.lbl_active_model.setText("No model loaded yet — load a model from Image or Video tab")
+        if st.get("vram_used_gb") is not None and st.get("vram_total_gb") is not None:
+            short = Path(str(mid)).stem[:18] if mid else "Idle"
+            self.pill_status.setText(f"● {short}  ·  {st['vram_used_gb']:.1f}/{st['vram_total_gb']:.0f} GB")
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if 0 <= idx < len(self._tab_specs):
+            self._tab_specs[idx].widget.on_activated()
+
+    # ------------------------------------------------------------------
+    # Worker Dispatchers
+    # ------------------------------------------------------------------
+
+    def _cancel_active(self) -> None:
+        self._worker.snippet_cancel.set()
+        self.engine.cancel()
+
+    def _start_load_model(self, mid: str, offload: str, te: Any, vae: Any) -> None:
+        if self._busy:
+            return
+        if not self._preflight_or_notify("load_model", model_path=mid):
+            return
+        self._pending_auto_scan = True
+        self._set_busy(True)
+        self.sig_load.emit(mid, offload, te, vae)
+
+    def _start_generate(self, tab_id: str, kw: dict[str, Any]) -> None:
+        if self._busy:
+            self._cancel_active()
+            return
+        action = "video_gen" if tab_id == "video_gen" else "image_gen"
+        if not self._preflight_or_notify(
+            action,
+            width=int(kw.get("width", 512)),
+            height=int(kw.get("height", 512)),
+            grid=int(kw.get("grid", 1)),
+            num_frames=int(kw.get("num_frames", 1)),
+            is_video=(tab_id == "video_gen"),
+        ):
+            return
+        self._set_busy(True)
+        self.sig_generate.emit(tab_id, kw)
+
+    def _start_compare(self, kw: dict[str, Any]) -> None:
+        if self._busy:
+            return
+        if not self._preflight_or_notify(
+            "image_gen",
+            width=int(kw.get("width", 512)),
+            height=int(kw.get("height", 512)),
+            grid=1,
+        ):
+            return
+        self._set_busy(True)
+        self.sig_compare.emit(kw)
+
+    def _start_scan_3d(self) -> None:
+        if self._busy:
+            return
+        if getattr(self.engine, "pipe", None) is None:
+            mid = self.image_tab.selected_model_id() or self.video_tab.selected_model_id()
+            if not mid:
+                self._show_toast("No local model found — browse for a model first")
+                return
+            self._start_load_model(mid, "auto", None, None)
+            return
+        if not self._preflight_or_notify("scan_3d"):
+            return
+        self._set_busy(True)
+        self.sig_scan_3d.emit()
+
+    def _start_search_heatmap(self, query: str, heat_mode: str) -> None:
+        if self._busy or getattr(self.engine, "pipe", None) is None:
+            return
+        if not self._preflight_or_notify("scan_3d"):
+            return
+        self._set_busy(True)
+        self.sig_search_heatmap.emit(query, heat_mode)
+
+    def _start_resolve_snippets(self, items: list[dict[str, Any]], tier: str, is_background: bool = False) -> None:
+        if self._busy or getattr(self.engine, "pipe", None) is None or not items:
+            self.viewer_tab.clear_pending_resolving()
+            return
+        if not self._preflight_or_notify("resolve_snippets", is_background=is_background, snippet_count=len(items)):
+            self.viewer_tab.clear_pending_resolving()
+            return
+        self._set_busy(True)
+        self.sig_resolve_snippets.emit(items, tier)
+
+    def _start_rebuild_lora(self) -> None:
+        if self._busy or getattr(self.engine, "pipe", None) is None:
+            return
+        if not self._preflight_or_notify("rebuild_lora"):
+            return
+        self._set_busy(True)
+        self.sig_rebuild_lora.emit()
+
+    def _start_save_lora(self, path: str) -> None:
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.sig_save_lora.emit(path, str(self.engine.model_id or ""))
+
+    def _start_load_lora(self, path: str) -> None:
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.sig_load_lora.emit(path)
+
+    def _start_export_video(self, run_id: str, tile_idx: int, path: str, fps: int) -> None:
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.sig_export_video.emit(run_id, tile_idx, path, fps)
+
+    def _start_generate_comic(self, kw: dict[str, Any]) -> None:
+        if self._busy:
+            self._cancel_active()
+            return
+        if not self._preflight_or_notify(
+            "image_gen",
+            width=int(kw.get("width", 512)),
+            height=int(kw.get("height", 512)),
+            grid=2,
+        ):
+            return
+        self._set_busy(True)
+        self.sig_generate_comic.emit(kw)
+
+    @Slot(object)
+    def _on_comic_ev(self, ev: dict[str, Any]) -> None:
+        self.comic_tab.handle_comic_event(ev)
+
+    def _start_probe_activations(self) -> None:
+        if self._busy:
+            return
+        if getattr(self.engine, "pipe", None) is None:
+            self._show_toast("Load an image or video model first")
+            return
+        self._set_busy(True)
+        self.sig_probe_activations.emit()
+
+    @Slot(object)
+    def _on_probe_done(self, report: Any) -> None:
+        self.labs_tab.set_probe_report(report)
+        self._set_status_text(f"Probed {Path(str(report.model_id)).name} · Best: {report.best_style}")
+        self._show_toast(f"Activation probe complete — best style: {report.best_style}")
+
+    def _on_apply_probed_neg(self, neg_text: str, is_video: bool) -> None:
+        if is_video:
+            self.video_tab.set_negative_prompt(neg_text)
+            self.switch_to_tab("video_gen")
+            self._show_toast("Applied recommended negative prompt to Video tab")
+        else:
+            self.image_tab.set_negative_prompt(neg_text)
+            self.switch_to_tab("image_gen")
+            self._show_toast("Applied recommended negative prompt to Image tab")
+
+    def _on_apply_probed_combo(self, combo_text: str, is_video: bool) -> None:
+        if is_video:
+            self.video_tab.append_prompt(combo_text)
+            self.switch_to_tab("video_gen")
+            self._show_toast("Appended optimal text combo to Video prompt")
+        else:
+            self.image_tab.append_prompt(combo_text)
+            self.switch_to_tab("image_gen")
+            self._show_toast("Appended optimal text combo to Image prompt")
+
+    # ------------------------------------------------------------------
+    # Worker Result Handlers
+    # ------------------------------------------------------------------
+
+    @Slot(object)
+    def _on_model_loaded(self, status: dict[str, Any]) -> None:
+        self._refresh_hw_pill()
+        for spec in self._tab_specs:
+            spec.widget.on_model_loaded(status)
+        self.sculpt_tab.refresh_view()
+
+    @Slot()
+    def _on_busy_done(self) -> None:
+        self._set_busy(False)
+        self._refresh_hw_pill()
+        if self._pending_auto_scan and getattr(self.engine, "pipe", None) is not None:
+            self._pending_auto_scan = False
+            if self._preflight_or_notify("scan_3d", is_background=True):
+                self._set_busy(True)
+                self.sig_scan_3d.emit()
+
+    @Slot(str, object)
+    def _on_stream_ev(self, target_tab: str, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "error":
+            self._on_error(ev.get("message", "Unknown error"))
+            return
+        if target_tab == "video_gen" or ev.get("is_video"):
+            self.video_tab.handle_stream_event(ev)
+        else:
+            self.image_tab.handle_stream_event(ev)
+
+    @Slot(str, object)
+    def _on_ab_ev(self, side: str, ev: dict[str, Any]) -> None:
+        self.image_tab.handle_ab_event(side, ev)
+
+    def _erased_word_set(self) -> set[str]:
+        erased: set[str] = set()
+        for r in self.engine.sculptor.rules:
+            if not r.enabled:
+                continue
+            src = r.erase or r.label or ""
+            for tok in src.split(","):
+                if tok.strip():
+                    erased.add(tok.strip().lower())
+        return erased
+
+    @Slot(object, object, object, object)
+    def _on_scan_3d_done(self, atlas: Any, dict_res: Any, galaxy: Any, cached: Any) -> None:
+        self.viewer_tab.set_scan_results(
+            atlas, dict_res, galaxy, cached or {}, self.engine.sculptor.head_scales, self._erased_word_set()
+        )
+        self.labs_tab.refresh_diagnostics()
+        self._show_toast(f"3D Model Viewer ready — {len(atlas.words)} concepts mapped")
+
+    @Slot(object, object)
+    def _on_heatmap_done(self, heat_res: dict[str, Any], xray_res: Any) -> None:
+        self.viewer_tab.set_heatmap_results(
+            heat_res, xray_res, self.engine.sculptor.head_scales, self._erased_word_set()
+        )
+
+    @Slot(str, str, object, int)
+    def _on_snippet_ready(self, key: str, tier: str, pil_img: Any, elapsed_ms: int) -> None:
+        self.viewer_tab.on_snippet_resolved(key, tier, pil_img, elapsed_ms)
+
+    @Slot(object)
+    def _on_lora_rebuilt(self, summary: dict[str, Any]) -> None:
+        self.sculpt_tab.refresh_view()
+        self._set_status_text(f"Negative LoRA updated · {summary.get('active_rules', 0)} rules")
+
+    @Slot(object)
+    def _on_lora_loaded(self, info: dict[str, Any]) -> None:
+        self.sculpt_tab.refresh_view()
+        self._show_toast(f"Loaded Negative LoRA ({info.get('loaded_modules', 0)} layers)")
+
+    @Slot(str)
+    def _on_error(self, msg: str) -> None:
+        self._set_status_text("Error")
+        QMessageBox.warning(self, "Magic Mirror", msg)
+
+    # ------------------------------------------------------------------
+    # Cross-Tab Handoffs & Sculpt Sync
+    # ------------------------------------------------------------------
+
+    def _handoff_prompt_to_image(self, prompt: str) -> None:
+        self.image_tab.set_prompt(prompt)
+        self.switch_to_tab("image_gen")
+        self._show_toast(f"Sent “{prompt[:28]}” → Image Generation")
+
+    def _handoff_prompt_to_video(self, prompt: str) -> None:
+        self.video_tab.set_prompt(prompt)
+        self.switch_to_tab("video_gen")
+        self._show_toast(f"Sent “{prompt[:28]}” → Video Generation")
+
+    def _handoff_image_to_video(self, pil_img: Any, label: str) -> None:
+        self.video_tab.set_start_frame(pil_img, label)
+        self.switch_to_tab("video_gen")
+        self._show_toast("Loaded start frame in Video Generation (I2V)")
+
+    def _grab_image_for_video(self) -> None:
+        im = self.image_tab.get_current_pil()
+        if im is None:
+            self._show_toast("Generate an image in the Image tab first")
+            return
+        self.video_tab.set_start_frame(im, "Latest Image Tab frame")
+        self._show_toast("Grabbed image from Image tab as I2V start frame")
+
+    def _handoff_compare_in_image(self) -> None:
+        self.switch_to_tab("image_gen")
+        self.image_tab.trigger_compare()
+
+    def _sync_sculpt_across_tabs(self) -> None:
+        self.sculpt_tab.refresh_view()
+        self.viewer_tab.sync_sculpt_state(self.engine.sculptor.head_scales, self._erased_word_set())
+
+    def _on_erase_word(self, word: str) -> None:
+        self.engine.sculptor.rules.append(
+            SuppressionRule(erase=word, strength=1.0, rank=8, enabled=True, label=word)
+        )
+        self._sync_sculpt_across_tabs()
+        self._show_toast(f"Erased “{word}”  (Ctrl+Z to undo)")
+        self._start_rebuild_lora()
+
+    def _on_carve_axis(self, layer_idx: int, _head_idx: int, label: str, vec: list[float]) -> None:
+        self.engine.sculptor.rules.append(
+            SuppressionRule(erase="", axis_vector=vec, target_layers=[layer_idx], strength=1.0, rank=8, enabled=True, label=label)
+        )
+        self._sync_sculpt_across_tabs()
+        self._show_toast(f"Carved axis: {label[:26]}  (Ctrl+Z to undo)")
+        self._start_rebuild_lora()
+
+    def _on_shrink_head(self, li: int, hi: int, scale: float) -> None:
+        self.engine.sculptor.set_head_scale(li, hi, scale)
+        self._sync_sculpt_across_tabs()
+
+    def _on_restore_head(self, li: int, hi: int) -> None:
+        self.engine.sculptor.set_head_scale(li, hi, 1.0)
+        self._sync_sculpt_across_tabs()
+
+    def _on_undo_sculpt(self) -> None:
+        if self._busy:
+            return
+        if self.engine.sculptor.rules:
+            removed = self.engine.sculptor.rules.pop()
+            self._sync_sculpt_across_tabs()
+            self._show_toast(f"Restored “{(removed.label or removed.erase)[:24]}”")
+            self._start_rebuild_lora()
+        elif self.engine.sculptor.head_scales:
+            self.engine.sculptor.reset_head_scales()
+            self._sync_sculpt_across_tabs()
+            self._show_toast("Restored all faded heads")
+
+    def _on_cache_cleared(self, count: int) -> None:
+        self.viewer_tab.canvas.clear_snippets()
+        self._show_toast(f"Cleared {count} cached 3D snippets")
+
+    def closeEvent(self, event: Any) -> None:
+        self.guard.stop_polling()
+        self.image_tab.stop_timers()
+        self.video_tab.stop_timers()
+        self._cancel_active()
+        self._thread.quit()
+        self._thread.wait(3000)
+        super().closeEvent(event)
+
+
+def main() -> int:
+    configure_logging()
+    install_qt_log_handler()
+    app = QApplication(sys.argv)
+    app.setApplicationName("Magic Mirror")
+    app.setStyleSheet(MAGIC_MIRROR_STYLE)
+    win = MagicMirrorWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

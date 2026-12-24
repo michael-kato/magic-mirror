@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+models/
+model_settings.json
+model_roots.json
+*.safetensors
+*.ckpt
+*.pt
+*.bin
+*.gguf
+*.mp4
+*.gif
+.DS_Store
