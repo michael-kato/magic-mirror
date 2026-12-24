@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -80,6 +81,7 @@ from tabs import (
 )
 from xray import ConceptXRayResult, SuppressionRule, scan_concept_xray
 from prompt_probe import probe_model_text_activations
+from help_guide import HelpAboutDialog
 
 SETTINGS_PATH = Path(__file__).resolve().parent / "model_settings.json"
 
@@ -524,9 +526,23 @@ class MagicMirrorWindow(QMainWindow):
         self.pill_status = QLabel("Local-only · Ready")
         self.pill_status.setObjectName("StatusPill")
 
-        self.btn_help = QPushButton("? Shortcuts")
+        self.btn_help = QPushButton("? Help")
         self.btn_help.setObjectName("GhostBtn")
-        self.btn_help.clicked.connect(self._show_shortcuts_dialog)
+        self.btn_help.setToolTip("Model Tuning Guide, Prompt Blueprints, Weight Tools, Shortcuts & About (F1)")
+        help_menu = QMenu(self)
+        help_menu.setStyleSheet(
+            "QMenu { background-color: #101420; color: #e9eef8; border: 1px solid #2b3654; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 16px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1d2742; color: #46e0cd; }"
+            "QMenu::separator { height: 1px; background: #222b44; margin: 4px 8px; }"
+        )
+        help_menu.addAction("📘 Model Cheat Sheet (Resolutions, CFG, CLIP/SLG)", lambda: self._show_help_dialog(HelpAboutDialog.TAB_CHEAT_SHEET))
+        help_menu.addAction("✍️ Prompt Blueprints (Positive & Negative)", lambda: self._show_help_dialog(HelpAboutDialog.TAB_PROMPTS))
+        help_menu.addAction("🔬 Weight Inspection Tools & CLI", lambda: self._show_help_dialog(HelpAboutDialog.TAB_TOOLS))
+        help_menu.addSeparator()
+        help_menu.addAction("⌨️ Keyboard & 3D Shortcuts (F1)", lambda: self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT))
+        help_menu.addAction("ℹ About Magic Mirror", lambda: self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT))
+        self.btn_help.setMenu(help_menu)
 
         tl.addWidget(brand)
         tl.addSpacing(12)
@@ -662,7 +678,7 @@ class MagicMirrorWindow(QMainWindow):
         bind("Ctrl+S", self.image_tab.save_png)
         bind("Ctrl+F", lambda: (self.switch_to_tab("model_viewer"), self.viewer_tab.edit_search.setFocus(), self.viewer_tab.edit_search.selectAll()))
         bind("Escape", self._on_escape)
-        bind("F1", self._show_shortcuts_dialog)
+        bind("F1", lambda: self._show_help_dialog(HelpAboutDialog.TAB_CHEAT_SHEET))
         for i in range(4):
             bind(f"Alt+{i + 1}", lambda idx=i: (self.switch_to_tab("image_gen"), self.image_tab.apply_preset_index(idx)))
 
@@ -682,44 +698,12 @@ class MagicMirrorWindow(QMainWindow):
             self._cancel_active()
             self._show_toast("Stopping…")
 
-    def _show_shortcuts_dialog(self) -> None:
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Magic Mirror — Controls & Shortcuts")
-        dlg.setMinimumWidth(460)
-        dlg.setStyleSheet(MAGIC_MIRROR_STYLE)
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
-        hdr = QLabel("<b>Workspace Shortcuts & 3D Controls</b>")
-        hdr.setStyleSheet("font-size:15px; color:#f3f6ff;")
-        lay.addWidget(hdr)
-
-        rows = [
-            ("Ctrl + 1 .. 5", "Switch tabs (Image, Video, Model Viewer 3D, Sculpt, Labs)"),
-            ("Ctrl + Enter", "Generate (or Stop) in active tab"),
-            ("Ctrl + F", "Jump to Model Viewer 3D word-search heatmap"),
-            ("Ctrl + R  /  Ctrl + D", "New Random image batch  /  A/B Compare"),
-            ("Ctrl + S  /  Ctrl + Z", "Save PNG  /  Undo last erased concept"),
-            ("Alt + 1 .. 4", "Image presets (Draft, Survey 3×3, Balanced, Detail)"),
-            ("3D Drag / Right-Drag / Wheel", "Orbit / Pan / Zoom in Model Viewer 3D"),
-            ("3D Shift + Click", "Drop a 3D Space Probe between words to blend & preview"),
-            ("Esc", "Cancel active generation or snippet resolution"),
-        ]
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(6)
-        for r, (k, desc) in enumerate(rows):
-            lk = QLabel(f"<span style='color:#46e0cd; font-family:monospace'><b>{k}</b></span>")
-            ld = QLabel(desc)
-            ld.setStyleSheet("color:#cbd5ec;")
-            grid.addWidget(lk, r, 0)
-            grid.addWidget(ld, r, 1)
-        lay.addLayout(grid)
-        btn_ok = QPushButton("Close")
-        btn_ok.setObjectName("PrimaryBtn")
-        btn_ok.clicked.connect(dlg.accept)
-        lay.addWidget(btn_ok, alignment=Qt.AlignmentFlag.AlignRight)
+    def _show_help_dialog(self, initial_tab: int = HelpAboutDialog.TAB_CHEAT_SHEET) -> None:
+        dlg = HelpAboutDialog(self, initial_tab=initial_tab)
         dlg.exec()
+
+    def _show_shortcuts_dialog(self) -> None:
+        self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT)
 
     # ------------------------------------------------------------------
     # Busy & Status Coordination

@@ -156,7 +156,7 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_fr = QLabel("Frames")
         lbl_fr.setObjectName("MutedText")
         self.spin_frames = QSpinBox()
-        self.spin_frames.setRange(5, 81)
+        self.spin_frames.setRange(5, 37)
         self.spin_frames.setSingleStep(4)
         self.spin_frames.setValue(25)
         self.spin_frames.setFixedWidth(64)
@@ -171,7 +171,7 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_res = QLabel("Resolution")
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
-        for w, h in ((640, 384), (704, 480), (832, 480), (512, 512), (768, 448), (480, 704)):
+        for w, h in ((640, 384), (512, 512), (704, 416), (480, 640), (384, 640)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
         self.combo_res.setFixedWidth(116)
 
@@ -557,7 +557,7 @@ class VideoGenTab(BaseWorkspaceTab):
             "seed": int(self.spin_seed.value()),
             "preview_decoder": "latent_rgb",
             "preview_stage": "x0",
-            "scheduler": "euler",
+            "scheduler": "res_multistep",
             "model_id": self.selected_model_id(),
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),

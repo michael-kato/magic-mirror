@@ -31,6 +31,30 @@ class SimpleRMSNorm(nn.Module):
         return _rms_norm(x, self.weight, self.eps)
 
 
+def _safe_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: torch.Tensor | None = None,
+    q_chunk: int = 2048,
+) -> torch.Tensor:
+    """
+    Chunked scaled_dot_product_attention for long 3D video sequences.
+    Mathematically identical to monolithic SDPA, but breaks huge attention launches
+    (S > 4096) into short <50ms GPU kernels so AMD ROCm / amdgpu never hits a
+    ring-timeout GPU hang or spikes VRAM.
+    """
+    q_len = q.shape[-2]
+    if q_len <= 4096 or q_len <= q_chunk:
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+    out = torch.empty_like(q)
+    for start in range(0, q_len, q_chunk):
+        end = min(start + q_chunk, q_len)
+        m_slice = attn_mask[..., start:end, :] if (attn_mask is not None and attn_mask.ndim >= 2 and attn_mask.shape[-2] == q_len) else attn_mask
+        out[..., start:end, :] = F.scaled_dot_product_attention(q[..., start:end, :], k, v, attn_mask=m_slice)
+    return out
+
+
 def apply_rms_rope_split_half(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -198,7 +222,7 @@ class DiTAttention(nn.Module):
                 )
                 # Store anchor slice 0 (1, H, S, D)
                 bank[bid] = (k_store[:1].detach(), v_sdpa[:1].detach())
-                out = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa)
+                out = _safe_sdpa(q_sdpa, k_sdpa, v_sdpa)
             elif mode == "inject" and bank is not None and bid in bank:
                 k_ref, v_ref = bank[bid]
                 k_ref = k_ref.to(device=k_sdpa.device, dtype=k_sdpa.dtype).expand(b, -1, -1, -1)
@@ -229,11 +253,11 @@ class DiTAttention(nn.Module):
                     s_ref = k_ref.shape[-2]
                     mask = torch.zeros((1, 1, 1, s_self + s_ref), device=q_sdpa.device, dtype=q_sdpa.dtype)
                     mask[..., s_self:] = ref_bias
-                    out = F.scaled_dot_product_attention(q_sdpa, k_all, v_all, attn_mask=mask)
+                    out = _safe_sdpa(q_sdpa, k_all, v_all, attn_mask=mask)
             else:
-                out = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa)
+                out = _safe_sdpa(q_sdpa, k_sdpa, v_sdpa)
         else:
-            out = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa)
+            out = _safe_sdpa(q_sdpa, k_sdpa, v_sdpa)
         out = out.transpose(1, 2).reshape(*x.shape[:-1], self.n_heads * self.head_dim)
         return self.output_proj(out)
 

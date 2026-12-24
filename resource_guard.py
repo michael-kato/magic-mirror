@@ -14,6 +14,7 @@ Provides:
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -40,7 +41,9 @@ class GuardPolicy:
     emergency_gtt_spill_gb: float = 4.5
     emergency_strikes: int = 2
     # PyTorch per-process VRAM ceiling fraction (raises clean Python OOM before starving compositor)
-    process_vram_fraction: float = 0.88
+    process_vram_fraction: float = 0.85
+    # Hard 3D video self-attention token cap on <=18 GB GPUs (prevents AMD ROCm GPU ring hangs)
+    max_safe_video_tokens_16g: int = 9000
 
 
 @dataclass
@@ -462,9 +465,21 @@ class ResourceGuard:
 
         if action == "video_gen":
             frames = max(5, int(num_frames))
+            tokens = compute_video_token_count(width, height, frames)
+            max_toks = get_safe_video_token_limit(snap.vram_total_gb, default_16g=p.max_safe_video_tokens_16g)
+            if tokens > max_toks:
+                return PreflightDecision(
+                    False,
+                    "block",
+                    f"Blocked video run ({frames}f @ {width}×{height} = {tokens:,} 3D tokens > safe limit {max_toks:,}).",
+                    suggestion="Use 640×384 (up to 33 frames) or lower frames/resolution to prevent an AMD ROCm GPU hang.",
+                    estimated_vram_gb=est_vram,
+                    snapshot=snap,
+                )
             mpix = (max(256, int(width)) * max(256, int(height))) / (1024.0 * 1024.0)
-            # 5D DiT temporal attention + 3D Causal VAE decode scales strongly with frames * pixels
-            est_vram = 1.1 + (frames / 17.0) * (1.8 + 2.6 * mpix)
+            # 5D DiT temporal attention (scales super-linearly with 3D tokens) + 3D Causal VAE decode
+            tok_scale = (tokens / 6720.0) ** 1.35
+            est_vram = 1.2 + 2.8 * tok_scale + 1.5 * mpix
             if not model_loaded:
                 est_vram += 4.5
             if snap.vram_free_gb is not None and (snap.vram_free_gb - est_vram) < p.min_vram_free_gb:
@@ -472,7 +487,7 @@ class ResourceGuard:
                     False,
                     "block",
                     f"Blocked video run ({frames}f @ {width}×{height}): needs ~{est_vram:.1f} GB VRAM, only {snap.vram_free_gb:.1f} GB free (reserve {p.min_vram_free_gb:.1f} GB).",
-                    suggestion="Lower Frame count (e.g. 17 or 9) or Resolution (640×384) to stay safely inside VRAM.",
+                    suggestion="Lower Frame count (e.g. 17 or 25) or Resolution (640×384) to stay safely inside VRAM.",
                     estimated_vram_gb=est_vram,
                     snapshot=snap,
                 )
@@ -494,7 +509,39 @@ class ResourceGuard:
         return PreflightDecision(True, "ok", "Preflight OK", snapshot=snap)
 
 
-def apply_safe_vram_ceiling(fraction: float = 0.88) -> bool:
+def compute_video_token_count(width: int, height: int, num_frames: int) -> int:
+    """Compute 3D video DiT patch token count S = t_lat * (H//16) * (W//16)."""
+    w = max(256, (int(width) // 16) * 16)
+    h = max(256, (int(height) // 16) * 16)
+    t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
+    return t_lat * (h // 16) * (w // 16)
+
+
+def get_safe_video_token_limit(vram_total_gb: float | None = None, default_16g: int = 9000) -> int:
+    """
+    Return the maximum safe 3D video token count to avoid AMD ROCm GPU ring hangs.
+    Can be explicitly overridden via MAGIC_MIRROR_MAX_VIDEO_TOKENS.
+    """
+    env_override = os.environ.get("MAGIC_MIRROR_MAX_VIDEO_TOKENS", "").strip()
+    if env_override.isdigit() and int(env_override) >= 1024:
+        return int(env_override)
+    if vram_total_gb is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                _, total_b = torch.cuda.mem_get_info()
+                vram_total_gb = total_b / (1024.0**3)
+        except Exception:
+            vram_total_gb = None
+    if vram_total_gb is None or vram_total_gb <= 18.0:
+        return int(default_16g)
+    if vram_total_gb <= 26.0:
+        return 14000
+    return 24000
+
+
+def apply_safe_vram_ceiling(fraction: float = 0.85) -> bool:
     """
     Ask PyTorch to cap per-process VRAM allocation at `fraction` of physical VRAM
     so Python raises a clean OOM instead of starving the Linux desktop compositor.

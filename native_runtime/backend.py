@@ -21,6 +21,7 @@ from PIL import Image
 
 from logging_utils import log_warning
 from prompt_probe import get_family_presets
+from resource_guard import ResourceGuard, apply_safe_vram_ceiling
 
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .cosmos_video import CosmosPredict2VideoDiT, load_cosmos_video_dit, sample_cosmos_video_streaming
@@ -183,7 +184,7 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "default_cfg_cutoff": 1.0,
             "default_teacache": False,
             "default_negative_prompt": get_family_presets("cosmos_video")["default_negative"],
-            "default_scheduler": "euler",
+            "default_scheduler": "res_multistep",
             "size_gb": size_gb,
             "notes": f"Standalone PyTorch Cosmos-Predict2 Video2World ({size_gb:.1f} GB) + OldT5-XXL + WanVAE/TAEW2.1.",
         }
@@ -937,7 +938,21 @@ def _run_cosmos_video_stream(
     width = max(256, (width // 16) * 16)
     height = max(256, (height // 16) * 16)
     steps = max(1, min(80, int(req.steps)))
-    num_frames = max(5, min(81, int(getattr(req, "num_frames", 17))))
+    num_frames = max(5, min(41, int(getattr(req, "num_frames", 17))))
+
+    # Enforce hard GPU-hang preflight + VRAM ceiling even for direct CLI/script calls
+    if facade.device.type == "cuda":
+        apply_safe_vram_ceiling(0.85)
+        dec_guard = ResourceGuard().check_preflight(
+            "video_gen",
+            model_loaded=True,
+            width=width,
+            height=height,
+            num_frames=num_frames,
+            is_video=True,
+        )
+        if not dec_guard.allowed:
+            raise RuntimeError(f"{dec_guard.reason} {dec_guard.suggestion}".strip())
     cfg = float(req.guidance_scale)
     batch_size = len(seeds)
     cfg_cutoff = max(0.0, min(1.0, float(getattr(req, "cfg_cutoff", 1.0))))
@@ -1025,6 +1040,7 @@ def _run_cosmos_video_stream(
             cancel_event=cancel_event,
             emit_video_preview=_emit_video_preview,
             cond_frame0_lat_in=cond_frame0_lat_in,
+            sampler_name=str(getattr(req, "scheduler", "res_multistep") or "res_multistep"),
         )
     except CancelledError:
         return [], 0

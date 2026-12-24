@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 
 from gpu_accel import has_active_hooks
+from resource_guard import apply_safe_vram_ceiling, compute_video_token_count, get_safe_video_token_limit
 
 from .cosmos_dit import (
     DiTBlock,
@@ -282,6 +283,7 @@ def sample_cosmos_video_streaming(
     cancel_event: Any,
     emit_video_preview: Callable[[torch.Tensor, float, str, int, int], None],
     cond_frame0_lat_in: torch.Tensor | None = None,
+    sampler_name: str = "res_multistep",
 ) -> torch.Tensor:
     """
     Pure-PyTorch FLOW_COSMOS sampler for Cosmos-Predict2 2B Video2World (T2V & I2V).
@@ -290,6 +292,18 @@ def sample_cosmos_video_streaming(
     batch_size = len(seeds)
     t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
     lh, lw = height // 8, width // 8
+
+    # Hard GPU-hang safety guard: prevent oversized 3D attention launches on <=16 GB GPUs
+    if device.type == "cuda":
+        apply_safe_vram_ceiling(0.85)
+        n_tokens = compute_video_token_count(width, height, num_frames) * max(1, batch_size)
+        max_tokens = get_safe_video_token_limit()
+        if n_tokens > max_tokens:
+            raise RuntimeError(
+                f"Blocked video generation ({num_frames}f @ {width}×{height}, batch={batch_size} -> {n_tokens:,} 3D tokens > safe GPU limit {max_tokens:,}). "
+                f"Use 640×384 (up to 33 frames) or lower resolution/frames to prevent a GPU hang."
+            )
+
     sigmas = build_cosmos_sigmas(steps)
     cutoff_step = int(math.ceil(steps * max(0.0, min(1.0, cfg_cutoff))))
 
@@ -313,6 +327,18 @@ def sample_cosmos_video_streaming(
     cache_pos: dict[str, Any] = {}
     cache_neg: dict[str, Any] = {}
     has_distinct_cond = bool((cond_pos.float() - cond_neg.float()).abs().max().item() > 1e-6)
+    use_res_multistep = str(sampler_name or "res_multistep").lower() in ("res_multistep", "res", "default")
+    old_denoised: torch.Tensor | None = None
+    old_sigma_down: float | None = None
+
+    def _t_fn(s: float) -> float:
+        return -math.log(max(s, 1e-8))
+
+    def _phi1(h_val: float) -> float:
+        return math.expm1(h_val) / h_val
+
+    def _phi2(h_val: float) -> float:
+        return (_phi1(h_val) - 1.0) / h_val
 
     with torch.inference_mode():
         for step_i in range(steps):
@@ -369,16 +395,37 @@ def sample_cosmos_video_streaming(
             if has_i2v and frame0_clean is not None:
                 denoised[:, :, :1] = frame0_clean
 
-            # Deterministic Euler step on EDM sigmas
+            # Deterministic EDM step: 2nd-order RES exponential multistep (default) or 1st-order Euler
             if sigma_next <= 1e-6:
                 x = denoised
+            elif use_res_multistep and old_denoised is not None and old_sigma_down is not None and step_i > 0:
+                t_cur = _t_fn(sigma)
+                t_old = _t_fn(old_sigma_down)
+                t_nxt = _t_fn(sigma_next)
+                t_prv = _t_fn(float(sigmas[step_i - 1]))
+                h_step = t_nxt - t_cur
+                c2 = (t_prv - t_old) / h_step
+                phi1_v = _phi1(-h_step)
+                phi2_v = _phi2(-h_step)
+                b1 = phi1_v - phi2_v / c2
+                b2 = phi2_v / c2
+                x = math.exp(-h_step) * x + h_step * (b1 * denoised + b2 * old_denoised)
+                if has_i2v and frame0_clean is not None:
+                    x[:, :, :1] = frame0_clean
             else:
                 d = (x - denoised) / max(sigma, 1e-6)
                 x = x + d * (sigma_next - sigma)
                 if has_i2v and frame0_clean is not None:
                     x[:, :, :1] = frame0_clean
 
+            old_denoised = denoised
+            old_sigma_down = sigma_next
+
             step_done = step_i + 1
+            # Drain GPU command ring every step + brief cooperative yield so desktop compositor never starves/hangs
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+                time.sleep(0.005)
             if step_done < steps:
                 tag = "vid·⚡" if can_cache else "vid·tae"
                 emit_video_preview(denoised, step_done, tag, width, height)
