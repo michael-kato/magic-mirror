@@ -1,7 +1,6 @@
 """Video Generation Tab — Dedicated temporal diffusion studio (Cosmos-Predict2, Wan 2.x, I2V/T2V)."""
 from __future__ import annotations
 
-import random
 import uuid
 from pathlib import Path
 from typing import Any
@@ -26,24 +25,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .common import BaseGenerationTab, PictureTile, is_video_model_meta, pil_to_qpixmap
 
 
-class VideoGenTab(BaseWorkspaceTab):
+class VideoGenTab(BaseGenerationTab):
     """Spacious dedicated Video Generation & I2V temporal streaming workspace."""
 
     tab_id = "video_gen"
     tab_title = "Video Generation"
 
-    load_model_requested = Signal(str, str, object, object)   # (model_id, offload, te, vae)
     generate_requested = Signal(object)                       # req_kwargs dict
-    cancel_requested = Signal()
     export_video_requested = Signal(str, int, str, int)       # (run_id, tile_idx, path, fps)
     grab_from_image_requested = Signal()
-    toast_requested = Signal(str)
+
+    _gen_idle_label = "Generate Video"
+    _browse_dialog_title = "Choose Video Model"
+    _lock_seed_toast_prefix = "Locked video seed"
+    _replay_interval_ms = 200
+    _replay_idle_label = "▶ Replay Steps"
 
     def __init__(
         self,
@@ -53,29 +54,14 @@ class VideoGenTab(BaseWorkspaceTab):
         save_settings_cb: Any,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.engine = engine
-        self._local_assets = local_assets
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
-        self._preset_by_id: dict[str, dict[str, Any]] = {}
-        self._last_auto_neg: str = ""
-
-        self._busy = False
+        super().__init__(engine, local_assets, model_settings, save_settings_cb, parent)
         self._active_run_id = ""
-        self._active_seeds: list[int] = []
-        self._history: list[dict[str, Any]] = []
-        self._step_idx = -1
         self._input_pil: Image.Image | None = None
 
         self._vid_timer = QTimer(self)
         self._vid_timer.timeout.connect(self._on_vid_tick)
         self._vid_frame_idx = 0
         self._vid_playing = False
-
-        self._replay_timer = QTimer(self)
-        self._replay_timer.setInterval(200)
-        self._replay_timer.timeout.connect(self._on_replay_tick)
 
         self._build_ui()
         self._populate_models()
@@ -295,7 +281,7 @@ class VideoGenTab(BaseWorkspaceTab):
         sr.setSpacing(8)
         self.btn_replay = QPushButton("▶ Replay Steps")
         self.btn_replay.setObjectName("GhostBtn")
-        self.btn_replay.clicked.connect(self._toggle_replay)
+        self.btn_replay.clicked.connect(self.toggle_replay)
         self.slider_step = QSlider(Qt.Orientation.Horizontal)
         self.slider_step.setRange(0, 0)
         self.slider_step.valueChanged.connect(self._on_step_scrub)
@@ -353,34 +339,17 @@ class VideoGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
-        self.combo_model.blockSignals(True)
-        self.combo_model.clear()
-        self._preset_by_id.clear()
-        all_m = list(self._local_assets.get("models") or [])
-        vid_models = [m for m in all_m if is_video_model_meta(m)]
-        other_models = [m for m in all_m if not is_video_model_meta(m)]
-        for m in vid_models + other_models:
-            prefix = "" if is_video_model_meta(m) else "[Other] "
-            self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
-            self._preset_by_id[m["id"]] = m
-        self.combo_model.blockSignals(False)
+    def _ordered_models(self, models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        vid_models = [m for m in models if is_video_model_meta(m)]
+        other_models = [m for m in models if not is_video_model_meta(m)]
+        return vid_models + other_models
+
+    def _format_model_label(self, meta: dict[str, Any]) -> str:
+        prefix = "" if is_video_model_meta(meta) else "[Other] "
+        return f"{prefix}{meta['name']}"
+
+    def _after_models_populated(self) -> None:
         self._on_model_changed()
-
-    def selected_model_id(self) -> str:
-        return str(self.combo_model.currentData() or "")
-
-    def set_prompt(self, text: str) -> None:
-        self.edit_prompt.setText(text)
-        self.edit_prompt.setFocus()
-
-    def append_prompt(self, suffix: str) -> None:
-        cur = self.edit_prompt.text().strip()
-        self.edit_prompt.setText(f"{cur}, {suffix}" if cur else suffix)
-
-    def set_negative_prompt(self, text: str) -> None:
-        self.edit_neg.setText(text)
-        self._last_auto_neg = text
 
     def set_start_frame(self, pil_img: Image.Image, label: str = "Image Tab frame") -> None:
         self._input_pil = pil_img.copy().convert("RGB")
@@ -392,18 +361,8 @@ class VideoGenTab(BaseWorkspaceTab):
         self.lbl_i2v_info.setText(f"Start Frame (I2V): {label}")
         self.btn_clear_i2v.setVisible(True)
 
-    def on_busy_changed(self, busy: bool) -> None:
-        self._busy = busy
-        if busy:
-            self.btn_gen.setText("Stop")
-            self.btn_gen.setObjectName("StopBtn")
-        else:
-            self.btn_gen.setText("Generate Video")
-            self.btn_gen.setObjectName("PrimaryBtn")
-        self.btn_gen.style().unpolish(self.btn_gen)
-        self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
-            b.setEnabled(not busy)
+    def _busy_disabled_widgets(self) -> tuple[QWidget, ...]:
+        return (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif)
 
     def handle_stream_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
@@ -415,12 +374,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self._history = []
             self._step_idx = -1
         elif t == "step":
-            self._history.append(ev)
-            self.slider_step.blockSignals(True)
-            self.slider_step.setRange(0, len(self._history) - 1)
-            self.slider_step.setValue(len(self._history) - 1)
-            self.slider_step.blockSignals(False)
-            self._render_step(len(self._history) - 1)
+            self._record_stream_step(ev)
             if not self._vid_playing and ev.get("pil_videos") and ev["pil_videos"][0] and len(ev["pil_videos"][0]) > 1:
                 self._start_vid_play()
         elif t == "run_complete":
@@ -431,7 +385,7 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def stop_timers(self) -> None:
         self._stop_vid()
-        self._stop_replay()
+        super().stop_timers()
 
     # ------------------------------------------------------------------
     # Actions
@@ -440,8 +394,6 @@ class VideoGenTab(BaseWorkspaceTab):
     def _on_model_changed(self) -> None:
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
-        family = str(preset.get("family", "cosmos_video"))
-        fam_presets = get_family_presets(family)
         if preset:
             self.spin_frames.setValue(int(preset.get("default_frames", 25)))
             self.spin_fps.setValue(int(preset.get("default_fps", 16)))
@@ -462,27 +414,7 @@ class VideoGenTab(BaseWorkspaceTab):
                     self.combo_res.setCurrentIndex(i)
                     break
 
-        # Refresh negative preset dropdown for this model family
-        self.combo_neg_preset.blockSignals(True)
-        self.combo_neg_preset.clear()
-        self.combo_neg_preset.addItem("Negative Presets…", None)
-        for label, neg_txt in fam_presets.get("negative_presets") or []:
-            self.combo_neg_preset.addItem(label, neg_txt)
-        self.combo_neg_preset.blockSignals(False)
-
-        # Auto-seed recommended negative prompt if blank or previously auto-populated
-        cur_neg = self.edit_neg.text().strip()
-        rec_neg = str(preset.get("default_negative_prompt") or fam_presets.get("default_negative") or "")
-        if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
-            self.edit_neg.setText(rec_neg)
-            self._last_auto_neg = rec_neg
-
-    def _on_neg_preset_selected(self, idx: int) -> None:
-        txt = self.combo_neg_preset.itemData(idx)
-        if txt:
-            self.edit_neg.setText(str(txt))
-            self._last_auto_neg = str(txt)
-            self.toast_requested.emit(f"Applied negative preset: {self.combo_neg_preset.currentText()}")
+        self._refresh_negative_presets(preset, default_family="cosmos_video")
 
     def _show_motion_presets_menu(self) -> None:
         mid = self.selected_model_id()
@@ -518,22 +450,6 @@ class VideoGenTab(BaseWorkspaceTab):
         if "teacache" in cfg:
             self.chk_teacache.setChecked(bool(cfg["teacache"]))
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
-
-    def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
-        if not path:
-            return
-        meta = classify_local_model(Path(path))
-        self._preset_by_id[meta["id"]] = meta
-        self.combo_model.insertItem(0, meta["name"], meta["id"])
-        self.combo_model.setCurrentIndex(0)
-
-    def _on_load_clicked(self) -> None:
-        if self._busy:
-            return
-        mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
@@ -571,18 +487,6 @@ class VideoGenTab(BaseWorkspaceTab):
             "crisp_stages": True,
         }
         self.generate_requested.emit(kw)
-
-    def _on_lock_seed_toggled(self, checked: bool) -> None:
-        if checked:
-            sv = int(self.spin_seed.value())
-            if sv < 0:
-                sv = self._active_seeds[0] if self._active_seeds else random.SystemRandom().randint(0, 2**31 - 1)
-                self.spin_seed.setValue(sv)
-            self.btn_lock_seed.setText("🔒 Seed")
-            self.toast_requested.emit(f"Locked video seed {sv}")
-        else:
-            self.spin_seed.setValue(-1)
-            self.btn_lock_seed.setText("🔓 Seed")
 
     def _on_next_seed(self) -> None:
         if self._busy:
@@ -669,35 +573,6 @@ class VideoGenTab(BaseWorkspaceTab):
         self.slider_vid.setValue(self._vid_frame_idx)
         self.slider_vid.blockSignals(False)
         self._render_step(self._step_idx)
-
-    def _on_step_scrub(self, idx: int) -> None:
-        self._stop_replay()
-        self._render_step(idx)
-
-    def _toggle_replay(self) -> None:
-        if self._replay_timer.isActive():
-            self._stop_replay()
-            return
-        if len(self._history) <= 1:
-            return
-        if self._step_idx >= len(self._history) - 1:
-            self._step_idx = -1
-        self.btn_replay.setText("⏸ Pause")
-        self._replay_timer.start()
-
-    def _stop_replay(self) -> None:
-        self._replay_timer.stop()
-        self.btn_replay.setText("▶ Replay Steps")
-
-    def _on_replay_tick(self) -> None:
-        nxt = self._step_idx + 1
-        if nxt >= len(self._history):
-            self._stop_replay()
-            return
-        self.slider_step.blockSignals(True)
-        self.slider_step.setValue(nxt)
-        self.slider_step.blockSignals(False)
-        self._render_step(nxt)
 
     def _export_video(self, fmt: str) -> None:
         if not self._active_run_id:

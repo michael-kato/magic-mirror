@@ -27,11 +27,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .common import BaseGenerationTab, PictureTile, is_video_model_meta, pil_to_qpixmap
 
 
 STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -108,17 +107,16 @@ STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
 )
 
 
-class ComicTab(BaseWorkspaceTab):
+class ComicTab(BaseGenerationTab):
     """Consistent multi-panel comic book & character turnaround studio for native Cosmos Image models."""
 
     tab_id = "comic_sheet"
     tab_title = "Comic & Sheet"
 
-    load_model_requested = Signal(str, str, object, object)
     generate_comic_requested = Signal(object)              # dict of comic run kwargs
-    cancel_requested = Signal()
     send_frame_to_video_requested = Signal(object, str)    # (PIL, label)
-    toast_requested = Signal(str)
+
+    _gen_idle_label = "Generate Panels"
 
     def __init__(
         self,
@@ -128,14 +126,7 @@ class ComicTab(BaseWorkspaceTab):
         save_settings_cb: Any,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.engine = engine
-        self._local_assets = local_assets
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
-        self._preset_by_id: dict[str, dict[str, Any]] = {}
-
-        self._busy = False
+        super().__init__(engine, local_assets, model_settings, save_settings_cb, parent)
         self._panel_edits: list[QLineEdit] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
@@ -378,20 +369,10 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
-        self.combo_model.blockSignals(True)
-        self.combo_model.clear()
-        self._preset_by_id.clear()
-        all_m = list(self._local_assets.get("models") or [])
-        cosmos_m = [m for m in all_m if m.get("family") == "cosmos_image"]
-        other_m = [m for m in all_m if m.get("family") != "cosmos_image" and not is_video_model_meta(m)]
-        for m in cosmos_m + other_m:
-            self.combo_model.addItem(m["name"], m["id"])
-            self._preset_by_id[m["id"]] = m
-        self.combo_model.blockSignals(False)
-
-    def selected_model_id(self) -> str:
-        return str(self.combo_model.currentData() or "")
+    def _ordered_models(self, models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        cosmos_m = [m for m in models if m.get("family") == "cosmos_image"]
+        other_m = [m for m in models if m.get("family") != "cosmos_image" and not is_video_model_meta(m)]
+        return cosmos_m + other_m
 
     def _rebuild_panel_slots(self, count: int) -> None:
         old_texts = [e.text() for e in self._panel_edits]
@@ -507,13 +488,6 @@ class ComicTab(BaseWorkspaceTab):
         self.lbl_ref_info.setText("Anchor: Panel 1 (self-anchored — lock any panel to carry character to Page 2+)")
         self.btn_clear_ref.setVisible(False)
 
-    def _on_load_clicked(self) -> None:
-        if self._busy:
-            return
-        mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", None, None)
-
     def _on_generate_clicked(self) -> None:
         if self._busy:
             self.cancel_requested.emit()
@@ -553,18 +527,8 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_to_vid.setEnabled(False)
         self.generate_comic_requested.emit(kw)
 
-    def on_busy_changed(self, busy: bool) -> None:
-        self._busy = busy
-        if busy:
-            self.btn_gen.setText("Stop")
-            self.btn_gen.setObjectName("StopBtn")
-        else:
-            self.btn_gen.setText("Generate Panels")
-            self.btn_gen.setObjectName("PrimaryBtn")
-        self.btn_gen.style().unpolish(self.btn_gen)
-        self.btn_gen.style().polish(self.btn_gen)
-        self.btn_load.setEnabled(not busy)
-        self.btn_presets.setEnabled(not busy)
+    def _busy_disabled_widgets(self) -> tuple[QWidget, ...]:
+        return (self.btn_load, self.btn_presets)
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")

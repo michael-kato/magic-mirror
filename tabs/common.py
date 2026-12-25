@@ -1,13 +1,15 @@
 """Shared dark-studio theme, PictureTile widget, and base class for Magic Mirror workspace tabs."""
 from __future__ import annotations
 
+import random
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PIL import Image
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QFrame, QMenu, QSizePolicy, QWidget
+from PySide6.QtWidgets import QFileDialog, QFrame, QMenu, QSizePolicy, QWidget
 
 
 MAGIC_MIRROR_STYLE = """
@@ -540,3 +542,228 @@ class BaseWorkspaceTab(QWidget):
 
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
+
+
+class BaseGenerationTab(BaseWorkspaceTab):
+    """Shared base class for generation tabs (Image, Video, Comic) with common model, busy, preset, and replay logic."""
+
+    load_model_requested = Signal(str, str, object, object)
+    cancel_requested = Signal()
+    toast_requested = Signal(str)
+
+    _gen_idle_label: str = "Generate"
+    _browse_dialog_title: str = "Choose Model"
+    _lock_seed_toast_prefix: str = "Locked seed"
+    _replay_interval_ms: int | None = None
+    _replay_idle_label: str = "▶ Replay"
+
+    def __init__(
+        self,
+        engine: Any,
+        local_assets: dict[str, Any],
+        model_settings: dict[str, dict[str, Any]],
+        save_settings_cb: Any,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.engine = engine
+        self._local_assets = local_assets
+        self._model_settings = model_settings
+        self._save_settings_cb = save_settings_cb
+        self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._last_auto_neg: str = ""
+        self._busy: bool = False
+        self._active_seeds: list[int] = []
+        self._history: list[dict[str, Any]] = []
+        self._step_idx: int = -1
+        self._replay_timer: QTimer | None = None
+        if self._replay_interval_ms is not None:
+            self._replay_timer = QTimer(self)
+            self._replay_timer.setInterval(self._replay_interval_ms)
+            self._replay_timer.timeout.connect(self._on_replay_tick)
+
+    # ------------------------------------------------------------------
+    # Model Selector Lifecycle
+    # ------------------------------------------------------------------
+
+    def _ordered_models(self, models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        img_models = [m for m in models if not is_video_model_meta(m)]
+        vid_models = [m for m in models if is_video_model_meta(m)]
+        return img_models + vid_models
+
+    def _format_model_label(self, meta: dict[str, Any]) -> str:
+        return str(meta["name"])
+
+    def _after_models_populated(self) -> None:
+        pass
+
+    def _populate_models(self) -> None:
+        self.combo_model.blockSignals(True)
+        self.combo_model.clear()
+        self._preset_by_id.clear()
+        all_m = list(self._local_assets.get("models") or [])
+        for m in self._ordered_models(all_m):
+            self.combo_model.addItem(self._format_model_label(m), m["id"])
+            self._preset_by_id[m["id"]] = m
+        self.combo_model.blockSignals(False)
+        self._after_models_populated()
+
+    def selected_model_id(self) -> str:
+        return str(self.combo_model.currentData() or "")
+
+    def _on_load_clicked(self) -> None:
+        if self._busy:
+            return
+        mid = self.selected_model_id()
+        if mid:
+            combo_te = getattr(self, "combo_te", None)
+            combo_vae = getattr(self, "combo_vae", None)
+            te = combo_te.currentData() if combo_te is not None else None
+            vae = combo_vae.currentData() if combo_vae is not None else None
+            self.load_model_requested.emit(mid, "auto", te, vae)
+
+    def _on_browse_model(self) -> None:
+        from native_runtime.backend import classify_local_model
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, self._browse_dialog_title, "/home/rawmeat/models", "Models (*.safetensors *.ckpt)"
+        )
+        if not path:
+            return
+        meta = classify_local_model(Path(path))
+        self._preset_by_id[meta["id"]] = meta
+        self.combo_model.insertItem(0, meta["name"], meta["id"])
+        self.combo_model.setCurrentIndex(0)
+
+    # ------------------------------------------------------------------
+    # Busy State
+    # ------------------------------------------------------------------
+
+    def _busy_disabled_widgets(self) -> tuple[QWidget, ...]:
+        return ()
+
+    def _after_busy_changed(self, busy: bool) -> None:
+        pass
+
+    def on_busy_changed(self, busy: bool) -> None:
+        self._busy = busy
+        if busy:
+            self.btn_gen.setText("Stop")
+            self.btn_gen.setObjectName("StopBtn")
+        else:
+            self.btn_gen.setText(self._gen_idle_label)
+            self.btn_gen.setObjectName("PrimaryBtn")
+        self.btn_gen.style().unpolish(self.btn_gen)
+        self.btn_gen.style().polish(self.btn_gen)
+        for w in self._busy_disabled_widgets():
+            w.setEnabled(not busy)
+        self._after_busy_changed(busy)
+
+    # ------------------------------------------------------------------
+    # Negative Presets, Prompt Helpers & Seed Locking
+    # ------------------------------------------------------------------
+
+    def _refresh_negative_presets(self, preset: dict[str, Any], default_family: str = "custom") -> dict[str, Any]:
+        from prompt_probe import get_family_presets
+
+        fam_presets = get_family_presets(str(preset.get("family", default_family)))
+        self.combo_neg_preset.blockSignals(True)
+        self.combo_neg_preset.clear()
+        self.combo_neg_preset.addItem("Negative Presets…", None)
+        for label, neg_txt in fam_presets.get("negative_presets") or []:
+            self.combo_neg_preset.addItem(label, neg_txt)
+        self.combo_neg_preset.blockSignals(False)
+
+        cur_neg = self.edit_neg.text().strip()
+        rec_neg = str(preset.get("default_negative_prompt") or fam_presets.get("default_negative") or "")
+        if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
+            self.edit_neg.setText(rec_neg)
+            self._last_auto_neg = rec_neg
+        return fam_presets
+
+    def _on_neg_preset_selected(self, idx: int) -> None:
+        txt = self.combo_neg_preset.itemData(idx)
+        if txt:
+            self.edit_neg.setText(str(txt))
+            self._last_auto_neg = str(txt)
+            self.toast_requested.emit(f"Applied negative preset: {self.combo_neg_preset.currentText()}")
+
+    def set_prompt(self, text: str) -> None:
+        self.edit_prompt.setText(text)
+        self.edit_prompt.setFocus()
+
+    def append_prompt(self, suffix: str) -> None:
+        cur = self.edit_prompt.text().strip()
+        self.edit_prompt.setText(f"{cur}, {suffix}" if cur else suffix)
+
+    def set_negative_prompt(self, text: str) -> None:
+        self.edit_neg.setText(text)
+        self._last_auto_neg = text
+
+    def _on_lock_seed_toggled(self, checked: bool) -> None:
+        if checked:
+            sv = int(self.spin_seed.value())
+            if sv < 0:
+                tile_idx = getattr(self, "_selected_tile", 0)
+                if self._active_seeds and 0 <= tile_idx < len(self._active_seeds):
+                    sv = int(self._active_seeds[tile_idx])
+                elif self._active_seeds:
+                    sv = int(self._active_seeds[0])
+                else:
+                    sv = random.SystemRandom().randint(0, 2**31 - 1)
+                self.spin_seed.setValue(sv)
+            self.btn_lock_seed.setText("🔒 Seed")
+            self.toast_requested.emit(f"{self._lock_seed_toast_prefix} {sv}")
+        else:
+            self.spin_seed.setValue(-1)
+            self.btn_lock_seed.setText("🔓 Seed")
+
+    # ------------------------------------------------------------------
+    # Optional Step Replay Controller
+    # ------------------------------------------------------------------
+
+    def _record_stream_step(self, ev: dict[str, Any]) -> None:
+        self._history.append(ev)
+        last_idx = len(self._history) - 1
+        self.slider_step.blockSignals(True)
+        self.slider_step.setRange(0, last_idx)
+        self.slider_step.setValue(last_idx)
+        self.slider_step.blockSignals(False)
+        self._render_step(last_idx)
+
+    def _on_step_scrub(self, idx: int) -> None:
+        self._stop_replay()
+        self._render_step(idx)
+
+    def toggle_replay(self) -> None:
+        if self._replay_timer is None:
+            return
+        if self._replay_timer.isActive():
+            self._stop_replay()
+            return
+        if len(self._history) <= 1:
+            return
+        if self._step_idx >= len(self._history) - 1:
+            self._step_idx = -1
+        self.btn_replay.setText("⏸ Pause")
+        self._replay_timer.start()
+
+    def _stop_replay(self) -> None:
+        if self._replay_timer is None:
+            return
+        self._replay_timer.stop()
+        self.btn_replay.setText(self._replay_idle_label)
+
+    def _on_replay_tick(self) -> None:
+        nxt = self._step_idx + 1
+        if nxt >= len(self._history):
+            self._stop_replay()
+            return
+        self.slider_step.blockSignals(True)
+        self.slider_step.setValue(nxt)
+        self.slider_step.blockSignals(False)
+        self._render_step(nxt)
+
+    def stop_timers(self) -> None:
+        if self._replay_timer is not None:
+            self._stop_replay()

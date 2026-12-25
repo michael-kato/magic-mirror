@@ -1,7 +1,6 @@
 """Image Generation Tab — Full-canvas live streaming image diffusion studio."""
 from __future__ import annotations
 
-import random
 import uuid
 from pathlib import Path
 from typing import Any
@@ -29,24 +28,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
-from prompt_probe import get_family_presets
-
-from .common import BaseWorkspaceTab, PictureTile, blend_attention, is_video_model_meta, pil_to_qpixmap
+from .common import BaseGenerationTab, PictureTile, blend_attention, pil_to_qpixmap
 
 
-class ImageGenTab(BaseWorkspaceTab):
+class ImageGenTab(BaseGenerationTab):
     """Spacious dedicated Image Generation workspace (1x1..NxN grid, live streaming, attention glow, A/B compare)."""
 
     tab_id = "image_gen"
     tab_title = "Image Generation"
 
-    load_model_requested = Signal(str, str, object, object)
     generate_requested = Signal(object)
     compare_requested = Signal(object)
-    cancel_requested = Signal()
     send_frame_to_video_requested = Signal(object, str)  # (PIL, label)
-    toast_requested = Signal(str)
+
+    _gen_idle_label = "Generate"
+    _browse_dialog_title = "Choose Image Model"
+    _lock_seed_toast_prefix = "Locked seed"
+    _replay_interval_ms = 180
+    _replay_idle_label = "▶ Replay"
 
     _SIZE_STEPS = (256, 512, 640, 768, 1024)
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -64,31 +63,16 @@ class ImageGenTab(BaseWorkspaceTab):
         save_settings_cb: Any,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.engine = engine
-        self._local_assets = local_assets
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
-        self._preset_by_id: dict[str, dict[str, Any]] = {}
-        self._last_auto_neg: str = ""
-
-        self._busy = False
+        super().__init__(engine, local_assets, model_settings, save_settings_cb, parent)
         self._grid = 1
         self._selected_tile = 0
         self._active_run_id = ""
         self._active_labels: list[str] = []
-        self._active_seeds: list[int] = []
         self._ab_mode = False
-        self._history: list[dict[str, Any]] = []
-        self._step_idx = -1
         self._token_maps: list[dict[str, Any]] = []
         self._active_attn_token: int | None = None
         self._input_pil: Image.Image | None = None
         self._pending_live_regen = False
-
-        self._replay_timer = QTimer(self)
-        self._replay_timer.setInterval(180)
-        self._replay_timer.timeout.connect(self._on_replay_tick)
 
         self._live_timer = QTimer(self)
         self._live_timer.setSingleShot(True)
@@ -441,31 +425,13 @@ class ImageGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
-        self.combo_model.blockSignals(True)
-        self.combo_model.clear()
-        self._preset_by_id.clear()
-        all_m = list(self._local_assets.get("models") or [])
-        img_models = [m for m in all_m if not is_video_model_meta(m)]
-        vid_models = [m for m in all_m if is_video_model_meta(m)]
-        for m in img_models + vid_models:
-            self.combo_model.addItem(m["name"], m["id"])
-            self._preset_by_id[m["id"]] = m
-        self.combo_model.blockSignals(False)
-
+    def _after_models_populated(self) -> None:
         if self.combo_model.count() > 0:
             mid = self.selected_model_id()
             preset = self._preset_by_id.get(mid) or {}
             initial = self._model_settings.get(mid, preset)
             self._apply_settings_dict(initial)
             self._on_model_changed()
-
-    def selected_model_id(self) -> str:
-        return str(self.combo_model.currentData() or "")
-
-    def set_prompt(self, text: str) -> None:
-        self.edit_prompt.setText(text)
-        self.edit_prompt.setFocus()
 
     def get_current_pil(self) -> Image.Image | None:
         if not self._history or not (0 <= self._step_idx < len(self._history)):
@@ -475,18 +441,10 @@ class ImageGenTab(BaseWorkspaceTab):
             return None
         return imgs[min(self._selected_tile, len(imgs) - 1)]
 
-    def on_busy_changed(self, busy: bool) -> None:
-        self._busy = busy
-        if busy:
-            self.btn_gen.setText("Stop")
-            self.btn_gen.setObjectName("StopBtn")
-        else:
-            self.btn_gen.setText("Generate")
-            self.btn_gen.setObjectName("PrimaryBtn")
-        self.btn_gen.style().unpolish(self.btn_gen)
-        self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_compare):
-            b.setEnabled(not busy)
+    def _busy_disabled_widgets(self) -> tuple[QWidget, ...]:
+        return (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_compare)
+
+    def _after_busy_changed(self, busy: bool) -> None:
         if not busy and self._pending_live_regen and self.btn_live_mode.isChecked():
             self._pending_live_regen = False
             self._on_generate_clicked()
@@ -505,12 +463,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self._rebuild_word_strip()
             self._rebuild_tiles(int(ev.get("grid", 1)), ab_mode=False)
         elif t == "step":
-            self._history.append(ev)
-            self.slider_step.blockSignals(True)
-            self.slider_step.setRange(0, len(self._history) - 1)
-            self.slider_step.setValue(len(self._history) - 1)
-            self.slider_step.blockSignals(False)
-            self._render_step(len(self._history) - 1)
+            self._record_stream_step(ev)
         elif t == "run_complete":
             self._token_maps = ev.get("token_maps") or []
             self._rebuild_word_strip()
@@ -548,7 +501,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._render_step(nxt)
 
     def stop_timers(self) -> None:
-        self._stop_replay()
+        super().stop_timers()
         self._live_timer.stop()
 
     # ------------------------------------------------------------------
@@ -671,46 +624,8 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _on_model_changed(self) -> None:
         self._refresh_model_cfg_buttons()
-        mid = self.selected_model_id()
-        preset = self._preset_by_id.get(mid) or {}
-        fam_presets = get_family_presets(str(preset.get("family", "custom")))
-
-        self.combo_neg_preset.blockSignals(True)
-        self.combo_neg_preset.clear()
-        self.combo_neg_preset.addItem("Negative Presets…", None)
-        for label, neg_txt in fam_presets.get("negative_presets") or []:
-            self.combo_neg_preset.addItem(label, neg_txt)
-        self.combo_neg_preset.blockSignals(False)
-
-        cur_neg = self.edit_neg.text().strip()
-        rec_neg = str(preset.get("default_negative_prompt") or fam_presets.get("default_negative") or "")
-        if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
-            self.edit_neg.setText(rec_neg)
-            self._last_auto_neg = rec_neg
-
-    def _on_neg_preset_selected(self, idx: int) -> None:
-        txt = self.combo_neg_preset.itemData(idx)
-        if txt:
-            self.edit_neg.setText(str(txt))
-            self._last_auto_neg = str(txt)
-            self.toast_requested.emit(f"Applied negative preset: {self.combo_neg_preset.currentText()}")
-
-    def append_prompt(self, suffix: str) -> None:
-        cur = self.edit_prompt.text().strip()
-        self.edit_prompt.setText(f"{cur}, {suffix}" if cur else suffix)
-
-    def set_negative_prompt(self, text: str) -> None:
-        self.edit_neg.setText(text)
-        self._last_auto_neg = text
-
-    def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
-        if not path:
-            return
-        meta = classify_local_model(Path(path))
-        self._preset_by_id[meta["id"]] = meta
-        self.combo_model.insertItem(0, meta["name"], meta["id"])
-        self.combo_model.setCurrentIndex(0)
+        preset = self._preset_by_id.get(self.selected_model_id()) or {}
+        self._refresh_negative_presets(preset, default_family="custom")
 
     def _on_pick_input_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
@@ -874,13 +789,6 @@ class ImageGenTab(BaseWorkspaceTab):
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
         }
 
-    def _on_load_clicked(self) -> None:
-        if self._busy:
-            return
-        mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
-
     def _on_generate_clicked(self) -> None:
         if self._busy:
             self.cancel_requested.emit()
@@ -920,23 +828,6 @@ class ImageGenTab(BaseWorkspaceTab):
             self.cancel_requested.emit()
             return
         self._on_generate_clicked()
-
-    def _on_lock_seed_toggled(self, checked: bool) -> None:
-        if checked:
-            sv = int(self.spin_seed.value())
-            if sv < 0:
-                if self._active_seeds and 0 <= self._selected_tile < len(self._active_seeds):
-                    sv = int(self._active_seeds[self._selected_tile])
-                elif self._active_seeds:
-                    sv = int(self._active_seeds[0])
-                else:
-                    sv = random.SystemRandom().randint(0, 2**31 - 1)
-                self.spin_seed.setValue(sv)
-            self.btn_lock_seed.setText("🔒 Seed")
-            self.toast_requested.emit(f"Locked seed {sv}")
-        else:
-            self.spin_seed.setValue(-1)
-            self.btn_lock_seed.setText("🔓 Seed")
 
     def _on_next_seeds(self) -> None:
         if self._busy:
@@ -984,35 +875,6 @@ class ImageGenTab(BaseWorkspaceTab):
                 cap = self._active_labels[i] if i < len(self._active_labels) else ""
                 tile.set_progress(prog)
                 tile.set_content(im, cap, fast_scale=is_live, morph=do_morph)
-
-    def _on_step_scrub(self, idx: int) -> None:
-        self._stop_replay()
-        self._render_step(idx)
-
-    def toggle_replay(self) -> None:
-        if self._replay_timer.isActive():
-            self._stop_replay()
-            return
-        if len(self._history) <= 1:
-            return
-        if self._step_idx >= len(self._history) - 1:
-            self._step_idx = -1
-        self.btn_replay.setText("⏸ Pause")
-        self._replay_timer.start()
-
-    def _stop_replay(self) -> None:
-        self._replay_timer.stop()
-        self.btn_replay.setText("▶ Replay")
-
-    def _on_replay_tick(self) -> None:
-        nxt = self._step_idx + 1
-        if nxt >= len(self._history):
-            self._stop_replay()
-            return
-        self.slider_step.blockSignals(True)
-        self.slider_step.setValue(nxt)
-        self.slider_step.blockSignals(False)
-        self._render_step(nxt)
 
     def _rebuild_word_strip(self) -> None:
         while self._word_strip_lay.count():
