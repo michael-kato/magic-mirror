@@ -1,4 +1,4 @@
-"""Shared interactive visual widgets ported from classic viewer.py: MaskCanvasWidget, InfernoLegendBar, XRayHeatmapWidget."""
+"""Shared interactive visual widgets: MaskCanvasWidget, InfernoLegendBar, XRayHeatmapWidget."""
 from __future__ import annotations
 
 from typing import Any

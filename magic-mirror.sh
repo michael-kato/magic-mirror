@@ -19,7 +19,7 @@ ENTRY="magic_mirror.py"
 ARGS=()
 for arg in "$@"; do
     if [[ "$arg" == "--classic" ]]; then
-        echo "Warning: --classic (viewer.py) is deprecated and has been unified into magic_mirror.py. Launching magic_mirror.py..." >&2
+        echo "Warning: --classic (viewer.py) has been retired and replaced by magic_mirror.py. Launching magic_mirror.py..." >&2
     else
         ARGS+=("$arg")
     fi
