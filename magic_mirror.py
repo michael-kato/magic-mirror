@@ -982,9 +982,7 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.set_local_assets(assets)
         self.comic_tab.set_local_assets(assets)
         if not self._busy:
-            self._refresh_hw_pill()
-            st = self.engine.get_status()
-            if st.get("vram_used_gb") is None or st.get("vram_total_gb") is None:
+            if not self._refresh_hw_pill():
                 n_models = len(assets.get("models") or [])
                 self._set_status_text(f"Local-only · Ready ({n_models} models)")
 
@@ -1060,17 +1058,25 @@ class MagicMirrorWindow(QMainWindow):
             cb = lambda: self.switch_to_tab("image_gen")
         self._show_recovery_banner(rec, retry_cb=cb)
 
-    def _refresh_hw_pill(self) -> None:
-        st = self.engine.get_status()
+    def _refresh_hw_pill(self, status: dict[str, Any] | None = None) -> bool:
+        st = status if status is not None else self.engine.get_status()
         mid = st.get("model_id")
         if mid:
             arch = (st.get("capabilities") or {}).get("arch", st.get("family", ""))
             self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
         else:
             self.lbl_active_model.setText("No model loaded yet — load a model from Image or Video tab")
-        if st.get("vram_used_gb") is not None and st.get("vram_total_gb") is not None:
+        snap = self.guard.latest() if self.guard is not None else None
+        vram_used = snap.vram_used_gb if snap is not None else None
+        vram_total = snap.vram_total_gb if snap is not None else None
+        if vram_used is None or vram_total is None:
+            vram_used = st.get("vram_used_gb")
+            vram_total = st.get("vram_total_gb")
+        if vram_used is not None and vram_total is not None:
             short = Path(str(mid)).stem[:18] if mid else "Idle"
-            self.pill_status.setText(f"● {short}  ·  {st['vram_used_gb']:.1f}/{st['vram_total_gb']:.0f} GB")
+            self.pill_status.setText(f"● {short}  ·  {vram_used:.1f}/{vram_total:.0f} GB")
+            return True
+        return False
 
     def _on_tab_changed(self, idx: int) -> None:
         prev = self._active_tab_idx
@@ -1310,7 +1316,7 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(object)
     def _on_model_loaded(self, status: dict[str, Any]) -> None:
-        self._refresh_hw_pill()
+        self._refresh_hw_pill(status)
         for spec in self._tab_specs:
             spec.widget.on_model_loaded(status)
         self.sculpt_tab.refresh_view()
@@ -1318,7 +1324,6 @@ class MagicMirrorWindow(QMainWindow):
     @Slot()
     def _on_busy_done(self) -> None:
         self._set_busy(False)
-        self._refresh_hw_pill()
         if self._pending_auto_scan and getattr(self.engine, "pipe", None) is not None:
             self._pending_auto_scan = False
             if self._preflight_or_notify("scan_3d", is_background=True):
