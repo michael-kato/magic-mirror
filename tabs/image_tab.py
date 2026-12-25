@@ -45,12 +45,18 @@ from .common import (
     TILE_ACTION_SAVE,
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
+    BatchSaveResult,
     PictureTile,
     blend_attention,
+    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    submit_classify_local_model,
+    submit_open_image,
+    submit_save_image,
+    submit_save_images_batch,
 )
 from .export_service import (
     CATEGORY_IMAGES,
@@ -910,6 +916,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self.edit_prompt.setFocus()
 
     def set_input_image(self, pil_img: Image.Image, label: str = "Input image") -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_input_image")
+        self.btn_pick_img.setEnabled(True)
         self._input_pil = pil_img.copy().convert("RGB")
         self.mask_canvas.set_image(self._input_pil)
         self.lbl_input_img.setText(label)
@@ -1188,31 +1196,57 @@ class ImageGenTab(BaseWorkspaceTab):
             if self._assets_loaded
             else None
         )
-        meta = classify_local_model(Path(path), text_encoder_files=te_files, vae_files=vae_files)
-        self._manual_models[meta["id"]] = meta
-        self._preset_by_id[meta["id"]] = meta
-        existing = self.combo_model.findData(meta["id"])
-        if existing >= 0:
-            self.combo_model.setCurrentIndex(existing)
-        else:
-            self.combo_model.insertItem(0, meta["name"], meta["id"])
-            self.combo_model.setCurrentIndex(0)
+        self.btn_browse.setEnabled(False)
+
+        def _apply_model(meta: dict[str, Any]) -> None:
+            self._manual_models[meta["id"]] = meta
+            self._preset_by_id[meta["id"]] = meta
+            existing = self.combo_model.findData(meta["id"])
+            if existing >= 0:
+                self.combo_model.setCurrentIndex(existing)
+            else:
+                self.combo_model.insertItem(0, meta["name"], meta["id"])
+                self.combo_model.setCurrentIndex(0)
+
+        submit_classify_local_model(
+            path,
+            text_encoder_files=te_files,
+            vae_files=vae_files,
+            owner=self,
+            key="browse_model",
+            classify_fn=classify_local_model,
+            on_success=_apply_model,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_browse_model),
+            on_finally=lambda: self.btn_browse.setEnabled(not self._busy),
+        )
 
     def _on_pick_input_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
             self._on_clear_input_image()
             return
-        img, err = safe_open_image(path, convert_rgb=True)
-        if err is not None or img is None:
-            if err is not None:
-                self.recovery_requested.emit(err, self._on_pick_input_image)
-            return
-        self._input_pil = img
-        self.mask_canvas.set_image(self._input_pil)
-        self.lbl_input_img.setText(Path(path).name)
+        file_name = Path(path).name
+        self.btn_pick_img.setEnabled(False)
+
+        def _apply_input_image(img: Image.Image) -> None:
+            self._input_pil = img
+            self.mask_canvas.set_image(self._input_pil)
+            self.lbl_input_img.setText(file_name)
+
+        submit_open_image(
+            path,
+            owner=self,
+            key="pick_input_image",
+            convert_rgb=True,
+            open_fn=safe_open_image,
+            on_success=_apply_input_image,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_input_image),
+            on_finally=lambda: self.btn_pick_img.setEnabled(True),
+        )
 
     def _on_clear_input_image(self) -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_input_image")
+        self.btn_pick_img.setEnabled(True)
         self._input_pil = None
         self.mask_canvas.set_image(None)
         self.lbl_input_img.setText("None")
@@ -1747,13 +1781,25 @@ class ImageGenTab(BaseWorkspaceTab):
             fallback="magic_mirror",
         )
         path, _ = QFileDialog.getSaveFileName(self, "Save Picture", default_path, "PNG Image (*.png)")
-        if path:
-            err = safe_save_image(im, path, metadata=meta)
-            if err is not None:
-                self.recovery_requested.emit(err, self.save_png)
-                return
-            set_export_dir(CATEGORY_IMAGES, path)
-            self.toast_requested.emit(f"Saved {Path(path).name}")
+        if not path:
+            return
+        self.btn_save_img.setEnabled(False)
+
+        def _on_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_IMAGES, dest)
+            self.toast_requested.emit(f"Saved {dest.name}")
+
+        submit_save_image(
+            im,
+            path,
+            metadata=meta,
+            owner=self,
+            key="save_png",
+            save_fn=safe_save_image,
+            on_success=_on_saved,
+            on_error=lambda info: self.recovery_requested.emit(info, self.save_png),
+            on_finally=lambda: self.btn_save_img.setEnabled(True),
+        )
 
     def save_all_pngs(self) -> None:
         imgs = self._get_current_step_pils()
@@ -1765,11 +1811,8 @@ class ImageGenTab(BaseWorkspaceTab):
         if not folder:
             return
         dest_dir = Path(folder)
-        set_export_dir(CATEGORY_IMAGES, dest_dir)
         batch_ts = datetime.now()
-        saved_count = 0
-        failed_count = 0
-        first_err = None
+        items: list[tuple[Image.Image, Path, dict[str, Any]]] = []
         for idx, im in enumerate(imgs):
             meta = self._build_export_metadata(im, idx)
             slug_src = meta["prompt"] or Path(meta["model_id"]).stem or "magic_mirror"
@@ -1781,19 +1824,28 @@ class ImageGenTab(BaseWorkspaceTab):
                 timestamp=batch_ts,
                 fallback="magic_mirror",
             )
-            err = safe_save_image(im, dest_dir / filename, metadata=meta)
-            if err is not None:
-                failed_count += 1
-                if first_err is None:
-                    first_err = err
-            else:
-                saved_count += 1
-        if first_err is not None:
-            self.recovery_requested.emit(first_err, self.save_all_pngs)
-            if saved_count > 0:
-                self.toast_requested.emit(
-                    f"Saved {saved_count}/{len(imgs)} tiles to {dest_dir.name} ({failed_count} failed)"
-                )
-            return
-        label = "tile" if saved_count == 1 else "tiles"
-        self.toast_requested.emit(f"Saved {saved_count} {label} to {dest_dir.name}")
+            items.append((im, dest_dir / filename, meta))
+
+        self.btn_save_all.setEnabled(False)
+
+        def _on_batch_complete(result: BatchSaveResult) -> None:
+            if result.saved_count > 0:
+                set_export_dir(CATEGORY_IMAGES, dest_dir)
+            if result.first_error is not None:
+                self.recovery_requested.emit(result.first_error, self.save_all_pngs)
+                if result.saved_count > 0:
+                    self.toast_requested.emit(
+                        f"Saved {result.saved_count}/{result.total_count} tiles to {dest_dir.name} ({result.failed_count} failed)"
+                    )
+                return
+            label = "tile" if result.saved_count == 1 else "tiles"
+            self.toast_requested.emit(f"Saved {result.saved_count} {label} to {dest_dir.name}")
+
+        submit_save_images_batch(
+            items,
+            owner=self,
+            key="save_all_pngs",
+            save_fn=safe_save_image,
+            on_complete=_on_batch_complete,
+            on_finally=lambda: self.btn_save_all.setEnabled(True),
+        )

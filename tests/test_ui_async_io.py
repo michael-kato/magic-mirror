@@ -1,6 +1,7 @@
 """Headless Qt regression tests for shared QThreadPool UI I/O runner and non-blocking UI handlers."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -9,11 +10,13 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEventLoop, Qt, QThread
+from PIL import Image
+from PySide6.QtCore import QEventLoop, QSettings, Qt, QThread
 from PySide6.QtWidgets import QApplication, QFileDialog
 from shiboken6 import delete as shiboken_delete
 
@@ -21,15 +24,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import tabs.comic_tab as comic_tab_mod
+import tabs.export_service as export_service_mod
 import tabs.guard_dialog as guard_dialog_mod
+import tabs.image_tab as image_tab_mod
 import tabs.model_insights as model_insights_mod
 import tabs.model_viewer_tab as model_viewer_mod
+import tabs.video_tab as video_tab_mod
+from error_recovery import RecoveryInfo
 from model_forensics import CheckpointForensics
 from resource_guard import EvictResult, GuardPolicy, ResourceGuard, VramProcess
-from tabs.common import MAGIC_MIRROR_STYLE, get_shared_ui_task_runner
+from tabs.comic_tab import ComicTab
+from tabs.common import MAGIC_MIRROR_STYLE, get_shared_ui_task_runner, safe_open_image, safe_save_image
 from tabs.guard_dialog import SystemGuardDialog
+from tabs.image_tab import ImageGenTab
 from tabs.model_insights import ModelInsightsDrawer
 from tabs.model_viewer_tab import ModelViewerTab
+from tabs.video_tab import VideoGenTab
 
 
 @pytest.fixture(scope="module")
@@ -527,5 +538,595 @@ def test_closing_or_deleting_widgets_mid_flight_does_not_crash(
     # Release both workers and drain all queued Qt events — must raise zero errors
     scan_release.set()
     inspect_release.set()
+    _wait_until(qapp, lambda: get_shared_ui_task_runner().active_count() == 0)
+    qapp.processEvents()
+
+
+def _make_mock_engine() -> MagicMock:
+    eng = MagicMock()
+    eng.pipe = None
+    eng.model_id = "demo-model.safetensors"
+    eng.device = "cpu"
+    eng.list_local_assets.return_value = {"models": [], "text_encoders": [], "vaes": []}
+    eng.get_status.return_value = {
+        "model_id": eng.model_id,
+        "family": "sdxl",
+        "capabilities": {"arch": "sdxl"},
+        "vram_used_gb": 2.0,
+        "vram_total_gb": 16.0,
+    }
+    return eng
+
+
+def _isolate_export_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> QSettings:
+    qs = QSettings(str(tmp_path / "async_export_settings.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(export_service_mod, "_get_settings", lambda settings=None: settings or qs)
+    return qs
+
+
+def test_image_tab_async_io_handlers_non_blocking_and_worker_thread(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_export_settings(tmp_path, monkeypatch)
+    gui_thread = qapp.thread()
+    tab = ImageGenTab(_make_mock_engine(), {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    toasts: list[str] = []
+    recoveries: list[tuple[RecoveryInfo, Any]] = []
+    tab.toast_requested.connect(toasts.append)
+    tab.recovery_requested.connect(lambda info, cb: recoveries.append((info, cb)))
+
+    try:
+        # 1) save_png runs off GUI thread and returns in < 16.7 ms
+        tab.edit_prompt.setText("Async sunset")
+        tab._active_seeds = [1234]
+        tab._history = [{"pil_images": [Image.new("RGB", (24, 24), (10, 20, 30))]}]
+        tab._step_idx = 0
+        tab._selected_tile = 0
+
+        save_started = threading.Event()
+        save_release = threading.Event()
+        save_threads: list[QThread | None] = []
+        out_png = tmp_path / "single.png"
+
+        def _slow_save(im: Image.Image, path: str | Path, metadata: dict[str, Any] | None = None) -> RecoveryInfo | None:
+            save_threads.append(QThread.currentThread())
+            save_started.set()
+            assert save_release.wait(timeout=5.0)
+            return safe_save_image(im, path, metadata=metadata)
+
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(out_png), "PNG Image (*.png)")))
+        monkeypatch.setattr(image_tab_mod, "safe_save_image", _slow_save)
+
+        t0 = time.perf_counter()
+        tab.save_png()
+        assert (time.perf_counter() - t0) * 1000.0 < 16.7
+        assert not tab.btn_save_img.isEnabled()
+        assert save_started.wait(timeout=2.0)
+
+        save_release.set()
+        _wait_until(qapp, lambda: tab.btn_save_img.isEnabled() and len(toasts) == 1)
+        assert out_png.is_file()
+        assert save_threads[0] is not gui_thread
+        assert export_service_mod.get_export_dir(export_service_mod.CATEGORY_IMAGES) == tmp_path
+
+        # 2) save_all_pngs with 64-tile (8x8) grid runs off GUI thread and writes all 64 files
+        tiles_64 = [Image.new("RGB", (8, 8), (i % 255, (i * 3) % 255, 40)) for i in range(64)]
+        tab._active_seeds = [1000 + i for i in range(64)]
+        tab._history = [{"pil_images": tiles_64}]
+        tab._step_idx = 0
+
+        batch_started = threading.Event()
+        batch_release = threading.Event()
+        batch_threads: list[QThread | None] = []
+        batch_dir = tmp_path / "grid64"
+        batch_dir.mkdir()
+
+        def _slow_batch_save(im: Image.Image, path: str | Path, metadata: dict[str, Any] | None = None) -> RecoveryInfo | None:
+            if not batch_started.is_set():
+                batch_threads.append(QThread.currentThread())
+                batch_started.set()
+                assert batch_release.wait(timeout=5.0)
+            return safe_save_image(im, path, metadata=metadata)
+
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *_a, **_kw: str(batch_dir)))
+        monkeypatch.setattr(image_tab_mod, "safe_save_image", _slow_batch_save)
+
+        t1 = time.perf_counter()
+        tab.save_all_pngs()
+        assert (time.perf_counter() - t1) * 1000.0 < 16.7
+        assert not tab.btn_save_all.isEnabled()
+        assert batch_started.wait(timeout=2.0)
+
+        batch_release.set()
+        _wait_until(qapp, lambda: tab.btn_save_all.isEnabled() and len(toasts) == 2)
+        saved_64 = sorted(batch_dir.glob("*.png"))
+        assert len(saved_64) == 64
+        assert batch_threads[0] is not gui_thread
+        assert "Saved 64 tiles" in toasts[-1]
+        with Image.open(saved_64[0]) as loaded:
+            parsed = json.loads(loaded.info["magic_mirror_metadata"])
+            assert parsed["prompt"] == "Async sunset"
+
+        # 3) _on_browse_model runs classify_local_model off GUI thread
+        browse_started = threading.Event()
+        browse_release = threading.Event()
+        browse_threads: list[QThread | None] = []
+        fake_ckpt = tmp_path / "custom_sdxl.safetensors"
+
+        def _slow_classify(path: Path, **kwargs: Any) -> dict[str, Any]:
+            browse_threads.append(QThread.currentThread())
+            browse_started.set()
+            assert browse_release.wait(timeout=5.0)
+            return {"id": str(path), "name": "Custom SDXL", "family": "sdxl", "arch": "sdxl"}
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(fake_ckpt), "Models (*.safetensors)")))
+        monkeypatch.setattr(image_tab_mod, "classify_local_model", _slow_classify)
+
+        t2 = time.perf_counter()
+        tab._on_browse_model()
+        assert (time.perf_counter() - t2) * 1000.0 < 16.7
+        assert not tab.btn_browse.isEnabled()
+        assert browse_started.wait(timeout=2.0)
+
+        browse_release.set()
+        _wait_until(qapp, lambda: tab.btn_browse.isEnabled() and tab.selected_model_id() == str(fake_ckpt))
+        assert browse_threads[0] is not gui_thread
+
+        # Error path for _on_browse_model emits recovery and re-enables btn_browse
+        def _failing_classify(path: Path, **kwargs: Any) -> dict[str, Any]:
+            raise OSError("header unreadable")
+
+        monkeypatch.setattr(image_tab_mod, "classify_local_model", _failing_classify)
+        tab._on_browse_model()
+        _wait_until(qapp, lambda: tab.btn_browse.isEnabled() and len(recoveries) == 1)
+
+        # 4) _on_pick_input_image runs safe_open_image off GUI thread
+        src_img = tmp_path / "ref_in.png"
+        Image.new("RGB", (20, 20), (12, 34, 56)).save(src_img)
+        open_started = threading.Event()
+        open_release = threading.Event()
+        open_threads: list[QThread | None] = []
+
+        def _slow_open(path: str | Path, *, convert_rgb: bool = True) -> tuple[Image.Image | None, RecoveryInfo | None]:
+            open_threads.append(QThread.currentThread())
+            open_started.set()
+            assert open_release.wait(timeout=5.0)
+            return safe_open_image(path, convert_rgb=convert_rgb)
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(src_img), "Images (*.png)")))
+        monkeypatch.setattr(image_tab_mod, "safe_open_image", _slow_open)
+
+        t3 = time.perf_counter()
+        tab._on_pick_input_image()
+        assert (time.perf_counter() - t3) * 1000.0 < 16.7
+        assert not tab.btn_pick_img.isEnabled()
+        assert open_started.wait(timeout=2.0)
+
+        open_release.set()
+        _wait_until(qapp, lambda: tab.btn_pick_img.isEnabled() and tab._input_pil is not None)
+        assert open_threads[0] is not gui_thread
+        assert tab.lbl_input_img.text() == "ref_in.png"
+    finally:
+        tab.close()
+
+
+def test_comic_tab_async_io_handlers_non_blocking_and_worker_thread(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_export_settings(tmp_path, monkeypatch)
+    gui_thread = qapp.thread()
+    tab = ComicTab(_make_mock_engine(), {"models": []}, {}, lambda: None)
+    toasts: list[str] = []
+    recoveries: list[tuple[RecoveryInfo, Any]] = []
+    tab.toast_requested.connect(toasts.append)
+    tab.recovery_requested.connect(lambda info, cb: recoveries.append((info, cb)))
+
+    try:
+        tab.edit_char.setText("Neon detective")
+        tab._last_seeds = [41, 42]
+        tab._final_pils = [Image.new("RGB", (32, 32), (10, 20, 30)), Image.new("RGB", (32, 32), (40, 50, 60))]
+        tab.btn_save_page.setEnabled(True)
+
+        # 1) _save_panel runs off GUI thread
+        panel_started = threading.Event()
+        panel_release = threading.Event()
+        panel_threads: list[QThread | None] = []
+        panel_out = tmp_path / "panel1.png"
+
+        def _slow_panel_save(im: Image.Image, path: str | Path, metadata: dict[str, Any] | None = None) -> RecoveryInfo | None:
+            panel_threads.append(QThread.currentThread())
+            panel_started.set()
+            assert panel_release.wait(timeout=5.0)
+            return safe_save_image(im, path, metadata=metadata)
+
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(panel_out), "PNG (*.png)")))
+        monkeypatch.setattr(comic_tab_mod, "safe_save_image", _slow_panel_save)
+
+        t0 = time.perf_counter()
+        tab._save_panel(0)
+        assert (time.perf_counter() - t0) * 1000.0 < 16.7
+        assert panel_started.wait(timeout=2.0)
+
+        panel_release.set()
+        _wait_until(qapp, lambda: len(toasts) == 1)
+        assert panel_out.is_file()
+        assert panel_threads[0] is not gui_thread
+
+        # 2) _on_save_page runs compose_comic_page and safe_save_image on worker thread with copied panels
+        page_started = threading.Event()
+        page_release = threading.Event()
+        page_threads: list[QThread | None] = []
+        page_out = tmp_path / "comic_page.png"
+        real_compose = comic_tab_mod.compose_comic_page
+
+        def _slow_compose(panels: list[Image.Image], **kwargs: Any) -> Image.Image:
+            page_threads.append(QThread.currentThread())
+            page_started.set()
+            assert page_release.wait(timeout=5.0)
+            return real_compose(panels, **kwargs)
+
+        def _tracked_page_save(im: Image.Image, path: str | Path, metadata: dict[str, Any] | None = None) -> RecoveryInfo | None:
+            page_threads.append(QThread.currentThread())
+            return safe_save_image(im, path, metadata=metadata)
+
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(page_out), "PNG (*.png)")))
+        monkeypatch.setattr(comic_tab_mod, "compose_comic_page", _slow_compose)
+        monkeypatch.setattr(comic_tab_mod, "safe_save_image", _tracked_page_save)
+
+        t1 = time.perf_counter()
+        tab._on_save_page()
+        assert (time.perf_counter() - t1) * 1000.0 < 16.7
+        assert not tab.btn_save_page.isEnabled()
+        assert page_started.wait(timeout=2.0)
+
+        page_release.set()
+        _wait_until(qapp, lambda: tab.btn_save_page.isEnabled() and len(toasts) == 2)
+        assert page_out.is_file()
+        assert len(page_threads) == 2 and all(t is not gui_thread for t in page_threads)
+        with Image.open(page_out) as loaded:
+            parsed = json.loads(loaded.info["magic_mirror_metadata"])
+            assert parsed["width"] == loaded.size[0] and parsed["width"] > 32
+            assert parsed["height"] == loaded.size[1] and parsed["height"] > 32
+
+        # 3) _on_pick_ref runs safe_open_image off GUI thread
+        ref_path = tmp_path / "char_ref.png"
+        Image.new("RGB", (24, 24), (80, 90, 100)).save(ref_path)
+        ref_started = threading.Event()
+        ref_release = threading.Event()
+        ref_threads: list[QThread | None] = []
+
+        def _slow_ref_open(path: str | Path, *, convert_rgb: bool = True) -> tuple[Image.Image | None, RecoveryInfo | None]:
+            ref_threads.append(QThread.currentThread())
+            ref_started.set()
+            assert ref_release.wait(timeout=5.0)
+            return safe_open_image(path, convert_rgb=convert_rgb)
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(ref_path), "Images (*.png)")))
+        monkeypatch.setattr(comic_tab_mod, "safe_open_image", _slow_ref_open)
+
+        t2 = time.perf_counter()
+        tab._on_pick_ref()
+        assert (time.perf_counter() - t2) * 1000.0 < 16.7
+        assert not tab.btn_pick_ref.isEnabled()
+        assert ref_started.wait(timeout=2.0)
+
+        ref_release.set()
+        _wait_until(qapp, lambda: tab.btn_pick_ref.isEnabled() and tab._ref_pil is not None)
+        assert ref_threads[0] is not gui_thread
+        assert "char_ref.png" in tab.lbl_ref_info.text()
+    finally:
+        tab.close()
+
+
+def test_video_tab_async_io_handlers_non_blocking_and_worker_thread(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gui_thread = qapp.thread()
+    tab = VideoGenTab(_make_mock_engine(), {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    toasts: list[str] = []
+    recoveries: list[tuple[RecoveryInfo, Any]] = []
+    tab.toast_requested.connect(toasts.append)
+    tab.recovery_requested.connect(lambda info, cb: recoveries.append((info, cb)))
+
+    try:
+        # 1) save_frame_png runs off GUI thread
+        tab._history = [{"pil_videos": [[Image.new("RGB", (24, 24), (5, 10, 15))]]}]
+        tab._step_idx = 0
+        tab._vid_frame_idx = 0
+
+        frame_started = threading.Event()
+        frame_release = threading.Event()
+        frame_threads: list[QThread | None] = []
+        frame_out = tmp_path / "frame1.png"
+
+        def _slow_frame_save(im: Image.Image, path: str | Path, metadata: dict[str, Any] | None = None) -> RecoveryInfo | None:
+            frame_threads.append(QThread.currentThread())
+            frame_started.set()
+            assert frame_release.wait(timeout=5.0)
+            return safe_save_image(im, path, metadata=metadata)
+
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(frame_out), "PNG Image (*.png)")))
+        monkeypatch.setattr(video_tab_mod, "safe_save_image", _slow_frame_save)
+
+        t0 = time.perf_counter()
+        tab.save_frame_png()
+        assert (time.perf_counter() - t0) * 1000.0 < 16.7
+        assert frame_started.wait(timeout=2.0)
+
+        frame_release.set()
+        _wait_until(qapp, lambda: len(toasts) == 1)
+        assert frame_out.is_file()
+        assert frame_threads[0] is not gui_thread
+
+        # 2) _on_browse_model runs classify_local_model off GUI thread
+        browse_started = threading.Event()
+        browse_release = threading.Event()
+        browse_threads: list[QThread | None] = []
+        fake_vid_ckpt = tmp_path / "wan22.gguf"
+
+        def _slow_vid_classify(path: Path, **kwargs: Any) -> dict[str, Any]:
+            browse_threads.append(QThread.currentThread())
+            browse_started.set()
+            assert browse_release.wait(timeout=5.0)
+            return {"id": str(path), "name": "Wan 2.2 GGUF", "family": "wan", "arch": "wan"}
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(fake_vid_ckpt), "Models (*.gguf)")))
+        monkeypatch.setattr(video_tab_mod, "classify_local_model", _slow_vid_classify)
+
+        t1 = time.perf_counter()
+        tab._on_browse_model()
+        assert (time.perf_counter() - t1) * 1000.0 < 16.7
+        assert not tab.btn_browse.isEnabled()
+        assert browse_started.wait(timeout=2.0)
+
+        browse_release.set()
+        _wait_until(qapp, lambda: tab.btn_browse.isEnabled() and tab.selected_model_id() == str(fake_vid_ckpt))
+        assert browse_threads[0] is not gui_thread
+
+        # 3) _on_pick_start_frame runs safe_open_image off GUI thread
+        start_img = tmp_path / "start_frame.png"
+        Image.new("RGB", (24, 24), (20, 40, 60)).save(start_img)
+        pick_started = threading.Event()
+        pick_release = threading.Event()
+        pick_threads: list[QThread | None] = []
+
+        def _slow_pick_open(path: str | Path, *, convert_rgb: bool = True) -> tuple[Image.Image | None, RecoveryInfo | None]:
+            pick_threads.append(QThread.currentThread())
+            pick_started.set()
+            assert pick_release.wait(timeout=5.0)
+            return safe_open_image(path, convert_rgb=convert_rgb)
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(start_img), "Images (*.png)")))
+        monkeypatch.setattr(video_tab_mod, "safe_open_image", _slow_pick_open)
+
+        t2 = time.perf_counter()
+        tab._on_pick_start_frame()
+        assert (time.perf_counter() - t2) * 1000.0 < 16.7
+        assert not tab.btn_pick_i2v.isEnabled()
+        assert pick_started.wait(timeout=2.0)
+
+        pick_release.set()
+        _wait_until(qapp, lambda: tab.btn_pick_i2v.isEnabled() and tab._input_pil is not None)
+        assert pick_threads[0] is not gui_thread
+        assert "start_frame.png" in tab.lbl_i2v_info.text()
+    finally:
+        tab.close()
+
+
+def test_model_insights_export_report_async_and_error_recovery(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_export_settings(tmp_path, monkeypatch)
+    gui_thread = qapp.thread()
+    drawer = ModelInsightsDrawer()
+    toasts: list[str] = []
+    recoveries: list[tuple[RecoveryInfo, Any]] = []
+    drawer.toast_requested.connect(toasts.append)
+    drawer.recovery_requested.connect(lambda info, cb: recoveries.append((info, cb)))
+
+    try:
+        drawer.set_forensics_report(_sample_forensics("report_model.safetensors"))
+        report_out = tmp_path / "insights_report.txt"
+        write_started = threading.Event()
+        write_release = threading.Event()
+        write_threads: list[QThread | None] = []
+        orig_write_text = Path.write_text
+
+        def _slow_write_text(self: Path, data: str, encoding: str | None = None, *args: Any, **kwargs: Any) -> int:
+            if self == report_out:
+                write_threads.append(QThread.currentThread())
+                write_started.set()
+                assert write_release.wait(timeout=5.0)
+            return orig_write_text(self, data, encoding=encoding, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", _slow_write_text)
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            staticmethod(lambda *_a, **_kw: (str(report_out), "Text Report (*.txt)")),
+        )
+
+        t0 = time.perf_counter()
+        drawer._on_export_report()
+        assert (time.perf_counter() - t0) * 1000.0 < 16.7
+        assert not drawer.btn_export_report.isEnabled()
+        assert write_started.wait(timeout=2.0)
+
+        write_release.set()
+        _wait_until(qapp, lambda: drawer.btn_export_report.isEnabled() and len(toasts) == 1)
+        assert report_out.is_file()
+        assert "report_model.safetensors" in report_out.read_text(encoding="utf-8")
+        assert write_threads[0] is not gui_thread
+        assert export_service_mod.get_export_dir(export_service_mod.CATEGORY_REPORTS) == tmp_path
+
+        # Error path emits recovery_requested and re-enables btn_export_report
+        bad_path = tmp_path / "missing_dir" / "report.txt"
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            staticmethod(lambda *_a, **_kw: (str(bad_path), "Text Report (*.txt)")),
+        )
+        drawer._on_export_report()
+        _wait_until(qapp, lambda: drawer.btn_export_report.isEnabled() and len(recoveries) == 1)
+        assert recoveries[0][0].operation == "save_report"
+        assert recoveries[0][1] == drawer._on_export_report
+    finally:
+        drawer.close()
+
+
+def test_clearing_images_mid_flight_drops_stale_loads(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample_png = tmp_path / "sample.png"
+    Image.new("RGB", (16, 16), (90, 80, 70)).save(sample_png)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(sample_png), "Images (*.png)")))
+
+    # 1) ImageGenTab clear mid-flight
+    img_started = threading.Event()
+    img_release = threading.Event()
+
+    def _blocked_open(path: str | Path, *, convert_rgb: bool = True) -> tuple[Image.Image | None, RecoveryInfo | None]:
+        img_started.set()
+        assert img_release.wait(timeout=5.0)
+        return safe_open_image(path, convert_rgb=convert_rgb)
+
+    monkeypatch.setattr(image_tab_mod, "safe_open_image", _blocked_open)
+    img_tab = ImageGenTab(_make_mock_engine(), {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    try:
+        img_tab._on_pick_input_image()
+        assert img_started.wait(timeout=2.0)
+        img_tab._on_clear_input_image()
+        assert img_tab.btn_pick_img.isEnabled()
+        img_release.set()
+        _wait_until(qapp, lambda: get_shared_ui_task_runner().active_count() == 0)
+        assert img_tab._input_pil is None
+        assert img_tab.lbl_input_img.text() == "None"
+        assert img_tab.btn_pick_img.isEnabled()
+    finally:
+        img_release.set()
+        img_tab.close()
+
+    # 2) ComicTab clear ref mid-flight
+    ref_started = threading.Event()
+    ref_release = threading.Event()
+
+    def _blocked_ref_open(path: str | Path, *, convert_rgb: bool = True) -> tuple[Image.Image | None, RecoveryInfo | None]:
+        ref_started.set()
+        assert ref_release.wait(timeout=5.0)
+        return safe_open_image(path, convert_rgb=convert_rgb)
+
+    monkeypatch.setattr(comic_tab_mod, "safe_open_image", _blocked_ref_open)
+    comic_tab = ComicTab(_make_mock_engine(), {"models": []}, {}, lambda: None)
+    try:
+        comic_tab._on_pick_ref()
+        assert ref_started.wait(timeout=2.0)
+        comic_tab._on_clear_ref()
+        assert comic_tab.btn_pick_ref.isEnabled()
+        ref_release.set()
+        _wait_until(qapp, lambda: get_shared_ui_task_runner().active_count() == 0)
+        assert comic_tab._ref_pil is None
+        assert comic_tab.lbl_ref_thumb.text() == "AUTO"
+        assert comic_tab.btn_pick_ref.isEnabled()
+    finally:
+        ref_release.set()
+        comic_tab.close()
+
+    # 3) VideoGenTab clear start frame mid-flight
+    vid_started = threading.Event()
+    vid_release = threading.Event()
+
+    def _blocked_vid_open(path: str | Path, *, convert_rgb: bool = True) -> tuple[Image.Image | None, RecoveryInfo | None]:
+        vid_started.set()
+        assert vid_release.wait(timeout=5.0)
+        return safe_open_image(path, convert_rgb=convert_rgb)
+
+    monkeypatch.setattr(video_tab_mod, "safe_open_image", _blocked_vid_open)
+    vid_tab = VideoGenTab(_make_mock_engine(), {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    try:
+        vid_tab._on_pick_start_frame()
+        assert vid_started.wait(timeout=2.0)
+        vid_tab._on_clear_start_frame()
+        assert vid_tab.btn_pick_i2v.isEnabled()
+        vid_release.set()
+        _wait_until(qapp, lambda: get_shared_ui_task_runner().active_count() == 0)
+        assert vid_tab._input_pil is None
+        assert vid_tab.lbl_i2v_thumb.text() == "T2V"
+        assert vid_tab.btn_pick_i2v.isEnabled()
+    finally:
+        vid_release.set()
+        vid_tab.close()
+
+
+def test_closing_or_destroying_migrated_tabs_mid_flight_does_not_crash(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started_events = [threading.Event() for _ in range(4)]
+    release_all = threading.Event()
+
+    def _make_blocked_save(idx: int) -> Callable[..., RecoveryInfo | None]:
+        def _fn(im: Image.Image, path: str | Path, metadata: dict[str, Any] | None = None) -> RecoveryInfo | None:
+            started_events[idx].set()
+            assert release_all.wait(timeout=5.0)
+            return None
+        return _fn
+
+    monkeypatch.setattr(image_tab_mod, "safe_save_image", _make_blocked_save(0))
+    monkeypatch.setattr(comic_tab_mod, "safe_save_image", _make_blocked_save(1))
+    monkeypatch.setattr(video_tab_mod, "safe_save_image", _make_blocked_save(2))
+
+    report_out = tmp_path / "closed_report.txt"
+    orig_write_text = Path.write_text
+
+    def _blocked_write(self: Path, data: str, encoding: str | None = None, *args: Any, **kwargs: Any) -> int:
+        if self == report_out:
+            started_events[3].set()
+            assert release_all.wait(timeout=5.0)
+            return len(data)
+        return orig_write_text(self, data, encoding=encoding, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _blocked_write)
+
+    img_tab = ImageGenTab(_make_mock_engine(), {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    img_tab._history = [{"pil_images": [Image.new("RGB", (16, 16), (0, 0, 0))]}]
+    img_tab._step_idx = 0
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(tmp_path / "a.png"), "")))
+    img_tab.save_png()
+
+    comic_tab = ComicTab(_make_mock_engine(), {"models": []}, {}, lambda: None)
+    comic_tab._final_pils = [Image.new("RGB", (16, 16), (0, 0, 0))]
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(tmp_path / "b.png"), "")))
+    comic_tab._on_save_page()
+
+    vid_tab = VideoGenTab(_make_mock_engine(), {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    vid_tab._history = [{"pil_videos": [[Image.new("RGB", (16, 16), (0, 0, 0))]]}]
+    vid_tab._step_idx = 0
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(tmp_path / "c.png"), "")))
+    vid_tab.save_frame_png()
+
+    drawer = ModelInsightsDrawer()
+    drawer.set_forensics_report(_sample_forensics("midflight.safetensors"))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_kw: (str(report_out), "")))
+    drawer._on_export_report()
+
+    for ev in started_events:
+        assert ev.wait(timeout=2.0)
+
+    for widget in (img_tab, comic_tab, vid_tab, drawer):
+        widget.close()
+        shiboken_delete(widget)
+
+    release_all.set()
     _wait_until(qapp, lambda: get_shared_ui_task_runner().active_count() == 0)
     qapp.processEvents()

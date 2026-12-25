@@ -5,6 +5,7 @@ import importlib.util
 import os
 import stat
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -90,9 +91,22 @@ from tabs.common import (
     TILE_ACTION_SEND_VIDEO,
     PictureTile,
     RecoveryBanner,
+    get_shared_ui_task_runner,
     safe_open_image,
     safe_save_image,
 )
+
+
+def _drain_ui_tasks(app: QApplication, timeout_s: float = 5.0) -> None:
+    from PySide6.QtCore import QEventLoop
+
+    runner = get_shared_ui_task_runner()
+    deadline = time.monotonic() + timeout_s
+    while runner.active_count() > 0:
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for async UI task")
+        app.processEvents(QEventLoop.ProcessEventsFlag.WaitForMoreEvents, 10)
+    app.processEvents()
 
 
 @pytest.fixture(scope="session")
@@ -316,6 +330,7 @@ def test_comic_tab_implements_all_five_picture_tile_actions(qapp: QApplication, 
     out_png = tmp_path / "panel1.png"
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(out_png), "PNG (*.png)")):
         tab._on_tile_context(0, TILE_ACTION_SAVE)
+    _drain_ui_tasks(qapp)
     assert out_png.is_file()
 
     tab._on_tile_context(0, TILE_ACTION_COPY)
@@ -351,12 +366,14 @@ def test_tab_file_errors_emit_recovery_instead_of_silent_failure(qapp: QApplicat
     img_tab.recovery_requested.connect(lambda info, _cb: img_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
         img_tab._on_pick_input_image()
+    _drain_ui_tasks(qapp)
     assert len(img_errors) == 1 and img_errors[0].category == "file_read"
 
     img_tab._history = [{"pil_images": [Image.new("RGB", (16, 16), (0, 0, 0))]}]
     img_tab._step_idx = 0
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(tmp_path / "no_dir" / "x.png"), "")):
         img_tab.save_png()
+    _drain_ui_tasks(qapp)
     assert len(img_errors) == 2
 
     # VideoGenTab open error
@@ -365,6 +382,7 @@ def test_tab_file_errors_emit_recovery_instead_of_silent_failure(qapp: QApplicat
     vid_tab.recovery_requested.connect(lambda info, _cb: vid_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
         vid_tab._on_pick_start_frame()
+    _drain_ui_tasks(qapp)
     assert len(vid_errors) == 1 and vid_errors[0].category == "file_read"
 
     # ComicTab open & save errors
@@ -373,11 +391,13 @@ def test_tab_file_errors_emit_recovery_instead_of_silent_failure(qapp: QApplicat
     comic_tab.recovery_requested.connect(lambda info, _cb: comic_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
         comic_tab._on_pick_ref()
+    _drain_ui_tasks(qapp)
     assert len(comic_errors) == 1 and comic_errors[0].category == "file_read"
 
     comic_tab._final_pils = [Image.new("RGB", (16, 16), (0, 0, 0))]
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(tmp_path / "no_dir" / "page.png"), "")):
         comic_tab._on_save_page()
+    _drain_ui_tasks(qapp)
     assert len(comic_errors) == 2
 
 

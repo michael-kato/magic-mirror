@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from error_recovery import RecoveryInfo, map_exception_to_recovery
+from logging_utils import record_diagnostic
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 
@@ -40,10 +42,13 @@ from .common import (
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
     PictureTile,
+    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    submit_open_image,
+    submit_save_image,
 )
 from .export_service import (
     CATEGORY_COMICS,
@@ -639,6 +644,8 @@ class ComicTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_reference_image(self, pil_img: Image.Image, label: str = "Locked character") -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_ref")
+        self.btn_pick_ref.setEnabled(True)
         self._ref_pil = pil_img.copy().convert("RGB")
         pix = pil_to_qpixmap(self._ref_pil).scaled(
             38, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -657,12 +664,18 @@ class ComicTab(BaseWorkspaceTab):
         path, _ = QFileDialog.getOpenFileName(self, "Pick Character Reference Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
             return
-        img, err = safe_open_image(path, convert_rgb=True)
-        if err is not None or img is None:
-            if err is not None:
-                self.recovery_requested.emit(err, self._on_pick_ref)
-            return
-        self.set_reference_image(img, Path(path).name)
+        file_name = Path(path).name
+        self.btn_pick_ref.setEnabled(False)
+        submit_open_image(
+            path,
+            owner=self,
+            key="pick_ref",
+            convert_rgb=True,
+            open_fn=safe_open_image,
+            on_success=lambda img, name=file_name: self.set_reference_image(img, name),
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_ref),
+            on_finally=lambda: self.btn_pick_ref.setEnabled(True),
+        )
 
     def _on_lock_selected_panel(self) -> None:
         if 0 <= self._selected_panel < len(self._final_pils):
@@ -670,6 +683,8 @@ class ComicTab(BaseWorkspaceTab):
             self.toast_requested.emit(f"Locked Panel {self._selected_panel + 1} as cross-page character reference")
 
     def _on_clear_ref(self) -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_ref")
+        self.btn_pick_ref.setEnabled(True)
         self._ref_pil = None
         self.lbl_ref_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
         self.lbl_ref_thumb.setText("AUTO")
@@ -788,7 +803,7 @@ class ComicTab(BaseWorkspaceTab):
 
     def _build_comic_metadata(
         self,
-        im: Image.Image,
+        im: Image.Image | None = None,
         *,
         panel_idx: int | None = None,
         cols: int | None = None,
@@ -796,7 +811,7 @@ class ComicTab(BaseWorkspaceTab):
         model_id = self.selected_model_id() or str(getattr(self.engine, "model_id", "") or "")
         char_txt = self.edit_char.text().strip()
         panel_count = len(self._final_pils) or int(self.combo_count.currentData() or 4)
-        w, h = im.size
+        w, h = im.size if im is not None else (0, 0)
         meta: dict[str, Any] = {
             "character_prompt": char_txt,
             "negative_prompt": self.edit_neg.text().strip(),
@@ -845,12 +860,21 @@ class ComicTab(BaseWorkspaceTab):
         path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", default_path, "PNG (*.png)")
         if not path:
             return
-        err = safe_save_image(im, path, metadata=meta)
-        if err is not None:
-            self.recovery_requested.emit(err, lambda i=idx: self._save_panel(i))
-            return
-        set_export_dir(CATEGORY_COMICS, path)
-        self.toast_requested.emit(f"Saved {Path(path).name}")
+
+        def _on_panel_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_COMICS, dest)
+            self.toast_requested.emit(f"Saved {dest.name}")
+
+        submit_save_image(
+            im,
+            path,
+            metadata=meta,
+            owner=self,
+            key=f"save_panel_{idx}",
+            save_fn=safe_save_image,
+            on_success=_on_panel_saved,
+            on_error=lambda info, i=idx: self.recovery_requested.emit(info, lambda idx_retry=i: self._save_panel(idx_retry)),
+        )
 
     def _panel_prompt_text(self, idx: int) -> str:
         char_txt = self.edit_char.text().strip()
@@ -901,13 +925,37 @@ class ComicTab(BaseWorkspaceTab):
         path, _ = QFileDialog.getSaveFileName(self, "Save Composed Comic Page", default_path, "PNG (*.png)")
         if not path:
             return
-        cols = 2 if len(self._final_pils) <= 4 else 3
-        labels = [f"Panel {i + 1}" for i in range(len(self._final_pils))] if self.chk_labels.isChecked() else None
-        page = compose_comic_page(self._final_pils, cols=cols, labels=labels)
-        meta = self._build_comic_metadata(page, cols=cols)
-        err = safe_save_image(page, path, metadata=meta)
-        if err is not None:
-            self.recovery_requested.emit(err, self._on_save_page)
-            return
-        set_export_dir(CATEGORY_COMICS, path)
-        self.toast_requested.emit(f"Saved comic page: {Path(path).name}")
+        panels = list(self._final_pils)
+        cols = 2 if len(panels) <= 4 else 3
+        labels = [f"Panel {i + 1}" for i in range(len(panels))] if self.chk_labels.isChecked() else None
+        meta = self._build_comic_metadata(None, cols=cols)
+        dest = Path(path)
+        self.btn_save_page.setEnabled(False)
+
+        def _compose_and_save() -> RecoveryInfo | None:
+            page = compose_comic_page(panels, cols=cols, labels=labels)
+            w, h = page.size
+            meta["width"] = int(w)
+            meta["height"] = int(h)
+            return safe_save_image(page, dest, metadata=meta)
+
+        def _on_done(err: RecoveryInfo | None) -> None:
+            if err is not None:
+                self.recovery_requested.emit(err, self._on_save_page)
+                return
+            set_export_dir(CATEGORY_COMICS, dest)
+            self.toast_requested.emit(f"Saved comic page: {dest.name}")
+
+        def _on_exc(exc: Exception) -> None:
+            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+            info = map_exception_to_recovery(exc, operation="save_image", context={"path": str(dest)})
+            self.recovery_requested.emit(info, self._on_save_page)
+
+        get_shared_ui_task_runner().submit(
+            _compose_and_save,
+            owner=self,
+            key="save_page",
+            on_success=_on_done,
+            on_error=_on_exc,
+            on_finally=lambda: self.btn_save_page.setEnabled(bool(self._final_pils) and not self._busy),
+        )

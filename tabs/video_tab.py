@@ -42,10 +42,14 @@ from .common import (
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
     PictureTile,
+    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    submit_classify_local_model,
+    submit_open_image,
+    submit_save_image,
 )
 from .export_service import CATEGORY_VIDEOS, build_export_path, set_export_dir
 from .model_insights import ModelInsightsDrawer
@@ -706,11 +710,15 @@ class VideoGenTab(BaseWorkspaceTab):
         )
         if not path:
             return
-        err = safe_save_image(im, path)
-        if err is not None:
-            self.recovery_requested.emit(err, self.save_frame_png)
-            return
-        self.toast_requested.emit(f"Saved {Path(path).name}")
+        submit_save_image(
+            im,
+            path,
+            owner=self,
+            key="save_frame_png",
+            save_fn=safe_save_image,
+            on_success=lambda dest: self.toast_requested.emit(f"Saved {dest.name}"),
+            on_error=lambda info: self.recovery_requested.emit(info, self.save_frame_png),
+        )
 
     def _on_tile_context_action(self, _idx: int, action: str) -> None:
         im = self.get_current_frame_pil()
@@ -731,6 +739,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self.compare_prompt_requested.emit(self.edit_prompt.text().strip())
 
     def set_start_frame(self, pil_img: Image.Image, label: str = "Image Tab frame") -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_start_frame")
+        self.btn_pick_i2v.setEnabled(True)
         self._input_pil = pil_img.copy().convert("RGB")
         pix = pil_to_qpixmap(self._input_pil).scaled(
             44, 28, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -887,15 +897,29 @@ class VideoGenTab(BaseWorkspaceTab):
             if self._assets_loaded
             else None
         )
-        meta = classify_local_model(Path(path), text_encoder_files=te_files, vae_files=vae_files)
-        self._manual_models[meta["id"]] = meta
-        self._preset_by_id[meta["id"]] = meta
-        existing = self.combo_model.findData(meta["id"])
-        if existing >= 0:
-            self.combo_model.setCurrentIndex(existing)
-        else:
-            self.combo_model.insertItem(0, meta["name"], meta["id"])
-            self.combo_model.setCurrentIndex(0)
+        self.btn_browse.setEnabled(False)
+
+        def _apply_model(meta: dict[str, Any]) -> None:
+            self._manual_models[meta["id"]] = meta
+            self._preset_by_id[meta["id"]] = meta
+            existing = self.combo_model.findData(meta["id"])
+            if existing >= 0:
+                self.combo_model.setCurrentIndex(existing)
+            else:
+                self.combo_model.insertItem(0, meta["name"], meta["id"])
+                self.combo_model.setCurrentIndex(0)
+
+        submit_classify_local_model(
+            path,
+            text_encoder_files=te_files,
+            vae_files=vae_files,
+            owner=self,
+            key="browse_model",
+            classify_fn=classify_local_model,
+            on_success=_apply_model,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_browse_model),
+            on_finally=lambda: self.btn_browse.setEnabled(not self._busy),
+        )
 
     def _on_load_clicked(self) -> None:
         if self._busy:
@@ -966,14 +990,22 @@ class VideoGenTab(BaseWorkspaceTab):
         path, _ = QFileDialog.getOpenFileName(self, "Pick Video Start Frame", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
             return
-        img, err = safe_open_image(path, convert_rgb=True)
-        if err is not None or img is None:
-            if err is not None:
-                self.recovery_requested.emit(err, self._on_pick_start_frame)
-            return
-        self.set_start_frame(img, Path(path).name)
+        file_name = Path(path).name
+        self.btn_pick_i2v.setEnabled(False)
+        submit_open_image(
+            path,
+            owner=self,
+            key="pick_start_frame",
+            convert_rgb=True,
+            open_fn=safe_open_image,
+            on_success=lambda img, name=file_name: self.set_start_frame(img, name),
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_start_frame),
+            on_finally=lambda: self.btn_pick_i2v.setEnabled(True),
+        )
 
     def _on_clear_start_frame(self) -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_start_frame")
+        self.btn_pick_i2v.setEnabled(True)
         self._input_pil = None
         self.lbl_i2v_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
         self.lbl_i2v_thumb.setText("T2V")
