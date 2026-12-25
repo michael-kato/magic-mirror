@@ -558,7 +558,10 @@ class ResourceGuard:
         spatial_stride = resolved.spatial_stride
         execution_device = resolved.execution_device
         cpu_mode = self.is_cpu_mode(execution_device)
-        snap = self.sample_now(execution_device="cpu" if cpu_mode else execution_device)
+        if cpu_mode or execution_device is not None:
+            snap = self.sample_now(execution_device="cpu" if cpu_mode else execution_device)
+        else:
+            snap = self.sample_now()
         p = self.policy
         if not p.enabled:
             return PreflightDecision(True, "ok", "Safety Guard disabled", snapshot=snap)

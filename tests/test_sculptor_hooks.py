@@ -695,7 +695,8 @@ def test_cosmos_sized_2048_benchmark_subsecond_and_roundtrip(tmp_path: Path) -> 
     reloaded = NegativeLoRASculptor()
     load_info = reloaded.load_lora(saved_path, pipe)
     assert load_info["loaded_modules"] == 56
-    assert len(reloaded._handles) == 56
+    # 56 LoRA projection hooks + 4 restored head-dampening layer hooks from metadata
+    assert len(reloaded._handles) == 56 + len({li for li, _ in reloaded.head_scales})
     for path, (a, b) in reloaded.lora_weights.items():
         assert torch.equal(a, saved_tensors[f"{path}.lora_A.weight"])
         assert torch.equal(b, saved_tensors[f"{path}.lora_B.weight"])

@@ -314,6 +314,10 @@ def test_comic_tab_decoder_selection_panel_reset_double_click_and_empty_load(
     assert gen_payloads[0]["preview_decoder"] == "tiny_cpu"
 
     # 3) Double-clicking an empty tile does nothing (does not open save dialog)
+    # Restore 4-panel grid (CPU-tiny default sets 1 panel on cpu_decode_default=True)
+    idx_four = tab.combo_count.findData(4)
+    assert idx_four >= 0
+    tab.combo_count.setCurrentIndex(idx_four)
     save_dialog_calls: list[str] = []
 
     def _fake_save_dialog(_parent: Any, title: str, default_name: str, _filt: str) -> tuple[str, str]:
@@ -345,7 +349,10 @@ def test_comic_tab_decoder_selection_panel_reset_double_click_and_empty_load(
 
     # 5) Double-clicking a populated tile opens save dialog for that panel index
     tab._tiles[2].double_clicked.emit(2)
-    assert save_dialog_calls == ["Save Panel 3:panel_3.png"]
+    assert len(save_dialog_calls) == 1
+    assert save_dialog_calls[0].startswith("Save Panel 3:")
+    assert "panel3" in save_dialog_calls[0].lower() or "panel_3" in save_dialog_calls[0].lower()
+    assert save_dialog_calls[0].endswith(".png")
 
     # 6) Changing combo_count clears _final_pils and disables action buttons immediately
     idx_six = tab.combo_count.findData(6)

@@ -56,7 +56,7 @@ def _sample_vram_proc(pid: int = 7001, name: str = "python", gb: int = 8) -> Vra
         cmdline=f"{name} worker.py",
         vram_bytes=gb * 1024**3,
         source="kfd",
-        uid=os.getuid(),
+        uid=getattr(os, "getuid", lambda: 1000)(),
         is_self=False,
         is_protected=False,
         can_signal=True,

@@ -122,12 +122,44 @@ def _svd_from_factors(
         dense = torch.matmul(left_f, right_f.T)
         return _svd_lowrank_to_lora(dense, max_rank=max_rank, niter=4, min_norm=min_norm)
 
-    Q_l, R_l = torch.linalg.qr(left_f, mode="reduced")
-    Q_r, R_r = torch.linalg.qr(right_f, mode="reduced")
-    core = torch.matmul(R_l, R_r.T)
-    U_c, S, Vh_c = torch.linalg.svd(core, full_matrices=False)
-    if S.numel() == 0 or not torch.isfinite(S[0]) or float(S[0].item()) < min_norm:
-        return None
+    if left_f.device.type == "cpu":
+        # Float64 Gram eigendecomposition avoids unblocked LAPACK GEQRF bottlenecks on CPU
+        # while maintaining full float32 precision and exact cancellation of opposing columns.
+        def _orthonormalize_cpu(mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            xd = mat.double()
+            gram = torch.matmul(xd.T, xd)
+            evals, evecs = torch.linalg.eigh(gram)
+            mx = float(evals[-1].item()) if evals.numel() else 0.0
+            if not math.isfinite(mx) or mx <= 0.0:
+                return xd[:, :0], xd[:0, :]
+            keep = evals > (1e-12 * mx)
+            if not bool(keep.any().item()):
+                return xd[:, :0], xd[:0, :]
+            s = torch.sqrt(evals[keep])
+            vk = evecs[:, keep]
+            q = torch.matmul(xd, vk) / s.unsqueeze(0)
+            r_mat = s.unsqueeze(1) * vk.T
+            return q, r_mat
+
+        Q_l, R_l = _orthonormalize_cpu(left_f)
+        Q_r, R_r = _orthonormalize_cpu(right_f)
+        if Q_l.shape[1] == 0 or Q_r.shape[1] == 0:
+            return None
+        core = torch.matmul(R_l, R_r.T)
+        U_c, S, Vh_c = torch.linalg.svd(core, full_matrices=False)
+        scale_ref = float(R_l.norm().item()) * float(R_r.norm().item())
+        eff_min_norm = max(min_norm, 1e-6 * scale_ref)
+        if S.numel() == 0 or not torch.isfinite(S[0]) or float(S[0].item()) < eff_min_norm:
+            return None
+    else:
+        Q_l, R_l = torch.linalg.qr(left_f, mode="reduced")
+        Q_r, R_r = torch.linalg.qr(right_f, mode="reduced")
+        core = torch.matmul(R_l, R_r.T)
+        U_c, S, Vh_c = torch.linalg.svd(core, full_matrices=False)
+        scale_ref = float(R_l.norm().item()) * float(R_r.norm().item())
+        eff_min_norm = max(min_norm, 1e-6 * scale_ref)
+        if S.numel() == 0 or not torch.isfinite(S[0]) or float(S[0].item()) < eff_min_norm:
+            return None
 
     r = min(max(1, int(max_rank)), int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
     sqrt_S = torch.sqrt(S[:r])

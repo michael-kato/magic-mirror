@@ -404,6 +404,7 @@ def test_run_wan22_video_stream_async_no_sync_cpu_on_denoising_thread() -> None:
         emit_video_preview: Any,
         cond_frame0_lat_in: Any,
         config: VideoSamplingConfig,
+        guard: Any = None,
     ) -> torch.Tensor:
         assert isinstance(config, VideoSamplingConfig)
         assert config.width == 256 and config.height == 256
@@ -449,7 +450,7 @@ def test_run_wan22_video_stream_async_no_sync_cpu_on_denoising_thread() -> None:
             cancel_event=cancel_event,
             emit=emitted.append,
         )
-        preflight_call = mock_guard.return_value.check_preflight.call_args
+        preflight_call = mock_get_guard.return_value.check_preflight.call_args
         assert preflight_call.args == ("video_gen",)
         assert isinstance(preflight_call.kwargs.get("params"), PreflightParams)
         assert preflight_call.kwargs["params"].is_video is True
@@ -495,6 +496,7 @@ def test_run_wan22_video_stream_cancellation_flushes_cleanly_and_emits_no_stale(
         emit_video_preview: Any,
         cond_frame0_lat_in: Any,
         config: VideoSamplingConfig,
+        guard: Any = None,
     ) -> torch.Tensor:
         assert isinstance(config, VideoSamplingConfig)
         lat = torch.randn((1, 48, 3, 2, 2), dtype=torch.float32)
@@ -560,6 +562,7 @@ def test_run_wan22_video_stream_final_wanvae_output_bit_exact() -> None:
         emit_video_preview: Any,
         cond_frame0_lat_in: Any,
         config: VideoSamplingConfig,
+        guard: Any = None,
     ) -> torch.Tensor:
         assert isinstance(config, VideoSamplingConfig)
         emit_video_preview(final_latent, 0, "noise", 32, 32)

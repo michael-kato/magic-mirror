@@ -1,16 +1,17 @@
 # Magic Mirror Architecture
 
-This document maps all 17 root Python modules and the four supporting directories (`tabs/`, `native_runtime/`, `tests/`, and `scripts/`) in `magic-mirror`.
+This document maps all 17 root Python modules and the five supporting directories (`assets/`, `tabs/`, `native_runtime/`, `tests/`, and `scripts/`) in `magic-mirror`.
 
 ## High-Level Data Flow
 
 ```text
-magic-mirror.sh / app.sh
-  └── magic_mirror.py  (PySide6 QMainWindow, worker threads, top-bar guard)
-        ├── tabs/      (5 workspace tabs + shared widgets, drawers & Model Hub dialog)
+magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
+  └── magic_mirror.py  (PySide6 QMainWindow, worker threads, device toggle, top-bar guard)
+        ├── assets/    (tokenized QSS theme template & help HTML/CSS)
+        ├── tabs/      (5 workspace tabs + shared widgets, export service, drawers & Model Hub dialog)
         ├── help_guide.py
         ├── model_hub.py (free no-sign-up model catalog & streaming downloader)
-        ├── resource_guard.py / error_recovery.py / logging_utils.py / gpu_accel.py
+        ├── device_config.py / resource_guard.py / error_recovery.py / logging_utils.py / gpu_accel.py
         ├── brain3d.py (3D interactive canvas embedded in Model Viewer tab)
         ├── xray.py / reverse_lens.py / model_atlas.py / model_forensics.py / prompt_probe.py
         └── engine.py  (DiffusionEngine, GenerateRequest, CATALOG_MODEL_PRESETS)
@@ -24,12 +25,11 @@ magic-mirror.sh / app.sh
 
 ## Root Modules by Domain (17 Modules)
 
-### 1. UI Entry Points
+### 1. UI Entry Point
 
 | Module | Status | Responsibility |
 | --- | --- | --- |
-| `magic_mirror.py` | **Active** | Primary PySide6 desktop studio. Hosts the 5-tab workspace (`Image Generation`, `Video Generation`, `Comic & Sheet`, `Model Viewer 3D`, `Negative Sculpt`), background worker threads, keyboard shortcuts, and global resource guard bar. |
-| `viewer.py` | **Deprecated** | Classic monolithic single-window PySide6 viewer (`--classic`). Unified into `magic_mirror.py`; `./magic-mirror.sh --classic` prints a deprecation warning and launches `magic_mirror.py`. Retained for legacy fallback compatibility. |
+| `magic_mirror.py` | **Active** | Primary PySide6 desktop studio. Hosts the 5-tab workspace (`Image Generation`, `Video Generation`, `Comic & Sheet`, `Model Viewer 3D`, `Negative Sculpt`), background worker threads, keyboard shortcuts, execution device selector, and global resource guard bar. *(Legacy `viewer.py` has been retired.)* |
 
 ### 2. Diffusion Backends, Orchestration & Model Hub
 
@@ -66,22 +66,32 @@ magic-mirror.sh / app.sh
 
 | Module | Responsibility |
 | --- | --- |
+| `device_config.py` | Centralized execution device mode resolution (`auto`, `cpu`, `cuda`, `mps`) across CLI flags (`--cpu`, `--device`), `MAGIC_MIRROR_DEVICE`, and UI toggles. |
 | `gpu_accel.py` | Cross-vendor GPU auto-configuration for AMD ROCm (AOTriton SDPA, hipBLASLt, FAST MIOpen) and NVIDIA CUDA (TF32, cuDNN autotuning, Flash/cuDNN SDPA). `configure_gpu_env()` must run before importing `torch`; `configure_torch_backends(torch)` runs after. |
 | `logging_utils.py` | Central logging configuration and in-memory diagnostic ring buffer that keeps `diffusers`, `transformers`, `huggingface_hub`, `torch`, and Qt output concise without writing automatic disk logs. |
-| `resource_guard.py` | Low-overhead (<0.5 ms) Linux sysfs (`/sys/class/drm/card*/device/*`) and `/proc/meminfo` watchdog monitoring system-wide GPU VRAM, GTT spillover, temperature, and host RAM without initializing HIP/CUDA contexts. |
+| `resource_guard.py` | Low-overhead cross-platform (Linux sysfs/`/proc/meminfo` & Windows telemetry) watchdog monitoring system-wide GPU VRAM, GTT spillover, temperature, and host RAM with CPU-mode bypass and shared guard singleton. |
 | `error_recovery.py` | Shared plain-language error recovery mapping, action guards, and diagnostic sanitization surfaced in the UI recovery banner. |
 
 ---
 
 ## Subpackages & Directories
 
-### `tabs/` — Modular PySide6 Workspace Tabs (11 Modules)
+### `assets/` — Static UI Stylesheets & Help Markup
+
+| File | Responsibility |
+| --- | --- |
+| `assets/__init__.py` | Cached UTF-8 text asset loader (`load_text_asset`). |
+| `assets/magic_mirror.qss` | Tokenized dark-studio Qt Style Sheet template rendered with `THEME_TOKENS` by `tabs/common.py`. |
+| `assets/help/*` | Extracted help CSS (`help.css`) and HTML content (`model_cheat_sheet.html`, `prompt_blueprints.html`, `inspection_tools.html`, `about.html`). |
+
+### `tabs/` — Modular PySide6 Workspace Tabs (12 Modules)
 
 | Module | Responsibility |
 | --- | --- |
 | `tabs/__init__.py` | Package exports and tab registry for `magic_mirror.py`. |
-| `tabs/common.py` | Shared dark-studio theme, `PictureTile` widget (cached scaling, coalesced updates, morph clock), `BaseWorkspaceTab`, and image/metadata helpers. |
-| `tabs/widgets.py` | Shared interactive visual widgets ported from `viewer.py`: `MaskCanvasWidget`, `InfernoLegendBar`, and `XRayHeatmapWidget`. |
+| `tabs/common.py` | Centralized `THEME_TOKENS` + `build_magic_mirror_style()`, `UiTaskRunner` Qt thread-pool async I/O runner, `PictureTile` widget (cached scaling, coalesced updates, morph clock), `BaseWorkspaceTab`, and image/metadata helpers. |
+| `tabs/export_service.py` | Shared export service handling PNG metadata embedding (`build_png_info`), batch image/video/report export paths, and output folder persistence. |
+| `tabs/widgets.py` | Shared interactive visual widgets: `MaskCanvasWidget`, `EmptyStateOverlay`, `InfernoLegendBar`, and `XRayHeatmapWidget`. |
 | `tabs/image_tab.py` | **Tab 1 — Image Generation**: Full-canvas live streaming image diffusion studio (1×1..N×N grid, img2img, inpaint mask, A/B compare, `CATALOG_MODEL_PRESETS`, `HOSTED_MODEL_PRESETS`, and local models). |
 | `tabs/video_tab.py` | **Tab 2 — Video Generation**: Dedicated temporal diffusion studio (Wan 2.x, T2V/I2V start frame, FPS/frames, MP4/GIF export). |
 | `tabs/comic_tab.py` | **Tab 3 — Comic & Sheet**: Multi-panel consistent-character Cosmos workflow using Shared Self-Attention KV Injection and Reference Lock. |
@@ -110,31 +120,49 @@ magic-mirror.sh / app.sh
 | `native_runtime/wan22_vae.py` | Pure-PyTorch Wan 2.2 48-channel 3D Causal VAE (`wan2.2_vae.safetensors`) with 2×2 spatial patchify/unpatchify. |
 | `native_runtime/wan_vae.py` | Pure-PyTorch Wan 2.1 / Qwen-Image 16-channel 3D Causal VAE and latent helper utilities. |
 
-### `tests/` — Automated Test Suite (21 Modules)
+### `tests/` — Automated Test Suite (39 Modules)
 
 | Module | Coverage |
 | --- | --- |
 | `tests/test_async_video_presenter.py` | `TAEW21Decoder.decode_video_to_uint8_gpu`, `_AsyncVideoFramePresenter`, and async video preview streaming. |
 | `tests/test_brain3d_timer_and_perf.py` | Headless Qt tests for `Embedding3DCanvas` timer gating, tab deactivation lifecycle, and rendering optimizations. |
+| `tests/test_comic_cpu_decoder_and_controls.py` | Comic tab CPU decoder fallback, lazy VAE loading, and panel/reset control wiring. |
 | `tests/test_concept_batch_encoding.py` | Batched concept encoding by exact token length and Qwen3 RoPE table caching. |
+| `tests/test_consistent_char_batch_cfg.py` | Batched CFG across all comic panel steps with positive-half KV injection. |
+| `tests/test_control_signals_busy_guards_lora_sync.py` | Control signal wiring, busy-state action guards, and LoRA metadata synchronization. |
+| `tests/test_cpu_mode.py` | Explicit CPU execution mode (`device_config.py`), launcher flags, and CPU-aware `ResourceGuard` bypass. |
+| `tests/test_crisp_two_phase_residency.py` | Two-phase crisp denoising and VAE decoding residency separation in `model_atlas.py`. |
 | `tests/test_engine_attention.py` | Engine cross-attention capture, attention overlay integration, and `pipe.vae` slicing/tiling migration. |
 | `tests/test_engine_lifecycle.py` | `DiffusionEngine` private lifecycle helpers, loading, unloading, and hook cleanup. |
+| `tests/test_entrypoint_contracts.py` | Frozen parameter dataclass contracts (`FlowSamplingConfig`, `VideoSamplingConfig`, `ConsistentPanelConfig`, `StreamDispatchRequest`, `PreflightParams`). |
 | `tests/test_error_recovery.py` | Inline recovery banner, action guards, and in-memory diagnostic sanitization. |
+| `tests/test_export_service.py` | Shared export service, PNG metadata embedding, batch save, and report export helpers. |
 | `tests/test_ext_backend_batch_cfg_async_preview.py` | Batched CFG and asynchronous preview offloading in `ext_backend.py`. |
 | `tests/test_hosted_and_model_hub.py` | Zero-signup hosted backends (`hosted_backend.py`), Model Hub catalog/downloader (`model_hub.py`), and `tabs/model_hub_dialog.py`. |
-| `tests/test_legacy_fallbacks.py` | Compatibility and fallback paths for legacy models and viewer workflows. |
+| `tests/test_image_controls_and_native_preview.py` | `ImageGenTab` control synchronization and native preview decoder/stage routing. |
+| `tests/test_legacy_fallbacks.py` | Compatibility and fallback paths for legacy models and `magic_mirror` discovery thread fallbacks. |
+| `tests/test_liteca_ttc.py` | Fused single-sync LiteCa Test-Time Correction (TTC) passes. |
 | `tests/test_local_discovery.py` | Local checkpoint discovery, header caching, and headless Qt model list population. |
+| `tests/test_model_forensics.py` | Live pipeline weight profiling gating on `profile_weights`. |
+| `tests/test_model_viewer_empty_states.py` | Model Viewer empty-state overlays, on-canvas Demo Preview pill, and auto-load behavior. |
+| `tests/test_native_inpainting.py` | Native latent-space inpainting compositing and model capability gating. |
 | `tests/test_offline_env.py` | Offline environment handling and removal of deprecated `TRANSFORMERS_OFFLINE` variable. |
+| `tests/test_prompt_probe_batch_encoding.py` | Batched phrase encoding across Wan 2.2, Cosmos Image, and Diffusers. |
 | `tests/test_reverse_lens.py` | Weight-space SVD decoding, concept categorization, and 3D galaxy layout tests. |
-| `tests/test_sculptor_hooks.py` | `NegativeLoRASculptor` hook application, suppression rules, and LoRA save/load. |
+| `tests/test_sculptor_hooks.py` | `NegativeLoRASculptor` hook application, factored low-rank SVD, suppression rules, and LoRA save/load. |
+| `tests/test_shared_resource_guard.py` | Shared `ResourceGuard` threading through native runtime and `allow_online` retry preservation. |
 | `tests/test_shortcuts.py` | Studio keyboard shortcuts and focus-aware dispatch. |
 | `tests/test_spatial_attention_capture.py` | `SpatialAttentionCapture` token map aggregation and heatmaps. |
 | `tests/test_status_decoupling.py` | Decoupling UI status reads from synchronous CUDA queries via `ResourceGuard`. |
-| `tests/test_tiny_cpu_decode.py` | Tier 1 (`MicroCPUColorDecoder`) and Tier 2 (`TinyCPUTAEDecoder`) CPU latent decoder tests. |
-| `tests/test_ui_layout_and_menus.py` | Headless Qt regression tests for scroll containers, toast wrapping, and unified `QMenu` styling. |
-| `tests/test_ui_performance.py` | `PictureTile` scaling cache, coalesced updates, shared morph clock, video frame cache, and tab pause/resume. |
+| `tests/test_theme_accessibility.py` | WCAG 2.1 AA contrast, QSS disabled/focus states, and Qt keyboard accessibility across all 5 tabs. |
+| `tests/test_tiny_cpu_decode.py` | Tier 1 (`MicroCPUColorDecoder`) and Tier 2 (`TinyCPUTAEDecoder` cached INT8 weights) CPU latent decoder tests. |
+| `tests/test_tiny_cpu_floors_and_presets.py` | Lowered spatial/frame floors and CPU-tiny presets across engine, runtime, and UI tabs. |
+| `tests/test_ui_assets.py` | Static QSS/CSS/HTML asset loading and caching from `assets/`. |
+| `tests/test_ui_async_io.py` | Shared `UiTaskRunner` Qt thread-pool async UI I/O dispatch, generation tokens, and widget lifetime safety. |
+| `tests/test_ui_layout_and_menus.py` | Headless Qt regression tests for scroll containers, toast wrapping, video tile actions, and unified `QMenu` styling. |
+| `tests/test_ui_performance.py` | `PictureTile` scaling cache, coalesced updates, shared morph clock, `MaskCanvasWidget` cache, `ImageGenTab` & `VideoGenTab` LRU caches. |
 | `tests/test_vram_eviction.py` | VRAM/RAM pressure monitoring and eviction guard behavior in `resource_guard.py`. |
-| `tests/test_wan22_native.py` | Pure-PyTorch Wan 2.2 TI2V-5B GGUF loader, UMT5-XXL, and 48-ch Wan 2.2 VAE unit tests. |
+| `tests/test_wan22_native.py` | Pure-PyTorch Wan 2.2 TI2V-5B GGUF loader, UMT5-XXL, Full VAE preview, and 48-ch Wan 2.2 VAE unit tests. |
 
 ### `scripts/` — Benchmarks & Utilities (1 Module)
 

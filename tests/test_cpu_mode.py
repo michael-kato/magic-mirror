@@ -129,6 +129,12 @@ def test_engine_respects_cpu_mode_even_when_cuda_available(monkeypatch: pytest.M
 
 def test_launcher_script_parses_cpu_and_device_flags(tmp_path: Path) -> None:
     """Verify magic-mirror.sh parses --cpu and --device and exports MAGIC_MIRROR_DEVICE."""
+    import shutil
+
+    bash_bin = shutil.which("bash")
+    if sys.platform == "win32" and not bash_bin:
+        pytest.skip("bash not available on Windows host")
+
     stub_venv = tmp_path / ".venv" / "bin"
     stub_venv.mkdir(parents=True)
     stub_py = stub_venv / "python"
@@ -137,17 +143,23 @@ def test_launcher_script_parses_cpu_and_device_flags(tmp_path: Path) -> None:
         "echo \"ENV=${MAGIC_MIRROR_DEVICE:-}\"\n"
         "echo \"ARGS=$*\"\n",
         encoding="utf-8",
+        newline="\n",
     )
     stub_py.chmod(0o755)
     script_copy = tmp_path / "magic-mirror.sh"
-    script_copy.write_text((ROOT / "magic-mirror.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    script_copy.write_text(
+        (ROOT / "magic-mirror.sh").read_text(encoding="utf-8").replace("\r\n", "\n"),
+        encoding="utf-8",
+        newline="\n",
+    )
     script_copy.chmod(0o755)
 
-    res_cpu = subprocess.run([str(script_copy), "--cpu"], capture_output=True, text=True, check=True)
+    cmd_prefix = [bash_bin, script_copy.as_posix()] if sys.platform == "win32" else [str(script_copy)]
+    res_cpu = subprocess.run([*cmd_prefix, "--cpu"], capture_output=True, text=True, check=True)
     assert "ENV=cpu" in res_cpu.stdout
     assert "ARGS=magic_mirror.py --cpu" in res_cpu.stdout
 
-    res_dev = subprocess.run([str(script_copy), "--device", "cpu", "--classic"], capture_output=True, text=True, check=True)
+    res_dev = subprocess.run([*cmd_prefix, "--device", "cpu", "--classic"], capture_output=True, text=True, check=True)
     assert "ENV=cpu" in res_dev.stdout
     assert "ARGS=magic_mirror.py --device cpu" in res_dev.stdout
 

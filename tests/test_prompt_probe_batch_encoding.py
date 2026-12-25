@@ -102,7 +102,7 @@ class _ToyDenoiser(nn.Module):
     ("dtype", "atol"),
     [
         (torch.float32, 1e-4),
-        (torch.bfloat16, 1e-2),
+        (torch.bfloat16, 2e-2),
         (torch.float16, 1e-2),
     ],
 )

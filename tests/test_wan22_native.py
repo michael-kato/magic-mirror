@@ -691,8 +691,11 @@ def test_wan22_video_stream_full_vae_live_preview_and_dit_restore(
             return torch.zeros((1, 4, 16), dtype=torch.float32)
 
     def _fake_sampler(**kwargs: Any) -> torch.Tensor:
+        cfg = kwargs.get("config")
+        w = cfg.width if cfg is not None else kwargs["width"]
+        h = cfg.height if cfg is not None else kwargs["height"]
         lat = torch.zeros((1, 48, 2, 4, 4), dtype=torch.float32)
-        kwargs["emit_video_preview"](lat, 1.0, "x0", kwargs["width"], kwargs["height"])
+        kwargs["emit_video_preview"](lat, 1.0, "x0", w, h)
         return lat
 
     monkeypatch.setattr(backend, "sample_wan22_video_streaming", _fake_sampler)

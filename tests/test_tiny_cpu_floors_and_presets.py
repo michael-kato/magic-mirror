@@ -77,8 +77,9 @@ def test_native_cosmos_64x64_image_without_256_clamp() -> None:
     seen_dims: list[tuple[int, int]] = []
 
     def _fake_img_sampler(**kwargs: Any) -> torch.Tensor:
-        w = int(kwargs["width"])
-        h = int(kwargs["height"])
+        cfg = kwargs.get("config")
+        w = int(cfg.width if cfg is not None else kwargs["width"])
+        h = int(cfg.height if cfg is not None else kwargs["height"])
         seen_dims.append((w, h))
         lat = torch.randn((1, 16, 1, h // 8, w // 8), dtype=torch.float32)
         kwargs["emit_preview"](lat, 1, "x0", w, h)

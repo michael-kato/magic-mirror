@@ -63,7 +63,7 @@ def test_list_vram_processes_merges_kfd_and_drm_and_protects_compositors(tmp_pat
     kfd_root.mkdir()
 
     my_pid = os.getpid()
-    my_uid = os.getuid()
+    my_uid = getattr(os, "getuid", lambda: 1000)()
     parent_pid = 99991
 
     # Self (Magic Mirror) holding 4 GiB KFD + 2 GiB DRM -> max = 4 GiB, not signalable
@@ -151,7 +151,8 @@ def test_list_vram_processes_merges_kfd_and_drm_and_protects_compositors(tmp_pat
     assert by_pid[parent_pid].is_protected is True
     assert by_pid[parent_pid].can_signal is False
 
-    assert by_pid[other_pid].can_signal is False
+    if hasattr(os, "getuid"):
+        assert by_pid[other_pid].can_signal is False
 
 
 def test_evict_vram_process_guards_and_real_subprocess_termination(tmp_path: Path) -> None:
@@ -165,7 +166,7 @@ def test_evict_vram_process_guards_and_real_subprocess_termination(tmp_path: Pat
     # 2) Refuses protected desktop compositor
     fake_proc = tmp_path / "proc"
     fake_proc.mkdir()
-    _write_fake_proc(fake_proc, 88888, comm="gnome-shell", cmdline="/usr/bin/gnome-shell", uid=os.getuid(), ppid=1)
+    _write_fake_proc(fake_proc, 88888, comm="gnome-shell", cmdline="/usr/bin/gnome-shell", uid=getattr(os, "getuid", lambda: 1000)(), ppid=1)
     prot_res = evict_vram_process(88888, proc_root=fake_proc)
     assert prot_res.status == "skipped_protected"
 
@@ -180,28 +181,29 @@ def test_evict_vram_process_guards_and_real_subprocess_termination(tmp_path: Pat
             victim.kill()
             victim.wait(timeout=2.0)
 
-    # 4) Escalates to SIGKILL when force=True on a process ignoring SIGTERM
-    stubborn = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('READY', flush=True); time.sleep(30)",
-        ],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert stubborn.stdout is not None
-        assert stubborn.stdout.readline().strip() == "READY"
-        res_soft = evict_vram_process(stubborn.pid, force=False, wait_s=0.25)
-        assert res_soft.status == "still_running"
-        res_hard = evict_vram_process(stubborn.pid, force=True, wait_s=0.2)
-        stubborn.wait(timeout=2.0)
-        assert res_hard.status == "killed"
-    finally:
-        if stubborn.poll() is None:
-            stubborn.kill()
+    # 4) Escalates to SIGKILL when force=True on a process ignoring SIGTERM (POSIX only)
+    if sys.platform != "win32":
+        stubborn = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('READY', flush=True); time.sleep(30)",
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert stubborn.stdout is not None
+            assert stubborn.stdout.readline().strip() == "READY"
+            res_soft = evict_vram_process(stubborn.pid, force=False, wait_s=0.25)
+            assert res_soft.status == "still_running"
+            res_hard = evict_vram_process(stubborn.pid, force=True, wait_s=0.2)
             stubborn.wait(timeout=2.0)
+            assert res_hard.status == "killed"
+        finally:
+            if stubborn.poll() is None:
+                stubborn.kill()
+                stubborn.wait(timeout=2.0)
 
 
 def test_diffusion_engine_unload_model_clears_state() -> None:
@@ -258,7 +260,7 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
             cmdline="python comfy.py",
             vram_bytes=8 * 1024**3,
             source="kfd",
-            uid=os.getuid(),
+            uid=getattr(os, "getuid", lambda: 1000)(),
             is_self=False,
             is_protected=False,
             can_signal=True,
@@ -270,7 +272,7 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
             cmdline="python3 magic_mirror.py",
             vram_bytes=4 * 1024**3,
             source="kfd",
-            uid=os.getuid(),
+            uid=getattr(os, "getuid", lambda: 1000)(),
             is_self=True,
             is_protected=False,
             can_signal=False,
@@ -282,7 +284,7 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
             cmdline="/usr/bin/kwin_wayland",
             vram_bytes=512 * 1024**2,
             source="drm",
-            uid=os.getuid(),
+            uid=getattr(os, "getuid", lambda: 1000)(),
             is_self=False,
             is_protected=True,
             can_signal=False,

@@ -229,13 +229,13 @@ def test_safe_open_and_save_image(tmp_path: Path) -> None:
     assert opened is not None
     assert opened.size == (32, 32)
 
-    # Unwritable directory
+    # Unwritable directory (POSIX permission bits do not block writes on Windows NTFS)
     ro_dir = tmp_path / "readonly"
     ro_dir.mkdir()
     ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
     try:
         err3 = safe_save_image(sample, ro_dir / "blocked.png")
-        if os.geteuid() != 0:
+        if sys.platform != "win32" and hasattr(os, "geteuid") and os.geteuid() != 0:
             assert err3 is not None
             assert err3.retry_label == "Choose Another Path"
     finally:

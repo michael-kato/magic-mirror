@@ -1119,7 +1119,7 @@ class MagicMirrorWindow(QMainWindow):
         params: PreflightParams | None = None,
         **kwargs: Any,
     ) -> bool:
-        exec_dev = getattr(self.engine, "device", "auto")
+        exec_dev = getattr(self.engine, "device", None)
         if params is not None:
             if not isinstance(params, PreflightParams):
                 raise TypeError(f"params must be a PreflightParams instance, got {type(params).__name__}")
@@ -1127,12 +1127,13 @@ class MagicMirrorWindow(QMainWindow):
                 raise TypeError(
                     f"Cannot specify both 'params' and legacy preflight argument(s): {', '.join(sorted(kwargs))}"
                 )
-            if params.execution_device is None:
+            if params.execution_device is None and exec_dev is not None:
                 preflight_params = dataclasses.replace(params, execution_device=exec_dev)
             else:
                 preflight_params = params
         else:
-            kwargs.setdefault("execution_device", exec_dev)
+            if exec_dev is not None:
+                kwargs.setdefault("execution_device", exec_dev)
             preflight_params = PreflightParams(
                 model_loaded=(getattr(self.engine, "pipe", None) is not None),
                 is_background=is_background,

@@ -396,6 +396,7 @@ def run_external_stream(
     emit: Callable[[dict[str, Any]], None] = _UNSET,
     *,
     request: StreamDispatchRequest | None = None,
+    guard: Any = None,
 ) -> tuple[list[Image.Image], int]:
     """Execute external-backend sampling at native target resolution with full CFG and live step previews."""
     dispatch = _resolve_stream_dispatch_request(
@@ -413,6 +414,7 @@ def run_external_stream(
         cancel_event,
         emit,
         request,
+        guard=guard,
     )
     facade = dispatch.facade
     caps = dispatch.caps
