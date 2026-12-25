@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from xray import discover_cross_attn_layers, encode_text_embeddings
+from xray import discover_cross_attn_layers, encode_concept_vectors_batch
 
 # Broad, balanced visual concept atlas (objects, colors, materials, lighting, moods,
 # styles, environments, camera/composition, and common unwanted artifacts) encoded through
@@ -178,80 +178,75 @@ def _extract_raw_vocab_embeddings(pipe: Any, target_dim: int) -> tuple[list[str]
     return words, mat
 
 
+def _index_precomputed_embeddings(
+    precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None,
+    expected_dim: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Normalize optional precomputed raw concept embeddings into `{word: 1D float32 CPU tensor}`."""
+    if precomputed_embeddings is None:
+        return {}
+    lookup: dict[str, torch.Tensor] = {}
+    if isinstance(precomputed_embeddings, dict):
+        items = precomputed_embeddings.items()
+    elif isinstance(precomputed_embeddings, tuple) and len(precomputed_embeddings) == 2:
+        pre_words, pre_mat = precomputed_embeddings
+        if not isinstance(pre_mat, torch.Tensor) or pre_mat.ndim != 2 or pre_mat.shape[0] != len(pre_words):
+            return {}
+        if expected_dim is not None and pre_mat.shape[1] != expected_dim:
+            return {}
+        pre_mat_cpu = pre_mat.detach().float().cpu()
+        items = [(w, pre_mat_cpu[i]) for i, w in enumerate(pre_words)]
+    else:
+        return {}
+
+    for raw_w, raw_vec in items:
+        if not isinstance(raw_vec, torch.Tensor):
+            continue
+        vec = raw_vec.detach().float().cpu()
+        if vec.ndim != 1:
+            continue
+        if expected_dim is not None and vec.shape[0] != expected_dim:
+            continue
+        key = str(raw_w).strip()
+        if key and key not in lookup:
+            lookup[key] = vec
+    return lookup
+
+
 @torch.inference_mode()
 def _build_concept_atlas_embeddings(
     pipe: Any,
     device: str = "cuda",
     extra_words: list[str] | None = None,
+    precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None = None,
+    expected_dim: int | None = None,
 ) -> tuple[list[str], torch.Tensor]:
     """
     Encode the curated Visual Concept Atlas (+ optional user words) through the model's own
     text encoder so the resulting embeddings live in the exact output space read by W_K and W_V.
+
+    When `precomputed_embeddings` (raw, uncentered concept vectors from an earlier stage such as
+    `build_or_load_embedding_atlas`) are provided, overlapping words are reused directly and only
+    missing words are batch-encoded. Centering and L2 normalization are always computed
+    independently over the resulting concept atlas matrix.
     """
     words = list(dict.fromkeys([w.strip() for w in (VISUAL_CONCEPT_ATLAS + (extra_words or [])) if w.strip()]))
+    pre_map = _index_precomputed_embeddings(precomputed_embeddings, expected_dim=expected_dim)
 
-    # Fast batched path when pipe has standard tokenizer + text_encoder (SD 1.5 / CLIP)
-    tok = getattr(pipe, "tokenizer", None)
-    te = getattr(pipe, "text_encoder", None)
-    te2 = getattr(pipe, "text_encoder_2", None)
+    missing = [w for w in words if w not in pre_map]
+    encoded_map: dict[str, torch.Tensor] = {}
+    if missing:
+        enc_words, enc_mat = encode_concept_vectors_batch(
+            pipe,
+            missing,
+            device=device,
+            max_batch_size=16,
+        )
+        enc_cpu = enc_mat.detach().float().cpu()
+        for w, vec in zip(enc_words, enc_cpu):
+            encoded_map[w] = vec
 
-    vecs: list[torch.Tensor] = []
-    used_fast = False
-
-    if tok is not None and te is not None and te2 is None and hasattr(te, "device"):
-        try:
-            te_dev = next(te.parameters()).device
-            batch_sz = 64
-            all_pooled: list[torch.Tensor] = []
-            special_ids = set(getattr(tok, "all_special_ids", []) or [])
-            for start in range(0, len(words), batch_sz):
-                chunk = words[start : start + batch_sz]
-                enc = tok(
-                    chunk,
-                    padding=True,
-                    truncation=True,
-                    max_length=min(getattr(tok, "model_max_length", 77), 32),
-                    return_tensors="pt",
-                )
-                input_ids = enc["input_ids"].to(te_dev)
-                out = te(input_ids=input_ids)
-                hidden = out[0].float()  # [B, L, D]
-                ids_cpu = enc["input_ids"]
-                for bi in range(hidden.shape[0]):
-                    valid = [j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids]
-                    if not valid:
-                        valid = [min(1, hidden.shape[1] - 1)]
-                    all_pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
-            vecs = all_pooled
-            used_fast = True
-        except Exception:
-            used_fast = False
-
-    if not used_fast and hasattr(pipe, "encode_concept_batch") and not getattr(pipe, "is_video_model", False):
-        try:
-            mat_b, _ = pipe.encode_concept_batch(words)
-            if isinstance(mat_b, torch.Tensor) and mat_b.ndim == 2 and mat_b.shape[0] == len(words):
-                mat = mat_b.detach().float().cpu()
-                mat = mat - mat.mean(dim=0, keepdim=True)
-                mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-                return words, mat
-        except Exception:
-            used_fast = False
-
-    if not used_fast:
-        # Universal fallback using pipe.encode_prompt (works for SDXL, Wan, Cosmos, Krea2, PixArt, Sana, FLUX!).
-        # Pick 64 diverse core concepts spanning all 7 visual categories so slow CPU T5 encoders
-        # finish quickly instead of stalling for minutes.
-        if len(words) > 64:
-            step = max(1, len(words) // 64)
-            words = words[::step][:64]
-        for w in words:
-            emb, _, mask = encode_text_embeddings(pipe, w, device=device)
-            valid = [i for i, ok in enumerate(mask) if ok]
-            if not valid:
-                valid = [min(1, emb.shape[1] - 1)]
-            vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
-
+    vecs = [pre_map[w] if w in pre_map else encoded_map[w] for w in words]
     mat = torch.stack(vecs, dim=0)  # [N, D]
     mat = mat - mat.mean(dim=0, keepdim=True)
     mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
@@ -274,6 +269,7 @@ class ReverseLensCache:
         mode: str,
         target_dim: int,
         device: str = "cuda",
+        precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None = None,
     ) -> tuple[str, list[str], torch.Tensor]:
         ck = (model_key, mode)
         if ck in self._cache:
@@ -289,7 +285,12 @@ class ReverseLensCache:
             # Fallback to concept_atlas if raw token table dims don't match cross-attn input
             mode = "concept_atlas"
 
-        words, mat = _build_concept_atlas_embeddings(pipe, device=device)
+        words, mat = _build_concept_atlas_embeddings(
+            pipe,
+            device=device,
+            precomputed_embeddings=precomputed_embeddings,
+            expected_dim=target_dim,
+        )
         if mat.shape[1] != target_dim:
             raise ValueError(
                 f"Text embedding dim ({mat.shape[1]}) does not match cross-attention input dim ({target_dim})."
@@ -408,6 +409,7 @@ def decode_model_dictionary(
     top_axes: int = 3,
     top_words: int = 6,
     device: str = "cuda",
+    precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None = None,
 ) -> ModelDictionaryResult:
     """
     Reverse-map the model's internal attention heads & weights back into vocabulary words
@@ -419,7 +421,12 @@ def decode_model_dictionary(
 
     target_dim = layers[0].in_features
     actual_mode, words, vocab_mat = _LENS_CACHE.get_matrix(
-        pipe, model_key=model_key, mode=mode, target_dim=target_dim, device=device
+        pipe,
+        model_key=model_key,
+        mode=mode,
+        target_dim=target_dim,
+        device=device,
+        precomputed_embeddings=precomputed_embeddings,
     )
 
     compute_device = _resolve_compute_device(device)
