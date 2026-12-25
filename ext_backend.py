@@ -26,28 +26,14 @@ from native_runtime.backend import (
     LOCAL_VAE_DIRS,
     classify_local_model,
 )
+from native_runtime.sampler import build_progressive_stages
+from native_runtime.wan_vae import (
+    WAN21_LATENT_RGB_16CH,
+    WAN21_LATENT_RGB_BIAS,
+    latent_to_rgb_pils,
+)
 
 EXT_BACKEND_ROOT = Path(os.environ.get("MAGIC_MIRROR_EXT_BACKEND", "")).expanduser() if os.environ.get("MAGIC_MIRROR_EXT_BACKEND") else None
-
-WAN21_LATENT_RGB_16CH = (
-    (-0.1299, -0.1692, 0.2932),
-    (0.0671, 0.0406, 0.0442),
-    (0.3568, 0.2548, 0.1747),
-    (0.0372, 0.2344, 0.1420),
-    (0.0313, 0.0189, -0.0328),
-    (0.0296, -0.0956, -0.0665),
-    (-0.3477, -0.4059, -0.2925),
-    (0.0166, 0.1902, 0.1975),
-    (-0.0412, 0.0267, -0.1364),
-    (-0.1293, 0.0740, 0.1636),
-    (0.0680, 0.3019, 0.1128),
-    (0.0032, 0.0581, 0.0639),
-    (-0.1251, 0.0927, 0.1699),
-    (0.0060, -0.0633, 0.0005),
-    (0.3477, 0.2275, 0.2950),
-    (0.1984, 0.0913, 0.1861),
-)
-WAN21_LATENT_RGB_BIAS = (-0.1835, -0.0868, -0.3360)
 
 LATENT_RGB_4CH = (
     (0.3448, 0.4168, 0.4395),
@@ -158,7 +144,13 @@ def _latent_rgb_preview(
     if x.ndim == 5:
         x = x[:, :, 0]
     if x.ndim != 4:
-        return [Image.new("RGB", (max_preview_side, max_preview_side), (20, 20, 28)) for _ in range(max(1, x.shape[0]))]
+        count = max(1, x.shape[0]) if x.ndim > 0 else 1
+        return [Image.new("RGB", (max_preview_side, max_preview_side), (20, 20, 28)) for _ in range(count)]
+
+    factors = getattr(latent_fmt, "latent_rgb_factors", None) if latent_fmt is not None else None
+    has_custom_factors = factors is not None and len(factors) == x.shape[1]
+    if x.shape[1] == 16 and not has_custom_factors:
+        return latent_to_rgb_pils(x, width, height, max_preview_side=max_preview_side)
 
     x_f = x.float()
     mat, b_vec = _get_rgb_proj(x_f.shape[1], x_f.device, latent_fmt=latent_fmt)
@@ -360,60 +352,6 @@ def _map_external_sampler(scheduler_name: str, family: str) -> tuple[str, str]:
     return "euler", "simple"
 
 
-def _build_progressive_stages(width: int, height: int, total_steps: int) -> list[tuple[int, int, int, int]]:
-    max_side = max(width, height)
-    if total_steps < 6 or max_side < 512:
-        return [(width, height, 0, total_steps)]
-
-    def _snap(val: float) -> int:
-        return max(256, (int(round(val)) // 32) * 32)
-
-    aspect = height / max(1.0, float(width))
-    if max_side <= 576:
-        raw_sizes = [(_snap(width * 0.5), _snap(width * 0.5 * aspect)), (width, height)]
-        fracs = [0.42, 0.58]
-    elif max_side <= 832:
-        raw_sizes = [
-            (_snap(256 if width >= height else 256 / aspect), _snap(256 * aspect if width >= height else 256)),
-            (_snap(width * 0.67), _snap(height * 0.67)),
-            (width, height),
-        ]
-        fracs = [0.30, 0.35, 0.35]
-    else:
-        raw_sizes = [
-            (_snap(320 if width >= height else 320 / aspect), _snap(320 * aspect if width >= height else 320)),
-            (_snap(width * 0.62), _snap(height * 0.62)),
-            (width, height),
-        ]
-        fracs = [0.25, 0.35, 0.40]
-
-    unique_sizes: list[tuple[int, int]] = []
-    unique_fracs: list[float] = []
-    for sz, fr in zip(raw_sizes, fracs):
-        if unique_sizes and unique_sizes[-1] == sz:
-            unique_fracs[-1] += fr
-        else:
-            unique_sizes.append(sz)
-            unique_fracs.append(fr)
-
-    if len(unique_sizes) == 1:
-        return [(width, height, 0, total_steps)]
-
-    total_f = sum(unique_fracs)
-    stages: list[tuple[int, int, int, int]] = []
-    cur = 0
-    for i, (sz, fr) in enumerate(zip(unique_sizes, unique_fracs)):
-        if i == len(unique_sizes) - 1:
-            end = total_steps
-        else:
-            n_st = max(2, int(round(total_steps * (fr / total_f))))
-            end = min(total_steps - (len(unique_sizes) - 1 - i) * 2, cur + n_st)
-        if end > cur:
-            stages.append((sz[0], sz[1], cur, end))
-            cur = end
-    return stages if stages else [(width, height, 0, total_steps)]
-
-
 def run_external_stream(
     facade: ExternalPipelineFacade,
     caps: dict[str, Any],
@@ -598,7 +536,17 @@ def run_external_stream(
         getattr(vae, "latent_dim", 2) == 3 and family in ("cosmos_image", "wan")
     )
 
-    stages = _build_progressive_stages(width, height, steps) if use_progressive else [(width, height, 0, steps)]
+    stages = (
+        build_progressive_stages(
+            width,
+            height,
+            steps,
+            mid_stage_fracs=(0.30, 0.35, 0.35),
+            large_stage_fracs=(0.25, 0.35, 0.40),
+        )
+        if use_progressive
+        else [(width, height, 0, steps)]
+    )
 
     full_sigmas = None
     if len(stages) > 1 and model_sampling is not None:

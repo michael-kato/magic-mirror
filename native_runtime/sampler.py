@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -48,7 +48,13 @@ def build_flow_sigmas(
     return torch.tensor(sigs, dtype=torch.float32)
 
 
-def build_progressive_stages(width: int, height: int, total_steps: int) -> list[tuple[int, int, int, int]]:
+def build_progressive_stages(
+    width: int,
+    height: int,
+    total_steps: int,
+    mid_stage_fracs: Sequence[float] = (0.28, 0.48, 0.24),
+    large_stage_fracs: Sequence[float] = (0.25, 0.48, 0.27),
+) -> list[tuple[int, int, int, int]]:
     """Build coarse-to-fine resolution stages: (stage_w, stage_h, start_step, end_step)."""
     max_side = max(width, height)
     if total_steps < 6 or max_side < 512:
@@ -60,7 +66,7 @@ def build_progressive_stages(width: int, height: int, total_steps: int) -> list[
     aspect = height / max(1.0, float(width))
     if max_side <= 576:
         raw_sizes = [(_snap(width * 0.5), _snap(width * 0.5 * aspect)), (width, height)]
-        fracs = [0.42, 0.58]
+        fracs: Sequence[float] = (0.42, 0.58)
     elif max_side <= 832:
         raw_sizes = [
             (_snap(256 if width >= height else 256 / aspect), _snap(256 * aspect if width >= height else 256)),
@@ -68,14 +74,14 @@ def build_progressive_stages(width: int, height: int, total_steps: int) -> list[
             (width, height),
         ]
         # Proven A/B sweet spot: fast 256p + rich 512p + crisp 3-step 768p polish (faster & equally sharp!)
-        fracs = [0.28, 0.48, 0.24]
+        fracs = mid_stage_fracs
     else:
         raw_sizes = [
             (_snap(320 if width >= height else 320 / aspect), _snap(320 * aspect if width >= height else 320)),
             (_snap(width * 0.62), _snap(height * 0.62)),
             (width, height),
         ]
-        fracs = [0.25, 0.48, 0.27]
+        fracs = large_stage_fracs
 
     unique_sizes: list[tuple[int, int]] = []
     unique_fracs: list[float] = []
