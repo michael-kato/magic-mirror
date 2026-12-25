@@ -192,8 +192,17 @@ class SystemGuardDialog(QDialog):
             self.refresh_diagnostics()
             self.resize(self.width(), max(self.height(), 580))
 
+    def _build_diagnostics_status(self, snap: ResourceSnapshot | None = None) -> dict[str, Any]:
+        st = dict(self.engine.get_status())
+        if snap is None:
+            snap = self.guard.latest()
+        if snap is not None and snap.vram_used_gb is not None and snap.vram_total_gb is not None:
+            st["vram_used_gb"] = round(snap.vram_used_gb, 2)
+            st["vram_total_gb"] = round(snap.vram_total_gb, 2)
+        return st
+
     def _on_copy_json(self) -> None:
-        st = self.engine.get_status()
+        st = self._build_diagnostics_status()
         raw = json.dumps(st, indent=2, default=str)
         self.txt_diag.setPlainText(raw)
         QApplication.clipboard().setText(raw)
@@ -220,5 +229,5 @@ class SystemGuardDialog(QDialog):
         )
         snap = self.guard.latest()
         self.update_telemetry(snap)
-        st = self.engine.get_status()
+        st = self._build_diagnostics_status(snap)
         self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))

@@ -479,15 +479,16 @@ class DiffusionEngine:
         self._cancel_event = threading.Event()
         self._last_run_videos: dict[str, list[list[Image.Image]]] = {}
         self._fallback_rgb_cache: dict[int, torch.Tensor] = {}
+        self._cached_vram_gb: tuple[float | None, float | None] = (None, None)
 
-    def get_status(self) -> dict[str, Any]:
-        vram_used_gb = None
-        vram_total_gb = None
-        if self.device == "cuda":
+    def get_status(self, query_cuda: bool = False) -> dict[str, Any]:
+        vram_used_gb, vram_total_gb = self._cached_vram_gb
+        if query_cuda and self.device == "cuda":
             try:
                 free_b, total_b = torch.cuda.mem_get_info(0)
                 vram_total_gb = round(total_b / (1024**3), 2)
                 vram_used_gb = round((total_b - free_b) / (1024**3), 2)
+                self._cached_vram_gb = (vram_used_gb, vram_total_gb)
             except Exception:
                 pass
         return {
@@ -731,7 +732,7 @@ class DiffusionEngine:
             and self.text_encoder_path == text_encoder_path
             and self.vae_path == vae_path
         ):
-            return self.get_status()
+            return self.get_status(query_cuda=True)
 
         self.cancel()
         with self._lock:
@@ -742,7 +743,7 @@ class DiffusionEngine:
                 and self.text_encoder_path == text_encoder_path
                 and self.vae_path == vae_path
             ):
-                return self.get_status()
+                return self.get_status(query_cuda=True)
 
             self.loading = True
             self.status_message = f"Loading {model_id}..."
@@ -801,7 +802,7 @@ class DiffusionEngine:
 
                     self.loading = False
                     self.status_message = f"Ready — {model_path.name} ({caps['arch']})"
-                    return self.get_status()
+                    return self.get_status(query_cuda=True)
 
                 if not allow_online and not model_path.exists():
                     raise ValueError(
@@ -870,8 +871,12 @@ class DiffusionEngine:
                     est_gb = _estimate_pipe_vram_gb(pipe)
                     free_gb = 12.0
                     try:
-                        free_b, _ = torch.cuda.mem_get_info(0)
+                        free_b, total_b = torch.cuda.mem_get_info(0)
                         free_gb = free_b / (1024**3)
+                        self._cached_vram_gb = (
+                            round((total_b - free_b) / (1024**3), 2),
+                            round(total_b / (1024**3), 2),
+                        )
                     except Exception:
                         pass
 
@@ -955,7 +960,7 @@ class DiffusionEngine:
                 self.loading = False
                 offload_note = f" [{chosen_offload}]" if chosen_offload != "gpu" else ""
                 self.status_message = f"Ready — {model_id} ({self.capabilities['arch']}{offload_note})"
-                return self.get_status()
+                return self.get_status(query_cuda=True)
             except Exception as exc:
                 self.status_message = f"Failed to load {model_id}: {exc}"
                 raise
