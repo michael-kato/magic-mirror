@@ -299,6 +299,105 @@ class ReverseLensCache:
 _LENS_CACHE = ReverseLensCache()
 
 
+def _resolve_compute_device(device: str | torch.device | None) -> torch.device:
+    """Resolve the active compute device (CUDA/ROCm when available, otherwise CPU)."""
+    if device is None:
+        return torch.device("cpu")
+    try:
+        dev = torch.device(device)
+    except (RuntimeError, TypeError, ValueError):
+        return torch.device("cpu")
+    if dev.type == "cuda" and torch.cuda.is_available():
+        return dev
+    return torch.device("cpu")
+
+
+def _decode_layer_batched(
+    layer: Any,
+    target_dim: int,
+    vocab_mat_t: torch.Tensor,
+    top_axes: int,
+    top_words: int,
+    compute_device: torch.device,
+) -> tuple[
+    list[float],
+    list[list[float]],
+    np.ndarray,
+    list[list[list[float]]],
+    list[list[list[int]]],
+    list[list[list[float]]],
+    list[list[list[int]]],
+    int,
+]:
+    """
+    Decode all heads of a single cross-attention layer using batched Gram eigendecomposition
+    and a single batched similarity projection on `compute_device`.
+    """
+    num_heads = int(layer.num_heads)
+    head_dim = int(layer.head_dim)
+    Wk = layer.to_k.weight.detach().to(device=compute_device, dtype=torch.float32).reshape(num_heads, head_dim, target_dim)
+    Wv = layer.to_v.weight.detach().to(device=compute_device, dtype=torch.float32).reshape(num_heads, head_dim, target_dim)
+    # Stack K and V weight rows per head -> [H, m, D], where m = 2 * head_dim
+    M = torch.cat([Wk, Wv], dim=1)
+    m = M.shape[1]
+
+    # Exact squared Frobenius norm equals sum of squared singular values
+    total_energy_sq = (M * M).sum(dim=(-2, -1)) + 1e-8  # [H]
+
+    k = max(0, min(int(top_axes), m, target_dim))
+    if k == 0:
+        empty_f: list[list[list[float]]] = [[] for _ in range(num_heads)]
+        empty_i: list[list[list[int]]] = [[] for _ in range(num_heads)]
+        return (
+            total_energy_sq.cpu().tolist(),
+            [[] for _ in range(num_heads)],
+            np.empty((num_heads, 0, target_dim), dtype=np.float32),
+            empty_f,
+            empty_i,
+            empty_f,
+            empty_i,
+            0,
+        )
+
+    if m <= target_dim:
+        # Batched Gram matrix G = M M^T of shape [H, m, m]
+        G = torch.bmm(M, M.transpose(1, 2))
+        eigvals, eigvecs = torch.linalg.eigh(G)  # ascending eigenvalues
+        top_eigvals = eigvals[:, -k:].flip(dims=[-1])  # [H, k]
+        U_top = eigvecs[:, :, -k:].flip(dims=[-1])  # [H, m, k]
+        S_top = top_eigvals.clamp(min=0.0).sqrt()  # [H, k]
+        # Recover top-k right singular vectors: U_top^T M = diag(S_top) Vh_top -> [H, k, D]
+        Vh_top = torch.bmm(U_top.transpose(1, 2), M)
+    else:
+        # Wide/tall transpose case (m > D): Gram matrix G = M^T M of shape [H, D, D]
+        G = torch.bmm(M.transpose(1, 2), M)
+        eigvals, eigvecs = torch.linalg.eigh(G)  # ascending eigenvalues
+        top_eigvals = eigvals[:, -k:].flip(dims=[-1])  # [H, k]
+        V_top = eigvecs[:, :, -k:].flip(dims=[-1])  # [H, D, k]
+        S_top = top_eigvals.clamp(min=0.0).sqrt()  # [H, k]
+        Vh_top = V_top.transpose(1, 2)  # [H, k, D]
+
+    # Normalize right singular vectors along D, matching clamp(min=1e-6)
+    v_units = Vh_top / Vh_top.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [H, k, D]
+
+    # Batched cosine similarity projection across all heads and axes -> [H, k, V]
+    sims = torch.matmul(v_units, vocab_mat_t)
+    top_w = min(int(top_words), sims.shape[-1])
+    pos_vals, pos_idx = torch.topk(sims, k=top_w, dim=-1, largest=True)
+    neg_vals, neg_idx = torch.topk(sims, k=top_w, dim=-1, largest=False)
+
+    return (
+        total_energy_sq.cpu().tolist(),
+        S_top.cpu().tolist(),
+        v_units.cpu().numpy().astype(np.float32, copy=False),
+        pos_vals.cpu().tolist(),
+        pos_idx.cpu().tolist(),
+        neg_vals.cpu().tolist(),
+        neg_idx.cpu().tolist(),
+        k,
+    )
+
+
 @torch.inference_mode()
 def decode_model_dictionary(
     pipe: Any,
@@ -320,7 +419,19 @@ def decode_model_dictionary(
     actual_mode, words, vocab_mat = _LENS_CACHE.get_matrix(
         pipe, model_key=model_key, mode=mode, target_dim=target_dim, device=device
     )
-    vocab_mat_t = vocab_mat.T.contiguous()  # [D, V]
+
+    compute_device = _resolve_compute_device(device)
+    vocab_mat_t_cpu = vocab_mat.detach().float().T.contiguous()  # [D, V]
+    if compute_device.type != "cpu":
+        try:
+            vocab_mat_t_dev = vocab_mat_t_cpu.to(device=compute_device, dtype=torch.float32)
+        except RuntimeError:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            compute_device = torch.device("cpu")
+            vocab_mat_t_dev = vocab_mat_t_cpu
+    else:
+        vocab_mat_t_dev = vocab_mat_t_cpu
 
     entries: list[HeadDictionaryEntry] = []
     entry_map: dict[tuple[int, int], HeadDictionaryEntry] = {}
@@ -328,39 +439,67 @@ def decode_model_dictionary(
     for layer in layers:
         if layer.in_features != target_dim:
             continue
-        Wk = layer.to_k.weight.detach().float().cpu()  # [H*d_h, D]
-        Wv = layer.to_v.weight.detach().float().cpu()  # [H*d_h, D]
+
+        if compute_device.type != "cpu":
+            try:
+                (
+                    total_energy_sq_list,
+                    s_top_list,
+                    v_units_np,
+                    pos_vals_list,
+                    pos_idx_list,
+                    neg_vals_list,
+                    neg_idx_list,
+                    k,
+                ) = _decode_layer_batched(
+                    layer, target_dim, vocab_mat_t_dev, top_axes, top_words, compute_device
+                )
+            except RuntimeError:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                (
+                    total_energy_sq_list,
+                    s_top_list,
+                    v_units_np,
+                    pos_vals_list,
+                    pos_idx_list,
+                    neg_vals_list,
+                    neg_idx_list,
+                    k,
+                ) = _decode_layer_batched(
+                    layer, target_dim, vocab_mat_t_cpu, top_axes, top_words, torch.device("cpu")
+                )
+        else:
+            (
+                total_energy_sq_list,
+                s_top_list,
+                v_units_np,
+                pos_vals_list,
+                pos_idx_list,
+                neg_vals_list,
+                neg_idx_list,
+                k,
+            ) = _decode_layer_batched(
+                layer, target_dim, vocab_mat_t_cpu, top_axes, top_words, torch.device("cpu")
+            )
 
         for hi in range(layer.num_heads):
-            r0 = hi * layer.head_dim
-            r1 = (hi + 1) * layer.head_dim
-            # Stack K and V weight rows for this head -> [2*d_h, D]
-            M = torch.cat([Wk[r0:r1, :], Wv[r0:r1, :]], dim=0)
-            # SVD: right singular vectors Vh[:k] live directly in text-embedding space R^D!
-            _, S, Vh = torch.linalg.svd(M, full_matrices=False)
-            total_energy = float((S**2).sum().item()) + 1e-8
-            k = min(top_axes, Vh.shape[0])
-
+            total_energy = float(total_energy_sq_list[hi])
+            s_head = s_top_list[hi]
             axes: list[AxisDecoding] = []
             for ai in range(k):
-                v = Vh[ai]  # unit vector [D]
-                v_unit = v / v.norm().clamp(min=1e-6)
-                sims = torch.matmul(v_unit, vocab_mat_t)  # [V]
-
-                pos_vals, pos_idx = torch.topk(sims, k=min(top_words, sims.shape[0]), largest=True)
-                neg_vals, neg_idx = torch.topk(sims, k=min(top_words, sims.shape[0]), largest=False)
-
-                pos_list = [(words[int(i)], float(val)) for i, val in zip(pos_idx, pos_vals)]
-                neg_list = [(words[int(i)], float(-val)) for i, val in zip(neg_idx, neg_vals)]
+                sv = float(s_head[ai])
+                pos_list = [(words[int(i)], float(val)) for i, val in zip(pos_idx_list[hi][ai], pos_vals_list[hi][ai])]
+                neg_list = [(words[int(i)], float(-val)) for i, val in zip(neg_idx_list[hi][ai], neg_vals_list[hi][ai])]
 
                 axes.append(
                     AxisDecoding(
                         axis_idx=ai,
-                        singular_value=float(S[ai].item()),
-                        energy_fraction=float((S[ai].item() ** 2) / total_energy),
+                        singular_value=sv,
+                        energy_fraction=float((sv * sv) / total_energy),
                         pos_words=pos_list,
                         neg_words=neg_list,
-                        vector=v_unit.numpy().astype(np.float32),
+                        vector=v_units_np[hi, ai].copy(),
                     )
                 )
 
