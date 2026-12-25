@@ -821,11 +821,9 @@ class DiffusionEngine:
                 pipe = None
                 local_only = not bool(allow_online)
                 prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
-                prev_tf_offline = os.environ.get("TRANSFORMERS_OFFLINE")
                 try:
                     if allow_online:
                         os.environ["HF_HUB_OFFLINE"] = "0"
-                        os.environ["TRANSFORMERS_OFFLINE"] = "0"
                     try:
                         pipe = DiffusionPipeline.from_pretrained(
                             model_id,
@@ -845,10 +843,6 @@ class DiffusionEngine:
                             os.environ.pop("HF_HUB_OFFLINE", None)
                         else:
                             os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
-                        if prev_tf_offline is None:
-                            os.environ.pop("TRANSFORMERS_OFFLINE", None)
-                        else:
-                            os.environ["TRANSFORMERS_OFFLINE"] = prev_tf_offline
 
                 # Disable safety checker so abstract visualizations never blank out
                 if hasattr(pipe, "safety_checker"):
