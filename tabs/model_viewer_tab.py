@@ -661,9 +661,14 @@ class ModelViewerTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def on_activated(self) -> None:
+        super().on_activated()
         self.canvas.resume_timers()
 
     def on_deactivated(self) -> None:
+        super().on_deactivated()
+        self.canvas.pause_timers()
+
+    def stop_timers(self) -> None:
         self.canvas.pause_timers()
 
     def on_busy_changed(self, busy: bool) -> None:

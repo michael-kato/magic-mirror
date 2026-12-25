@@ -175,14 +175,19 @@ class MirrorWorker(QObject):
 
             self.engine.generate_stream(GenerateRequest(**b_kw), emit=_emit_a)
             if cancelled:
-                self.ab_done.emit()
                 return
 
             s_kw = dict(kw, run_id=f"{base_id}_b", seed=seed, grid=1, bypass_sculptor=False)
-            self.engine.generate_stream(
-                GenerateRequest(**s_kw), emit=lambda ev: self.ab_ev.emit("edited", ev)
-            )
-            self.ab_done.emit()
+
+            def _emit_b(ev: dict[str, Any]) -> None:
+                nonlocal cancelled
+                if ev.get("type") == "cancelled":
+                    cancelled = True
+                self.ab_ev.emit("edited", ev)
+
+            self.engine.generate_stream(GenerateRequest(**s_kw), emit=_emit_b)
+            if not cancelled:
+                self.ab_done.emit()
         except Exception as exc:
             self.error.emit(f"Compare failed: {exc}")
         finally:
@@ -1271,6 +1276,8 @@ class MagicMirrorWindow(QMainWindow):
         self.guard.stop_polling()
         self.image_tab.stop_timers()
         self.video_tab.stop_timers()
+        if hasattr(self.viewer_tab, "stop_timers"):
+            self.viewer_tab.stop_timers()
         self._cancel_active()
         if hasattr(self, "_discovery_thread") and self._discovery_thread.isRunning():
             if not self._discovery_thread.wait(3000):

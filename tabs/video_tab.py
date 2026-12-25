@@ -827,6 +827,11 @@ class VideoGenTab(BaseWorkspaceTab):
             self._start_vid_play()
 
     def _start_vid_play(self) -> None:
+        if not (0 <= self._step_idx < len(self._history)):
+            return
+        vids = self._history[self._step_idx].get("pil_videos") or []
+        if not vids or not vids[0]:
+            return
         self._vid_playing = True
         self.btn_vid_play.setText("⏸ Pause")
         if not self._tab_active:
