@@ -488,3 +488,298 @@ def test_window_hosted_skips_vram_preflight_and_blocks_weight_scan(
                 win._worker._require_local_pipe("3D Model Viewer")
         finally:
             win.close()
+
+
+def test_worker_local_only_slots_and_compare_reject_hosted_facade(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    monkeypatch.setattr(
+        hosted_backend.requests,
+        "get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Unexpected remote GET")),
+    )
+    monkeypatch.setattr(
+        hosted_backend.requests,
+        "post",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Unexpected remote POST")),
+    )
+
+    eng = DiffusionEngine()
+    eng.load_model("hosted:pollinations:flux", allow_online=True)
+    worker = magic_mirror.MirrorWorker(eng, MagicMock())
+    emitted: list[Any] = []
+    worker.error.connect(emitted.append)
+
+    worker.resolve_snippets([{"key": "k", "prompt": "cat"}], "fast")
+    worker.load_lora("/tmp/fake.safetensors")
+    worker.generate_comic({"panel_prompts": ["p1"], "seeds": [1]})
+    worker.scan_xray_2d("cat", "")
+    worker.decode_dictionary("concept_atlas")
+    worker.scan_3d()
+    worker.compare_ab({"prompt": "neon owl", "width": 512, "height": 512})
+
+    assert len(emitted) == 7
+    assert [r.operation for r in emitted] == [
+        "resolve_snippets",
+        "load_lora",
+        "generate_comic",
+        "scan_xray_2d",
+        "decode_dictionary",
+        "scan_3d",
+        "compare_ab",
+    ]
+    for rec in emitted:
+        assert rec.category == "hosted_unsupported"
+        assert "Get Models" in rec.guidance
+
+
+def test_hosted_video_generation_and_compare_rejected_cleanly(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    monkeypatch.setattr(
+        hosted_backend.requests,
+        "get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Unexpected remote GET")),
+    )
+
+    eng = DiffusionEngine()
+    eng.load_model("hosted:pollinations:flux", allow_online=True)
+
+    # 1) Engine rejects video generation when HostedPipelineFacade is active
+    events: list[dict[str, Any]] = []
+    eng.generate_stream(
+        GenerateRequest(
+            run_id="vid-hosted",
+            prompt="ocean waves",
+            num_frames=17,
+            fps=16,
+            is_video=True,
+            width=128,
+            height=192,
+        ),
+        events.append,
+    )
+    assert not any(ev.get("type") == "run_start" for ev in events)
+    err_evs = [ev for ev in events if ev.get("type") == "error"]
+    assert len(err_evs) == 1
+    assert "local video model" in err_evs[0]["message"].lower()
+    assert eng.generating is False
+
+    # 2) Window rejects hosted video generation and hosted A/B compare without local preflight
+    with (
+        patch.object(magic_mirror, "DiffusionEngine", return_value=eng),
+        patch.object(magic_mirror, "apply_safe_vram_ceiling"),
+        patch.object(magic_mirror.ResourceGuard, "start_polling"),
+        patch.object(magic_mirror.ResourceGuard, "stop_polling"),
+        patch.object(eng, "list_local_assets", return_value={"models": [], "text_encoders": [], "vaes": []}),
+    ):
+        win = magic_mirror.MagicMirrorWindow()
+        try:
+            preflight_calls: list[str] = []
+            win._preflight_or_notify = lambda action, **_kw: (preflight_calls.append(action), False)[1]  # type: ignore[method-assign]
+
+            gen_dispatched: list[tuple[Any, ...]] = []
+            win.sig_generate.disconnect()
+            win.sig_generate.connect(lambda *a: gen_dispatched.append(a))
+
+            cmp_dispatched: list[Any] = []
+            win.sig_compare.disconnect()
+            win.sig_compare.connect(cmp_dispatched.append)
+
+            win._start_generate("video_gen", {"prompt": "ocean waves", "model_id": "", "num_frames": 17})
+            assert gen_dispatched == []
+            assert preflight_calls == []
+            assert not win.recovery_banner.isHidden()
+            assert win.recovery_banner.current_info is not None
+            assert win.recovery_banner.current_info.category == "hosted_unsupported"
+
+            win._dismiss_recovery_banner()
+            win._start_compare({"prompt": "neon owl", "model_id": "hosted:pollinations:flux", "width": 512, "height": 512})
+            assert cmp_dispatched == []
+            assert preflight_calls == []
+            assert not win.recovery_banner.isHidden()
+            assert win.recovery_banner.current_info is not None
+            assert win.recovery_banner.current_info.category == "hosted_unsupported"
+        finally:
+            win.close()
+
+
+def test_device_switch_keeps_active_hosted_model_loaded(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_detect(requested: str | None = None):
+        if requested == "cpu":
+            return ("cpu", engine.torch.float32, False, "CPU")
+        return ("cuda", engine.torch.bfloat16, True, "Mock Radeon GPU")
+
+    monkeypatch.setattr(engine, "_detect_device", fake_detect)
+    eng = DiffusionEngine()
+    st_load = eng.load_model("hosted:pollinations:flux", allow_online=True)
+    hosted_pipe = eng.pipe
+    assert isinstance(hosted_pipe, hosted_backend.HostedPipelineFacade)
+    assert st_load["device"] == "cuda"
+
+    # Engine-level switch GPU -> CPU keeps HostedPipelineFacade loaded
+    st_cpu = eng.set_device("cpu")
+    assert st_cpu["device"] == "cpu"
+    assert eng.pipe is hosted_pipe
+    assert eng.model_id == "hosted:pollinations:flux"
+    assert st_cpu["active_offload"] == "hosted"
+    assert st_cpu["capabilities"]["is_hosted"] is True
+
+    # Engine-level switch CPU -> GPU keeps HostedPipelineFacade loaded
+    st_gpu = eng.set_device("auto")
+    assert st_gpu["device"] == "cuda"
+    assert eng.pipe is hosted_pipe
+    assert eng.model_id == "hosted:pollinations:flux"
+
+    # Window-level device selector toggle keeps hosted model loaded & label intact
+    with (
+        patch.object(magic_mirror, "DiffusionEngine", return_value=eng),
+        patch.object(magic_mirror, "apply_safe_vram_ceiling"),
+        patch.object(magic_mirror.ResourceGuard, "start_polling"),
+        patch.object(magic_mirror.ResourceGuard, "stop_polling"),
+        patch.object(eng, "list_local_assets", return_value={"models": [], "text_encoders": [], "vaes": []}),
+    ):
+        win = magic_mirror.MagicMirrorWindow()
+        try:
+            win._on_model_loaded(st_gpu)
+            assert "Pollinations Flux" in win.lbl_active_model.text()
+
+            cpu_idx = win.combo_device.findData("cpu")
+            assert cpu_idx >= 0
+            win.combo_device.setCurrentIndex(cpu_idx)
+            qapp.processEvents()
+
+            assert eng.device == "cpu"
+            assert eng.pipe is hosted_pipe
+            assert "Pollinations Flux" in win.lbl_active_model.text()
+        finally:
+            win.close()
+
+
+def test_all_tabs_gate_hosted_capabilities_and_reset_cpu_resolution_defaults(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    eng = DiffusionEngine()
+
+    with (
+        patch.object(magic_mirror, "DiffusionEngine", return_value=eng),
+        patch.object(magic_mirror, "apply_safe_vram_ceiling"),
+        patch.object(magic_mirror.ResourceGuard, "start_polling"),
+        patch.object(magic_mirror.ResourceGuard, "stop_polling"),
+        patch.object(eng, "list_local_assets", return_value={"models": [], "text_encoders": [], "vaes": []}),
+    ):
+        win = magic_mirror.MagicMirrorWindow()
+        try:
+            # 1) Simulate local CPU model loaded -> sets 128x128 default
+            local_cpu_status = {
+                "device": "cpu",
+                "model_id": "/models/local_sd.safetensors",
+                "family": "sd15",
+                "cpu_decode_default": True,
+                "capabilities": {
+                    "is_hosted": False,
+                    "supports_mask": True,
+                    "supports_image": True,
+                    "supports_strength": True,
+                    "supports_sculpt": True,
+                },
+            }
+            eng.pipe = SimpleNamespace(is_hosted=False)
+            win._on_model_loaded(local_cpu_status)
+            win._set_busy(False)
+            assert win.image_tab.combo_res.currentData() == (128, 128)
+            assert win.image_tab.lbl_size_val.text() == "Size: 128"
+
+            # 2) Switch to Hosted Pollinations Flux (default_size=768, no saved override)
+            hosted_st = eng.load_model("hosted:pollinations:flux", allow_online=True)
+            win._on_model_loaded(hosted_st)
+            win._set_busy(False)
+
+            # Resolution resets from 128x128 back to hosted preset default (768x768)
+            assert win.image_tab.combo_res.currentData() == (768, 768)
+            assert win.image_tab.lbl_size_val.text() == "Size: 768"
+
+            # ImageTab disables img2img, strength, mask, and A/B Compare
+            for ctrl in (
+                win.image_tab.btn_pick_img,
+                win.image_tab.slider_strength,
+                win.image_tab.btn_compare,
+                win.image_tab.btn_inpaint_mask,
+            ):
+                assert ctrl.isEnabled() is False
+                assert "Get Models" in ctrl.toolTip()
+
+            # VideoGenTab and ComicTab disable generation when no local model is selected
+            assert win.video_tab.btn_gen.isEnabled() is False
+            assert "Get Models" in win.video_tab.btn_gen.toolTip()
+            assert win.comic_tab.btn_gen.isEnabled() is False
+            assert "Get Models" in win.comic_tab.btn_gen.toolTip()
+
+            # ModelViewerTab disables local inspection controls
+            for ctrl in (
+                win.viewer_tab.btn_scan,
+                win.viewer_tab.btn_demo_scan,
+                win.viewer_tab.btn_search,
+                win.viewer_tab.btn_xray_scan,
+                win.viewer_tab.btn_dict_decode,
+                win.viewer_tab.btn_probe,
+                win.viewer_tab.chk_auto_resolve,
+            ):
+                assert ctrl.isEnabled() is False
+                assert "Get Models" in ctrl.toolTip()
+
+            # SculptTab disables local sculpting & LoRA controls
+            for ctrl in (
+                win.sculpt_tab.btn_add,
+                win.sculpt_tab.btn_rebuild,
+                win.sculpt_tab.btn_load,
+                win.sculpt_tab.btn_save,
+                win.sculpt_tab.btn_compare,
+            ):
+                assert ctrl.isEnabled() is False
+                assert "Get Models" in ctrl.toolTip()
+
+            # Saved user resolution override on hosted model is preserved
+            win.image_tab._model_settings["hosted:pollinations:flux"] = {"width": 512, "height": 512}
+            idx_512 = next(
+                i for i in range(win.image_tab.combo_res.count())
+                if win.image_tab.combo_res.itemData(i) == (512, 512)
+            )
+            win.image_tab.combo_res.setCurrentIndex(idx_512)
+            win.image_tab.on_model_loaded(hosted_st)
+            assert win.image_tab.combo_res.currentData() == (512, 512)
+
+            # 3) Switching back to a local model re-enables all controls cleanly
+            eng.pipe = SimpleNamespace(is_hosted=False)
+            win._on_model_loaded(local_cpu_status)
+            win._set_busy(False)
+            for ctrl in (
+                win.image_tab.btn_pick_img,
+                win.image_tab.slider_strength,
+                win.image_tab.btn_compare,
+                win.image_tab.btn_inpaint_mask,
+                win.video_tab.btn_gen,
+                win.comic_tab.btn_gen,
+                win.viewer_tab.btn_scan,
+                win.viewer_tab.btn_search,
+                win.viewer_tab.btn_xray_scan,
+                win.viewer_tab.btn_dict_decode,
+                win.sculpt_tab.btn_add,
+                win.sculpt_tab.btn_rebuild,
+                win.sculpt_tab.btn_load,
+                win.sculpt_tab.btn_save,
+                win.sculpt_tab.btn_compare,
+            ):
+                assert ctrl.isEnabled() is True
+        finally:
+            win.close()
+

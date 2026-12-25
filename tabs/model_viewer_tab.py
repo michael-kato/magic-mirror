@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from brain3d import CAT_LABELS, Embedding3DCanvas, _friendly_layer_label
+from hosted_backend import is_hosted_status
 from model_atlas import EmbeddingAtlas, clear_snippet_cache
 from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictionaryResult
 from xray import ConceptXRayResult
@@ -67,10 +68,16 @@ class ModelViewerTab(BaseWorkspaceTab):
     sculpt_changed = Signal()
     toast_requested = Signal(str)
 
+    _HOSTED_INSPECT_TOOLTIP = (
+        "Model inspection requires a local model and cannot run on a remote hosted model — "
+        "download a local model via '⬇ Get Models'."
+    )
+
     def __init__(self, engine: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.engine = engine
         self._busy = False
+        self._is_hosted = False
         self._selected_info: dict[str, Any] | None = None
         self._atlas: EmbeddingAtlas | None = None
         self._dict_res: ModelDictionaryResult | None = None
@@ -967,20 +974,53 @@ class ModelViewerTab(BaseWorkspaceTab):
                 self.dict_empty_overlay if self._dict_res is None else self.list_dict_heads
             )
 
+    def _sync_inspection_controls(self) -> None:
+        can_inspect = (not self._busy) and (not self._is_hosted)
+        self.btn_scan.setEnabled(can_inspect)
+        self.btn_demo_scan.setEnabled(can_inspect)
+        self.btn_search.setEnabled(can_inspect)
+        self.btn_xray_scan.setEnabled(can_inspect)
+        self.btn_dict_decode.setEnabled(can_inspect)
+        self.xray_empty_overlay.set_action_enabled(can_inspect)
+        self.dict_empty_overlay.set_action_enabled(can_inspect)
+        self.btn_resolve_visible.setEnabled(can_inspect and self._atlas is not None)
+        self.btn_probe.setEnabled(can_inspect)
+        self.chk_auto_resolve.setEnabled(can_inspect)
+
+        if self._is_hosted:
+            tip = self._HOSTED_INSPECT_TOOLTIP
+            self.btn_scan.setToolTip(tip)
+            self.btn_demo_scan.setToolTip(tip)
+            self.btn_search.setToolTip(tip)
+            self.btn_xray_scan.setToolTip(tip)
+            self.btn_dict_decode.setToolTip(tip)
+            self.btn_resolve_visible.setToolTip(tip)
+            self.btn_probe.setToolTip(tip)
+            self.chk_auto_resolve.setToolTip(tip)
+        else:
+            self.btn_scan.setToolTip("Encode concept embeddings & measure denoiser weights for the loaded model")
+            self.btn_demo_scan.setToolTip("Encode concept embeddings & measure denoiser weights for the loaded model")
+            self.btn_search.setToolTip("")
+            self.btn_xray_scan.setToolTip("")
+            self.btn_dict_decode.setToolTip("")
+            self.btn_resolve_visible.setToolTip(
+                "Generate fast visual glimpses for the 4 hottest unresolved nodes currently in view"
+            )
+            self.btn_probe.setToolTip(
+                "Click empty 3D space between words to interpolate embeddings and preview what lives there"
+            )
+            self.chk_auto_resolve.setToolTip(
+                "When enabled (and GPU headroom is healthy), automatically resolves visible heatmap nodes into 3D cards after orbiting"
+            )
+
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
         self.canvas.set_generating(busy)
-        self.btn_scan.setEnabled(not busy)
-        self.btn_demo_scan.setEnabled(not busy)
-        self.btn_search.setEnabled(not busy)
-        self.btn_xray_scan.setEnabled(not busy)
-        self.btn_dict_decode.setEnabled(not busy)
-        self.xray_empty_overlay.set_action_enabled(not busy)
-        self.dict_empty_overlay.set_action_enabled(not busy)
-        self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
+        self._sync_inspection_controls()
         self._sync_action_button_states()
 
-    def on_model_loaded(self, _status: dict[str, Any]) -> None:
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        self._is_hosted = is_hosted_status(status)
         self._atlas = None
         self._dict_res = None
         self._xray_res = None
@@ -995,9 +1035,21 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.xray_heatmap.set_data(None, self.engine.sculptor.head_scales)
         self.list_top_regions.clear()
         self.list_dict_heads.clear()
-        self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
-        self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
-        self.btn_resolve_visible.setEnabled(False)
+        if self._is_hosted:
+            if self.btn_probe.isChecked():
+                self.btn_probe.setChecked(False)
+            if self.chk_auto_resolve.isChecked():
+                self.chk_auto_resolve.setChecked(False)
+            self.lbl_dict_meta.setText(
+                "Free Hosted model active — download a local model via '⬇ Get Models' to decode weights."
+            )
+            self.lbl_atlas_stats.setText(
+                "Hosted model — local model required (Get Models)"
+            )
+        else:
+            self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
+            self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
+        self._sync_inspection_controls()
         self._sync_action_button_states()
         self._sync_empty_overlays()
         self._sync_demo_state()

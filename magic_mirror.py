@@ -63,7 +63,7 @@ from PySide6.QtWidgets import (
 from device_config import parse_device_cli_args
 from engine import DiffusionEngine, GenerateRequest
 from error_recovery import RecoveryInfo, map_exception_to_recovery
-from hosted_backend import is_hosted_model_id
+from hosted_backend import HostedPipelineFacade, is_hosted_model_id
 from model_atlas import (
     EmbeddingAtlas,
     SnippetResolver,
@@ -186,6 +186,13 @@ class MirrorWorker(QObject):
     def compare_ab(self, kw: dict[str, Any]) -> None:
         try:
             self.snippet_cancel.set()
+            req_mid = str(kw.get("model_id") or "")
+            pipe = getattr(self.engine, "pipe", None)
+            if is_hosted_model_id(req_mid) or (not req_mid and self._is_hosted_pipe(pipe)):
+                raise RuntimeError(
+                    "A/B Compare requires a local model with Negative Sculpt support and cannot run on a remote hosted model. "
+                    "Download a free local model via '⬇ Get Models' to compare sculpted edits."
+                )
             base_id = uuid.uuid4().hex[:8]
             seed = int(kw.get("seed", -1))
             if seed < 0:
@@ -220,11 +227,15 @@ class MirrorWorker(QObject):
         finally:
             self.busy_done.emit()
 
+    @staticmethod
+    def _is_hosted_pipe(pipe: Any) -> bool:
+        return isinstance(pipe, HostedPipelineFacade) or getattr(pipe, "is_hosted", False) is True
+
     def _require_local_pipe(self, feature: str) -> Any:
         pipe = getattr(self.engine, "pipe", None)
         if pipe is None:
             raise RuntimeError("Load a model first.")
-        if getattr(pipe, "is_hosted", False):
+        if self._is_hosted_pipe(pipe):
             raise RuntimeError(
                 f"{feature} inspects local model weights and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to inspect its weights."
@@ -299,8 +310,9 @@ class MirrorWorker(QObject):
     @Slot(object, str)
     def resolve_snippets(self, items: list[dict[str, Any]], tier: str) -> None:
         try:
-            if getattr(self.engine, "pipe", None) is None or not items:
+            if not items:
                 return
+            self._require_local_pipe("3D Image Snippets")
             self.snippet_cancel.clear()
             self.status_msg.emit(f"Resolving {len(items)} 3D image snippet(s) ({tier})…")
             self.resolver.resolve_items(
@@ -340,9 +352,7 @@ class MirrorWorker(QObject):
     @Slot(str)
     def load_lora(self, path: str) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("Load Negative LoRA")
             info = self.engine.sculptor.load_lora(path, pipe)
             self.lora_loaded.emit(info)
         except Exception as exc:
@@ -366,6 +376,11 @@ class MirrorWorker(QObject):
             self.snippet_cancel.set()
             self.engine._cancel_event.clear()
             mid = str(kw.get("model_id") or "")
+            if is_hosted_model_id(mid):
+                raise RuntimeError(
+                    "Comic & Sheet requires a local Cosmos Image model and cannot run on a remote hosted model. "
+                    "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
+                )
             if mid and (getattr(self.engine, "pipe", None) is None or str(self.engine.model_id or "") != mid):
                 self.status_msg.emit(f"Loading {Path(mid).name}…")
                 st = self.engine.load_model(
@@ -374,9 +389,7 @@ class MirrorWorker(QObject):
                     offload_mode="auto",
                 )
                 self.model_loaded.emit(st)
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a native Cosmos Image model first.")
+            pipe = self._require_local_pipe("Comic & Sheet")
             preview_decoder = kw.get("preview_decoder")
             run_meta: dict[str, Any] = {}
             final_pils = run_consistent_cosmos_panels(
@@ -428,23 +441,19 @@ class MirrorWorker(QObject):
     @Slot(str, str)
     def scan_xray_2d(self, word: str, baseline: str) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("2D Brain X-Ray")
             self.status_msg.emit(f"Running 2D Brain X-Ray for “{word}”…")
             res = scan_concept_xray(pipe, search_word=word, baseline_word=baseline, device=self.engine.device)
             self.xray_2d_done.emit(res)
         except Exception as exc:
-            self.error.emit(f"2D Brain X-Ray failed: {exc}")
+            self._emit_error("scan_xray_2d", exc)
         finally:
             self.busy_done.emit()
 
     @Slot(str)
     def decode_dictionary(self, mode: str) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("Model Dictionary")
             key = str(self.engine.model_id or "model")
             self.status_msg.emit(f"Decoding Model Dictionary ({mode})…")
             res = decode_model_dictionary(
@@ -452,7 +461,7 @@ class MirrorWorker(QObject):
             )
             self.dict_done.emit(res)
         except Exception as exc:
-            self.error.emit(f"Model Dictionary decode failed: {exc}")
+            self._emit_error("decode_dictionary", exc)
         finally:
             self.busy_done.emit()
 
@@ -1033,7 +1042,9 @@ class MagicMirrorWindow(QMainWindow):
         if requested == "auto" and cur_device in ("cuda", "mps"):
             return
 
-        had_model = getattr(self.engine, "pipe", None) is not None or bool(getattr(self.engine, "model_id", None))
+        pipe = getattr(self.engine, "pipe", None)
+        had_hosted = MirrorWorker._is_hosted_pipe(pipe)
+        had_local_model = (pipe is not None or bool(getattr(self.engine, "model_id", None))) and not had_hosted
         try:
             st = self.engine.set_device(requested)
         except Exception as exc:
@@ -1047,7 +1058,7 @@ class MagicMirrorWindow(QMainWindow):
             apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
 
         self._sync_device_selector()
-        if had_model:
+        if had_local_model:
             self.lbl_active_model.setText("No model loaded yet")
         self._refresh_hw_pill(st)
         self._on_telemetry_snapshot(self.guard.sample_now())
@@ -1055,11 +1066,21 @@ class MagicMirrorWindow(QMainWindow):
         if requested == "auto" and new_device == "cpu":
             self._show_toast("No GPU detected — staying in CPU Mode", duration_ms=4000)
         elif new_device == "cpu":
-            msg = "Switched to CPU Mode (model unloaded · RAM-only safety guard)" if had_model else "Switched to CPU Mode (RAM-only safety guard)"
+            if had_hosted:
+                msg = "Switched local device to CPU Mode (Free Hosted model kept loaded)"
+            elif had_local_model:
+                msg = "Switched to CPU Mode (model unloaded · RAM-only safety guard)"
+            else:
+                msg = "Switched to CPU Mode (RAM-only safety guard)"
             self._show_toast(msg, duration_ms=4000)
         else:
             dev_name = str(st.get("device_name") or new_device.upper())
-            msg = f"Switched to GPU Mode: {dev_name} (model unloaded)" if had_model else f"Switched to GPU Mode: {dev_name}"
+            if had_hosted:
+                msg = f"Switched local device to GPU Mode: {dev_name} (Free Hosted model kept loaded)"
+            elif had_local_model:
+                msg = f"Switched to GPU Mode: {dev_name} (model unloaded)"
+            else:
+                msg = f"Switched to GPU Mode: {dev_name}"
             self._show_toast(msg, duration_ms=4000)
 
     def _set_busy(self, busy: bool) -> None:
@@ -1373,8 +1394,20 @@ class MagicMirrorWindow(QMainWindow):
         self._dismiss_recovery_banner()
         req_mid = str(kw.get("model_id") or "")
         is_hosted = is_hosted_model_id(req_mid) or (
-            not req_mid and bool(getattr(self.engine.pipe, "is_hosted", False))
+            not req_mid and MirrorWorker._is_hosted_pipe(getattr(self.engine, "pipe", None))
         )
+        if tab_id == "video_gen" and is_hosted:
+            info = map_exception_to_recovery(
+                "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) "
+                "and cannot run on a free hosted image model. Download a local video model "
+                "via '⬇ Get Models' or select one in the Video tab.",
+                operation="generate",
+            )
+            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
+            return
+        req_kw = dict(kw)
+        if tab_id == "video_gen":
+            req_kw["is_video"] = True
         action = "video_gen" if tab_id == "video_gen" else "image_gen"
         caps = getattr(self.engine, "capabilities", None) or {}
         spatial_stride = int(caps.get("spatial_stride", 16))
@@ -1384,17 +1417,17 @@ class MagicMirrorWindow(QMainWindow):
                 spatial_stride = 32
         if not is_hosted and not self._preflight_or_notify(
             action,
-            width=int(kw.get("width", 512)),
-            height=int(kw.get("height", 512)),
-            grid=int(kw.get("grid", 1)),
-            num_frames=int(kw.get("num_frames", 1)),
+            width=int(req_kw.get("width", 512)),
+            height=int(req_kw.get("height", 512)),
+            grid=int(req_kw.get("grid", 1)),
+            num_frames=int(req_kw.get("num_frames", 1)),
             is_video=(tab_id == "video_gen"),
-            use_liteca=bool(kw.get("teacache", False)),
+            use_liteca=bool(req_kw.get("teacache", False)),
             spatial_stride=spatial_stride,
         ):
             return
         self._set_busy(True)
-        self.sig_generate.emit(tab_id, kw)
+        self.sig_generate.emit(tab_id, req_kw)
 
     def _start_compare(self, kw: dict[str, Any]) -> None:
         if self._busy:
@@ -1402,6 +1435,18 @@ class MagicMirrorWindow(QMainWindow):
         self._last_operation = "compare_ab"
         self._last_retry_cb = self.image_tab.trigger_compare
         self._dismiss_recovery_banner()
+        req_mid = str(kw.get("model_id") or "")
+        is_hosted = is_hosted_model_id(req_mid) or (
+            not req_mid and MirrorWorker._is_hosted_pipe(getattr(self.engine, "pipe", None))
+        )
+        if is_hosted:
+            info = map_exception_to_recovery(
+                "A/B Compare requires a local model with Negative Sculpt support and cannot run on a remote hosted model. "
+                "Download a free local model via '⬇ Get Models' to compare sculpted edits.",
+                operation="compare_ab",
+            )
+            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
+            return
         if not self._preflight_or_notify(
             "image_gen",
             width=int(kw.get("width", 512)),

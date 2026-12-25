@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from engine import CATALOG_MODEL_PRESETS
+from hosted_backend import is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
@@ -88,6 +89,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._last_auto_neg: str = ""
 
         self._busy = False
+        self._is_hosted = False
         self._active_run_id = ""
         self._active_seeds: list[int] = []
         self._history: list[dict[str, Any]] = []
@@ -534,8 +536,30 @@ class VideoGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
+    _HOSTED_VIDEO_TOOLTIP = (
+        "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) — "
+        "select one above or download one via '⬇ Get Models'."
+    )
+
+    def _sync_hosted_capability_state(self) -> None:
+        mid = self.selected_model_id()
+        blocked = self._is_hosted and (not mid or is_hosted_model_id(mid))
+        if self._busy:
+            self.btn_gen.setEnabled(True)
+            self.btn_gen.setToolTip("Stop current video generation")
+            self.btn_next.setEnabled(False)
+            self.btn_next.setToolTip("")
+            return
+        self.btn_gen.setEnabled(not blocked)
+        self.btn_next.setEnabled(not blocked)
+        tip = self._HOSTED_VIDEO_TOOLTIP if blocked else ""
+        self.btn_gen.setToolTip(tip)
+        self.btn_next.setToolTip(tip)
+
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode and tiny video defaults on GPU-less devices unless saved overrides exist."""
+        """Sync hosted capability gating and auto-select Tiny CPU video defaults on GPU-less devices."""
+        self._is_hosted = is_hosted_status(status)
+        self._sync_hosted_capability_state()
         if not status.get("cpu_decode_default"):
             return
         mid = str(status.get("model_id") or self.selected_model_id() or "")
@@ -750,8 +774,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
+        for b in (self.btn_load, self.btn_browse, self.btn_mp4, self.btn_gif):
             b.setEnabled(not busy)
+        self._sync_hosted_capability_state()
         self.insights_drawer.set_busy(busy)
 
     def on_deactivated(self) -> None:
@@ -836,6 +861,7 @@ class VideoGenTab(BaseWorkspaceTab):
         if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
             self.edit_neg.setText(rec_neg)
             self._last_auto_neg = rec_neg
+        self._sync_hosted_capability_state()
 
     def _on_neg_preset_selected(self, idx: int) -> None:
         txt = self.combo_neg_preset.itemData(idx)
@@ -927,6 +953,7 @@ class VideoGenTab(BaseWorkspaceTab):
             "height": int(h),
             "num_frames": int(self.spin_frames.value()),
             "fps": int(self.spin_fps.value()),
+            "is_video": True,
             "seed": int(self.spin_seed.value()),
             "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
             "preview_stage": "x0",
