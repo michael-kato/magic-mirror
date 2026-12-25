@@ -59,6 +59,8 @@ except Exception:
 
 from native_runtime import (
     NativeLocalPipelineFacade,
+    _AsyncFramePresenter,
+    _AsyncVideoFramePresenter,
     discover_local_models,
     is_native_supported,
     load_native_local_model,
@@ -342,8 +344,12 @@ def _detect_device() -> tuple[str, torch.dtype, bool, str]:
     return "cpu", torch.float32, False, "CPU"
 
 
-def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
-    arr = (
+_LATENT_RGB_MAX_PREVIEW_SIDE = 256
+
+
+def _tensor_to_uint8_hwc(tensor: torch.Tensor) -> torch.Tensor:
+    """Convert [B, C, H, W] float tensor in [0, 1] to contiguous [B, H, W, C] uint8 on the same device."""
+    return (
         tensor.detach()
         .float()
         .clamp(0.0, 1.0)
@@ -351,9 +357,12 @@ def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
         .round()
         .to(torch.uint8)
         .permute(0, 2, 3, 1)
-        .cpu()
-        .numpy()
+        .contiguous()
     )
+
+
+def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
+    arr = _tensor_to_uint8_hwc(tensor).cpu().numpy()
     return [Image.fromarray(frame) for frame in arr]
 
 
@@ -479,6 +488,7 @@ class DiffusionEngine:
         self._cancel_event = threading.Event()
         self._last_run_videos: dict[str, list[list[Image.Image]]] = {}
         self._fallback_rgb_cache: dict[int, torch.Tensor] = {}
+        self._latent_rgb_cache: dict[tuple[str, int, str], torch.Tensor] = {}
 
     def get_status(self) -> dict[str, Any]:
         vram_used_gb = None
@@ -1132,19 +1142,38 @@ class DiffusionEngine:
         return latents
 
     def _get_latent_rgb_matrix(self, channels: int, device: torch.device) -> torch.Tensor:
+        cache = getattr(self, "_latent_rgb_cache", None)
+        if cache is None:
+            cache = {}
+            self._latent_rgb_cache = cache
+
         if channels == 4:
-            vals = LATENT_RGB_SDXL if self.family in ("sdxl", "pixart", "auraflow", "hunyuan") else LATENT_RGB_SD15
-            return torch.tensor(vals, device=device, dtype=torch.float32)
+            family_key = "sdxl" if self.family in ("sdxl", "pixart", "auraflow", "hunyuan") else "sd15"
+            key = (family_key, channels, str(device))
+            cached = cache.get(key)
+            if cached is None or cached.device != device:
+                vals = LATENT_RGB_SDXL if family_key == "sdxl" else LATENT_RGB_SD15
+                cached = torch.tensor(vals, device=device, dtype=torch.float32)
+                cache[key] = cached
+            return cached
         if channels == 16:
-            vals = LATENT_RGB_FLUX if self.family == "flux" else LATENT_RGB_SD3
-            return torch.tensor(vals, device=device, dtype=torch.float32)
+            family_key = "flux" if self.family == "flux" else "sd3"
+            key = (family_key, channels, str(device))
+            cached = cache.get(key)
+            if cached is None or cached.device != device:
+                vals = LATENT_RGB_FLUX if family_key == "flux" else LATENT_RGB_SD3
+                cached = torch.tensor(vals, device=device, dtype=torch.float32)
+                cache[key] = cached
+            return cached
         # Deterministic orthogonal projection for arbitrary channel DiTs (e.g. 32-ch Sana DC-AE)
-        cached = self._fallback_rgb_cache.get(channels)
+        key = ("fallback", channels, str(device))
+        cached = cache.get(key)
         if cached is None or cached.device != device:
             gen = torch.Generator(device="cpu").manual_seed(1337 + channels)
             mat = torch.randn(channels, 3, generator=gen)
             mat = mat / (mat.norm(dim=0, keepdim=True) + 1e-6) * 0.45
             cached = mat.to(device=device, dtype=torch.float32)
+            cache[key] = cached
             self._fallback_rgb_cache[channels] = cached
         return cached
 
@@ -1156,8 +1185,8 @@ class DiffusionEngine:
         decoder_mode: str,
         width: int,
         height: int,
-    ) -> list[list[Image.Image]]:
-        """Decode 5D video latents [B, C, T, H, W] into list[list[PIL.Image]] (batch x frames)."""
+    ) -> torch.Tensor:
+        """Decode 5D video latents [B, C, T, H, W] into contiguous [B, T, H, W, 3] uint8 tensor on device."""
         b, c, t, h, w = latents.shape
         max_w, max_h = min(width, 384), min(height, 384)
         scale = min(max_w / max(1, width), max_h / max(1, height))
@@ -1187,11 +1216,14 @@ class DiffusionEngine:
                 sh = getattr(vae_cfg, "shift_factor", 0.0) or 0.0
                 z = (z / sf) + sh
             vid = vae.decode(z, return_dict=False)[0]  # [B, 3, F, H, W] in [-1, 1]
-            vid = (vid.float() / 2.0 + 0.5).clamp(0.0, 1.0)
-            vb, _, vf, vh, vw = vid.shape
-            flat = vid.permute(0, 2, 1, 3, 4).reshape(vb * vf, 3, vh, vw)
-            pils = _tensor_to_pils(flat)
-            return [pils[i * vf : (i + 1) * vf] for i in range(vb)]
+            vid = (vid.detach().float() / 2.0 + 0.5).clamp(0.0, 1.0)
+            return (
+                vid.mul(255.0)
+                .round()
+                .to(torch.uint8)
+                .permute(0, 2, 3, 4, 1)
+                .contiguous()
+            )
 
         # Fast per-frame latent -> RGB projection for Wan 2.x temporal latents
         mat = self._get_latent_rgb_matrix(c, latents.device)
@@ -1201,8 +1233,7 @@ class DiffusionEngine:
         rgb = torch.nn.functional.interpolate(
             rgb, size=(prev_h, prev_w), mode="bilinear", align_corners=False
         )
-        pils = _tensor_to_pils(rgb)
-        return [pils[i * t : (i + 1) * t] for i in range(b)]
+        return _tensor_to_uint8_hwc(rgb).reshape(b, t, prev_h, prev_w, 3).contiguous()
 
     @torch.inference_mode()
     def _decode_preview(
@@ -1212,22 +1243,30 @@ class DiffusionEngine:
         decoder_mode: str,
         width: int,
         height: int,
-    ) -> list[Image.Image]:
+    ) -> torch.Tensor:
+        """Decode image latents into contiguous [B, H, W, 3] uint8 tensor on device."""
         if latents.ndim == 5:
-            videos = self._decode_video_preview(active_pipe, latents, decoder_mode, width, height)
-            return [v[len(v) // 2] for v in videos]
+            vid_u8 = self._decode_video_preview(active_pipe, latents, decoder_mode, width, height)
+            return vid_u8[:, vid_u8.shape[1] // 2].contiguous()
 
         latents = self._unpack_latents_if_needed(active_pipe, latents, width, height)
 
         if latents.ndim != 4:
             batch = latents.shape[0]
-            return [Image.new("RGB", (width, height), (20, 20, 26)) for _ in range(batch)]
+            scale = min(1.0, float(_LATENT_RGB_MAX_PREVIEW_SIDE) / float(max(width, height, 1)))
+            prev_w = max(1, min(width, int(round(width * scale))))
+            prev_h = max(1, min(height, int(round(height * scale))))
+            blank = torch.empty((batch, prev_h, prev_w, 3), dtype=torch.uint8)
+            blank[..., 0] = 20
+            blank[..., 1] = 20
+            blank[..., 2] = 26
+            return blank
 
         # Pixel-space diffusion transformers (no VAE, 3-channel RGB latents directly)
         vae = getattr(active_pipe, "vae", None)
         if vae is None and latents.shape[1] == 3:
             rgb = (latents.float() / 2.0 + 0.5).clamp(0.0, 1.0)
-            return _tensor_to_pils(rgb)
+            return _tensor_to_uint8_hwc(rgb)
 
         mode = decoder_mode
         if mode == "taesd" and self.taesd is None:
@@ -1237,10 +1276,14 @@ class DiffusionEngine:
             mat = self._get_latent_rgb_matrix(latents.shape[1], latents.device)
             rgb = torch.einsum("bchw,cd->bdhw", latents.float(), mat)
             rgb = (rgb * 0.5 + 0.5).clamp(0.0, 1.0)
-            rgb = torch.nn.functional.interpolate(
-                rgb, size=(height, width), mode="bilinear", align_corners=False
-            )
-            return _tensor_to_pils(rgb)
+            scale = min(1.0, float(_LATENT_RGB_MAX_PREVIEW_SIDE) / float(max(width, height, 1)))
+            prev_w = max(1, min(width, int(round(width * scale))))
+            prev_h = max(1, min(height, int(round(height * scale))))
+            if rgb.shape[-2] != prev_h or rgb.shape[-1] != prev_w:
+                rgb = torch.nn.functional.interpolate(
+                    rgb, size=(prev_h, prev_w), mode="bilinear", align_corners=False
+                )
+            return _tensor_to_uint8_hwc(rgb)
 
         if mode == "taesd" and self.taesd is not None:
             tae_ch = getattr(self.taesd.config, "latent_channels", latents.shape[1])
@@ -1250,7 +1293,7 @@ class DiffusionEngine:
                 z = (latents.to(device=self.taesd.device, dtype=self.taesd.dtype) / sf) + sh
                 decoded = self.taesd.decode(z, return_dict=False)[0]
                 decoded = (decoded / 2.0 + 0.5).clamp(0.0, 1.0)
-                return _tensor_to_pils(decoded)
+                return _tensor_to_uint8_hwc(decoded)
 
         # Full VAE decode (handles scaling_factor, shift_factor, latents_mean/std)
         if vae is not None:
@@ -1268,13 +1311,13 @@ class DiffusionEngine:
                 z = (z / scaling_factor) + shift_factor
             decoded = vae.decode(z, return_dict=False)[0]
             decoded = (decoded / 2.0 + 0.5).clamp(0.0, 1.0)
-            return _tensor_to_pils(decoded)
+            return _tensor_to_uint8_hwc(decoded)
 
         # Last-resort projection
         mat = self._get_latent_rgb_matrix(latents.shape[1], latents.device)
         rgb = torch.einsum("bchw,cd->bdhw", latents.float(), mat)
         rgb = (rgb * 0.5 + 0.5).clamp(0.0, 1.0)
-        return _tensor_to_pils(rgb)
+        return _tensor_to_uint8_hwc(rgb)
 
     def generate_stream(
         self,
@@ -1705,11 +1748,33 @@ class DiffusionEngine:
                 }
             )
 
+            # Async pinned-memory preview presenters (4D FIFO images, 5D coalescing video)
+            image_presenter: _AsyncFramePresenter | None = None
+            video_presenter: _AsyncVideoFramePresenter | None = None
+
+            def _submit_image_preview(u8_tensor: torch.Tensor, payload: dict[str, Any]) -> None:
+                nonlocal image_presenter
+                if image_presenter is None:
+                    image_presenter = _AsyncFramePresenter(emit, cancel_event=self._cancel_event)
+                image_presenter.submit_gpu_uint8(u8_tensor, payload)
+
+            def _submit_video_preview(u8_tensor: torch.Tensor, payload: dict[str, Any]) -> None:
+                nonlocal video_presenter
+                if video_presenter is None:
+                    video_presenter = _AsyncVideoFramePresenter(emit, cancel_event=self._cancel_event)
+                video_presenter.submit_gpu_uint8(u8_tensor, payload)
+
+            def _flush_presenters(*, drop_pending: bool = False) -> None:
+                if image_presenter is not None:
+                    image_presenter.flush(drop_pending=drop_pending)
+                if video_presenter is not None:
+                    video_presenter.flush(drop_pending=drop_pending)
+
             # One-shot forward pre-hook (with kwargs!) on transformer or unet to capture Step 0 initial noise
             hook_handle = None
 
             def capture_step0(_module: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-                if step_state["step0_done"]:
+                if step_state["step0_done"] or self._cancel_event.is_set():
                     return
                 step_state["step0_done"] = True
                 try:
@@ -1741,18 +1806,17 @@ class DiffusionEngine:
                             "step_ms": 0,
                         }
                         if init_latents.ndim == 5:
-                            videos = self._decode_video_preview(
+                            vid_u8 = self._decode_video_preview(
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
                             step0_payload["is_video"] = True
-                            step0_payload["pil_videos"] = videos
+                            _submit_video_preview(vid_u8, step0_payload)
                         else:
-                            pils = self._decode_preview(
+                            img_u8 = self._decode_preview(
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
                             step0_payload["is_video"] = False
-                            step0_payload["pil_images"] = pils
-                        emit(step0_payload)
+                            _submit_image_preview(img_u8, step0_payload)
                 except Exception:
                     log_warning("preview failed")
 
@@ -1827,7 +1891,7 @@ class DiffusionEngine:
 
                     try:
                         if target.ndim == 5:
-                            videos = self._decode_video_preview(
+                            vid_u8 = self._decode_video_preview(
                                 active_pipe, target, req.preview_decoder, width, height
                             )
                             now = time.perf_counter()
@@ -1843,11 +1907,10 @@ class DiffusionEngine:
                                 "elapsed_ms": int((now - t_start) * 1000),
                                 "step_ms": step_ms,
                                 "is_video": True,
-                                "pil_videos": videos,
                             }
-                            emit(step_payload)
+                            _submit_video_preview(vid_u8, step_payload)
                         else:
-                            pils = self._decode_preview(active_pipe, target, req.preview_decoder, width, height)
+                            img_u8 = self._decode_preview(active_pipe, target, req.preview_decoder, width, height)
                             now = time.perf_counter()
                             step_ms = int((now - last_step_t) * 1000)
                             last_step_t = now
@@ -1861,9 +1924,8 @@ class DiffusionEngine:
                                 "elapsed_ms": int((now - t_start) * 1000),
                                 "step_ms": step_ms,
                                 "is_video": False,
-                                "pil_images": pils,
                             }
-                            emit(step_payload)
+                            _submit_image_preview(img_u8, step_payload)
                     except Exception:
                         log_warning("preview decode failed")
 
@@ -1893,6 +1955,7 @@ class DiffusionEngine:
                     result = active_pipe(**call_kwargs)
 
                 if self._cancel_event.is_set():
+                    _flush_presenters(drop_pending=True)
                     emit(
                         {
                             "type": "cancelled",
@@ -1901,6 +1964,8 @@ class DiffusionEngine:
                         }
                     )
                     return
+
+                _flush_presenters(drop_pending=False)
 
                 now = time.perf_counter()
                 step_ms = int((now - last_step_t) * 1000)
@@ -1960,6 +2025,7 @@ class DiffusionEngine:
                     complete_payload["token_maps"] = token_maps
                 emit(complete_payload)
             except _GenerationCancelled:
+                _flush_presenters(drop_pending=True)
                 emit(
                     {
                         "type": "cancelled",
@@ -1968,6 +2034,7 @@ class DiffusionEngine:
                     }
                 )
             except Exception as exc:
+                _flush_presenters(drop_pending=True)
                 emit(
                     {
                         "type": "error",
@@ -1976,6 +2043,7 @@ class DiffusionEngine:
                     }
                 )
             finally:
+                _flush_presenters(drop_pending=True)
                 if req.bypass_sculptor:
                     self.sculptor.lora_enabled = prev_lora_enabled
                     self.sculptor.dampen_enabled = prev_dampen_enabled

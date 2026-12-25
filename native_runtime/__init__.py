@@ -5,6 +5,7 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 configure_gpu_env()
 configure_torch_backends()
 
+from .async_presenter import _AsyncFramePresenter, _AsyncVideoFramePresenter
 from .backend import (
     NativeLocalPipelineFacade,
     discover_local_models,
@@ -15,6 +16,8 @@ from .backend import (
 
 __all__ = [
     "NativeLocalPipelineFacade",
+    "_AsyncFramePresenter",
+    "_AsyncVideoFramePresenter",
     "discover_local_models",
     "is_native_supported",
     "load_native_local_model",
