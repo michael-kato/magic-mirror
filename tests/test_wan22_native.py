@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from native_runtime import backend
+from native_runtime import backend, gguf_loader, wan22_dit
 from native_runtime.gguf_loader import (
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -32,8 +32,10 @@ from native_runtime.wan22_dit import (
     Wan22TI2VDiT,
     _apply_per_frame_gate_residual,
     _apply_per_frame_shift_scale,
+    _batched_cfg_within_memory_budget,
     build_wan22_sigmas,
     detect_wan22_ti2v_arch,
+    sample_wan22_video_streaming,
 )
 from native_runtime.wan22_vae import (
     Wan22LatentFormat,
@@ -42,7 +44,13 @@ from native_runtime.wan22_vae import (
     patchify_5d,
     unpatchify_5d,
 )
-from resource_guard import compute_video_token_count
+from resource_guard import (
+    GuardPolicy,
+    MemorySafetyError,
+    ResourceGuard,
+    ResourceSnapshot,
+    compute_video_token_count,
+)
 
 
 def _pack_q8_0(arr: np.ndarray) -> bytes:
@@ -779,4 +787,393 @@ def test_wan22_video_stream_full_vae_live_preview_and_dit_restore(
     assert out_steps == 0
     assert cancel_emitted == []
     assert cancel_facade.moves == ["dit", "vae", "dit"]
+
+
+class _CountingDiTWrapper:
+    """Thin proxy around a Wan22TI2VDiT (or callable) that records batch sizes per forward call."""
+
+    def __init__(self, dit: Any, *, fail_on_batch_exc: BaseException | None = None) -> None:
+        self._dit = dit
+        self._fail_on_batch_exc = fail_on_batch_exc
+        self.batch_sizes: list[int] = []
+        self.t_shapes: list[tuple[int, ...]] = []
+
+    def __call__(self, x_lat: torch.Tensor, timesteps: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        self.batch_sizes.append(int(x_lat.shape[0]))
+        self.t_shapes.append(tuple(timesteps.shape))
+        if self._fail_on_batch_exc is not None and x_lat.shape[0] > 1:
+            raise self._fail_on_batch_exc
+        return self._dit(x_lat, timesteps, context)
+
+
+def _disabled_guard() -> ResourceGuard:
+    return ResourceGuard(GuardPolicy(enabled=False))
+
+
+def test_wan22_batched_cfg_call_count_24_steps_and_parity_t2v_i2v(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    # 1) 24-step run with half_step_cfg=False invokes dit 24 times (B=2) instead of 48
+    fast_dit = _CountingDiTWrapper(lambda x, _t, c: x * 0.05 + c.mean(dim=(1, 2)).view(-1, 1, 1, 1, 1))
+    cond_pos_fast = torch.ones((1, 4, 8), dtype=torch.float32)
+    cond_neg_fast = -torch.ones((1, 4, 8), dtype=torch.float32)
+    out_24 = sample_wan22_video_streaming(
+        dit=fast_dit,  # type: ignore[arg-type]
+        cond_pos=cond_pos_fast,
+        cond_neg=cond_neg_fast,
+        seeds=[42],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=24,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+    assert out_24.shape == (1, 48, 2, 4, 4)
+    assert len(fast_dit.batch_sizes) == 24
+    assert all(b == 2 for b in fast_dit.batch_sizes)
+
+    # 2) Numerical parity with real Wan22TI2VDiT for T2V ((B,) timesteps) and I2V ((B, T_lat) timesteps)
+    torch.manual_seed(123)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=2, dtype=torch.float32)
+    cond_pos = torch.randn(1, 5, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 5, 64, dtype=torch.float32)
+    cond_f0 = torch.randn(1, 48, 2, 4, 4, dtype=torch.float32)
+
+    for mode, f0_lat, sampler_name in (
+        ("t2v_euler", None, "euler"),
+        ("i2v_euler", cond_f0, "euler"),
+        ("i2v_multistep", cond_f0, "res_multistep"),
+    ):
+        batched_proxy = _CountingDiTWrapper(dit)
+        out_batched = sample_wan22_video_streaming(
+            dit=batched_proxy,  # type: ignore[arg-type]
+            cond_pos=cond_pos,
+            cond_neg=cond_neg,
+            seeds=[7],
+            width=64,
+            height=64,
+            num_frames=5,
+            steps=3,
+            cfg=5.0,
+            half_step_cfg=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            cancel_event=threading.Event(),
+            emit_video_preview=lambda *_a: None,
+            cond_frame0_lat_in=f0_lat,
+            sampler_name=sampler_name,
+            guard=_disabled_guard(),
+        )
+        assert batched_proxy.batch_sizes == [2, 2, 2], mode
+        if f0_lat is not None:
+            assert all(ts == (2, 2) for ts in batched_proxy.t_shapes), mode
+            assert torch.allclose(out_batched[:, :, 0], f0_lat[:, :, 0], atol=1e-6), mode
+        else:
+            assert all(ts == (2,) for ts in batched_proxy.t_shapes), mode
+
+        # Force sequential CFG via budget guard to verify exact numerical parity
+        seq_proxy = _CountingDiTWrapper(dit)
+        with monkeypatch.context() as mp:
+            mp.setattr(wan22_dit, "_batched_cfg_within_memory_budget", lambda **_kw: False)
+            out_seq = sample_wan22_video_streaming(
+                dit=seq_proxy,  # type: ignore[arg-type]
+                cond_pos=cond_pos,
+                cond_neg=cond_neg,
+                seeds=[7],
+                width=64,
+                height=64,
+                num_frames=5,
+                steps=3,
+                cfg=5.0,
+                half_step_cfg=False,
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                cancel_event=threading.Event(),
+                emit_video_preview=lambda *_a: None,
+                cond_frame0_lat_in=f0_lat,
+                sampler_name=sampler_name,
+                guard=_disabled_guard(),
+            )
+        assert seq_proxy.batch_sizes == [1, 1, 1, 1, 1, 1], mode
+        assert torch.allclose(out_batched, out_seq, atol=1e-5, rtol=1e-5), mode
+
+
+def test_wan22_batched_cfg_half_step_previews_and_final_step_batching() -> None:
+    import threading
+
+    torch.manual_seed(11)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1, dtype=torch.float32)
+    proxy = _CountingDiTWrapper(dit)
+    previews: list[tuple[float, str]] = []
+
+    sample_wan22_video_streaming(
+        dit=proxy,  # type: ignore[arg-type]
+        cond_pos=torch.randn(1, 4, 64, dtype=torch.float32),
+        cond_neg=torch.randn(1, 4, 64, dtype=torch.float32),
+        seeds=[99],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=4,
+        cfg=5.0,
+        half_step_cfg=True,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda _lat, step, stage, _w, _h: previews.append((step, stage)),
+        guard=_disabled_guard(),
+    )
+
+    # Steps 0, 1, 2 run sequentially (2 calls each) with cfg½ previews; step 3 batches into 1 call (B=2)
+    assert proxy.batch_sizes == [1, 1, 1, 1, 1, 1, 2]
+    half_steps = [step for step, stage in previews if stage == "cfg½"]
+    assert half_steps == [0.5, 1.5, 2.5]
+    x0_steps = [step for step, stage in previews if stage == "x0"]
+    assert x0_steps == [1, 2, 3]
+
+
+def test_wan22_batched_cfg_fallbacks_mismatched_cond_budget_and_oom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    torch.manual_seed(55)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1, dtype=torch.float32)
+
+    # 1) Mismatched conditioning sequence lengths -> sequential fallback
+    mismatch_proxy = _CountingDiTWrapper(dit)
+    out_mismatch = sample_wan22_video_streaming(
+        dit=mismatch_proxy,  # type: ignore[arg-type]
+        cond_pos=torch.randn(1, 6, 64, dtype=torch.float32),
+        cond_neg=torch.randn(1, 4, 64, dtype=torch.float32),
+        seeds=[1],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=2,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+    assert out_mismatch.shape == (1, 48, 2, 4, 4)
+    assert mismatch_proxy.batch_sizes == [1, 1, 1, 1]
+
+    # 2) Token ceiling & VRAM headroom guard helper checks on CUDA
+    guard = ResourceGuard(
+        GuardPolicy(
+            enabled=True,
+            max_safe_video_tokens_16g=100,
+            min_vram_free_gb=2.5,
+            emergency_vram_free_gb=1.25,
+            emergency_gtt_spill_gb=3.0,
+        )
+    )
+    def _make_snap(*, vram_free_gb: float = 8.0, gtt_used_gb: float = 0.2) -> ResourceSnapshot:
+        return ResourceSnapshot(
+            timestamp=0.0,
+            vram_total_gb=16.0,
+            vram_used_gb=16.0 - vram_free_gb,
+            vram_free_gb=vram_free_gb,
+            gtt_used_gb=gtt_used_gb,
+            ram_total_gb=32.0,
+            ram_avail_gb=20.0,
+        )
+
+    cuda_dev = torch.device("cuda")
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=8.0, gtt_used_gb=0.2))
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=50, max_tokens=100) is True
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=51, max_tokens=100) is False
+
+    # Low VRAM headroom blocks batching
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=1.8, gtt_used_gb=0.2))
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=40, max_tokens=100) is False
+
+    # Elevated GTT spillover blocks batching
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=8.0, gtt_used_gb=2.5))
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=40, max_tokens=100) is False
+
+    # End-to-end token ceiling > max_tokens // 2 falls back cleanly to sequential
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=8.0, gtt_used_gb=0.2))
+    orig_budget_fn = wan22_dit._batched_cfg_within_memory_budget
+    # width=128, height=128, num_frames=5 -> t_lat=2, (128//32)*(128//32)=16 -> n_tokens=32; max_tokens=50 -> 2*32=64 > 50
+    budget_proxy = _CountingDiTWrapper(dit)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            wan22_dit,
+            "_batched_cfg_within_memory_budget",
+            lambda **kw: orig_budget_fn(
+                device=cuda_dev,
+                active_guard=guard,
+                n_tokens=kw["n_tokens"],
+                max_tokens=50,
+            ),
+        )
+        sample_wan22_video_streaming(
+            dit=budget_proxy,  # type: ignore[arg-type]
+            cond_pos=torch.randn(1, 4, 64, dtype=torch.float32),
+            cond_neg=torch.randn(1, 4, 64, dtype=torch.float32),
+            seeds=[2],
+            width=128,
+            height=128,
+            num_frames=5,
+            steps=2,
+            cfg=5.0,
+            half_step_cfg=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            cancel_event=threading.Event(),
+            emit_video_preview=lambda *_a: None,
+            guard=_disabled_guard(),
+        )
+    assert budget_proxy.batch_sizes == [1, 1, 1, 1]
+
+    # 3) Simulated torch.cuda.OutOfMemoryError and MemorySafetyError fall back, clear cache, and disable batching
+    cond_pos = torch.randn(1, 4, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 4, 64, dtype=torch.float32)
+    ref_proxy = _CountingDiTWrapper(dit)
+    ref_out = sample_wan22_video_streaming(
+        dit=ref_proxy,  # type: ignore[arg-type]
+        cond_pos=cond_pos,
+        cond_neg=cond_neg,
+        seeds=[3],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=3,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+
+    for exc in (torch.cuda.OutOfMemoryError("simulated CUDA OOM"), MemorySafetyError("simulated VRAM low")):
+        empty_cache_calls = 0
+
+        def _count_empty_cache() -> None:
+            nonlocal empty_cache_calls
+            empty_cache_calls += 1
+
+        oom_proxy = _CountingDiTWrapper(dit, fail_on_batch_exc=exc)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "empty_cache", _count_empty_cache)
+            out_oom = sample_wan22_video_streaming(
+                dit=oom_proxy,  # type: ignore[arg-type]
+                cond_pos=cond_pos,
+                cond_neg=cond_neg,
+                seeds=[3],
+                width=64,
+                height=64,
+                num_frames=5,
+                steps=3,
+                cfg=5.0,
+                half_step_cfg=False,
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                cancel_event=threading.Event(),
+                emit_video_preview=lambda *_a: None,
+                guard=_disabled_guard(),
+            )
+        # Step 0 attempts B=2 (fails), retries sequentially [1, 1]; steps 1 & 2 stay sequential [1, 1, 1, 1]
+        assert oom_proxy.batch_sizes == [2, 1, 1, 1, 1, 1, 1]
+        assert empty_cache_calls == 1
+        assert torch.allclose(out_oom, ref_out, atol=1e-5, rtol=1e-5)
+
+
+def test_wan22_batched_cfg_halves_gguf_dequantization_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    torch.manual_seed(77)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1, dtype=torch.float32)
+    # Quantize every GGUFLinear layer with in_features divisible by 32 into Q8_0
+    quantized_layers = 0
+    for mod in dit.modules():
+        if isinstance(mod, GGUFLinear) and mod.in_features % 32 == 0 and mod.weight is not None:
+            w_np = mod.weight.detach().float().numpy()
+            raw = _pack_q8_0(w_np)
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(mod.out_features, mod.in_features // 32, 34)
+            scales = torch.from_numpy(arr[:, :, :2].copy().view(np.float16).reshape(mod.out_features, mod.in_features // 32))
+            qdata = torch.from_numpy(arr[:, :, 2:].copy().view(np.int8).reshape(mod.out_features, mod.in_features))
+            mod.set_gguf_weight(qdata, scales, GGML_TYPE_Q8_0, torch.float32)
+            quantized_layers += 1
+    assert quantized_layers > 0
+
+    dequant_calls = 0
+    orig_dequant = gguf_loader.dequantize_gguf_tensor
+
+    def _counting_dequant(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return orig_dequant(*args, **kwargs)
+
+    monkeypatch.setattr(gguf_loader, "dequantize_gguf_tensor", _counting_dequant)
+
+    cond_pos = torch.randn(1, 4, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 4, 64, dtype=torch.float32)
+
+    # Batched CFG (half_step_cfg=False)
+    dequant_calls = 0
+    out_batched = sample_wan22_video_streaming(
+        dit=dit,
+        cond_pos=cond_pos,
+        cond_neg=cond_neg,
+        seeds=[5],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=4,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+    batched_dequant_calls = dequant_calls
+
+    # Forced sequential CFG
+    dequant_calls = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(wan22_dit, "_batched_cfg_within_memory_budget", lambda **_kw: False)
+        out_seq = sample_wan22_video_streaming(
+            dit=dit,
+            cond_pos=cond_pos,
+            cond_neg=cond_neg,
+            seeds=[5],
+            width=64,
+            height=64,
+            num_frames=5,
+            steps=4,
+            cfg=5.0,
+            half_step_cfg=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            cancel_event=threading.Event(),
+            emit_video_preview=lambda *_a: None,
+            guard=_disabled_guard(),
+        )
+    seq_dequant_calls = dequant_calls
+
+    assert batched_dequant_calls == 4 * quantized_layers
+    assert seq_dequant_calls == 8 * quantized_layers
+    assert batched_dequant_calls * 2 == seq_dequant_calls
+    assert torch.allclose(out_batched, out_seq, atol=1e-5, rtol=1e-5)
+
 
