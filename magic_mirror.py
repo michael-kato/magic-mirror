@@ -1080,6 +1080,12 @@ class MagicMirrorWindow(QMainWindow):
         )
         self._dismiss_recovery_banner()
         action = "video_gen" if tab_id == "video_gen" else "image_gen"
+        caps = getattr(self.engine, "capabilities", None) or {}
+        spatial_stride = int(caps.get("spatial_stride", 16))
+        if tab_id == "video_gen" and spatial_stride == 16:
+            sel_mid = self.video_tab.selected_model_id().lower()
+            if "wan2.2" in sel_mid or "ti2v" in sel_mid:
+                spatial_stride = 32
         if not self._preflight_or_notify(
             action,
             width=int(kw.get("width", 512)),
@@ -1088,6 +1094,7 @@ class MagicMirrorWindow(QMainWindow):
             num_frames=int(kw.get("num_frames", 1)),
             is_video=(tab_id == "video_gen"),
             use_liteca=bool(kw.get("teacache", False)),
+            spatial_stride=spatial_stride,
         ):
             return
         self._set_busy(True)

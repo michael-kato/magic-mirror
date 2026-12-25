@@ -191,7 +191,7 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_fr = QLabel("Frames")
         lbl_fr.setObjectName("MutedText")
         self.spin_frames = QSpinBox()
-        self.spin_frames.setRange(5, 37)
+        self.spin_frames.setRange(5, 81)
         self.spin_frames.setSingleStep(4)
         self.spin_frames.setValue(25)
         self.spin_frames.setFixedWidth(64)
@@ -206,11 +206,12 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_res = QLabel("Resolution")
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
-        for w, h in ((832, 480), (960, 544), (1024, 576), (704, 416), (640, 384), (512, 512), (480, 640), (384, 640)):
+        for w, h in ((1280, 704), (832, 480), (960, 544), (1024, 576), (704, 480), (704, 416), (640, 384), (512, 512), (480, 640), (384, 640)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
+        self.combo_res.setCurrentIndex(1)  # default 832 × 480
         self.combo_res.setToolTip(
-            "Cosmos 720p checkpoints need >=832×480 (13–17f) or 1024×576 (9f) for crisp detail; "
-            "480p checkpoints work cleanly at 640×384 (up to 25–33f)."
+            "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride); "
+            "Cosmos 720p needs >=832×480 (13–17f) or 1024×576 (9f)."
         )
         self.combo_res.setFixedWidth(116)
 
@@ -652,7 +653,7 @@ class VideoGenTab(BaseWorkspaceTab):
     def _on_browse_model(self) -> None:
         models_dir = Path.home() / "models"
         start_dir = str(models_dir) if models_dir.is_dir() else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", start_dir, "Models (*.safetensors *.ckpt)")
+        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", start_dir, "Models (*.safetensors *.gguf *.ckpt)")
         if not path:
             return
         te_files = (

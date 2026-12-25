@@ -359,6 +359,7 @@ class ResourceGuard:
         is_background: bool = False,
         snippet_count: int = 1,
         use_liteca: bool = False,
+        spatial_stride: int = 16,
     ) -> PreflightDecision:
         """
         Estimate VRAM & System RAM needed for `action` and compare against live system headroom.
@@ -472,14 +473,14 @@ class ResourceGuard:
 
         if action == "video_gen":
             frames = max(5, int(num_frames))
-            tokens = compute_video_token_count(width, height, frames)
+            tokens = compute_video_token_count(width, height, frames, spatial_stride=spatial_stride)
             max_toks = get_safe_video_token_limit(snap.vram_total_gb, default_16g=p.max_safe_video_tokens_16g)
             if tokens > max_toks:
                 return PreflightDecision(
                     False,
                     "block",
                     f"Blocked video run ({frames}f @ {width}×{height} = {tokens:,} 3D tokens > safe limit {max_toks:,}).",
-                    suggestion="Use 832×480 (up to 17f), 1024×576 (9f), or 640×384 (up to 33f) to stay safely within 16 GB ROCm limits.",
+                    suggestion="Use 832×480 (up to 17f for Cosmos / 49f for Wan 2.2), 1024×576, or lower frames to stay safely within 16 GB ROCm limits.",
                     estimated_vram_gb=est_vram,
                     snapshot=snap,
                 )
@@ -519,12 +520,13 @@ class ResourceGuard:
         return PreflightDecision(True, "ok", "Preflight OK", snapshot=snap)
 
 
-def compute_video_token_count(width: int, height: int, num_frames: int) -> int:
-    """Compute 3D video DiT patch token count S = t_lat * (H//16) * (W//16)."""
-    w = max(256, (int(width) // 16) * 16)
-    h = max(256, (int(height) // 16) * 16)
+def compute_video_token_count(width: int, height: int, num_frames: int, spatial_stride: int = 16) -> int:
+    """Compute 3D video DiT patch token count S = t_lat * (H // stride) * (W // stride)."""
+    stride = max(8, int(spatial_stride))
+    w = max(256, (int(width) // stride) * stride)
+    h = max(256, (int(height) // stride) * stride)
     t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
-    return t_lat * (h // 16) * (w // 16)
+    return t_lat * (h // stride) * (w // stride)
 
 
 def get_safe_video_token_limit(vram_total_gb: float | None = None, default_16g: int = 9000) -> int:
