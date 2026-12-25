@@ -1,6 +1,7 @@
 """Automated WCAG 2.1 AA contrast, QSS state coverage, and Qt keyboard accessibility tests."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import sys
@@ -17,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 def _install_optional_ml_stubs() -> None:
     """Allow headless Qt tests to run in environments without torch/diffusers installed."""
-    if "torch" not in sys.modules:
+    if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
         torch_stub = types.ModuleType("torch")
         torch_stub.cuda = types.SimpleNamespace(
             is_available=lambda: False,
@@ -55,10 +56,10 @@ def _install_optional_ml_stubs() -> None:
             return object
 
     for mod_name in ("diffusers", "transformers"):
-        if mod_name not in sys.modules:
+        if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
             sys.modules[mod_name] = _AnyAttrModule(mod_name)
 
-    if "safetensors" not in sys.modules:
+    if "safetensors" not in sys.modules and importlib.util.find_spec("safetensors") is None:
         st_mod = types.ModuleType("safetensors")
         st_torch = types.ModuleType("safetensors.torch")
         st_torch.load_file = lambda *_a, **_kw: {}
@@ -74,14 +75,20 @@ import pytest
 from PySide6.QtCore import QtMsgType, qInstallMessageHandler
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
+from assets import load_text_asset
+from help_guide import HelpAboutDialog
+from resource_guard import ResourceGuard, ResourceSnapshot, VramProcess
 from tabs.comic_tab import ComicTab
 from tabs.common import (
     BUTTON_ID_SELECTORS,
     MAGIC_MIRROR_STYLE,
+    THEME_ALPHA_TOKENS,
     THEME_TOKENS,
     build_magic_mirror_style,
 )
+from tabs.guard_dialog import SystemGuardDialog
 from tabs.image_tab import ImageGenTab
+from tabs.model_hub_dialog import ModelHubDialog
 from tabs.model_viewer_tab import ModelViewerTab
 from tabs.sculpt_tab import SculptTab
 from tabs.video_tab import VideoGenTab
@@ -91,12 +98,14 @@ REQUIRED_BUTTON_IDS: tuple[str, ...] = (
     "#TealBtn",
     "#StopBtn",
     "#EraseBtn",
+    "#DangerBtn",
     "#GhostBtn",
     "#SegBtn",
     "#ChipBtn",
     "#PresetPill",
     "#GuardPillBtn",
     "#BoosterChip",
+    "#DemoPillActionBtn",
     "#ErrorRetryBtn",
     "#ErrorCopyBtn",
 )
@@ -112,6 +121,7 @@ REQUIRED_FOCUS_WIDGETS: tuple[str, ...] = (
     "QSlider",
     "QTabWidget#MainTabs > QTabBar::tab",
     "QListWidget",
+    "QTableWidget",
 )
 
 WCAG_AA_MIN_CONTRAST = 4.5
@@ -210,6 +220,17 @@ def test_theme_tokens_and_builder_export() -> None:
     assert MAGIC_MIRROR_STYLE == build_magic_mirror_style(THEME_TOKENS)
     custom = build_magic_mirror_style({"primary_bg": "#123456"})
     assert "#123456" in custom
+    assert isinstance(THEME_ALPHA_TOKENS, dict)
+    assert len(THEME_ALPHA_TOKENS) >= 6
+    for key, val in THEME_ALPHA_TOKENS.items():
+        assert re.fullmatch(r"rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)", val), (
+            f"Alpha token {key!r} has invalid rgba value {val!r}"
+        )
+    custom_alpha = build_magic_mirror_style(alpha_tokens={"overlay_toast_bg": "rgba(1, 2, 3, 200)"})
+    assert "rgba(1, 2, 3, 200)" in custom_alpha
+    raw_qss = load_text_asset("magic_mirror.qss")
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", raw_qss), "assets/magic_mirror.qss must not contain hardcoded hex colors"
+    assert "rgba(" not in raw_qss, "assets/magic_mirror.qss must not contain hardcoded rgba(...) overlays"
     assert set(REQUIRED_BUTTON_IDS).issubset(set(BUTTON_ID_SELECTORS))
 
 
@@ -293,6 +314,14 @@ def test_focus_rules_exist_for_all_button_ids(btn_id: str) -> None:
         ("#StopBtn:hover:enabled", "stop_fg", "stop_hover_bg"),
         ("#EraseBtn", "erase_fg", "erase_bg"),
         ("#EraseBtn:hover:enabled", "erase_fg", "erase_hover_bg"),
+        ("#DangerBtn", "danger_fg", "danger_bg"),
+        ("#DangerBtn:hover:enabled", "danger_fg", "danger_hover_bg"),
+        ("#DemoPillActionBtn", "demo_action_fg", "demo_action_bg"),
+        ("#DemoPillActionBtn:hover:enabled", "demo_action_hover_fg", "accent_teal"),
+        ("#GuardPillBtn[severity=warn]", "severity_warn_fg", "severity_warn_bg"),
+        ("#GuardPillBtn[severity=warn]:hover:enabled", "severity_warn_hover_fg", "severity_warn_hover_bg"),
+        ("#GuardPillBtn[severity=critical]", "severity_critical_fg", "severity_critical_bg"),
+        ("#GuardPillBtn[severity=critical]:hover:enabled", "severity_critical_hover_fg", "severity_critical_hover_bg"),
         ("#GhostBtn", "ghost_fg", "ghost_bg"),
         ("#GhostBtn:hover:enabled", "ghost_fg", "ghost_hover_bg"),
         ("#SegBtn", "seg_fg", "seg_bg"),
@@ -331,6 +360,20 @@ def test_rendered_qss_button_selectors_pass_wcag_aa_contrast() -> None:
         ("#StopBtn", "#StopBtn:hover:enabled"),
         ("#EraseBtn", "#EraseBtn"),
         ("#EraseBtn", "#EraseBtn:hover:enabled"),
+        ("#DangerBtn", "#DangerBtn"),
+        ("#DangerBtn", "#DangerBtn:hover:enabled"),
+        ("#DangerBtn", "#DangerBtn:disabled"),
+        ("#DemoPillActionBtn", "#DemoPillActionBtn"),
+        ("#DemoPillActionBtn", "#DemoPillActionBtn:hover:enabled"),
+        ("#DemoPillActionBtn", "#DemoPillActionBtn:disabled"),
+        ("#GuardPillBtn", '#GuardPillBtn[severity="warn"]'),
+        ("#GuardPillBtn", '#GuardPillBtn[severity="warn"]:hover:enabled'),
+        ("#GuardPillBtn", '#GuardPillBtn[severity="critical"]'),
+        ("#GuardPillBtn", '#GuardPillBtn[severity="critical"]:hover:enabled'),
+        ("#GhostBtn", '#GhostBtn[severity="warn"]'),
+        ("#GhostBtn", '#GhostBtn[severity="warn"]:hover:enabled'),
+        ("#GhostBtn", '#GhostBtn[severity="critical"]'),
+        ("#GhostBtn", '#GhostBtn[severity="critical"]:hover:enabled'),
         ("QPushButton", "QPushButton:disabled"),
     ]
     for base_sel, state_sel in critical_states:
@@ -372,6 +415,37 @@ def test_checkbox_and_scrollbar_dark_rules_present() -> None:
         assert sel in rules, f"Missing dark-theme QSS rule: {sel}"
 
 
+def test_table_danger_and_severity_dark_rules_present() -> None:
+    rules = parse_qss_rules(MAGIC_MIRROR_STYLE)
+    required_selectors = (
+        "#DangerBtn",
+        "#DangerBtn:hover:enabled",
+        "#DangerBtn:disabled",
+        "#DangerBtn:focus",
+        "#DemoPillActionBtn",
+        "#DemoPillActionBtn:hover:enabled",
+        "#DemoPillActionBtn:disabled",
+        "#DemoPillActionBtn:focus",
+        '#GuardPillBtn[severity="warn"]',
+        '#GuardPillBtn[severity="warn"]:hover:enabled',
+        '#GuardPillBtn[severity="critical"]',
+        '#GuardPillBtn[severity="critical"]:hover:enabled',
+        '#GhostBtn[severity="warn"]',
+        '#GhostBtn[severity="warn"]:hover:enabled',
+        '#GhostBtn[severity="critical"]',
+        '#GhostBtn[severity="critical"]:hover:enabled',
+        "QTableWidget",
+        "QTableWidget:focus",
+        "QTableWidget::item",
+        "QTableWidget::item:selected",
+        "QTableWidget::item:hover:!selected",
+        "QHeaderView::section",
+        "QTableCornerButton::section",
+    )
+    for sel in required_selectors:
+        assert sel in rules, f"Missing dark-theme QSS rule: {sel}"
+
+
 # ---------------------------------------------------------------------------
 # 7. Headless Qt Runtime Stylesheet & Accessibility Verification
 # ---------------------------------------------------------------------------
@@ -398,7 +472,7 @@ def test_qt_stylesheet_applies_without_warnings(qapp: QApplication) -> None:
     assert warnings == [], f"Qt emitted stylesheet warnings: {warnings}"
 
 
-@pytest.mark.parametrize("btn_id", ("PrimaryBtn", "TealBtn", "EraseBtn", "GhostBtn"))
+@pytest.mark.parametrize("btn_id", ("PrimaryBtn", "TealBtn", "EraseBtn", "DangerBtn", "GhostBtn", "DemoPillActionBtn"))
 def test_disabled_id_button_renders_distinct_pixels(qapp: QApplication, btn_id: str) -> None:
     btn = QPushButton("Action")
     btn.setObjectName(btn_id)
@@ -458,3 +532,178 @@ def test_workspace_tabs_have_accessible_names_and_buddies(qapp: QApplication) ->
             tab.close()
             tab.deleteLater()
     qapp.processEvents()
+
+
+def test_telemetry_severity_properties_and_rendered_states(qapp: QApplication) -> None:
+    import magic_mirror
+
+    host = QWidget()
+    host.setStyleSheet(MAGIC_MIRROR_STYLE)
+    pill_health = QPushButton("Guard Active", host)
+    pill_health.setObjectName("GuardPillBtn")
+    pill_health.setProperty("severity", "")
+    pill_health.resize(180, 32)
+    pill_health.show()
+
+    btn_evict_vram = QPushButton("Free VRAM", host)
+    btn_evict_vram.setObjectName("GhostBtn")
+    btn_evict_vram.setProperty("severity", "")
+    btn_evict_vram.resize(140, 32)
+    btn_evict_vram.show()
+
+    stub_win = types.SimpleNamespace(
+        engine=types.SimpleNamespace(device="cuda"),
+        pill_health=pill_health,
+        btn_evict_vram=btn_evict_vram,
+        _guard_dialog=None,
+        _set_widget_severity=magic_mirror.MagicMirrorWindow._set_widget_severity,
+    )
+
+    try:
+        qapp.processEvents()
+        ok_snap = ResourceSnapshot(timestamp=1.0, vram_total_gb=16.0, vram_used_gb=4.0, vram_free_gb=12.0, ram_avail_gb=24.0, health="ok")
+        magic_mirror.MagicMirrorWindow._on_telemetry_snapshot(stub_win, ok_snap)
+        qapp.processEvents()
+        assert pill_health.property("severity") == ""
+        assert btn_evict_vram.property("severity") == ""
+        assert pill_health.styleSheet() == ""
+        assert btn_evict_vram.styleSheet() == ""
+        pill_ok_img = pill_health.grab().toImage()
+        evict_ok_img = btn_evict_vram.grab().toImage()
+
+        warn_snap = ResourceSnapshot(timestamp=2.0, vram_total_gb=16.0, vram_used_gb=14.0, vram_free_gb=2.0, ram_avail_gb=16.0, health="warn")
+        magic_mirror.MagicMirrorWindow._on_telemetry_snapshot(stub_win, warn_snap)
+        qapp.processEvents()
+        assert pill_health.property("severity") == "warn"
+        assert btn_evict_vram.property("severity") == "warn"
+        assert pill_health.styleSheet() == ""
+        assert btn_evict_vram.styleSheet() == ""
+        pill_warn_img = pill_health.grab().toImage()
+        evict_warn_img = btn_evict_vram.grab().toImage()
+        assert pill_warn_img != pill_ok_img
+        assert evict_warn_img != evict_ok_img
+
+        crit_snap = ResourceSnapshot(timestamp=3.0, vram_total_gb=16.0, vram_used_gb=15.5, vram_free_gb=0.5, ram_avail_gb=8.0, health="critical")
+        magic_mirror.MagicMirrorWindow._on_telemetry_snapshot(stub_win, crit_snap)
+        qapp.processEvents()
+        assert pill_health.property("severity") == "critical"
+        assert btn_evict_vram.property("severity") == "critical"
+        assert pill_health.styleSheet() == ""
+        assert btn_evict_vram.styleSheet() == ""
+        pill_crit_img = pill_health.grab().toImage()
+        evict_crit_img = btn_evict_vram.grab().toImage()
+        assert pill_crit_img != pill_warn_img
+        assert evict_crit_img != evict_warn_img
+
+        # App-level :disabled rule must still apply while severity="critical" is active
+        pill_health.setEnabled(False)
+        btn_evict_vram.setEnabled(False)
+        qapp.processEvents()
+        assert pill_health.grab().toImage() != pill_crit_img
+        assert btn_evict_vram.grab().toImage() != evict_crit_img
+        pill_health.setEnabled(True)
+        btn_evict_vram.setEnabled(True)
+
+        # CPU mode must keep btn_evict_vram in default styling even during warn/critical
+        stub_win.engine.device = "cpu"
+        cpu_crit_snap = ResourceSnapshot(timestamp=4.0, ram_total_gb=32.0, ram_avail_gb=2.0, health="critical", execution_device="cpu")
+        magic_mirror.MagicMirrorWindow._on_telemetry_snapshot(stub_win, cpu_crit_snap)
+        qapp.processEvents()
+        assert pill_health.property("severity") == "critical"
+        assert btn_evict_vram.property("severity") == ""
+        assert pill_health.styleSheet() == ""
+        assert btn_evict_vram.styleSheet() == ""
+    finally:
+        host.close()
+        host.deleteLater()
+        qapp.processEvents()
+
+
+def test_secondary_dialogs_accessibility_and_zero_qss_warnings(qapp: QApplication) -> None:
+    warnings: list[str] = []
+
+    def _handler(msg_type: QtMsgType, _ctx: Any, message: str) -> None:
+        if msg_type in (QtMsgType.QtWarningMsg, QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+            if "stylesheet" in message.lower() or "could not parse" in message.lower():
+                warnings.append(message)
+
+    sample_procs = [
+        VramProcess(pid=1001, name="magic_mirror", cmdline="python magic_mirror.py", vram_bytes=2 * 1024**3, source="test", is_self=True, can_signal=False),
+        VramProcess(pid=2002, name="blender", cmdline="blender --render", vram_bytes=3 * 1024**3, source="test", is_self=False, can_signal=True),
+    ]
+    guard = ResourceGuard()
+    stub_engine = types.SimpleNamespace(pipe=None, model_id=None, get_status=lambda: {"device": "cpu"})
+
+    prev = qInstallMessageHandler(_handler)
+    try:
+        guard_dlg = SystemGuardDialog(stub_engine, guard, vram_scanner=lambda: sample_procs, confirm_evict=False)
+        hub_dlg = ModelHubDialog()
+        help_dlg = HelpAboutDialog()
+        try:
+            guard_dlg._apply_vram_processes(sample_procs)
+            guard_dlg.show()
+            hub_dlg.show()
+            help_dlg.show()
+            qapp.processEvents()
+
+            for attr in (
+                "btn_refresh_vram",
+                "btn_unload_mirror",
+                "tbl_vram_procs",
+                "chk_force_kill",
+                "btn_evict_selected",
+                "btn_evict_all",
+                "chk_guard_enabled",
+                "spin_min_vram",
+                "spin_min_ram",
+                "spin_emerg_vram",
+                "spin_max_other_gpu",
+                "btn_refresh_stats",
+                "btn_toggle_json",
+                "btn_copy_json",
+                "txt_diag",
+            ):
+                assert getattr(guard_dlg, attr).accessibleName().strip(), f"SystemGuardDialog.{attr} missing accessibleName()"
+            row_evict_btn = guard_dlg.tbl_vram_procs.cellWidget(1, 5)
+            assert isinstance(row_evict_btn, QPushButton)
+            assert row_evict_btn.objectName() == "DangerBtn"
+            assert row_evict_btn.accessibleName().strip()
+            guard_buddies = [lbl for lbl in guard_dlg.findChildren(QLabel) if lbl.buddy() is not None]
+            assert len(guard_buddies) >= 4
+
+            for attr in (
+                "btn_try_hosted",
+                "tabs",
+                "btn_cancel_dl",
+                "btn_open_folder",
+                "btn_rescan",
+                "btn_close",
+                "progress_bar",
+                "edit_dest_dir",
+                "edit_url_input",
+                "edit_url_filename",
+                "combo_url_subdir",
+                "btn_url_download",
+            ):
+                assert getattr(hub_dlg, attr).accessibleName().strip(), f"ModelHubDialog.{attr} missing accessibleName()"
+            hub_buddies = [lbl for lbl in hub_dlg.findChildren(QLabel) if lbl.buddy() is not None]
+            assert len(hub_buddies) >= 4
+
+            for attr in ("tabs", "btn_copy_cli"):
+                assert getattr(help_dlg, attr).accessibleName().strip(), f"HelpAboutDialog.{attr} missing accessibleName()"
+            for btn in help_dlg.findChildren(QPushButton):
+                assert btn.accessibleName().strip(), f"HelpAboutDialog button {btn.text()!r} missing accessibleName()"
+            help_buddies = [lbl for lbl in help_dlg.findChildren(QLabel) if lbl.buddy() is not None]
+            assert len(help_buddies) >= 1
+        finally:
+            guard_dlg.close()
+            guard_dlg.deleteLater()
+            hub_dlg.close()
+            hub_dlg.deleteLater()
+            help_dlg.close()
+            help_dlg.deleteLater()
+            qapp.processEvents()
+    finally:
+        qInstallMessageHandler(prev)
+
+    assert warnings == [], f"Qt emitted stylesheet warnings in secondary dialogs: {warnings}"
