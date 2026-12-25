@@ -530,12 +530,6 @@ class MagicMirrorWindow(QMainWindow):
         self.btn_help.setObjectName("GhostBtn")
         self.btn_help.setToolTip("Model Tuning Guide, Prompt Blueprints, Weight Tools, Shortcuts & About (F1)")
         help_menu = QMenu(self)
-        help_menu.setStyleSheet(
-            "QMenu { background-color: #101420; color: #e9eef8; border: 1px solid #2b3654; border-radius: 8px; padding: 4px; }"
-            "QMenu::item { padding: 6px 16px; border-radius: 5px; }"
-            "QMenu::item:selected { background-color: #1d2742; color: #46e0cd; }"
-            "QMenu::separator { height: 1px; background: #222b44; margin: 4px 8px; }"
-        )
         help_menu.addAction("📘 Model Cheat Sheet (Resolutions, CFG, CLIP/SLG)", lambda: self._show_help_dialog(HelpAboutDialog.TAB_CHEAT_SHEET))
         help_menu.addAction("✍️ Prompt Blueprints (Positive & Negative)", lambda: self._show_help_dialog(HelpAboutDialog.TAB_PROMPTS))
         help_menu.addAction("🔬 Weight Inspection Tools & CLI", lambda: self._show_help_dialog(HelpAboutDialog.TAB_TOOLS))
@@ -644,18 +638,36 @@ class MagicMirrorWindow(QMainWindow):
         self._toast = QLabel("", self)
         self._toast.setObjectName("ToastPill")
         self._toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._toast.setWordWrap(True)
         self._toast.hide()
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._toast.hide)
 
+    def _position_toast(self) -> None:
+        max_w = max(240, self.width() - 80)
+        self._toast.setMaximumWidth(max_w)
+        self._toast.adjustSize()
+        target_w = min(self._toast.sizeHint().width(), max_w)
+        target_h = (
+            self._toast.heightForWidth(target_w)
+            if self._toast.hasHeightForWidth()
+            else self._toast.sizeHint().height()
+        )
+        self._toast.resize(target_w, max(target_h, self._toast.minimumSizeHint().height()))
+        self._toast.move(max(0, (self.width() - self._toast.width()) // 2), 54)
+
     def _show_toast(self, message: str, duration_ms: int = 1800) -> None:
         self._toast.setText(message)
-        self._toast.adjustSize()
-        self._toast.move((self.width() - self._toast.width()) // 2, 54)
+        self._position_toast()
         self._toast.raise_()
         self._toast.show()
         self._toast_timer.start(duration_ms)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_toast") and self._toast.isVisible():
+            self._position_toast()
 
     def _is_typing_focus(self) -> bool:
         return isinstance(QApplication.focusWidget(), (QLineEdit, QSpinBox, QDoubleSpinBox))

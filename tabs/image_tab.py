@@ -290,7 +290,13 @@ class ImageGenTab(BaseWorkspaceTab):
         self.tile_grid.setSpacing(8)
         self.tiles: list[PictureTile] = []
         self._rebuild_tiles(1)
-        root.addWidget(self.tile_area, 1)
+
+        self.tile_scroll = QScrollArea()
+        self.tile_scroll.setWidgetResizable(True)
+        self.tile_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.tile_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.tile_scroll.setWidget(self.tile_area)
+        root.addWidget(self.tile_scroll, 1)
 
         # 3) Word Cross-Attention Glow Strip + Save / Send-to-Video
         wg_row = QHBoxLayout()
@@ -299,8 +305,8 @@ class ImageGenTab(BaseWorkspaceTab):
         wg_lbl.setObjectName("MutedText")
         self.word_scroll = QScrollArea()
         self.word_scroll.setWidgetResizable(True)
-        self.word_scroll.setFixedHeight(30)
-        self.word_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.word_scroll.setFixedHeight(40)
+        self.word_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.word_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._word_strip = QWidget()
         self._word_strip_lay = QHBoxLayout(self._word_strip)
@@ -557,11 +563,6 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _show_presets_menu(self) -> None:
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background:#121728; border:1px solid #2b3556; border-radius:8px; padding:4px; color:#e9eef8; }"
-            "QMenu::item { padding:6px 14px; border-radius:5px; }"
-            "QMenu::item:selected { background:#2b365a; }"
-        )
         for i, (label, cfg) in enumerate(self._WORKFLOW_PRESETS):
             act = menu.addAction(f"{label}   Alt+{i + 1}")
             act.triggered.connect(lambda _c=False, name=label.split()[0], d=cfg: self._apply_preset(name, d))
