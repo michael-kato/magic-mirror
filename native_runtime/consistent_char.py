@@ -37,6 +37,7 @@ def _shared_kv_context(
     position_free: bool = True,
     alpha: float = 0.35,
     ref_bias: float = -0.35,
+    inject_count: int | None = None,
 ) -> Iterator[None]:
     """Temporarily attach shared KV config to selected DiT self-attention blocks."""
     n_b = len(dit.blocks)
@@ -52,6 +53,7 @@ def _shared_kv_context(
                 "position_free": position_free,
                 "alpha": alpha,
                 "ref_bias": ref_bias,
+                "inject_count": inject_count,
             }
         yield
     finally:
@@ -271,18 +273,39 @@ def run_consistent_cosmos_panels(
                 start_panel_idx = 0
             elif use_share:
                 # Self-anchored: Panel 0 runs pure & records its K,V for Panels 1..N-1
-                with _shared_kv_context(
-                    facade.dit, "record", kv_bank, start_blk, end_blk,
-                    style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
-                ):
-                    v_pos0 = facade.dit(xs[0].to(dtype=dtype), t_one, pos_gpu[0]).float()
-                x0_pos0 = xs[0] - sigma * v_pos0
+                x0_dt = xs[0].to(dtype=dtype)
                 if cfg > 1.01:
-                    v_neg0 = facade.dit(xs[0].to(dtype=dtype), t_one, neg_gpu).float()
+                    t_two = torch.full((2,), sigma, device=device, dtype=torch.float32)
+                    try:
+                        with _shared_kv_context(
+                            facade.dit, "record", kv_bank, start_blk, end_blk,
+                            style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                        ):
+                            v_both0 = facade.dit(
+                                torch.cat([x0_dt, x0_dt], dim=0),
+                                t_two,
+                                torch.cat([pos_gpu[0], neg_gpu], dim=0),
+                            ).float()
+                        v_pos0, v_neg0 = v_both0.chunk(2, dim=0)
+                    except torch.cuda.OutOfMemoryError:
+                        kv_bank.clear()
+                        torch.cuda.empty_cache()
+                        with _shared_kv_context(
+                            facade.dit, "record", kv_bank, start_blk, end_blk,
+                            style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                        ):
+                            v_pos0 = facade.dit(x0_dt, t_one, pos_gpu[0]).float()
+                        v_neg0 = facade.dit(x0_dt, t_one, neg_gpu).float()
+                    x0_pos0 = xs[0] - sigma * v_pos0
                     x0_neg0 = xs[0] - sigma * v_neg0
                     d0 = x0_neg0 + cfg * (x0_pos0 - x0_neg0)
                 else:
-                    d0 = x0_pos0
+                    with _shared_kv_context(
+                        facade.dit, "record", kv_bank, start_blk, end_blk,
+                        style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                    ):
+                        v_pos0 = facade.dit(x0_dt, t_one, pos_gpu[0]).float()
+                    d0 = xs[0] - sigma * v_pos0
                 denoised_step[0] = d0
                 start_panel_idx = 1
 
@@ -295,26 +318,52 @@ def run_consistent_cosmos_panels(
                 idxs = rem[ci : ci + cs]
                 bs = len(idxs)
                 x_b = torch.cat([xs[k] for k in idxs], dim=0)
+                x_b_dt = x_b.to(dtype=dtype)
                 pos_b = torch.cat([pos_gpu[k] for k in idxs], dim=0)
                 t_b = torch.full((bs,), sigma, device=device, dtype=torch.float32)
+                inject_active = bool(use_share and kv_bank)
 
-                if use_share and kv_bank:
-                    with _shared_kv_context(
-                        facade.dit, "inject", kv_bank, start_blk, end_blk,
-                        style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
-                    ):
-                        v_pos = facade.dit(x_b.to(dtype=dtype), t_b, pos_b).float()
-                else:
-                    v_pos = facade.dit(x_b.to(dtype=dtype), t_b, pos_b).float()
-
-                x0_pos = x_b - sigma * v_pos
                 if cfg > 1.01:
                     neg_b = neg_gpu.expand(bs, -1, -1)
-                    v_neg = facade.dit(x_b.to(dtype=dtype), t_b, neg_b).float()
+                    try:
+                        x_both = torch.cat([x_b_dt, x_b_dt], dim=0)
+                        t_both = torch.cat([t_b, t_b], dim=0)
+                        cond_both = torch.cat([pos_b, neg_b], dim=0)
+                        if inject_active:
+                            with _shared_kv_context(
+                                facade.dit, "inject", kv_bank, start_blk, end_blk,
+                                style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                                inject_count=bs,
+                            ):
+                                v_both = facade.dit(x_both, t_both, cond_both).float()
+                        else:
+                            v_both = facade.dit(x_both, t_both, cond_both).float()
+                        v_pos, v_neg = v_both.chunk(2, dim=0)
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        if inject_active:
+                            with _shared_kv_context(
+                                facade.dit, "inject", kv_bank, start_blk, end_blk,
+                                style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                            ):
+                                v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
+                        else:
+                            v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
+                        v_neg = facade.dit(x_b_dt, t_b, neg_b).float()
+
+                    x0_pos = x_b - sigma * v_pos
                     x0_neg = x_b - sigma * v_neg
                     d_b = x0_neg + cfg * (x0_pos - x0_neg)
                 else:
-                    d_b = x0_pos
+                    if inject_active:
+                        with _shared_kv_context(
+                            facade.dit, "inject", kv_bank, start_blk, end_blk,
+                            style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                        ):
+                            v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
+                    else:
+                        v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
+                    d_b = x_b - sigma * v_pos
 
                 for loc_i, pan_i in enumerate(idxs):
                     denoised_step[pan_i] = d_b[loc_i : loc_i + 1]

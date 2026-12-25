@@ -223,37 +223,59 @@ class DiTAttention(nn.Module):
                 # Store anchor slice 0 (1, H, S, D)
                 bank[bid] = (k_store[:1].detach(), v_sdpa[:1].detach())
                 out = _safe_sdpa(q_sdpa, k_sdpa, v_sdpa)
-            elif mode == "inject" and bank is not None and bid in bank:
-                k_ref, v_ref = bank[bid]
-                k_ref = k_ref.to(device=k_sdpa.device, dtype=k_sdpa.dtype).expand(b, -1, -1, -1)
-                v_ref = v_ref.to(device=v_sdpa.device, dtype=v_sdpa.dtype).expand(b, -1, -1, -1)
-                alpha = float(skv.get("alpha", 0.35))
-                ref_bias = float(skv.get("ref_bias", -0.5))
-                style = str(skv.get("style", "hybrid"))
-                if style == "blend" and pos_free and q_norm_pre is not None:
-                    q_nf = q_norm_pre.reshape(b, -1, self.n_heads, self.head_dim).transpose(1, 2)
-                    out_self = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa)
-                    out_ref = F.scaled_dot_product_attention(q_nf, k_ref, v_ref)
-                    out = (1.0 - alpha) * out_self + alpha * out_ref
-                elif style == "hybrid" and pos_free and q_norm_pre is not None:
-                    # RoPE self-attention logits + position-free semantic reference logits in one unified softmax!
-                    q_nf = q_norm_pre.reshape(b, -1, self.n_heads, self.head_dim).transpose(1, 2)
-                    scale = 1.0 / math.sqrt(self.head_dim)
-                    logits_self = torch.matmul(q_sdpa, k_sdpa.transpose(-2, -1)) * scale
-                    logits_ref = torch.matmul(q_nf, k_ref.transpose(-2, -1)) * scale + ref_bias
-                    logits = torch.cat([logits_self, logits_ref], dim=-1)
-                    probs = F.softmax(logits.float(), dim=-1).to(dtype=v_sdpa.dtype)
-                    v_all = torch.cat([v_sdpa, v_ref], dim=-2)
-                    out = torch.matmul(probs, v_all)
+            elif mode == "inject" and bank is not None:
+                inject_count = skv.get("inject_count")
+                n_inj = b if inject_count is None else max(0, min(b, int(inject_count)))
+                if n_inj == 0 or bid not in bank:
+                    out = _safe_sdpa(q_sdpa, k_sdpa, v_sdpa)
                 else:
-                    # Standard concatenated RoPE KV with logit bias on ref tokens
-                    k_all = torch.cat([k_sdpa, k_ref], dim=-2)
-                    v_all = torch.cat([v_sdpa, v_ref], dim=-2)
-                    s_self = k_sdpa.shape[-2]
-                    s_ref = k_ref.shape[-2]
-                    mask = torch.zeros((1, 1, 1, s_self + s_ref), device=q_sdpa.device, dtype=q_sdpa.dtype)
-                    mask[..., s_self:] = ref_bias
-                    out = _safe_sdpa(q_sdpa, k_all, v_all, attn_mask=mask)
+                    k_ref, v_ref = bank[bid]
+                    k_ref = k_ref.to(device=k_sdpa.device, dtype=k_sdpa.dtype).expand(n_inj, -1, -1, -1)
+                    v_ref = v_ref.to(device=v_sdpa.device, dtype=v_sdpa.dtype).expand(n_inj, -1, -1, -1)
+                    alpha = float(skv.get("alpha", 0.35))
+                    ref_bias = float(skv.get("ref_bias", -0.5))
+                    style = str(skv.get("style", "hybrid"))
+                    q_inj = q_sdpa[:n_inj] if n_inj < b else q_sdpa
+                    k_inj = k_sdpa[:n_inj] if n_inj < b else k_sdpa
+                    v_inj = v_sdpa[:n_inj] if n_inj < b else v_sdpa
+                    if style == "blend" and pos_free and q_norm_pre is not None:
+                        q_nf = (
+                            (q_norm_pre[:n_inj] if n_inj < b else q_norm_pre)
+                            .reshape(n_inj, -1, self.n_heads, self.head_dim)
+                            .transpose(1, 2)
+                        )
+                        out_self = F.scaled_dot_product_attention(q_inj, k_inj, v_inj)
+                        out_ref = F.scaled_dot_product_attention(q_nf, k_ref, v_ref)
+                        out_inj = (1.0 - alpha) * out_self + alpha * out_ref
+                    elif style == "hybrid" and pos_free and q_norm_pre is not None:
+                        # RoPE self-attention logits + position-free semantic reference logits in one unified softmax!
+                        q_nf = (
+                            (q_norm_pre[:n_inj] if n_inj < b else q_norm_pre)
+                            .reshape(n_inj, -1, self.n_heads, self.head_dim)
+                            .transpose(1, 2)
+                        )
+                        scale = 1.0 / math.sqrt(self.head_dim)
+                        logits_self = torch.matmul(q_inj, k_inj.transpose(-2, -1)) * scale
+                        logits_ref = torch.matmul(q_nf, k_ref.transpose(-2, -1)) * scale + ref_bias
+                        logits = torch.cat([logits_self, logits_ref], dim=-1)
+                        probs = F.softmax(logits.float(), dim=-1).to(dtype=v_inj.dtype)
+                        v_all = torch.cat([v_inj, v_ref], dim=-2)
+                        out_inj = torch.matmul(probs, v_all)
+                    else:
+                        # Standard concatenated RoPE KV with logit bias on ref tokens
+                        k_all = torch.cat([k_inj, k_ref], dim=-2)
+                        v_all = torch.cat([v_inj, v_ref], dim=-2)
+                        s_self = k_inj.shape[-2]
+                        s_ref = k_ref.shape[-2]
+                        mask = torch.zeros((1, 1, 1, s_self + s_ref), device=q_inj.device, dtype=q_inj.dtype)
+                        mask[..., s_self:] = ref_bias
+                        out_inj = _safe_sdpa(q_inj, k_all, v_all, attn_mask=mask)
+
+                    if n_inj < b:
+                        out_rest = _safe_sdpa(q_sdpa[n_inj:], k_sdpa[n_inj:], v_sdpa[n_inj:])
+                        out = torch.cat([out_inj, out_rest], dim=0)
+                    else:
+                        out = out_inj
             else:
                 out = _safe_sdpa(q_sdpa, k_sdpa, v_sdpa)
         else:
