@@ -9,7 +9,9 @@ import gc
 import json
 import os
 import queue
+import stat
 import struct
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -71,6 +73,103 @@ LOCAL_VAE_DIRS = [
 ]
 
 
+_ASSET_FILE_EXTS: tuple[str, ...] = (".safetensors", ".pt", ".ckpt", ".bin", ".gguf")
+_TEXT_ENCODER_EXTS: tuple[str, ...] = (".safetensors", ".pt", ".bin", ".gguf")
+_VAE_EXTS: tuple[str, ...] = (".safetensors", ".pt", ".bin")
+
+_COSMOS_X_EMB_SUFFIX = "x_embedder.proj.1.weight"
+_COSMOS_LLM_ADAPTER_SUFFIX = "llm_adapter.blocks.0.cross_attn.q_proj.weight"
+_COSMOS_VIDEO_SUFFIX = "blocks.0.mlp.layer1.weight"
+_COSMOS_X_EMB_BYTES = b'x_embedder.proj.1.weight"'
+_VALID_NATIVE_ARCHES = (None, "cosmos_image", "cosmos_video")
+
+_ARCH_CACHE_PATH: Path = _APP_DIR / ".cache" / "native_arch_cache.json"
+_ARCH_CACHE_VERSION = 1
+_arch_cache_lock = threading.Lock()
+_arch_cache: dict[str, dict[str, Any]] | None = None
+_arch_cache_dirty = False
+
+
+def _reset_arch_cache_memory() -> None:
+    """Clear the in-memory architecture cache (mainly for tests and warm-restart benchmarks)."""
+    global _arch_cache, _arch_cache_dirty
+    with _arch_cache_lock:
+        _arch_cache = None
+        _arch_cache_dirty = False
+
+
+def _load_arch_cache_locked() -> dict[str, dict[str, Any]]:
+    global _arch_cache
+    if _arch_cache is not None:
+        return _arch_cache
+    entries: dict[str, dict[str, Any]] = {}
+    cache_path = _ARCH_CACHE_PATH
+    if cache_path.is_file():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(raw, dict)
+                and raw.get("version") == _ARCH_CACHE_VERSION
+                and isinstance(raw.get("entries"), dict)
+            ):
+                for k, v in raw["entries"].items():
+                    if (
+                        isinstance(k, str)
+                        and isinstance(v, dict)
+                        and isinstance(v.get("mtime_ns"), int)
+                        and isinstance(v.get("size"), int)
+                        and v.get("arch") in _VALID_NATIVE_ARCHES
+                    ):
+                        entries[k] = {
+                            "mtime_ns": v["mtime_ns"],
+                            "size": v["size"],
+                            "arch": v["arch"],
+                        }
+        except Exception:
+            entries = {}
+    _arch_cache = entries
+    return _arch_cache
+
+
+def _save_arch_cache_locked() -> None:
+    global _arch_cache_dirty
+    if not _arch_cache_dirty or _arch_cache is None:
+        return
+    cache_path = _ARCH_CACHE_PATH
+    tmp_path: str | None = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {"version": _ARCH_CACHE_VERSION, "entries": _arch_cache},
+            separators=(",", ":"),
+        )
+        fd, tmp_path = tempfile.mkstemp(prefix=".native_arch_cache_", suffix=".tmp", dir=str(cache_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
+        _arch_cache_dirty = False
+    except Exception:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def flush_arch_cache() -> None:
+    """Persist any pending in-memory architecture cache updates to disk."""
+    with _arch_cache_lock:
+        _save_arch_cache_locked()
+
+
 def _read_safetensors_keys(path: Path) -> set[str]:
     if path.suffix.lower() != ".safetensors" or not path.is_file():
         return set()
@@ -80,28 +179,92 @@ def _read_safetensors_keys(path: Path) -> set[str]:
             if hdr_len > 64 * 1024 * 1024:
                 return set()
             hdr = json.loads(f.read(hdr_len))
+        if not isinstance(hdr, dict):
+            return set()
         hdr.pop("__metadata__", None)
         return set(hdr.keys())
     except Exception:
         return set()
 
 
-def _detect_native_arch(model_path: str) -> str | None:
+def _inspect_safetensors_arch(path: Path) -> str | None:
+    """Inspect a safetensors header directly for the three native Cosmos key suffixes."""
+    try:
+        with open(path, "rb") as f:
+            len_bytes = f.read(8)
+            if len(len_bytes) < 8:
+                return None
+            hdr_len = struct.unpack("<Q", len_bytes)[0]
+            if hdr_len == 0 or hdr_len > 64 * 1024 * 1024:
+                return None
+            raw = f.read(hdr_len)
+            if len(raw) < hdr_len:
+                return None
+        # Fast-path bytes pre-filter: without unicode escapes, any JSON key ending with
+        # x_embedder.proj.1.weight must contain the verbatim ASCII bytes followed by '"'.
+        if _COSMOS_X_EMB_BYTES not in raw and b"\\u" not in raw:
+            return None
+        hdr = json.loads(raw)
+        if not isinstance(hdr, dict):
+            return None
+        has_x_emb = False
+        has_llm_adapter = False
+        has_cosmos_vid = False
+        for k in hdr:
+            if k == "__metadata__":
+                continue
+            if not has_x_emb and k.endswith(_COSMOS_X_EMB_SUFFIX):
+                has_x_emb = True
+            if not has_llm_adapter and k.endswith(_COSMOS_LLM_ADAPTER_SUFFIX):
+                has_llm_adapter = True
+            if not has_cosmos_vid and k.endswith(_COSMOS_VIDEO_SUFFIX):
+                has_cosmos_vid = True
+            if has_x_emb and has_llm_adapter:
+                return "cosmos_image"
+        if not has_x_emb:
+            return None
+        if has_cosmos_vid:
+            return "cosmos_video"
+        return None
+    except Exception:
+        return None
+
+
+def _detect_native_arch(model_path: str, *, _defer_save: bool = False) -> str | None:
     """Return 'cosmos_image', 'cosmos_video', or None if not natively supported."""
+    global _arch_cache_dirty
     p = Path(model_path)
-    keys = _read_safetensors_keys(p)
-    if not keys:
+    if p.suffix.lower() != ".safetensors":
         return None
-    has_x_emb = any(k.endswith("x_embedder.proj.1.weight") for k in keys)
-    if not has_x_emb:
+    try:
+        st = p.stat()
+    except OSError:
         return None
-    has_llm_adapter = any(k.endswith("llm_adapter.blocks.0.cross_attn.q_proj.weight") for k in keys)
-    if has_llm_adapter:
-        return "cosmos_image"
-    has_cosmos_vid = any(k.endswith("blocks.0.mlp.layer1.weight") for k in keys)
-    if has_cosmos_vid:
-        return "cosmos_video"
-    return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+
+    with _arch_cache_lock:
+        cache = _load_arch_cache_locked()
+        entry = cache.get(resolved)
+        if entry is not None and entry["mtime_ns"] == mtime_ns and entry["size"] == size:
+            return entry["arch"]
+
+    arch = _inspect_safetensors_arch(p)
+
+    with _arch_cache_lock:
+        cache = _load_arch_cache_locked()
+        cache[resolved] = {"mtime_ns": mtime_ns, "size": size, "arch": arch}
+        _arch_cache_dirty = True
+        if not _defer_save:
+            _save_arch_cache_locked()
+    return arch
 
 
 def is_native_supported(model_path: str) -> bool:
@@ -109,13 +272,22 @@ def is_native_supported(model_path: str) -> bool:
     return _detect_native_arch(model_path) is not None
 
 
-def _find_matching_file(dirs: list[Path], preferred_substrings: list[str]) -> str | None:
+def _scan_asset_files(dirs: list[Path], extensions: tuple[str, ...] = _ASSET_FILE_EXTS) -> list[Path]:
     files: list[Path] = []
     for d in dirs:
         if d.is_dir():
             for f in sorted(d.iterdir()):
-                if f.is_file() and f.suffix.lower() in (".safetensors", ".pt", ".ckpt", ".bin", ".gguf"):
+                if f.is_file() and f.suffix.lower() in extensions:
                     files.append(f)
+    return files
+
+
+def _find_matching_file(
+    dirs: list[Path],
+    preferred_substrings: list[str],
+    scanned_files: list[Path] | None = None,
+) -> str | None:
+    files = scanned_files if scanned_files is not None else _scan_asset_files(dirs, _ASSET_FILE_EXTS)
     for sub in preferred_substrings:
         sub_l = sub.lower()
         for f in files:
@@ -124,43 +296,49 @@ def _find_matching_file(dirs: list[Path], preferred_substrings: list[str]) -> st
     return str(files[0]) if files else None
 
 
-def list_local_text_encoders() -> list[dict[str, str]]:
+def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
+    files = scanned_files if scanned_files is not None else _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _TEXT_ENCODER_EXTS)
     seen: set[str] = set()
     out: list[dict[str, str]] = []
-    for d in LOCAL_TEXT_ENCODER_DIRS:
-        if not d.is_dir():
-            continue
-        for f in sorted(d.iterdir()):
-            if f.is_file() and f.suffix.lower() in (".safetensors", ".pt", ".bin", ".gguf"):
-                if f.name not in seen:
-                    seen.add(f.name)
-                    out.append({"name": f.name, "path": str(f)})
+    for f in files:
+        if f.suffix.lower() in _TEXT_ENCODER_EXTS and f.name not in seen:
+            seen.add(f.name)
+            out.append({"name": f.name, "path": str(f)})
     return out
 
 
-def list_local_vaes() -> list[dict[str, str]]:
+def list_local_vaes(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
+    files = scanned_files if scanned_files is not None else _scan_asset_files(LOCAL_VAE_DIRS, _VAE_EXTS)
     seen: set[str] = set()
     out: list[dict[str, str]] = []
-    for d in LOCAL_VAE_DIRS:
-        if not d.is_dir():
+    for f in files:
+        if f.suffix.lower() not in _VAE_EXTS:
             continue
-        for f in sorted(d.iterdir()):
-            if f.is_file() and f.suffix.lower() in (".safetensors", ".pt", ".bin"):
-                # Keep preview-only TAE decoders separate from full archival VAEs
-                nl = f.name.lower()
-                if "taew2" in nl or "lighttae" in nl:
-                    continue
-                if f.name not in seen:
-                    seen.add(f.name)
-                    out.append({"name": f.name, "path": str(f)})
+        # Keep preview-only TAE decoders separate from full archival VAEs
+        nl = f.name.lower()
+        if "taew2" in nl or "lighttae" in nl:
+            continue
+        if f.name not in seen:
+            seen.add(f.name)
+            out.append({"name": f.name, "path": str(f)})
     return out
 
 
-def classify_local_model(path: Path) -> dict[str, Any]:
+def classify_local_model(
+    path: Path,
+    text_encoder_files: list[Path] | None = None,
+    vae_files: list[Path] | None = None,
+    *,
+    _defer_cache_save: bool = False,
+) -> dict[str, Any]:
     name_l = path.name.lower()
     stem = path.stem.strip()
-    size_gb = round(path.stat().st_size / (1024**3), 2) if path.is_file() else 0.0
-    native_arch = _detect_native_arch(str(path))
+    try:
+        st = path.stat()
+        size_gb = round(st.st_size / (1024**3), 2) if stat.S_ISREG(st.st_mode) else 0.0
+    except OSError:
+        size_gb = 0.0
+    native_arch = _detect_native_arch(str(path), _defer_save=_defer_cache_save)
     native_ok = native_arch is not None
 
     if native_arch == "cosmos_video" or "cosmos" in name_l:
@@ -177,8 +355,12 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "input_kind": "video",
             "modality": "video",
             "clip_type": "COSMOS",
-            "default_text_encoder": find_oldt5_path(LOCAL_TEXT_ENCODER_DIRS),
-            "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["wan_2.1_vae", "wan2.1_vae", "wan", "qwen_image_vae", "qwen_image_hdr_vae"]),
+            "default_text_encoder": find_oldt5_path(LOCAL_TEXT_ENCODER_DIRS, scanned_files=text_encoder_files),
+            "default_vae": _find_matching_file(
+                LOCAL_VAE_DIRS,
+                ["wan_2.1_vae", "wan2.1_vae", "wan", "qwen_image_vae", "qwen_image_hdr_vae"],
+                scanned_files=vae_files,
+            ),
             "default_steps": 24,
             "default_cfg": 6.5,
             "default_size": def_w,
@@ -206,8 +388,16 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "input_kind": "text",
             "modality": "image",
             "clip_type": "COSMOS",
-            "default_text_encoder": _find_matching_file(LOCAL_TEXT_ENCODER_DIRS, ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"]),
-            "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["qwen_image_vae", "qwen_image_hdr_vae", "wan"]),
+            "default_text_encoder": _find_matching_file(
+                LOCAL_TEXT_ENCODER_DIRS,
+                ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"],
+                scanned_files=text_encoder_files,
+            ),
+            "default_vae": _find_matching_file(
+                LOCAL_VAE_DIRS,
+                ["qwen_image_vae", "qwen_image_hdr_vae", "wan"],
+                scanned_files=vae_files,
+            ),
             "default_steps": 24,
             "default_cfg": 4.5,
             "default_size": 768,
@@ -228,8 +418,16 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "input_kind": "text",
             "modality": "image",
             "clip_type": "QWEN_IMAGE",
-            "default_text_encoder": _find_matching_file(LOCAL_TEXT_ENCODER_DIRS, ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"]),
-            "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"]),
+            "default_text_encoder": _find_matching_file(
+                LOCAL_TEXT_ENCODER_DIRS,
+                ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"],
+                scanned_files=text_encoder_files,
+            ),
+            "default_vae": _find_matching_file(
+                LOCAL_VAE_DIRS,
+                ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"],
+                scanned_files=vae_files,
+            ),
             "default_steps": 20,
             "default_cfg": 1.0,
             "default_size": 768,
@@ -250,8 +448,16 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "input_kind": "text",
             "modality": "video",
             "clip_type": "WAN",
-            "default_text_encoder": _find_matching_file(LOCAL_TEXT_ENCODER_DIRS, ["umt5", "t5", "qwen"]),
-            "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["wan", "qwen_image_vae"]),
+            "default_text_encoder": _find_matching_file(
+                LOCAL_TEXT_ENCODER_DIRS,
+                ["umt5", "t5", "qwen"],
+                scanned_files=text_encoder_files,
+            ),
+            "default_vae": _find_matching_file(
+                LOCAL_VAE_DIRS,
+                ["wan", "qwen_image_vae"],
+                scanned_files=vae_files,
+            ),
             "default_steps": 24,
             "default_cfg": 5.5,
             "default_size": 640,
@@ -297,8 +503,16 @@ def classify_local_model(path: Path) -> dict[str, Any]:
         "input_kind": "text",
         "modality": "image",
         "clip_type": "STABLE_DIFFUSION",
-        "default_text_encoder": _find_matching_file(LOCAL_TEXT_ENCODER_DIRS, ["qwen", "t5", "clip"]),
-        "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["qwen_image_vae", "flux2-vae"]),
+        "default_text_encoder": _find_matching_file(
+            LOCAL_TEXT_ENCODER_DIRS,
+            ["qwen", "t5", "clip"],
+            scanned_files=text_encoder_files,
+        ),
+        "default_vae": _find_matching_file(
+            LOCAL_VAE_DIRS,
+            ["qwen_image_vae", "flux2-vae"],
+            scanned_files=vae_files,
+        ),
         "default_steps": 20,
         "default_cfg": 4.5,
         "default_size": 768,
@@ -312,6 +526,8 @@ def classify_local_model(path: Path) -> dict[str, Any]:
 
 
 def discover_local_models() -> dict[str, Any]:
+    te_files = _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _ASSET_FILE_EXTS)
+    vae_files = _scan_asset_files(LOCAL_VAE_DIRS, _ASSET_FILE_EXTS)
     seen_names: set[str] = set()
     models: list[dict[str, Any]] = []
     for d in LOCAL_MODEL_DIRS:
@@ -323,13 +539,21 @@ def discover_local_models() -> dict[str, Any]:
             if f.name in seen_names:
                 continue
             seen_names.add(f.name)
-            models.append(classify_local_model(f))
+            models.append(
+                classify_local_model(
+                    f,
+                    text_encoder_files=te_files,
+                    vae_files=vae_files,
+                    _defer_cache_save=True,
+                )
+            )
+    flush_arch_cache()
     # Put native zero-dependency Cosmos models first so startup defaults straight to native PyTorch!
     models.sort(key=lambda m: (0 if m.get("native_supported") else 1, m["name"].lower()))
     return {
         "models": models,
-        "text_encoders": list_local_text_encoders(),
-        "vaes": list_local_vaes(),
+        "text_encoders": list_local_text_encoders(scanned_files=te_files),
+        "vaes": list_local_vaes(scanned_files=vae_files),
     }
 
 

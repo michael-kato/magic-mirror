@@ -206,7 +206,14 @@ class OldT5XXLEncoder(nn.Module):
         return out
 
 
-def find_oldt5_path(te_dirs: list[Path]) -> str | None:
+def find_oldt5_path(te_dirs: list[Path], scanned_files: list[Path] | None = None) -> str | None:
+    if scanned_files is not None:
+        for f in scanned_files:
+            if f.suffix.lower() == ".safetensors":
+                nl = f.name.lower()
+                if "oldt5" in nl or ("t5" in nl and "xxl" in nl and "umt5" not in nl):
+                    return str(f)
+        return None
     for d in te_dirs:
         if not d.is_dir():
             continue

@@ -1606,6 +1606,26 @@ class RuleItemWidget(QWidget):
 # Main Application Window
 # ---------------------------------------------------------------------------
 
+class _AssetDiscoveryThread(QThread):
+    """Lightweight background thread for startup local model/encoder/VAE discovery."""
+
+    assets_ready = Signal(object)
+
+    def __init__(self, discover_fn: Any, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._discover_fn = discover_fn
+
+    def run(self) -> None:
+        try:
+            assets = self._discover_fn()
+            if isinstance(assets, dict):
+                self.assets_ready.emit(assets)
+                return
+        except Exception:
+            pass
+        self.assets_ready.emit({"models": [], "text_encoders": [], "vaes": []})
+
+
 class MainWindow(QMainWindow):
     sig_load_model = Signal(str, str, object, object)
     sig_generate = Signal(object)
@@ -1702,8 +1722,15 @@ class MainWindow(QMainWindow):
         self._replay_timer.timeout.connect(self._on_replay_tick)
         self._replaying: bool = False
 
-        # Local models / components discovery
-        self._local_assets: dict[str, Any] = self._discover_local_assets()
+        # Local models / components discovery (populated asynchronously off the UI thread)
+        self._local_assets: dict[str, Any] = {
+            "models": [],
+            "text_encoders": [],
+            "vaes": [],
+        }
+        self._assets_loaded: bool = False
+        self._manual_models: dict[str, dict[str, Any]] = {}
+        self._user_changed_model: bool = False
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._has_local_separator: bool = False
 
@@ -1715,13 +1742,11 @@ class MainWindow(QMainWindow):
         else:
             self._update_local_components_info()
         self._refresh_status_pills(self.engine.get_status())
-        n_local = len(self._local_assets.get("models") or [])
-        if n_local > 0 and init_preset is not None:
-            self.statusBar().showMessage(
-                f"Ready — {n_local} local model(s) found · Selected: {init_preset['name']}"
-            )
-        else:
-            self.statusBar().showMessage("Ready — select a model and click Visualize or Load.")
+        self.statusBar().showMessage("Scanning local models…")
+
+        self._discovery_thread = _AssetDiscoveryThread(self._discover_local_assets, self)
+        self._discovery_thread.assets_ready.connect(self._on_local_assets_ready)
+        self._discovery_thread.start()
 
     # ------------------------------------------------------------------
     # Helpers
@@ -1746,6 +1771,103 @@ class MainWindow(QMainWindow):
             "text_encoders": [],
             "vaes": [],
         }
+
+    @Slot(object)
+    def _on_local_assets_ready(self, assets: dict[str, Any]) -> None:
+        prev_mid = self.combo_model.currentData()
+        prev_te = self.combo_text_encoder.currentData() if hasattr(self, "combo_text_encoder") else None
+        prev_te_text = self.combo_text_encoder.currentText() if hasattr(self, "combo_text_encoder") else ""
+        prev_vae = self.combo_vae.currentData() if hasattr(self, "combo_vae") else None
+        prev_vae_text = self.combo_vae.currentText() if hasattr(self, "combo_vae") else ""
+
+        self._local_assets = assets
+        self._assets_loaded = True
+
+        # Refresh text encoder selector while preserving any user selection
+        if hasattr(self, "combo_text_encoder"):
+            self.combo_text_encoder.blockSignals(True)
+            self.combo_text_encoder.clear()
+            self.combo_text_encoder.addItem("Auto (match model)", None)
+            for enc in self._local_assets.get("text_encoders") or []:
+                idx = self.combo_text_encoder.count()
+                self.combo_text_encoder.addItem(enc["name"], enc["path"])
+                self.combo_text_encoder.setItemData(idx, enc["path"], Qt.ItemDataRole.ToolTipRole)
+            if prev_te is not None:
+                idx = self.combo_text_encoder.findData(prev_te)
+                if idx < 0:
+                    idx = self.combo_text_encoder.count()
+                    self.combo_text_encoder.addItem(prev_te_text or Path(str(prev_te)).name, prev_te)
+                    self.combo_text_encoder.setItemData(idx, str(prev_te), Qt.ItemDataRole.ToolTipRole)
+                self.combo_text_encoder.setCurrentIndex(idx)
+            self.combo_text_encoder.blockSignals(False)
+
+        # Refresh VAE selector while preserving any user selection
+        if hasattr(self, "combo_vae"):
+            self.combo_vae.blockSignals(True)
+            self.combo_vae.clear()
+            self.combo_vae.addItem("Auto (match model)", None)
+            for vae in self._local_assets.get("vaes") or []:
+                idx = self.combo_vae.count()
+                self.combo_vae.addItem(vae["name"], vae["path"])
+                self.combo_vae.setItemData(idx, vae["path"], Qt.ItemDataRole.ToolTipRole)
+            if prev_vae is not None:
+                idx = self.combo_vae.findData(prev_vae)
+                if idx < 0:
+                    idx = self.combo_vae.count()
+                    self.combo_vae.addItem(prev_vae_text or Path(str(prev_vae)).name, prev_vae)
+                    self.combo_vae.setItemData(idx, str(prev_vae), Qt.ItemDataRole.ToolTipRole)
+                self.combo_vae.setCurrentIndex(idx)
+            self.combo_vae.blockSignals(False)
+
+        # Refresh model selector (manual browsed models + discovered local models + presets)
+        local_models = list(self._local_assets.get("models") or [])
+        discovered_ids = {m["id"] for m in local_models}
+        manual_extra = [m for mid, m in self._manual_models.items() if mid not in discovered_ids]
+        combined_local = manual_extra + local_models
+
+        self.combo_model.blockSignals(True)
+        self.combo_model.clear()
+        self._preset_by_id.clear()
+        self._has_local_separator = False
+        for m in combined_local:
+            self._preset_by_id[m["id"]] = m
+            idx = self.combo_model.count()
+            self.combo_model.addItem(m["name"], m["id"])
+            self.combo_model.setItemData(idx, m["id"], Qt.ItemDataRole.ToolTipRole)
+        if combined_local:
+            self.combo_model.insertSeparator(self.combo_model.count())
+            self._has_local_separator = True
+        for preset in MODEL_PRESETS:
+            self._preset_by_id[preset["id"]] = preset
+            self.combo_model.addItem(preset["name"], preset["id"])
+        self.combo_model.addItem("Custom HuggingFace Repo ID...", "__custom__")
+
+        restored_user = False
+        if self._user_changed_model and prev_mid is not None:
+            idx = self.combo_model.findData(prev_mid)
+            if idx >= 0:
+                self.combo_model.setCurrentIndex(idx)
+                restored_user = True
+        if not restored_user:
+            self.combo_model.setCurrentIndex(0)
+        self.combo_model.blockSignals(False)
+
+        init_preset = self._current_preset()
+        if restored_user:
+            self._update_local_components_info()
+        elif init_preset is not None:
+            self._apply_preset_defaults(init_preset)
+        else:
+            self._update_local_components_info()
+
+        if not self._busy:
+            n_local = len(local_models)
+            if n_local > 0 and init_preset is not None:
+                self.statusBar().showMessage(
+                    f"Ready — {n_local} local model(s) found · Selected: {init_preset['name']}"
+                )
+            else:
+                self.statusBar().showMessage("Ready — select a model and click Visualize or Load.")
 
     def _sculptor(self) -> NegativeLoRASculptor:
         sc = getattr(self.engine, "sculptor", None)
@@ -2786,6 +2908,7 @@ class MainWindow(QMainWindow):
             self._on_visualize_clicked()
 
     def _on_model_preset_changed(self, idx: int) -> None:
+        self._user_changed_model = True
         data = self.combo_model.itemData(idx)
         is_custom = data == "__custom__"
         self.edit_custom_model.setVisible(is_custom)
@@ -2882,7 +3005,19 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        meta = local_backend.classify_local_model(Path(path))
+        te_files = (
+            [Path(e["path"]) for e in (self._local_assets.get("text_encoders") or [])]
+            if self._assets_loaded
+            else None
+        )
+        vae_files = (
+            [Path(v["path"]) for v in (self._local_assets.get("vaes") or [])]
+            if self._assets_loaded
+            else None
+        )
+        meta = local_backend.classify_local_model(Path(path), text_encoder_files=te_files, vae_files=vae_files)
+        self._user_changed_model = True
+        self._manual_models[meta["id"]] = meta
         self._preset_by_id[meta["id"]] = meta
         existing = self.combo_model.findData(meta["id"])
         if existing >= 0:
@@ -4151,6 +4286,10 @@ class MainWindow(QMainWindow):
         self._stop_replay()
         self._stop_video_playback()
         self.engine.cancel()
+        if hasattr(self, "_discovery_thread") and self._discovery_thread.isRunning():
+            if not self._discovery_thread.wait(3000):
+                self._discovery_thread.setParent(None)
+                self._discovery_thread.finished.connect(self._discovery_thread.deleteLater)
         self._worker_thread.quit()
         self._worker_thread.wait(3000)
         super().closeEvent(event)
