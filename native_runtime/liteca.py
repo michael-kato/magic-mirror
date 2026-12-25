@@ -541,28 +541,37 @@ class LiteCaState:
         Closed-form 1D least-squares Test-Time Correction (TTC):
             lambda* = <true_delta - prev_c_res, u_pred> / (||u_pred||^2 + eps)
         Computed frame-by-frame in FP32 so peak extra VRAM stays <10 MB even on 3D video.
+        Accumulates all four inner products on-device in a single pass and transfers them
+        in one batched host sync, then evaluates post-TTC error algebraically.
         """
         t_start = 1 if (has_i2v_frame0 and true_delta.ndim >= 2 and true_delta.shape[1] > 1) else 0
         t_end = true_delta.shape[1] if true_delta.ndim >= 2 else 1
 
-        num = 0.0
-        den = 0.0
-        true_sq = 0.0
-        if true_delta.ndim >= 2:
-            for ti in range(t_start, t_end):
-                td_f = true_delta[:, ti].float()
-                diff_f = td_f - prev_c_res[:, ti].float()
-                u_f = u_pred[:, ti].float()
-                num += float((diff_f * u_f).sum().item())
-                den += float((u_f * u_f).sum().item())
-                true_sq += float((td_f * td_f).sum().item())
-        else:
-            td_f = true_delta.float()
-            diff_f = td_f - prev_c_res.float()
-            u_f = u_pred.float()
-            num = float((diff_f * u_f).sum().item())
-            den = float((u_f * u_f).sum().item())
-            true_sq = float((td_f * td_f).sum().item())
+        dev = true_delta.device
+        with torch.no_grad():
+            if true_delta.ndim >= 2:
+                num_t = torch.zeros((), device=dev, dtype=torch.float32)
+                den_t = torch.zeros((), device=dev, dtype=torch.float32)
+                true_sq_t = torch.zeros((), device=dev, dtype=torch.float32)
+                diff_sq_t = torch.zeros((), device=dev, dtype=torch.float32)
+                for ti in range(t_start, t_end):
+                    td_f = true_delta[:, ti].float()
+                    diff_f = td_f - prev_c_res[:, ti].float()
+                    u_f = u_pred[:, ti].float()
+                    num_t.add_((diff_f * u_f).sum())
+                    den_t.add_((u_f * u_f).sum())
+                    true_sq_t.add_((td_f * td_f).sum())
+                    diff_sq_t.add_((diff_f * diff_f).sum())
+            else:
+                td_f = true_delta.float()
+                diff_f = td_f - prev_c_res.float()
+                u_f = u_pred.float()
+                num_t = (diff_f * u_f).sum()
+                den_t = (u_f * u_f).sum()
+                true_sq_t = (td_f * td_f).sum()
+                diff_sq_t = (diff_f * diff_f).sum()
+
+            num, den, true_sq, diff_sq = torch.stack((num_t, den_t, true_sq_t, diff_sq_t)).cpu().tolist()
 
         if (not math.isfinite(num)) or (not math.isfinite(den)) or den <= eps:
             return self.ttc_lambda
@@ -580,17 +589,10 @@ class LiteCaState:
         self.ttc_updates += 1
 
         # Compute post-TTC relative prediction error for diagnostics & adaptive skip gating
+        # ||diff - lam * u||^2 = ||diff||^2 - 2 * lam * <diff, u> + lam^2 * ||u||^2
         if true_sq > eps:
-            err_sq = 0.0
             lam_use = self.ttc_lambda
-            if true_delta.ndim >= 2:
-                for ti in range(t_start, t_end):
-                    pred_f = prev_c_res[:, ti].float() + lam_use * u_pred[:, ti].float()
-                    e_f = true_delta[:, ti].float() - pred_f
-                    err_sq += float((e_f * e_f).sum().item())
-            else:
-                e_f = true_delta.float() - (prev_c_res.float() + lam_use * u_pred.float())
-                err_sq = float((e_f * e_f).sum().item())
+            err_sq = diff_sq - 2.0 * lam_use * num + (lam_use * lam_use) * den
             self.last_rel_error = math.sqrt(max(0.0, err_sq) / max(true_sq, eps))
         return self.ttc_lambda
 
