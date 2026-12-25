@@ -3,13 +3,13 @@ from __future__ import annotations
 import inspect
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import safetensors
 import torch
-from safetensors.torch import load_file as load_safetensors
 from safetensors.torch import save_file as save_safetensors
 
 
@@ -816,8 +816,17 @@ class NegativeLoRASculptor:
     def load_lora(self, path: str | Path, pipe: Any) -> dict[str, Any]:
         """Load a previously exported Negative Concept LoRA .safetensors file and attach it."""
         in_path = Path(path)
-        tensors = load_safetensors(str(in_path))
+        tensors: dict[str, torch.Tensor] = {}
+        metadata: dict[str, str] = {}
+        with safetensors.safe_open(str(in_path), framework="pt", device="cpu") as f:
+            metadata = f.metadata() or {}
+            for key in f.keys():
+                tensors[key] = f.get_tensor(key)
+
         self.lora_weights.clear()
+        self.rules.clear()
+        self.head_scales.clear()
+
         pairs: dict[str, dict[str, torch.Tensor]] = {}
         for key, tensor in tensors.items():
             if key.endswith(".lora_A.weight"):
@@ -829,7 +838,45 @@ class NegativeLoRASculptor:
         for base, d in pairs.items():
             if "A" in d and "B" in d:
                 self.lora_weights[base] = (d["A"], d["B"])
+
+        if "rules" in metadata:
+            try:
+                raw_rules = json.loads(metadata["rules"])
+                if isinstance(raw_rules, list):
+                    valid_fields = {f.name for f in fields(SuppressionRule)}
+                    for item in raw_rules:
+                        if isinstance(item, dict):
+                            filtered = {k: v for k, v in item.items() if k in valid_fields}
+                            self.rules.append(SuppressionRule(**filtered))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+
+        dampen_mode = metadata.get("dampen_mode")
+        if dampen_mode in ("neighbors", "zero"):
+            self.dampen_mode = str(dampen_mode)
+
+        if "head_scales" in metadata:
+            try:
+                raw_scales = json.loads(metadata["head_scales"])
+                if isinstance(raw_scales, dict):
+                    for key_str, val in raw_scales.items():
+                        parts = str(key_str).split(":")
+                        if len(parts) != 2:
+                            continue
+                        try:
+                            li, hi = int(parts[0]), int(parts[1])
+                            self.set_head_scale(li, hi, float(val))
+                        except (ValueError, TypeError):
+                            continue
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+
         self.global_lora_scale = 1.0
         self.lora_enabled = True
         self.attach(pipe)
-        return {"loaded_modules": len(self.lora_weights), "path": str(in_path)}
+        return {
+            "loaded_modules": len(self.lora_weights),
+            "loaded_rules": len(self.rules),
+            "loaded_head_scales": len(self.head_scales),
+            "path": str(in_path),
+        }

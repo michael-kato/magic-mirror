@@ -190,6 +190,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.chk_auto_resolve.setToolTip(
             "When enabled (and GPU headroom is healthy), automatically resolves visible heatmap nodes into 3D cards after orbiting"
         )
+        self.chk_auto_resolve.toggled.connect(self._on_auto_resolve_toggled)
 
         self.btn_resolve_visible = QPushButton("Resolve Visible (4)")
         self.btn_resolve_visible.setObjectName("GhostBtn")
@@ -671,6 +672,93 @@ class ModelViewerTab(BaseWorkspaceTab):
     def stop_timers(self) -> None:
         self.canvas.pause_timers()
 
+    def _sync_action_button_states(self) -> None:
+        busy = self._busy
+        has_model = getattr(self.engine, "pipe", None) is not None
+        info = self._selected_info
+
+        if info is None or info.get("is_demo"):
+            for b in (
+                self.btn_resolve_one,
+                self.btn_refine_crisp,
+                self.btn_send_img,
+                self.btn_send_vid,
+                self.btn_erase,
+            ):
+                b.setEnabled(False)
+            self.btn_fade_head.setVisible(False)
+            self.btn_fade_head.setEnabled(False)
+            self.btn_restore_head.setVisible(False)
+            self.btn_restore_head.setEnabled(False)
+        else:
+            kind = info.get("kind")
+            if kind == "word":
+                erased = bool(info.get("erased", False))
+                self.btn_resolve_one.setEnabled(has_model and not busy)
+                self.btn_refine_crisp.setEnabled(has_model and not busy)
+                self.btn_send_img.setEnabled(True)
+                self.btn_send_vid.setEnabled(True)
+                self.btn_erase.setEnabled(not busy and not erased)
+                self.btn_fade_head.setVisible(False)
+                self.btn_fade_head.setEnabled(False)
+                self.btn_restore_head.setVisible(False)
+                self.btn_restore_head.setEnabled(False)
+            elif kind == "probe":
+                self.btn_resolve_one.setEnabled(has_model and not busy)
+                self.btn_refine_crisp.setEnabled(has_model and not busy)
+                self.btn_send_img.setEnabled(True)
+                self.btn_send_vid.setEnabled(True)
+                self.btn_erase.setEnabled(False)
+                self.btn_fade_head.setVisible(False)
+                self.btn_fade_head.setEnabled(False)
+                self.btn_restore_head.setVisible(False)
+                self.btn_restore_head.setEnabled(False)
+            elif kind == "head":
+                entry: HeadDictionaryEntry | None = info.get("entry")
+                scale_val = float(info.get("scale", 1.0))
+                has_prompt = bool(self._item_prompt(info))
+                self.btn_resolve_one.setEnabled(has_model and not busy and has_prompt)
+                self.btn_refine_crisp.setEnabled(has_model and not busy and has_prompt)
+                self.btn_send_img.setEnabled(has_prompt)
+                self.btn_send_vid.setEnabled(has_prompt)
+                self.btn_erase.setEnabled(not busy and entry is not None and bool(entry.axes))
+                can_fade = scale_val > 0.25
+                can_restore = scale_val < 0.99
+                self.btn_fade_head.setVisible(can_fade)
+                self.btn_fade_head.setEnabled(not busy and can_fade)
+                self.btn_restore_head.setVisible(can_restore)
+                self.btn_restore_head.setEnabled(not busy and can_restore)
+            else:
+                for b in (
+                    self.btn_resolve_one,
+                    self.btn_refine_crisp,
+                    self.btn_send_img,
+                    self.btn_send_vid,
+                    self.btn_erase,
+                ):
+                    b.setEnabled(False)
+                self.btn_fade_head.setVisible(False)
+                self.btn_fade_head.setEnabled(False)
+                self.btn_restore_head.setVisible(False)
+                self.btn_restore_head.setEnabled(False)
+
+        dict_entry = self._selected_dict_entry
+        if dict_entry is None:
+            self.btn_dict_shrink_head.setEnabled(False)
+            for aw in self._dict_axis_widgets:
+                aw["btn_raw"].setEnabled(False)
+                aw["btn_words"].setEnabled(False)
+        else:
+            self.btn_dict_shrink_head.setEnabled(not busy)
+            for ai, aw in enumerate(self._dict_axis_widgets):
+                if ai < len(dict_entry.axes):
+                    ax = dict_entry.axes[ai]
+                    aw["btn_raw"].setEnabled(not busy)
+                    aw["btn_words"].setEnabled(not busy and bool(ax.pos_words))
+                else:
+                    aw["btn_raw"].setEnabled(False)
+                    aw["btn_words"].setEnabled(False)
+
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
         self.canvas.set_generating(busy)
@@ -679,6 +767,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_xray_scan.setEnabled(not busy)
         self.btn_dict_decode.setEnabled(not busy)
         self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
+        self._sync_action_button_states()
 
     def on_model_loaded(self, _status: dict[str, Any]) -> None:
         self._atlas = None
@@ -697,6 +786,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
         self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
         self._show_preview_image(None, "No Preview")
+        self.btn_resolve_visible.setEnabled(False)
+        self._sync_action_button_states()
 
     def set_scan_results(
         self,
@@ -764,6 +855,11 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.canvas.set_scene_data(self._dict_res, self._xray_res, self._galaxy, head_scales, erased_words, atlas=self._atlas)
         self.xray_heatmap.head_scales = head_scales
         self.xray_heatmap.update()
+        idx = self.combo_dampen_mode.findData(self.engine.sculptor.dampen_mode)
+        if idx >= 0 and self.combo_dampen_mode.currentIndex() != idx:
+            self.combo_dampen_mode.blockSignals(True)
+            self.combo_dampen_mode.setCurrentIndex(idx)
+            self.combo_dampen_mode.blockSignals(False)
         self._update_shrunk_summary()
         self._refresh_top_regions_list()
         if self._selected_dict_entry is not None:
@@ -841,6 +937,10 @@ class ModelViewerTab(BaseWorkspaceTab):
     def _on_card_size_changed(self, val: int) -> None:
         self.canvas.billboard_scale = val / 100.0
         self.canvas.update()
+
+    def _on_auto_resolve_toggled(self, checked: bool) -> None:
+        if checked and not self._busy and self._atlas is not None and self.canvas.view_mode != "layers":
+            self._request_resolve_visible(limit=4, is_background=True)
 
     def _on_viewport_settled(self) -> None:
         if not self.isVisible() or self._busy or self._atlas is None:
@@ -931,8 +1031,6 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_selection_changed(self, info: dict[str, Any] | None) -> None:
         self._selected_info = info
-        self.btn_fade_head.setVisible(False)
-        self.btn_restore_head.setVisible(False)
 
         if info is None:
             self.lbl_sel_title.setText("No node selected")
@@ -941,16 +1039,14 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.bar_weight.setValue(0)
             self.lbl_heat_m.setText("Search Heat: —")
             self.lbl_weight_m.setText("Weight Energy: —")
-            for b in (self.btn_resolve_one, self.btn_refine_crisp, self.btn_send_img, self.btn_send_vid, self.btn_erase):
-                b.setEnabled(False)
+            self._sync_action_button_states()
             self._show_preview_image(None, "No Preview")
             return
 
         if info.get("is_demo"):
             self.lbl_sel_title.setText(f"Preview: “{info.get('word', 'node')}”")
             self.lbl_sel_sub.setText("Load a model and click Scan Model to map real weights & resolve image snippets.")
-            for b in (self.btn_resolve_one, self.btn_refine_crisp, self.btn_send_img, self.btn_send_vid, self.btn_erase):
-                b.setEnabled(False)
+            self._sync_action_button_states()
             self._show_preview_image(None, "Demo")
             return
 
@@ -977,11 +1073,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.bar_weight.setValue(int(round(we * 100)))
             self.lbl_heat_m.setText(f"Search Heat: {int(round(heat * 100))}%")
             self.lbl_weight_m.setText(f"Weight Energy: {int(round(we * 100))}%")
-            self.btn_resolve_one.setEnabled(has_model and not self._busy)
-            self.btn_refine_crisp.setEnabled(has_model and not self._busy)
-            self.btn_send_img.setEnabled(True)
-            self.btn_send_vid.setEnabled(True)
-            self.btn_erase.setEnabled(not erased)
+            self._sync_action_button_states()
             # Auto-resolve clicked node immediately if not cached yet!
             if snip is None and has_model and not self._busy and skey not in self.canvas.resolving_keys:
                 self.canvas.resolving_keys.add(skey)
@@ -998,11 +1090,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.bar_weight.setValue(80)
             self.lbl_heat_m.setText("Probe Blend: Active")
             self.lbl_weight_m.setText(f"Donors: {len(recipe)} words")
-            self.btn_resolve_one.setEnabled(has_model and not self._busy)
-            self.btn_refine_crisp.setEnabled(has_model and not self._busy)
-            self.btn_send_img.setEnabled(True)
-            self.btn_send_vid.setEnabled(True)
-            self.btn_erase.setEnabled(False)
+            self._sync_action_button_states()
 
         elif kind == "head":
             entry: HeadDictionaryEntry | None = info.get("entry")
@@ -1016,21 +1104,14 @@ class ModelViewerTab(BaseWorkspaceTab):
                 neg = ", ".join(w for w, _ in entry.axes[0].neg_words[:3])
                 self.lbl_sel_title.setText(f"Head #{hi + 1}: {pos}")
                 self.lbl_sel_sub.setText(f"{friendly}\nOpposite of: {neg}  ·  Strength: {int(scale_val * 100)}%")
-                self.btn_erase.setEnabled(True)
             else:
                 self.lbl_sel_title.setText(f"Layer {li + 1} · Head #{hi + 1}")
                 self.lbl_sel_sub.setText(f"{friendly}  ·  Strength: {int(scale_val * 100)}%")
-                self.btn_erase.setEnabled(False)
             self.bar_heat.setValue(int(round(heat * 100)))
             self.bar_weight.setValue(int(round(scale_val * 100)))
             self.lbl_heat_m.setText(f"X-Ray Heat: {int(round(heat * 100))}%")
             self.lbl_weight_m.setText(f"Head Strength: {int(round(scale_val * 100))}%")
-            self.btn_resolve_one.setEnabled(has_model and not self._busy and bool(self._item_prompt(info)))
-            self.btn_refine_crisp.setEnabled(has_model and not self._busy and bool(self._item_prompt(info)))
-            self.btn_send_img.setEnabled(bool(self._item_prompt(info)))
-            self.btn_send_vid.setEnabled(bool(self._item_prompt(info)))
-            self.btn_fade_head.setVisible(scale_val > 0.25)
-            self.btn_restore_head.setVisible(scale_val < 0.99)
+            self._sync_action_button_states()
 
     def _resolve_selected(self, tier: str) -> None:
         info = self._selected_info
@@ -1060,6 +1141,8 @@ class ModelViewerTab(BaseWorkspaceTab):
                 self.send_to_video_requested.emit(p)
 
     def _on_erase_clicked(self) -> None:
+        if self._busy:
+            return
         info = self._selected_info
         if not info or info.get("is_demo"):
             return
@@ -1073,6 +1156,8 @@ class ModelViewerTab(BaseWorkspaceTab):
                 self.carve_axis_requested.emit(entry.layer_idx, entry.head_idx, lbl, ax.vector.tolist())
 
     def _on_fade_head(self) -> None:
+        if self._busy:
+            return
         info = self._selected_info
         if not info or info.get("kind") != "head":
             return
@@ -1082,6 +1167,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._on_selection_changed(info)
 
     def _on_restore_head(self) -> None:
+        if self._busy:
+            return
         info = self._selected_info
         if not info or info.get("kind") != "head":
             return
@@ -1233,16 +1320,14 @@ class ModelViewerTab(BaseWorkspaceTab):
         else:
             self._selected_dict_entry = None
             self.lbl_dict_selected.setText("No matching heads.")
-            self.btn_dict_shrink_head.setEnabled(False)
             for aw in self._dict_axis_widgets:
                 aw["label"].setText("—")
-                aw["btn_raw"].setEnabled(False)
-                aw["btn_words"].setEnabled(False)
+            self._sync_action_button_states()
 
     def _on_dict_head_selected(self, row: int) -> None:
         if row < 0 or row >= len(self._filtered_dict_entries):
             self._selected_dict_entry = None
-            self.btn_dict_shrink_head.setEnabled(False)
+            self._sync_action_button_states()
             return
         entry = self._filtered_dict_entries[row]
         self._selected_dict_entry = entry
@@ -1251,7 +1336,6 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_dict_selected.setText(
             f"<b>{entry.layer_name} · H{entry.head_idx}</b>  (energy {entry.total_energy:.2f}, scale {cur_scale:.2f})"
         )
-        self.btn_dict_shrink_head.setEnabled(True)
         for ai, aw in enumerate(self._dict_axis_widgets):
             if ai < len(entry.axes):
                 ax = entry.axes[ai]
@@ -1262,12 +1346,9 @@ class ModelViewerTab(BaseWorkspaceTab):
                     f"<span style='color:#ffbe6b'>+</span> {pos_s}<br>"
                     f"<span style='color:#7fd4ff'>−</span> {neg_s}"
                 )
-                aw["btn_raw"].setEnabled(True)
-                aw["btn_words"].setEnabled(bool(ax.pos_words))
             else:
                 aw["label"].setText(f"Axis {ai + 1}: —")
-                aw["btn_raw"].setEnabled(False)
-                aw["btn_words"].setEnabled(False)
+        self._sync_action_button_states()
 
     def _on_dict_carve_axis(self, axis_idx: int) -> None:
         entry = self._selected_dict_entry
@@ -1289,7 +1370,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_dict_shrink_head_clicked(self) -> None:
         entry = self._selected_dict_entry
-        if entry is None:
+        if entry is None or self._busy:
             return
         target = self.slider_brush_scale.value() / 100.0
         self.shrink_head_requested.emit(entry.layer_idx, entry.head_idx, target)
