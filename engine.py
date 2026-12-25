@@ -557,7 +557,7 @@ class DiffusionEngine:
         frames = self.get_saved_video(run_id, tile_index)
         if not frames:
             raise ValueError(f"Video not found in cache for run '{run_id}', tile {tile_index}")
-        import imageio
+        import imageio.v2 as imageio
 
         out_str = str(out_path)
         ext = os.path.splitext(out_str)[1].lower()
