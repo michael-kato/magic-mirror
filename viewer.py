@@ -1747,11 +1747,16 @@ class MainWindow(QMainWindow):
                     return assets
             except Exception:
                 log_warning("local asset scan failed")
+        try:
+            assets = local_backend.discover_local_models()
+            if isinstance(assets, dict):
+                return assets
+        except Exception:
+            log_warning("local model discovery failed")
         return {
-            "models": comfy_backend.scan_local_models(),
-            "text_encoders": comfy_backend.list_local_text_encoders(),
-            "vaes": comfy_backend.list_local_vaes(),
-            "comfy_available": comfy_backend.comfy_available(),
+            "models": [],
+            "text_encoders": [],
+            "vaes": [],
         }
 
     def _sculptor(self) -> NegativeLoRASculptor:
