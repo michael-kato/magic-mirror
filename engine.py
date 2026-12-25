@@ -462,6 +462,18 @@ def _get_call_params(pipe: Any) -> set[str]:
         return set()
 
 
+def _should_enable_attention_slicing(device: str, is_rocm: bool) -> bool:
+    """Return True only when Diffusers attention slicing should replace fused SDPA (AttnProcessor2_0)."""
+    override = os.environ.get("MAGIC_MIRROR_ATTENTION_SLICING", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    if device == "cuda" and is_rocm:
+        return os.environ.get("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "").strip() == "0"
+    return False
+
+
 class DiffusionEngine:
     def __init__(self) -> None:
         self.device, self.default_fp16, self.bf16_ok, self.device_name = _detect_device()
@@ -912,10 +924,12 @@ class DiffusionEngine:
                 if family == "sdxl" and hasattr(pipe, "vae") and pipe.vae is not None and target_dtype == torch.float16:
                     pipe.vae.to(dtype=torch.float32)
 
-                # Stable memory-saving slicing (works on standard ROCm kernels without experimental AOTriton)
-                if hasattr(pipe, "enable_attention_slicing"):
+                # Keep Diffusers default AttnProcessor2_0 fused SDPA active when CUDA SDPA or ROCm AOTriton is enabled;
+                # only fall back to attention slicing when explicitly requested or when ROCm AOTriton is disabled.
+                is_rocm = bool(getattr(torch.version, "hip", None))
+                if hasattr(pipe, "enable_attention_slicing") and _should_enable_attention_slicing(self.device, is_rocm):
                     try:
-                        pipe.enable_attention_slicing(1)
+                        pipe.enable_attention_slicing("auto")
                     except Exception:
                         pass
                 if hasattr(pipe, "enable_vae_slicing"):
