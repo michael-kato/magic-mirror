@@ -586,7 +586,7 @@ def load_native_local_model(
         try:
             dit.enable_compile(mode=os.environ.get("MAGIC_MIRROR_COMPILE_MODE", "default"), dynamic=True)
         except Exception:
-            log_generic_warning("torch.compile unavailable; continuing in eager mode")
+            log_warning("torch.compile unavailable; continuing in eager mode")
 
     caps = {
         "model_id": str(path),
