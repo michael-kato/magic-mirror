@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -769,14 +770,30 @@ class ModelViewerTab(BaseWorkspaceTab):
         d_lay.setSpacing(8)
 
         hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(6)
         self.lbl_dict_selected = QLabel("Select a head on the left to inspect & carve its SVD axes.")
         self.lbl_dict_selected.setWordWrap(True)
+        lbl_dict_scale = QLabel("Scale")
+        lbl_dict_scale.setObjectName("MutedText")
+        self.spin_dict_scale = QDoubleSpinBox()
+        self.spin_dict_scale.setAccessibleName("Model dictionary head shrink target scale")
+        self.spin_dict_scale.setRange(0.0, 1.0)
+        self.spin_dict_scale.setSingleStep(0.05)
+        self.spin_dict_scale.setDecimals(2)
+        self.spin_dict_scale.setValue(0.20)
+        self.spin_dict_scale.setFixedWidth(74)
+        self.spin_dict_scale.setToolTip(
+            "Target attention-head scale applied when clicking Shrink Head (0.00 = muted, 1.00 = full)"
+        )
+        lbl_dict_scale.setBuddy(self.spin_dict_scale)
         self.btn_dict_shrink_head = QPushButton("Shrink Head")
         self.btn_dict_shrink_head.setObjectName("GhostBtn")
         self.btn_dict_shrink_head.setAccessibleName("Shrink selected dictionary head")
         self.btn_dict_shrink_head.setEnabled(False)
         self.btn_dict_shrink_head.clicked.connect(self._on_dict_shrink_head_clicked)
         hdr_row.addWidget(self.lbl_dict_selected, 1)
+        hdr_row.addWidget(lbl_dict_scale)
+        hdr_row.addWidget(self.spin_dict_scale)
         hdr_row.addWidget(self.btn_dict_shrink_head)
         d_lay.addLayout(hdr_row)
 
@@ -973,14 +990,38 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_scan.setEnabled(not busy)
         self.btn_demo_scan.setEnabled(not busy)
         self.btn_search.setEnabled(not busy)
+        self.edit_search.setEnabled(not busy)
+        self.combo_heat_mode.setEnabled(not busy)
         self.btn_xray_scan.setEnabled(not busy)
+        self.xray_heatmap.setEnabled(not busy)
+        self.slider_brush_scale.setEnabled(not busy)
+        self.combo_dampen_mode.setEnabled(not busy)
+        self.chk_dampen_enabled.setEnabled(not busy)
+        self.spin_auto_pct.setEnabled(not busy)
+        self.btn_auto_shrink.setEnabled(not busy)
+        self.btn_reset_regions.setEnabled(not busy)
+        self.list_top_regions.setEnabled(not busy)
+        self.combo_dict_mode.setEnabled(not busy)
+        self.spin_dict_scale.setEnabled(not busy)
         self.btn_dict_decode.setEnabled(not busy)
         self.xray_empty_overlay.set_action_enabled(not busy)
         self.dict_empty_overlay.set_action_enabled(not busy)
         self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
         self._sync_action_button_states()
 
-    def on_model_loaded(self, _status: dict[str, Any]) -> None:
+    def trigger_primary_action(self) -> None:
+        """Dispatch Ctrl+Enter to the primary action of the active Model Viewer sub-view."""
+        if self._busy:
+            return
+        idx = self.subview_stack.currentIndex()
+        if idx == 1:
+            self._on_scan_xray_clicked()
+        elif idx == 2:
+            self._on_decode_dict_clicked()
+        else:
+            self._on_search_submit()
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
         self._atlas = None
         self._dict_res = None
         self._xray_res = None
@@ -996,7 +1037,16 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.list_top_regions.clear()
         self.list_dict_heads.clear()
         self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
-        self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
+        caps = status.get("capabilities") if isinstance(status, dict) else None
+        is_hosted = bool((caps or {}).get("is_hosted")) or bool(
+            getattr(getattr(self.engine, "pipe", None), "is_hosted", False)
+        )
+        if is_hosted:
+            self.lbl_atlas_stats.setText(
+                "Hosted model — 3D weight scan requires a local model"
+            )
+        else:
+            self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
         self.btn_resolve_visible.setEnabled(False)
         self._sync_action_button_states()
         self._sync_empty_overlays()
@@ -1097,10 +1147,43 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.combo_dampen_mode.blockSignals(True)
             self.combo_dampen_mode.setCurrentIndex(idx)
             self.combo_dampen_mode.blockSignals(False)
+        dampen_enabled = bool(self.engine.sculptor.dampen_enabled)
+        if self.chk_dampen_enabled.isChecked() != dampen_enabled:
+            self.chk_dampen_enabled.blockSignals(True)
+            self.chk_dampen_enabled.setChecked(dampen_enabled)
+            self.chk_dampen_enabled.blockSignals(False)
         self._update_shrunk_summary()
         self._refresh_top_regions_list()
+        info = self._selected_info
+        if info is not None and not info.get("is_demo"):
+            kind = info.get("kind")
+            if kind == "word":
+                word = str(info.get("word", "") or "")
+                erased = self.canvas._is_word_erased(word)
+                info["erased"] = erased
+                self.lbl_sel_sub.setText(
+                    "Carved out of model weights."
+                    if erased
+                    else "Click Refine Crisp to sharpen this 3D snippet, or send straight to Image/Video Gen."
+                )
+            elif kind == "head":
+                li = int(info["layer_idx"])
+                hi = int(info["head_idx"])
+                scale_val = float(head_scales.get((li, hi), 1.0))
+                info["scale"] = scale_val
+                total_l = int(info.get("total_layers", 1))
+                friendly = _friendly_layer_label(li, total_l)
+                entry = info.get("entry")
+                if entry is not None and entry.axes:
+                    neg = ", ".join(w for w, _ in entry.axes[0].neg_words[:3])
+                    self.lbl_sel_sub.setText(f"{friendly}\nOpposite of: {neg}  ·  Strength: {int(scale_val * 100)}%")
+                else:
+                    self.lbl_sel_sub.setText(f"{friendly}  ·  Strength: {int(scale_val * 100)}%")
+                self.bar_weight.setValue(int(round(scale_val * 100)))
+                self.lbl_weight_m.setText(f"Head Strength: {int(round(scale_val * 100))}%")
         if self._selected_dict_entry is not None:
             self._on_dict_head_selected(self.list_dict_heads.currentRow())
+        self._sync_action_button_states()
 
     def clear_pending_resolving(self) -> None:
         if self.canvas.resolving_keys:
@@ -1131,7 +1214,7 @@ class ModelViewerTab(BaseWorkspaceTab):
     def _switch_mode(self, mode: str) -> None:
         self.canvas.set_view_mode(mode)
         self._sync_demo_state()
-        if mode == "neighborhood" and self._atlas is not None and self.canvas.nbr_indices is None:
+        if mode == "neighborhood" and self._atlas is not None and self.canvas.nbr_indices is None and not self._busy:
             # Build a neighborhood around currently selected word or hottest concept
             q = self.edit_search.text().strip()
             if not q and self._selected_info and self._selected_info.get("kind") == "word":
@@ -1145,11 +1228,15 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.canvas.set_search_text(text)
 
     def _on_search_submit(self) -> None:
+        if self._busy:
+            return
         q = self.edit_search.text().strip()
         mode = str(self.combo_heat_mode.currentData() or "combined")
         self.search_heatmap_requested.emit(q, mode)
 
     def _on_heat_mode_changed(self) -> None:
+        if self._busy:
+            return
         if self._atlas is None:
             return
         q = self.edit_search.text().strip() or self.canvas.active_query
@@ -1479,12 +1566,16 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.xray_heatmap.set_brush_scale(scale)
 
     def _on_heatmap_cell_sculpted(self, layer_idx: int, head_idx: int, scale: float) -> None:
+        if self._busy:
+            return
         if scale >= 0.999:
             self.restore_head_requested.emit(layer_idx, head_idx)
         else:
             self.shrink_head_requested.emit(layer_idx, head_idx, scale)
 
     def _on_dampen_settings_changed(self) -> None:
+        if self._busy:
+            return
         sc = self.engine.sculptor
         sc.dampen_mode = str(self.combo_dampen_mode.currentData() or "neighbors")
         sc.dampen_enabled = self.chk_dampen_enabled.isChecked()
@@ -1492,19 +1583,28 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.sculpt_changed.emit()
 
     def _on_auto_shrink_clicked(self) -> None:
+        if self._busy:
+            return
         if self._xray_res is None:
             self.toast_requested.emit("Run Scan X-Ray first to find hot concept heads")
             return
-        sc = self.engine.sculptor
         pct = float(self.spin_auto_pct.value())
-        target = self.slider_brush_scale.value() / 100.0
-        count = sc.auto_shrink_hot_regions(self._xray_res, top_percent=pct, target_scale=target)
-        if getattr(self.engine, "pipe", None) is not None and not sc._handles:
-            sc.attach(self.engine.pipe)
-        self.sculpt_changed.emit()
+        target = max(0.0, min(1.0, self.slider_brush_scale.value() / 100.0))
+        all_cells: list[tuple[float, int, int]] = []
+        for li, n_h in enumerate(self._xray_res.layer_heads):
+            for hi in range(n_h):
+                all_cells.append((float(self._xray_res.scores_norm[li, hi]), li, hi))
+        if not all_cells:
+            return
+        all_cells.sort(reverse=True)
+        count = max(1, int(round(len(all_cells) * (pct / 100.0))))
+        for _, li, hi in all_cells[:count]:
+            self._on_heatmap_cell_sculpted(li, hi, target)
         self.toast_requested.emit(f"Auto-shrunk top {count} hot heads to scale {target:.2f}")
 
     def _on_reset_regions_clicked(self) -> None:
+        if self._busy:
+            return
         self.engine.sculptor.reset_head_scales()
         self.sculpt_changed.emit()
         self.toast_requested.emit("Reset all X-Ray region scales back to 1.00")
@@ -1532,6 +1632,8 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.list_top_regions.addItem(item)
 
     def _on_top_region_clicked(self, item: QListWidgetItem) -> None:
+        if self._busy:
+            return
         data = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(data, tuple):
             return
@@ -1626,6 +1728,6 @@ class ModelViewerTab(BaseWorkspaceTab):
         entry = self._selected_dict_entry
         if entry is None or self._busy:
             return
-        target = self.slider_brush_scale.value() / 100.0
+        target = float(self.spin_dict_scale.value())
         self.shrink_head_requested.emit(entry.layer_idx, entry.head_idx, target)
         self.toast_requested.emit(f"Shrunk {entry.layer_name} · H{entry.head_idx} to scale {target:.2f}")
