@@ -72,29 +72,30 @@ Install-Pkgs @(
     "$rocmBaseUrl/rocm-7.2.1.tar.gz"
 )
 
-Write-Host "Installing PyTorch 2.9.1 + torchvision for ROCm 7.2.1 (Python 3.12)..."
+Write-Host "Installing PyTorch 2.9.1 for ROCm 7.2.1 (Python 3.12)..."
 Install-Pkgs @(
-    "$rocmBaseUrl/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
-    "$rocmBaseUrl/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl"
+    "$rocmBaseUrl/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl"
 )
 
-Write-Host "Installing Magic Mirror application dependencies..."
-Install-Pkgs @(
-    "diffusers>=0.32.0",
-    "transformers>=4.46.0",
-    "accelerate>=1.0.0",
-    "safetensors>=0.4.5",
-    "huggingface-hub>=0.26.0",
-    "pillow>=10.0.0",
-    "numpy>=1.26.0",
-    "PySide6>=6.7.0",
-    "ftfy>=6.2.0",
-    "sentencepiece>=0.2.0",
-    "protobuf>=5.0.0",
-    "imageio>=2.35.0",
-    "imageio-ffmpeg>=0.5.1"
-)
+Write-Host "Installing Magic Mirror application dependencies from pyproject.toml..."
+$pyprojectPath = Join-Path $PSScriptRoot "pyproject.toml"
+$depExtractScript = @'
+import re, sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    deps = tomllib.load(f).get("project", {}).get("dependencies", [])
+for dep in deps:
+    if "sys_platform == 'linux'" in dep or 'sys_platform == "linux"' in dep:
+        continue
+    name = re.split(r"[\s\[<>=!~;@]", dep, maxsplit=1)[0].strip().lower()
+    if name and name not in {"torch", "pytorch-triton-rocm"}:
+        print(dep)
+'@
+$appDeps = @(& $venvPython -c $depExtractScript $pyprojectPath | Where-Object { $_ -and $_.Trim() -ne "" })
+if ($LASTEXITCODE -ne 0 -or $appDeps.Count -eq 0) {
+    throw "Failed to parse application dependencies from $pyprojectPath"
+}
+Install-Pkgs $appDeps
 
 Write-Host "Verifying PyTorch ROCm installation..."
-& $venvPython -c "import torch, PySide6; print('PyTorch:', torch.__version__, 'HIP:', torch.version.hip, 'GPU available:', torch.cuda.is_available()); print('PySide6:', PySide6.__version__)"
+& $venvPython -c "import torch, PySide6, requests; print('PyTorch:', torch.__version__, 'HIP:', torch.version.hip, 'GPU available:', torch.cuda.is_available()); print('PySide6:', PySide6.__version__, 'requests:', requests.__version__)"
 Write-Host "Done! Launch with .\app.bat or .\magic-mirror.ps1"
