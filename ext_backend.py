@@ -12,7 +12,6 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +19,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from contracts import BackendCapabilities, LocalModelMetadata, StepEvent, StreamEmitter
 from logging_utils import configure_logging, log_warning, suppress_stdio
 from native_runtime.backend import classify_local_model
 from native_runtime.wan_vae import (
@@ -175,7 +175,7 @@ class ExternalPipelineFacade:
         model_patcher: Any,
         clip: Any,
         vae: Any,
-        meta: dict[str, Any],
+        meta: LocalModelMetadata,
         text_encoder_path: str | None,
         vae_path: str | None,
     ) -> None:
@@ -238,8 +238,8 @@ def load_external_local_model(
     model_path: str,
     text_encoder_path: str | None = None,
     vae_path: str | None = None,
-    emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[ExternalPipelineFacade, dict[str, Any]]:
+    emit: StreamEmitter | None = None,
+) -> tuple[ExternalPipelineFacade, BackendCapabilities]:
     """Load a local .safetensors / .ckpt checkpoint through the optional external backend."""
     sd, _sample, _cs, mm, utils, root = _ensure_external_imported()
     path = Path(model_path)
@@ -308,17 +308,25 @@ def load_external_local_model(
     latent_ch = int(getattr(latent_fmt, "latent_channels", 16 if meta["family"] in ("cosmos_image", "krea2", "wan") else 4))
     is_5d_latent = meta["family"] in ("cosmos_image", "wan") and hasattr(latent_fmt, "latent_dimensions") and getattr(latent_fmt, "latent_dimensions", 2) == 3
 
-    caps = {
+    is_video = meta["family"] in ("wan", "wan22_video", "cosmos_video") or meta.get("modality") == "video"
+    name_l = path.name.lower()
+    spatial_stride = int(
+        meta.get("spatial_stride")
+        or (32 if ("wan2.2" in name_l or "ti2v" in name_l or meta["family"] == "wan22_video") else 16)
+    )
+    caps: BackendCapabilities = {
         "pipeline_class": f"ExternalLocal({meta.get('arch', meta['family'])})",
         "is_dit": meta["family"] != "sdxl",
-        "is_video": meta["family"] == "wan",
+        "is_video": is_video,
         "is_local": True,
         "is_5d_latent": is_5d_latent,
         "arch": meta.get("arch", meta["family"]),
         "family": meta["family"],
+        "modality": "video" if is_video else "image",
+        "spatial_stride": spatial_stride,
         "latent_channels": latent_ch,
         "scheduler_class": "ExternalSampler",
-        "is_flow_match": meta["family"] in ("cosmos_image", "krea2", "wan"),
+        "is_flow_match": meta["family"] in ("cosmos_image", "krea2", "wan", "wan22_video", "cosmos_video"),
         "supports_prompt": True,
         "supports_negative_prompt": True,
         "supports_class_labels": False,
@@ -356,7 +364,7 @@ def _map_external_sampler(scheduler_name: str, family: str) -> tuple[str, str]:
 
 def run_external_stream(
     facade: ExternalPipelineFacade,
-    caps: dict[str, Any],
+    caps: BackendCapabilities,
     req: Any,
     prompts: list[str],
     labels: list[str],
@@ -366,7 +374,7 @@ def run_external_stream(
     input_pil: Image.Image | None,
     mask_pil: Image.Image | None,
     cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    emit: StreamEmitter,
 ) -> tuple[list[Image.Image], int]:
     """Execute external-backend sampling at native target resolution with full CFG and live step previews."""
     _sd, sample, cs, mm, _utils, _root = _ensure_external_imported()
@@ -452,7 +460,7 @@ def run_external_stream(
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
-            ev: dict[str, Any] = {
+            ev: StepEvent = {
                 "type": "step",
                 "run_id": req.run_id,
                 "step": step_num,

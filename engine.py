@@ -18,15 +18,22 @@ import math
 import random
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
 configure_torch_backends(torch)
 from PIL import Image
+
+from contracts import (
+    BackendCapabilities,
+    LocalAssetsBundle,
+    RunCompleteEvent,
+    StepEvent,
+    StreamEmitter,
+)
 _DIFFUSERS_IMPORT_ERROR: Exception | None = None
 try:
     from diffusers import (
@@ -466,7 +473,7 @@ class DiffusionEngine:
         self.active_offload: str = "gpu"
         self.text_encoder_path: str | None = None
         self.vae_path: str | None = None
-        self.capabilities: dict[str, Any] = {}
+        self.capabilities: BackendCapabilities = cast(BackendCapabilities, {})
         self.default_scheduler_config: dict[str, Any] | None = None
         self.default_scheduler_cls: type | None = None
         self.loading: bool = False
@@ -508,10 +515,9 @@ class DiffusionEngine:
             "capabilities": self.capabilities,
         }
 
-    def list_local_assets(self) -> dict[str, Any]:
+    def list_local_assets(self) -> LocalAssetsBundle:
         assets = discover_local_models()
-        assets["native_runtime"] = True
-        return assets
+        return {**assets, "native_runtime": True}
 
     def get_saved_video(self, run_id: str, tile_index: int) -> list[Image.Image] | None:
         videos = self._last_run_videos.get(run_id)
@@ -616,7 +622,7 @@ class DiffusionEngine:
             return "sd15", "madebyollin/taesd", False
         return "other", None, has_transformer
 
-    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> dict[str, Any]:
+    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> BackendCapabilities:
         params = _get_call_params(pipe)
         vae = getattr(pipe, "vae", None)
         vae_cfg = getattr(vae, "config", None)
@@ -674,13 +680,25 @@ class DiffusionEngine:
             if 128 <= inferred <= 1024:
                 default_size = inferred
 
+        latent_ch_int = int(latent_ch) if isinstance(latent_ch, int) else 4
+        vae_sf_spatial = getattr(pipe, "vae_scale_factor_spatial", None)
+        mid_l = (self.model_id or "").lower()
+        if (isinstance(vae_sf_spatial, int) and vae_sf_spatial >= 16) or (
+            is_video and (latent_ch_int == 48 or "wan2.2" in mid_l or "ti2v" in mid_l)
+        ):
+            spatial_stride = 32
+        else:
+            spatial_stride = 16
+
         return {
             "pipeline_class": pipe.__class__.__name__,
             "is_dit": is_dit,
             "is_video": is_video,
             "arch": "Video DiT" if is_video else ("DiT" if is_dit else "UNet"),
             "family": family,
-            "latent_channels": int(latent_ch) if isinstance(latent_ch, int) else 4,
+            "modality": "video" if is_video else "image",
+            "spatial_stride": spatial_stride,
+            "latent_channels": latent_ch_int,
             "scheduler_class": sched_name,
             "is_flow_match": is_flow_match,
             "supports_prompt": "prompt" in params,
@@ -714,7 +732,7 @@ class DiffusionEngine:
     def load_model(
         self,
         model_id: str,
-        emit: Callable[[dict[str, Any]], None] | None = None,
+        emit: StreamEmitter | None = None,
         offload_mode: str = "auto",
         text_encoder_path: str | None = None,
         vae_path: str | None = None,
@@ -1279,7 +1297,7 @@ class DiffusionEngine:
     def generate_stream(
         self,
         req: GenerateRequest,
-        emit: Callable[[dict[str, Any]], None],
+        emit: StreamEmitter,
     ) -> None:
         if req.model_id and (
             req.model_id != self.model_id
@@ -1443,7 +1461,7 @@ class DiffusionEngine:
                         self._last_run_videos[req.run_id] = final_pils
                         if len(self._last_run_videos) > 4:
                             del self._last_run_videos[next(iter(self._last_run_videos))]
-                        final_step_payload: dict[str, Any] = {
+                        final_step_payload: StepEvent = {
                             "type": "step",
                             "run_id": req.run_id,
                             "step": total_actual,
@@ -1453,6 +1471,7 @@ class DiffusionEngine:
                             "elapsed_ms": elapsed_ms,
                             "step_ms": 0,
                             "is_video": True,
+                            "fps": int(req.fps),
                             "pil_videos": final_pils,
                         }
                         emit(final_step_payload)
@@ -1471,7 +1490,7 @@ class DiffusionEngine:
                         }
                         emit(final_step_payload)
 
-                    complete_payload: dict[str, Any] = {
+                    complete_payload: RunCompleteEvent = {
                         "type": "run_complete",
                         "run_id": req.run_id,
                         "total_steps": total_actual,
@@ -1730,7 +1749,7 @@ class DiffusionEngine:
                             and len(active_pipe.scheduler.timesteps) > 0
                             else steps
                         )
-                        step0_payload: dict[str, Any] = {
+                        step0_payload: StepEvent = {
                             "type": "step",
                             "run_id": req.run_id,
                             "step": 0,
@@ -1739,18 +1758,17 @@ class DiffusionEngine:
                             "decoder": req.preview_decoder,
                             "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
                             "step_ms": 0,
+                            "is_video": init_latents.ndim == 5,
                         }
                         if init_latents.ndim == 5:
                             videos = self._decode_video_preview(
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
-                            step0_payload["is_video"] = True
                             step0_payload["pil_videos"] = videos
                         else:
                             pils = self._decode_preview(
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
-                            step0_payload["is_video"] = False
                             step0_payload["pil_images"] = pils
                         emit(step0_payload)
                 except Exception:
@@ -1833,7 +1851,7 @@ class DiffusionEngine:
                             now = time.perf_counter()
                             step_ms = int((now - last_step_t) * 1000)
                             last_step_t = now
-                            step_payload: dict[str, Any] = {
+                            step_payload: StepEvent = {
                                 "type": "step",
                                 "run_id": req.run_id,
                                 "step": step_num,
@@ -1915,7 +1933,7 @@ class DiffusionEngine:
                         oldest_vid_key = next(iter(self._last_run_videos))
                         del self._last_run_videos[oldest_vid_key]
 
-                    final_step_payload: dict[str, Any] = {
+                    final_step_payload: StepEvent = {
                         "type": "step",
                         "run_id": req.run_id,
                         "step": total_actual,
@@ -1945,7 +1963,7 @@ class DiffusionEngine:
                     }
                     emit(final_step_payload)
 
-                complete_payload: dict[str, Any] = {
+                complete_payload: RunCompleteEvent = {
                     "type": "run_complete",
                     "run_id": req.run_id,
                     "total_steps": total_actual,

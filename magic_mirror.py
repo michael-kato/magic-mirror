@@ -57,6 +57,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from contracts import GenerateRequestKwargs, LocalAssetsBundle, StreamEvent
 from engine import DiffusionEngine, GenerateRequest
 from error_recovery import RecoveryInfo, map_exception_to_recovery
 from model_atlas import (
@@ -157,7 +158,7 @@ class MirrorWorker(QObject):
             self.busy_done.emit()
 
     @Slot(str, object)
-    def generate(self, target_tab: str, kw: dict[str, Any]) -> None:
+    def generate(self, target_tab: str, kw: GenerateRequestKwargs) -> None:
         try:
             self.snippet_cancel.set()
             req = GenerateRequest(**kw)
@@ -168,7 +169,7 @@ class MirrorWorker(QObject):
             self.busy_done.emit()
 
     @Slot(object)
-    def compare_ab(self, kw: dict[str, Any]) -> None:
+    def compare_ab(self, kw: GenerateRequestKwargs) -> None:
         try:
             self.snippet_cancel.set()
             base_id = uuid.uuid4().hex[:8]
@@ -176,10 +177,10 @@ class MirrorWorker(QObject):
             if seed < 0:
                 seed = random.randint(0, 999999)
 
-            b_kw = dict(kw, run_id=f"{base_id}_a", seed=seed, grid=1, bypass_sculptor=True)
+            b_kw: GenerateRequestKwargs = {**kw, "run_id": f"{base_id}_a", "seed": seed, "grid": 1, "bypass_sculptor": True}
             cancelled = False
 
-            def _emit_a(ev: dict[str, Any]) -> None:
+            def _emit_a(ev: StreamEvent) -> None:
                 nonlocal cancelled
                 if ev.get("type") == "cancelled":
                     cancelled = True
@@ -189,9 +190,9 @@ class MirrorWorker(QObject):
             if cancelled:
                 return
 
-            s_kw = dict(kw, run_id=f"{base_id}_b", seed=seed, grid=1, bypass_sculptor=False)
+            s_kw: GenerateRequestKwargs = {**kw, "run_id": f"{base_id}_b", "seed": seed, "grid": 1, "bypass_sculptor": False}
 
-            def _emit_b(ev: dict[str, Any]) -> None:
+            def _emit_b(ev: StreamEvent) -> None:
                 nonlocal cancelled
                 if ev.get("type") == "cancelled":
                     cancelled = True
@@ -498,7 +499,7 @@ class MagicMirrorWindow(QMainWindow):
         apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
 
         self.engine = DiffusionEngine()
-        self._local_assets: dict[str, Any] = {
+        self._local_assets: LocalAssetsBundle = {
             "models": [],
             "text_encoders": [],
             "vaes": [],
@@ -938,7 +939,7 @@ class MagicMirrorWindow(QMainWindow):
         return False
 
     @Slot(object)
-    def _on_local_assets_ready(self, assets: dict[str, Any]) -> None:
+    def _on_local_assets_ready(self, assets: LocalAssetsBundle) -> None:
         self._local_assets = assets
         self._assets_ready = True
         self.image_tab.set_local_assets(assets)
@@ -1070,7 +1071,7 @@ class MagicMirrorWindow(QMainWindow):
         self._set_busy(True)
         self.sig_load.emit(mid, offload, te, vae, bool(allow_online))
 
-    def _start_generate(self, tab_id: str, kw: dict[str, Any]) -> None:
+    def _start_generate(self, tab_id: str, kw: GenerateRequestKwargs) -> None:
         if self._busy:
             self._cancel_active()
             return
@@ -1082,10 +1083,6 @@ class MagicMirrorWindow(QMainWindow):
         action = "video_gen" if tab_id == "video_gen" else "image_gen"
         caps = getattr(self.engine, "capabilities", None) or {}
         spatial_stride = int(caps.get("spatial_stride", 16))
-        if tab_id == "video_gen" and spatial_stride == 16:
-            sel_mid = self.video_tab.selected_model_id().lower()
-            if "wan2.2" in sel_mid or "ti2v" in sel_mid:
-                spatial_stride = 32
         if not self._preflight_or_notify(
             action,
             width=int(kw.get("width", 512)),
@@ -1100,7 +1097,7 @@ class MagicMirrorWindow(QMainWindow):
         self._set_busy(True)
         self.sig_generate.emit(tab_id, kw)
 
-    def _start_compare(self, kw: dict[str, Any]) -> None:
+    def _start_compare(self, kw: GenerateRequestKwargs) -> None:
         if self._busy:
             return
         self._last_operation = "compare_ab"
@@ -1289,7 +1286,7 @@ class MagicMirrorWindow(QMainWindow):
                 self.sig_scan_3d.emit()
 
     @Slot(str, object)
-    def _on_stream_ev(self, target_tab: str, ev: dict[str, Any]) -> None:
+    def _on_stream_ev(self, target_tab: str, ev: StreamEvent) -> None:
         if ev.get("type") == "error":
             msg = str(ev.get("message", "Unknown error"))
             record_diagnostic(f"stream:{target_tab}", "StreamError", msg, level="error")
@@ -1301,7 +1298,7 @@ class MagicMirrorWindow(QMainWindow):
             self.image_tab.handle_stream_event(ev)
 
     @Slot(str, object)
-    def _on_ab_ev(self, side: str, ev: dict[str, Any]) -> None:
+    def _on_ab_ev(self, side: str, ev: StreamEvent) -> None:
         self.image_tab.handle_ab_event(side, ev)
 
     def _erased_word_set(self) -> set[str]:

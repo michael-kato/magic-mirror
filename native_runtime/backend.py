@@ -14,7 +14,6 @@ import struct
 import tempfile
 import threading
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +24,14 @@ from PIL import Image
 # Ensure AMD MIOpen never launches exhaustive 3D-conv autotuning that can wedge RDNA3 MES queues
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
+from contracts import (
+    BackendCapabilities,
+    LocalAssetsBundle,
+    LocalAuxAsset,
+    LocalModelMetadata,
+    StepEvent,
+    StreamEmitter,
+)
 from logging_utils import log_warning
 from prompt_probe import get_family_presets
 from resource_guard import ResourceGuard, apply_safe_vram_ceiling, assert_memory_safe, protect_host_from_oom
@@ -312,10 +319,10 @@ def _find_matching_file(
     return str(files[0]) if files else None
 
 
-def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
+def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[LocalAuxAsset]:
     files = scanned_files if scanned_files is not None else _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _TEXT_ENCODER_EXTS)
     seen: set[str] = set()
-    out: list[dict[str, str]] = []
+    out: list[LocalAuxAsset] = []
     for f in files:
         if f.suffix.lower() in _TEXT_ENCODER_EXTS and f.name not in seen:
             seen.add(f.name)
@@ -323,10 +330,10 @@ def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[di
     return out
 
 
-def list_local_vaes(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
+def list_local_vaes(scanned_files: list[Path] | None = None) -> list[LocalAuxAsset]:
     files = scanned_files if scanned_files is not None else _scan_asset_files(LOCAL_VAE_DIRS, _VAE_EXTS)
     seen: set[str] = set()
-    out: list[dict[str, str]] = []
+    out: list[LocalAuxAsset] = []
     for f in files:
         if f.suffix.lower() not in _VAE_EXTS:
             continue
@@ -346,7 +353,7 @@ def classify_local_model(
     vae_files: list[Path] | None = None,
     *,
     _defer_cache_save: bool = False,
-) -> dict[str, Any]:
+) -> LocalModelMetadata:
     name_l = path.name.lower()
     stem = path.stem.strip()
     try:
@@ -588,7 +595,7 @@ def _is_flat_aux_asset(name_l: str) -> bool:
     return ("wav2vec" in name_l) or ("whisper" in name_l)
 
 
-def discover_local_models() -> dict[str, Any]:
+def discover_local_models() -> LocalAssetsBundle:
     te_files = _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _ASSET_FILE_EXTS)
     vae_files = _scan_asset_files(LOCAL_VAE_DIRS, _ASSET_FILE_EXTS)
     flat_roots = {_USER_MODELS_ROOT, _APP_DIR / "models"}
@@ -616,7 +623,7 @@ def discover_local_models() -> dict[str, Any]:
             seen_names.add(f.name)
             candidate_models.append(f)
 
-    models: list[dict[str, Any]] = [
+    models: list[LocalModelMetadata] = [
         classify_local_model(
             f,
             text_encoder_files=te_files,
@@ -646,7 +653,7 @@ class NativeLocalPipelineFacade:
         dit: CosmosImageDiT | CosmosPredict2VideoDiT | Wan22TI2VDiT,
         text_encoder: Qwen3TextEncoder | OldT5XXLEncoder | UMT5XXLEncoder | None,
         vae: WanVAE | Wan22VAE,
-        meta: dict[str, Any],
+        meta: LocalModelMetadata,
         text_encoder_path: str | None,
         vae_path: str,
         device: torch.device,
@@ -847,8 +854,8 @@ def load_native_local_model(
     model_path: str,
     text_encoder_path: str | None = None,
     vae_path: str | None = None,
-    emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[NativeLocalPipelineFacade, dict[str, Any]]:
+    emit: StreamEmitter | None = None,
+) -> tuple[NativeLocalPipelineFacade, BackendCapabilities]:
     protect_host_from_oom()
     assert_memory_safe("load_native_local_model", min_ram_avail_gb=6.0, check_gpu=False)
     path = Path(model_path)
@@ -962,7 +969,11 @@ def load_native_local_model(
         else ("Cosmos-Predict2 Video2World (Native PyTorch)" if is_cosmos_vid else "Cosmos Image DiT (Native PyTorch)")
     )
     sched_label = "Wan22FlowMatch" if is_wan22_vid else ("CosmosRFlowEuler" if is_cosmos_vid else "NativeFlowEuler")
-    caps = {
+    caps: BackendCapabilities = {
+        "pipeline_class": facade.__class__.__name__,
+        "is_dit": True,
+        "is_video": bool(is_vid),
+        "is_flow_match": True,
         "model_id": str(path),
         "family": meta["family"],
         "arch": arch_label,
@@ -1019,9 +1030,9 @@ class _AsyncFramePresenter:
     with the GPU launching the very next DiT step immediately!
     """
 
-    def __init__(self, emit_fn: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(self, emit_fn: StreamEmitter) -> None:
         self._emit_fn = emit_fn
-        self._q: queue.Queue[Any] = queue.Queue()
+        self._q: queue.Queue[tuple[Any, Any, StepEvent, bool] | None] = queue.Queue()
         # 2-slot reusable pinned host buffer pool per shape avoids repeated hipHostMalloc/cudaHostAlloc stalls
         self._pool_lock = threading.Lock()
         self._pinned_pool: dict[tuple[int, ...], list[torch.Tensor]] = {}
@@ -1047,7 +1058,7 @@ class _AsyncFramePresenter:
                     if oldest != shape:
                         self._pinned_pool.pop(oldest, None)
 
-    def submit_gpu_uint8(self, u8_gpu: torch.Tensor, ev_meta: dict[str, Any]) -> None:
+    def submit_gpu_uint8(self, u8_gpu: torch.Tensor, ev_meta: StepEvent) -> None:
         if u8_gpu.device.type == "cuda":
             cpu_buf = self._acquire_pinned(tuple(u8_gpu.shape))
             cpu_buf.copy_(u8_gpu, non_blocking=True)
@@ -1057,7 +1068,7 @@ class _AsyncFramePresenter:
         else:
             self._q.put((u8_gpu, None, ev_meta, False))
 
-    def submit_pils(self, pils: list[Image.Image], ev_meta: dict[str, Any]) -> None:
+    def submit_pils(self, pils: list[Image.Image], ev_meta: StepEvent) -> None:
         self._q.put((pils, None, ev_meta, False))
 
     def flush(self) -> None:
@@ -1084,8 +1095,8 @@ class _AsyncFramePresenter:
                         is_pooled = False
                 else:
                     pils = payload
-                ev["pil_images"] = pils
-                self._emit_fn(ev)
+                out_ev: StepEvent = {**ev, "pil_images": pils}
+                self._emit_fn(out_ev)
             except Exception:
                 if is_pooled and isinstance(payload, torch.Tensor):
                     self._release_pinned(payload)
@@ -1108,13 +1119,13 @@ class _AsyncVideoFramePresenter:
 
     def __init__(
         self,
-        emit_fn: Callable[[dict[str, Any]], None],
+        emit_fn: StreamEmitter,
         cancel_event: Any = None,
     ) -> None:
         self._emit_fn = emit_fn
         self._cancel_event = cancel_event
         self._cond = threading.Condition()
-        self._pending: tuple[Any, Any, dict[str, Any], bool] | None = None
+        self._pending: tuple[Any, Any, StepEvent, bool] | None = None
         self._stop = False
         self._closed = False
         self._pool_lock = threading.Lock()
@@ -1165,8 +1176,8 @@ class _AsyncVideoFramePresenter:
             self._pinned_pool.setdefault(shape, []).append(buf)
             self._pool_bytes += nbytes
 
-    def _enqueue(self, item: tuple[Any, Any, dict[str, Any], bool]) -> None:
-        dropped: tuple[Any, Any, dict[str, Any], bool] | None = None
+    def _enqueue(self, item: tuple[Any, Any, StepEvent, bool]) -> None:
+        dropped: tuple[Any, Any, StepEvent, bool] | None = None
         with self._cond:
             if self._stop:
                 dropped = item
@@ -1184,7 +1195,7 @@ class _AsyncVideoFramePresenter:
             if old_pooled and isinstance(old_payload, torch.Tensor):
                 self._release_pinned(old_payload)
 
-    def submit_gpu_uint8(self, u8_gpu: torch.Tensor, ev_meta: dict[str, Any]) -> None:
+    def submit_gpu_uint8(self, u8_gpu: torch.Tensor, ev_meta: StepEvent) -> None:
         if self._stop:
             return
         if u8_gpu.device.type == "cuda":
@@ -1200,13 +1211,13 @@ class _AsyncVideoFramePresenter:
         else:
             self._enqueue((u8_gpu, None, ev_meta, False))
 
-    def submit_pil_videos(self, pil_videos: list[list[Image.Image]], ev_meta: dict[str, Any]) -> None:
+    def submit_pil_videos(self, pil_videos: list[list[Image.Image]], ev_meta: StepEvent) -> None:
         if self._stop:
             return
         self._enqueue((pil_videos, None, ev_meta, False))
 
     def flush(self, *, drop_pending: bool = False) -> None:
-        dropped: tuple[Any, Any, dict[str, Any], bool] | None = None
+        dropped: tuple[Any, Any, StepEvent, bool] | None = None
         with self._cond:
             if self._stop:
                 return
@@ -1272,10 +1283,10 @@ class _AsyncVideoFramePresenter:
                     vids = payload
                 if self._cancel_event is not None and self._cancel_event.is_set():
                     continue
-                ev["pil_videos"] = vids
+                out_ev: StepEvent = {**ev, "pil_videos": vids}
                 if self._cancel_event is not None and self._cancel_event.is_set():
                     continue
-                self._emit_fn(ev)
+                self._emit_fn(out_ev)
             except Exception:
                 if is_pooled and isinstance(payload, torch.Tensor):
                     self._release_pinned(payload)
@@ -1283,7 +1294,7 @@ class _AsyncVideoFramePresenter:
 
 def run_native_stream(
     facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
+    caps: BackendCapabilities,
     req: Any,
     prompts: list[str],
     labels: list[str],
@@ -1293,7 +1304,7 @@ def run_native_stream(
     input_pil: Image.Image | None,
     mask_pil: Image.Image | None,
     cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    emit: StreamEmitter,
 ) -> tuple[list[Any], int]:
     """Run pure-PyTorch Cosmos Image, Cosmos-Predict2 Video2World, or Wan 2.2 TI2V-5B with live streaming."""
     if facade.is_wan22_video:
@@ -1369,7 +1380,7 @@ def run_native_stream(
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
-            ev: dict[str, Any] = {
+            ev: StepEvent = {
                 "type": "step",
                 "run_id": req.run_id,
                 "step": step_num,
@@ -1420,7 +1431,7 @@ def run_native_stream(
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
-        ev: dict[str, Any] = {
+        ev: StepEvent = {
             "type": "step",
             "run_id": req.run_id,
             "step": step_num,
@@ -1481,7 +1492,7 @@ def run_native_stream(
 
 def _run_cosmos_video_stream(
     facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
+    caps: BackendCapabilities,
     req: Any,
     prompts: list[str],
     labels: list[str],
@@ -1490,7 +1501,7 @@ def _run_cosmos_video_stream(
     height: int,
     input_pil: Image.Image | None,
     cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    emit: StreamEmitter,
 ) -> tuple[list[list[Image.Image]], int]:
     """
     Standalone pure-PyTorch Cosmos-Predict2 2B Video2World streaming loop:
@@ -1567,7 +1578,7 @@ def _run_cosmos_video_stream(
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
-            ev: dict[str, Any] = {
+            ev: StepEvent = {
                 "type": "step",
                 "run_id": req.run_id,
                 "step": step_num,
@@ -1660,7 +1671,7 @@ def _run_cosmos_video_stream(
 
 def _run_wan22_video_stream(
     facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
+    caps: BackendCapabilities,
     req: Any,
     prompts: list[str],
     labels: list[str],
@@ -1669,7 +1680,7 @@ def _run_wan22_video_stream(
     height: int,
     input_pil: Image.Image | None,
     cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    emit: StreamEmitter,
 ) -> tuple[list[list[Image.Image]], int]:
     """
     Standalone pure-PyTorch Wan 2.2 TI2V-5B streaming loop:
@@ -1746,7 +1757,7 @@ def _run_wan22_video_stream(
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
-        ev: dict[str, Any] = {
+        ev: StepEvent = {
             "type": "step",
             "run_id": req.run_id,
             "step": step_num,

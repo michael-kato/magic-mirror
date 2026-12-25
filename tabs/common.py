@@ -1,7 +1,7 @@
 """Shared dark-studio theme, PictureTile widget, and base class for Magic Mirror workspace tabs."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 import weakref
@@ -526,7 +526,7 @@ def blend_attention(img: Image.Image, heat_map: np.ndarray, opacity: float = 0.6
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
 
 
-def is_video_model_meta(meta: dict[str, Any]) -> bool:
+def is_video_model_meta(meta: Mapping[str, Any]) -> bool:
     if meta.get("modality") == "video" or meta.get("input_kind") == "video" or meta.get("default_frames"):
         return True
     if meta.get("modality") == "image":

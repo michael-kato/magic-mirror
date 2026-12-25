@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from contracts import LocalAssetsBundle, LocalModelMetadata
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 
@@ -136,7 +137,7 @@ class ComicTab(BaseWorkspaceTab):
     def __init__(
         self,
         engine: Any,
-        local_assets: dict[str, Any],
+        local_assets: LocalAssetsBundle,
         model_settings: dict[str, dict[str, Any]],
         save_settings_cb: Any,
         parent: QWidget | None = None,
@@ -146,7 +147,7 @@ class ComicTab(BaseWorkspaceTab):
         self._local_assets = local_assets
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
-        self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._preset_by_id: dict[str, LocalModelMetadata | dict[str, Any]] = {}
 
         self._busy = False
         self._panel_edits: list[QLineEdit] = []
@@ -399,7 +400,7 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
-    def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+    def set_local_assets(self, local_assets: LocalAssetsBundle) -> None:
         prev_mid = self.selected_model_id()
         self._local_assets = local_assets
         self._populate_models(preserve_selection=prev_mid)

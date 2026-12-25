@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import random
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from contracts import (
+    GenerateRequestKwargs,
+    LocalAssetsBundle,
+    LocalModelMetadata,
+    StepEvent,
+    StreamEvent,
+)
 from engine import MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
@@ -77,21 +85,21 @@ class ImageGenTab(BaseWorkspaceTab):
     def __init__(
         self,
         engine: Any,
-        local_assets: dict[str, Any],
+        local_assets: LocalAssetsBundle,
         model_settings: dict[str, dict[str, Any]],
         save_settings_cb: Any,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
-        self._local_assets = local_assets
+        self._local_assets: LocalAssetsBundle = local_assets
         self._assets_loaded: bool = bool(
             local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
         )
-        self._manual_models: dict[str, dict[str, Any]] = {}
+        self._manual_models: dict[str, LocalModelMetadata] = {}
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
-        self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._preset_by_id: dict[str, LocalModelMetadata | dict[str, Any]] = {}
         self._last_auto_neg: str = ""
 
         self._busy = False
@@ -101,7 +109,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._active_labels: list[str] = []
         self._active_seeds: list[int] = []
         self._ab_mode = False
-        self._history: list[dict[str, Any]] = []
+        self._history: list[StepEvent] = []
         self._step_idx = -1
         self._token_maps: list[dict[str, Any]] = []
         self._active_attn_token: int | None = None
@@ -571,7 +579,7 @@ class ImageGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+    def set_local_assets(self, local_assets: LocalAssetsBundle) -> None:
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
@@ -689,9 +697,8 @@ class ImageGenTab(BaseWorkspaceTab):
             self._pending_live_regen = False
             self._on_generate_clicked()
 
-    def handle_stream_event(self, ev: dict[str, Any]) -> None:
-        t = ev.get("type")
-        if t == "run_start":
+    def handle_stream_event(self, ev: StreamEvent) -> None:
+        if ev["type"] == "run_start":
             self._stop_replay()
             self._active_run_id = ev["run_id"]
             self._active_labels = ev.get("labels", [])
@@ -702,19 +709,19 @@ class ImageGenTab(BaseWorkspaceTab):
             self._active_attn_token = None
             self._rebuild_word_strip()
             self._rebuild_tiles(int(ev.get("grid", 1)), ab_mode=False)
-        elif t == "step":
+        elif ev["type"] == "step":
             self._history.append(ev)
             self.slider_step.blockSignals(True)
             self.slider_step.setRange(0, len(self._history) - 1)
             self.slider_step.setValue(len(self._history) - 1)
             self.slider_step.blockSignals(False)
             self._render_step(len(self._history) - 1)
-        elif t == "run_complete":
+        elif ev["type"] == "run_complete":
             self._token_maps = ev.get("token_maps") or []
             self._rebuild_word_strip()
 
-    def handle_ab_event(self, side: str, ev: dict[str, Any]) -> None:
-        if ev.get("type") != "step":
+    def handle_ab_event(self, side: str, ev: StreamEvent) -> None:
+        if ev["type"] != "step":
             return
         idx = 0 if side == "base" else 1
         cap = "Original" if side == "base" else "Sculpted"
@@ -766,7 +773,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self._rebuild_tiles(self._grid)
         self.toast_requested.emit(f"Preset: {name}")
 
-    def _apply_settings_dict(self, cfg_dict: dict[str, Any]) -> None:
+    def _apply_settings_dict(self, cfg_dict: Mapping[str, Any]) -> None:
         steps = int(cfg_dict.get("steps", cfg_dict.get("default_steps", 24)))
         cfg = float(cfg_dict.get("cfg", cfg_dict.get("default_cfg", 4.5)))
         grid = max(1, min(8, int(cfg_dict.get("grid", 1))))
@@ -1099,7 +1106,7 @@ class ImageGenTab(BaseWorkspaceTab):
     # Generation Actions
     # ------------------------------------------------------------------
 
-    def _build_req_kwargs(self, grid_override: int | None = None) -> dict[str, Any]:
+    def _build_req_kwargs(self, grid_override: int | None = None) -> GenerateRequestKwargs:
         w, h = self.combo_res.currentData() or (768, 768)
         preset = self._preset_by_id.get(self.selected_model_id()) or {}
         is_class_only = preset.get("input_kind") == "class_labels"

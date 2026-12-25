@@ -29,6 +29,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from contracts import (
+    GenerateRequestKwargs,
+    LocalAssetsBundle,
+    LocalModelMetadata,
+    StepEvent,
+    StreamEvent,
+)
 from engine import MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
@@ -54,27 +61,27 @@ class VideoGenTab(BaseWorkspaceTab):
     def __init__(
         self,
         engine: Any,
-        local_assets: dict[str, Any],
+        local_assets: LocalAssetsBundle,
         model_settings: dict[str, dict[str, Any]],
         save_settings_cb: Any,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
-        self._local_assets = local_assets
+        self._local_assets: LocalAssetsBundle = local_assets
         self._assets_loaded: bool = bool(
             local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
         )
-        self._manual_models: dict[str, dict[str, Any]] = {}
+        self._manual_models: dict[str, LocalModelMetadata] = {}
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
-        self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._preset_by_id: dict[str, LocalModelMetadata | dict[str, Any]] = {}
         self._last_auto_neg: str = ""
 
         self._busy = False
         self._active_run_id = ""
         self._active_seeds: list[int] = []
-        self._history: list[dict[str, Any]] = []
+        self._history: list[StepEvent] = []
         self._step_idx = -1
         self._input_pil: Image.Image | None = None
 
@@ -412,7 +419,7 @@ class VideoGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+    def set_local_assets(self, local_assets: LocalAssetsBundle) -> None:
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
@@ -545,9 +552,8 @@ class VideoGenTab(BaseWorkspaceTab):
             if self._vid_playing and self._history:
                 self._start_vid_play()
 
-    def handle_stream_event(self, ev: dict[str, Any]) -> None:
-        t = ev.get("type")
-        if t == "run_start":
+    def handle_stream_event(self, ev: StreamEvent) -> None:
+        if ev["type"] == "run_start":
             self._stop_replay()
             self._stop_vid()
             self._frame_pixmap_cache.clear()
@@ -555,16 +561,17 @@ class VideoGenTab(BaseWorkspaceTab):
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
             self._history = []
             self._step_idx = -1
-        elif t == "step":
+        elif ev["type"] == "step":
             self._history.append(ev)
             self.slider_step.blockSignals(True)
             self.slider_step.setRange(0, len(self._history) - 1)
             self.slider_step.setValue(len(self._history) - 1)
             self.slider_step.blockSignals(False)
             self._render_step(len(self._history) - 1)
-            if not self._vid_playing and ev.get("pil_videos") and ev["pil_videos"][0] and len(ev["pil_videos"][0]) > 1:
+            pil_videos = ev.get("pil_videos")
+            if not self._vid_playing and pil_videos and pil_videos[0] and len(pil_videos[0]) > 1:
                 self._start_vid_play()
-        elif t == "run_complete":
+        elif ev["type"] == "run_complete":
             if self._history:
                 vids = self._history[-1].get("pil_videos") or []
                 if vids and len(vids[0]) > 1:
@@ -693,7 +700,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.edit_prompt.setFocus()
             return
         w, h = self.combo_res.currentData() or (640, 384)
-        kw = {
+        kw: GenerateRequestKwargs = {
             "run_id": uuid.uuid4().hex[:10],
             "prompt": self.edit_prompt.text().strip(),
             "negative_prompt": self.edit_neg.text().strip(),
