@@ -1723,7 +1723,9 @@ def _run_wan22_video_stream(
     cfg = float(req.guidance_scale)
     batch_size = len(seeds)
     use_half_step = bool(getattr(req, "half_step_cfg", True))
+    req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
     use_tiny_cpu = _resolve_native_cpu_decode(facade, req)
+    use_full_vae_preview = (req_decoder == "vae") and not use_tiny_cpu
     cpu_dec = _get_facade_cpu_decoder(facade, family="wan22") if use_tiny_cpu else None
 
     t_start = time.perf_counter()
@@ -1781,6 +1783,41 @@ def _run_wan22_video_stream(
                 "is_video": True,
             }
             presenter.submit_pil_videos(vids, ev_cpu)
+            return
+        if use_full_vae_preview:
+            if cancel_event.is_set():
+                return
+            vae_mod = _ensure_facade_vae(facade, emit=emit)
+            lat_out = facade.latent_fmt.process_out(lat_5d.detach())
+            if facade.device.type == "cuda":
+                lat_out = lat_out.cpu()
+            try:
+                facade._move_only("vae")
+                with torch.inference_mode():
+                    dec = vae_mod.decode(lat_out.to(device=facade.device, dtype=facade.dtype))
+                vids = _vae_video_to_pils(dec)
+                del dec, lat_out
+            finally:
+                facade._move_only("dit")
+                if facade.device.type == "cuda":
+                    torch.cuda.empty_cache()
+            if cancel_event.is_set():
+                return
+            now = time.perf_counter()
+            step_ms = int((now - last_emit_t) * 1000)
+            last_emit_t = now
+            ev_vae: dict[str, Any] = {
+                "type": "step",
+                "run_id": req.run_id,
+                "step": step_num,
+                "total_steps": steps,
+                "stage": stage_label,
+                "decoder": "vae",
+                "elapsed_ms": int((now - t_start) * 1000),
+                "step_ms": step_ms,
+                "is_video": True,
+            }
+            presenter.submit_pil_videos(vids, ev_vae)
             return
         with torch.inference_mode():
             u8_gpu = latent_video_to_rgb_48ch_u8_gpu(lat_5d, cw, ch, max_preview_side=320)
