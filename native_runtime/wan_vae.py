@@ -87,13 +87,13 @@ class Wan21LatentFormat:
         return latent * std + mean
 
 
-def latent_to_rgb_pils(
+def latent_to_rgb_uint8_gpu(
     latents: torch.Tensor,
     target_w: int,
     target_h: int,
     max_preview_side: int = 256,
-) -> list[Image.Image]:
-    """Ultra-fast (<0.4 ms) true-color Wan21 16-ch latent preview."""
+) -> torch.Tensor:
+    """Ultra-fast true-color Wan21 16-ch latent preview as contiguous (B, H, W, 3) uint8 on latents.device."""
     with torch.inference_mode():
         z = latents.detach()
         if z.ndim == 5:
@@ -114,8 +114,18 @@ def latent_to_rgb_pils(
         ph = max(64, int(round(target_h * scale)))
         if rgb.shape[-2] != ph or rgb.shape[-1] != pw:
             rgb = F.interpolate(rgb, size=(ph, pw), mode="bilinear", align_corners=False)
-        arr = rgb.permute(0, 2, 3, 1).to(torch.uint8).cpu().numpy()
-        return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+        return rgb.permute(0, 2, 3, 1).to(torch.uint8).contiguous()
+
+
+def latent_to_rgb_pils(
+    latents: torch.Tensor,
+    target_w: int,
+    target_h: int,
+    max_preview_side: int = 256,
+) -> list[Image.Image]:
+    """Ultra-fast (<0.4 ms) true-color Wan21 16-ch latent preview."""
+    arr = latent_to_rgb_uint8_gpu(latents, target_w, target_h, max_preview_side=max_preview_side).cpu().numpy()
+    return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
 
 
 class CausalConv3d(nn.Conv3d):
