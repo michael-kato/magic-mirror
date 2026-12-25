@@ -14,12 +14,14 @@ import math
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
+from .backend import _ensure_facade_vae, _get_facade_cpu_decoder, _resolve_native_cpu_decode
 from .cosmos_dit import CosmosImageDiT
 from .sampler import CancelledError, _make_seeded_noise, build_flow_sigmas
 from .wan_vae import latent_to_rgb_pils
@@ -144,13 +146,16 @@ def run_consistent_cosmos_panels(
     position_free: bool | None = None,
     reference_pil: Image.Image | None = None,
     chunk_size: int = 2,
+    preview_decoder: str | None = None,
+    result_meta: dict[str, Any] | None = None,
     cancel_event: Any = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
     run_id: str = "comic",
 ) -> list[Image.Image]:
     """
     Generate N consistent comic panels / character sheet views on a loaded CosmosImageDiT facade.
-    Streams live step previews via `emit` if provided and returns final crisp WanVAE PIL images.
+    Streams live step previews via `emit` if provided and returns final PIL images using either
+    Tiny CPU Decode or full 2D WanVAE depending on device and `preview_decoder`.
     """
     if not isinstance(facade.dit, CosmosImageDiT):
         raise ValueError("Consistent Character workflow requires a native Cosmos Image DiT checkpoint.")
@@ -168,6 +173,8 @@ def run_consistent_cosmos_panels(
 
     device = facade.device
     dtype = facade.dtype
+    use_tiny_cpu = _resolve_native_cpu_decode(facade, SimpleNamespace(preview_decoder=preview_decoder))
+    cpu_decoder = _get_facade_cpu_decoder(facade, family="wan21") if use_tiny_cpu else None
     sigmas = build_flow_sigmas(steps, shift=3.0, schedule="simple")
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -179,11 +186,16 @@ def run_consistent_cosmos_panels(
     ref_lat_in: torch.Tensor | None = None
     ref_pos_cpu: torch.Tensor | None = None
     if reference_pil is not None:
+        vae_mod = _ensure_facade_vae(facade, emit=emit)
+        if vae_mod is None:
+            raise FileNotFoundError(
+                "Full Wan/Qwen VAE (qwen_image_vae.safetensors) is required to encode a reference image."
+            )
         facade._move_only("vae")
         arr = np.asarray(reference_pil.convert("RGB").resize((width, height), Image.Resampling.LANCZOS), dtype=np.float32) / 127.5 - 1.0
         img_t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).unsqueeze(2).to(device=device, dtype=dtype)
         with torch.inference_mode():
-            enc = facade.vae.encode(img_t).float()
+            enc = vae_mod.encode(img_t).float()
             ref_lat_in = facade.latent_fmt.process_in(enc).cpu()
         ref_pos_cpu = facade.encode_prompt_cached(character_prompt.strip() or panel_prompts[0])
 
@@ -214,14 +226,16 @@ def run_consistent_cosmos_panels(
         position_free = (style == "blend")
     start_blk, end_blk, ref_bias, blend_alpha = _consistency_to_params(consistency, num_blocks, style=style)
     polish_cutoff = steps - 2 if (style == "blend" and steps >= 10) else steps
-    has_tae = facade.tae is not None
+    has_tae = (not use_tiny_cpu) and (facade.tae is not None)
 
     def _emit_step(lat_list: list[torch.Tensor], step_num: float, stage: str) -> None:
         nonlocal last_emit_t
         if emit is None or (cancel_event is not None and cancel_event.is_set()):
             return
         cat_lat = torch.cat(lat_list, dim=0)
-        if has_tae and step_num > 0:
+        if use_tiny_cpu and cpu_decoder is not None:
+            pils, dec_name = cpu_decoder.decode_preview(cat_lat, width, height, max_preview_side=256)
+        elif has_tae and step_num > 0:
             pils = facade.tae.decode_to_pils(cat_lat.detach().to(device=device, dtype=dtype))
             dec_name = "taew21"
         else:
@@ -334,14 +348,30 @@ def run_consistent_cosmos_panels(
             if step_done < steps:
                 _emit_step(denoised_step, step_done, "consistent" if use_share else "layout")
 
-    # 4) Final crisp 2D WanVAE decode (1 panel at a time for minimal VRAM!)
-    final_lats_out = [facade.latent_fmt.process_out(x_i).detach().cpu() for x_i in xs]
-    del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
-    facade._move_only("vae")
+    # 4) Final panel decode: Tiny CPU Decoder on GPU-less/tiny_cpu mode, else full 2D WanVAE (1 panel at a time!)
     final_pils: list[Image.Image] = []
-    with torch.inference_mode():
-        for z_out in final_lats_out:
-            dec = facade.vae.decode_2d(z_out.squeeze(2).to(device=device, dtype=dtype))
-            arr = ((dec[0].float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
-            final_pils.append(Image.fromarray(arr))
+    if use_tiny_cpu and cpu_decoder is not None:
+        final_lats_in = [x_i.detach().cpu() for x_i in xs]
+        del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
+        final_decoder = cpu_decoder.active_tier_name
+        for z_in in final_lats_in:
+            panel_pils, final_decoder = cpu_decoder.decode_final(z_in, width=width, height=height, normalized=True)
+            final_pils.extend(panel_pils)
+    else:
+        final_lats_out = [facade.latent_fmt.process_out(x_i).detach().cpu() for x_i in xs]
+        del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
+        vae_mod = _ensure_facade_vae(facade, emit=emit)
+        if vae_mod is None:
+            raise FileNotFoundError(
+                "Full Wan/Qwen VAE (qwen_image_vae.safetensors) is required for Full VAE decode."
+            )
+        facade._move_only("vae")
+        final_decoder = "vae"
+        with torch.inference_mode():
+            for z_out in final_lats_out:
+                dec = vae_mod.decode_2d(z_out.squeeze(2).to(device=device, dtype=dtype))
+                arr = ((dec[0].float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
+                final_pils.append(Image.fromarray(arr))
+    if result_meta is not None:
+        result_meta["decoder"] = final_decoder
     return final_pils

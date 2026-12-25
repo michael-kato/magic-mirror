@@ -357,6 +357,18 @@ class ComicTab(BaseWorkspaceTab):
         ll.addWidget(neg_lbl)
         ll.addWidget(self.edit_neg)
 
+        dec_row = QHBoxLayout()
+        dec_row.setSpacing(6)
+        dec_lbl = QLabel("Decoder")
+        dec_lbl.setObjectName("MutedText")
+        self.combo_decoder = QComboBox()
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", "latent_rgb")
+        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
+        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        dec_row.addWidget(dec_lbl)
+        dec_row.addWidget(self.combo_decoder, 1)
+        ll.addLayout(dec_row)
+
         self.chk_labels = QCheckBox("Stamp panel labels on exported page")
         self.chk_labels.setChecked(False)
         ll.addWidget(self.chk_labels)
@@ -398,6 +410,16 @@ class ComicTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Auto-select Tiny CPU decode on GPU-less devices."""
+        if not status.get("cpu_decode_default"):
+            return
+        idx = self.combo_decoder.findData("tiny_cpu")
+        if idx >= 0:
+            self.combo_decoder.blockSignals(True)
+            self.combo_decoder.setCurrentIndex(idx)
+            self.combo_decoder.blockSignals(False)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
         prev_mid = self.selected_model_id()
@@ -457,10 +479,15 @@ class ComicTab(BaseWorkspaceTab):
             if item.widget():
                 item.widget().deleteLater()
         self._tiles.clear()
+        self._final_pils.clear()
+        self.btn_save_page.setEnabled(False)
+        self.btn_lock_sel.setEnabled(False)
+        self.btn_to_vid.setEnabled(False)
         cols = 2 if count <= 4 else 3
         for i in range(count):
             tile = PictureTile(i, placeholder=f"Panel {i + 1}")
             tile.clicked.connect(self._on_tile_clicked)
+            tile.double_clicked.connect(self._save_panel)
             tile.context_action.connect(self._on_tile_context)
             self.grid_lay.addWidget(tile, i // cols, i % cols)
             self._tiles.append(tile)
@@ -550,8 +577,15 @@ class ComicTab(BaseWorkspaceTab):
         if self._busy:
             return
         mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", None, None)
+        if not mid:
+            msg = (
+                "No local Cosmos Image checkpoint found. Place a .safetensors model in "
+                "~/models (or models/) or click '⬇ Get Models' in the top bar."
+            )
+            self.lbl_status.setText(msg)
+            self.toast_requested.emit(msg)
+            return
+        self.load_model_requested.emit(mid, "auto", None, None)
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
@@ -584,6 +618,7 @@ class ComicTab(BaseWorkspaceTab):
             "cfg": float(self.spin_cfg.value()),
             "consistency": float(self.slider_cons.value()) / 100.0,
             "style": str(self.combo_style.currentData() or "concat_rope"),
+            "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
             "reference_pil": self._ref_pil,
         }
         self._final_pils = []
@@ -607,14 +642,21 @@ class ComicTab(BaseWorkspaceTab):
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
+        if t == "status":
+            msg = str(ev.get("message") or "").strip()
+            if msg:
+                self.lbl_status.setText(msg)
+            return
         if t == "step":
             imgs = ev.get("pil_images") or []
             step = ev.get("step", 0)
             tot = ev.get("total_steps", 0)
             stage = str(ev.get("stage", ""))
+            dec = str(ev.get("decoder") or "")
+            dec_part = f" · {dec}" if dec else ""
             is_live = stage != "final"
             prog = (float(step) / float(tot)) if (is_live and tot > 0) else 0.0
-            self.lbl_status.setText(f"Step {step}/{tot} · {stage} · {ev.get('step_ms', 0)} ms")
+            self.lbl_status.setText(f"Step {step}/{tot} · {stage}{dec_part} · {ev.get('step_ms', 0)} ms")
             for i, tile in enumerate(self._tiles):
                 if i < len(imgs):
                     tile.set_progress(prog)
@@ -624,7 +666,10 @@ class ComicTab(BaseWorkspaceTab):
                 self.btn_save_page.setEnabled(True)
                 self.btn_lock_sel.setEnabled(True)
                 self.btn_to_vid.setEnabled(True)
-                self.lbl_status.setText(f"Done — {len(imgs)} consistent panels ready! Click any panel to lock as Ref or animate in Video I2V.")
+                dec_note = f" ({dec})" if dec else ""
+                self.lbl_status.setText(
+                    f"Done{dec_note} — {len(imgs)} consistent panels ready! Click any panel to lock as Ref or animate in Video I2V."
+                )
 
     def _on_tile_clicked(self, idx: int) -> None:
         self._selected_panel = idx
