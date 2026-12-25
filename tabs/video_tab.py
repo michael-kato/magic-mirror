@@ -30,6 +30,7 @@ from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
 from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .guidance import resolve_default_model_dir, tooltip
 
 
 class VideoGenTab(BaseWorkspaceTab):
@@ -99,20 +100,24 @@ class VideoGenTab(BaseWorkspaceTab):
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
         self.combo_model.setMinimumWidth(280)
+        self.combo_model.setToolTip(tooltip("video", "combo_model"))
         self.combo_model.currentIndexChanged.connect(self._on_model_changed)
         self.btn_load = QPushButton("Load Video Model")
         self.btn_load.setObjectName("TealBtn")
+        self.btn_load.setToolTip(tooltip("video", "btn_load"))
         self.btn_load.clicked.connect(self._on_load_clicked)
         self.btn_browse = QPushButton("Browse…")
         self.btn_browse.setObjectName("GhostBtn")
+        self.btn_browse.setToolTip(tooltip("video", "btn_browse"))
         self.btn_browse.clicked.connect(self._on_browse_model)
         self.btn_motion_presets = QPushButton("Motion Presets ▾")
         self.btn_motion_presets.setObjectName("PresetPill")
-        self.btn_motion_presets.setToolTip("Apply realistic character motion prompt + optimal video sampling defaults")
+        self.btn_motion_presets.setToolTip(tooltip("video", "btn_motion_presets"))
         self.btn_motion_presets.clicked.connect(self._show_motion_presets_menu)
         self.btn_more = QPushButton("Video Settings ▾")
         self.btn_more.setObjectName("GhostBtn")
         self.btn_more.setCheckable(True)
+        self.btn_more.setToolTip(tooltip("video", "btn_more"))
         self.btn_more.toggled.connect(self._toggle_drawer)
 
         mrow.addWidget(mlbl)
@@ -133,14 +138,17 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_gen = QPushButton("Generate Video")
         self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.setMinimumWidth(124)
+        self.btn_gen.setToolTip(tooltip("video", "btn_gen"))
         self.btn_gen.clicked.connect(self._on_generate_clicked)
 
         self.btn_lock_seed = QPushButton("🔓 Seed")
         self.btn_lock_seed.setObjectName("ChipBtn")
         self.btn_lock_seed.setCheckable(True)
+        self.btn_lock_seed.setToolTip(tooltip("video", "btn_lock_seed"))
         self.btn_lock_seed.toggled.connect(self._on_lock_seed_toggled)
 
         self.btn_next = QPushButton("New Random ↻")
+        self.btn_next.setToolTip(tooltip("video", "btn_next"))
         self.btn_next.clicked.connect(self._on_next_seed)
 
         pl.addWidget(self.edit_prompt, 1)
@@ -160,6 +168,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_frames.setSingleStep(4)
         self.spin_frames.setValue(25)
         self.spin_frames.setFixedWidth(64)
+        self.spin_frames.setToolTip(tooltip("video", "spin_frames"))
 
         lbl_fps = QLabel("FPS")
         lbl_fps.setObjectName("MutedText")
@@ -167,6 +176,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_fps.setRange(6, 30)
         self.spin_fps.setValue(16)
         self.spin_fps.setFixedWidth(58)
+        self.spin_fps.setToolTip(tooltip("video", "spin_fps"))
 
         lbl_res = QLabel("Resolution")
         lbl_res.setObjectName("MutedText")
@@ -174,6 +184,7 @@ class VideoGenTab(BaseWorkspaceTab):
         for w, h in ((640, 384), (512, 512), (704, 416), (480, 640), (384, 640)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
         self.combo_res.setFixedWidth(116)
+        self.combo_res.setToolTip(tooltip("video", "combo_res"))
 
         lbl_st = QLabel("Steps")
         lbl_st.setObjectName("MutedText")
@@ -181,6 +192,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_steps.setRange(1, 60)
         self.spin_steps.setValue(24)
         self.spin_steps.setFixedWidth(60)
+        self.spin_steps.setToolTip(tooltip("video", "spin_steps"))
 
         lbl_cfg = QLabel("CFG")
         lbl_cfg.setObjectName("MutedText")
@@ -189,6 +201,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_cfg.setSingleStep(0.5)
         self.spin_cfg.setValue(6.5)
         self.spin_cfg.setFixedWidth(66)
+        self.spin_cfg.setToolTip(tooltip("video", "spin_cfg"))
 
         self.combo_cfg_cutoff = QComboBox()
         self.combo_cfg_cutoff.addItem("CFG: Always", 1.0)
@@ -196,12 +209,14 @@ class VideoGenTab(BaseWorkspaceTab):
         self.combo_cfg_cutoff.addItem("CFG: First 35%", 0.35)
         self.combo_cfg_cutoff.setCurrentIndex(0)
         self.combo_cfg_cutoff.setFixedWidth(122)
+        self.combo_cfg_cutoff.setToolTip(tooltip("video", "combo_cfg_cutoff"))
 
         self.chk_half_step = QCheckBox("½-Step")
         self.chk_half_step.setChecked(True)
+        self.chk_half_step.setToolTip(tooltip("video", "chk_half_step"))
         self.chk_teacache = QCheckBox("Fast Cache")
         self.chk_teacache.setChecked(False)
-        self.chk_teacache.setToolTip("Off by default for realistic motion (skips middle DiT blocks on alternating steps when enabled)")
+        self.chk_teacache.setToolTip(tooltip("video", "chk_teacache"))
 
         vrow.addWidget(lbl_fr)
         vrow.addWidget(self.spin_frames)
@@ -232,15 +247,18 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.btn_pick_i2v = QPushButton("Pick Start Frame…")
         self.btn_pick_i2v.setObjectName("GhostBtn")
+        self.btn_pick_i2v.setToolTip(tooltip("video", "btn_pick_i2v"))
         self.btn_pick_i2v.clicked.connect(self._on_pick_start_frame)
 
         self.btn_grab_img = QPushButton("Grab from Image Tab")
         self.btn_grab_img.setObjectName("GhostBtn")
+        self.btn_grab_img.setToolTip(tooltip("video", "btn_grab_img"))
         self.btn_grab_img.clicked.connect(self.grab_from_image_requested.emit)
 
         self.btn_clear_i2v = QPushButton("Clear")
         self.btn_clear_i2v.setObjectName("GhostBtn")
         self.btn_clear_i2v.setVisible(False)
+        self.btn_clear_i2v.setToolTip(tooltip("video", "btn_clear_i2v"))
         self.btn_clear_i2v.clicked.connect(self._on_clear_start_frame)
 
         i2v.addWidget(self.lbl_i2v_thumb)
@@ -265,10 +283,12 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.btn_vid_play = QPushButton("▶ Play Clip")
         self.btn_vid_play.setObjectName("TealBtn")
+        self.btn_vid_play.setToolTip(tooltip("video", "btn_vid_play"))
         self.btn_vid_play.clicked.connect(self._toggle_vid_play)
 
         self.slider_vid = QSlider(Qt.Orientation.Horizontal)
         self.slider_vid.setRange(0, 0)
+        self.slider_vid.setToolTip(tooltip("video", "slider_vid"))
         self.slider_vid.valueChanged.connect(self._on_vid_scrub)
 
         self.lbl_vid = QLabel("Frame 0/0")
@@ -277,10 +297,12 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.btn_mp4 = QPushButton("Save MP4")
         self.btn_mp4.setObjectName("PrimaryBtn")
+        self.btn_mp4.setToolTip(tooltip("video", "btn_mp4"))
         self.btn_mp4.clicked.connect(lambda: self._export_video("mp4"))
 
         self.btn_gif = QPushButton("Save GIF")
         self.btn_gif.setObjectName("GhostBtn")
+        self.btn_gif.setToolTip(tooltip("video", "btn_gif"))
         self.btn_gif.clicked.connect(lambda: self._export_video("gif"))
 
         tl.addWidget(self.btn_vid_play)
@@ -295,9 +317,11 @@ class VideoGenTab(BaseWorkspaceTab):
         sr.setSpacing(8)
         self.btn_replay = QPushButton("▶ Replay Steps")
         self.btn_replay.setObjectName("GhostBtn")
+        self.btn_replay.setToolTip(tooltip("video", "btn_replay"))
         self.btn_replay.clicked.connect(self._toggle_replay)
         self.slider_step = QSlider(Qt.Orientation.Horizontal)
         self.slider_step.setRange(0, 0)
+        self.slider_step.setToolTip(tooltip("video", "slider_step"))
         self.slider_step.valueChanged.connect(self._on_step_scrub)
         self.lbl_step = QLabel("Step 0/0")
         self.lbl_step.setObjectName("MutedText")
@@ -320,23 +344,27 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        self.spin_seed.setToolTip(tooltip("video", "spin_seed"))
 
         self.edit_neg = QLineEdit()
         self.edit_neg.setPlaceholderText("Negative prompt (auto-seeded per model family)")
 
         self.combo_neg_preset = QComboBox()
         self.combo_neg_preset.setFixedWidth(210)
+        self.combo_neg_preset.setToolTip(tooltip("video", "combo_neg_preset"))
         self.combo_neg_preset.currentIndexChanged.connect(self._on_neg_preset_selected)
 
         self.combo_te = QComboBox()
         self.combo_te.addItem("Auto (match video model)", None)
         for enc in self._local_assets.get("text_encoders") or []:
             self.combo_te.addItem(enc["name"], enc["path"])
+        self.combo_te.setToolTip(tooltip("video", "combo_te"))
 
         self.combo_vae = QComboBox()
         self.combo_vae.addItem("Auto (match video model)", None)
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
+        self.combo_vae.setToolTip(tooltip("video", "combo_vae"))
 
         dl.addWidget(QLabel("Seed"), 0, 0)
         dl.addWidget(self.spin_seed, 0, 1)
@@ -520,7 +548,9 @@ class VideoGenTab(BaseWorkspaceTab):
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
 
     def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Video Model", resolve_default_model_dir(), "Models (*.safetensors *.ckpt)"
+        )
         if not path:
             return
         meta = classify_local_model(Path(path))

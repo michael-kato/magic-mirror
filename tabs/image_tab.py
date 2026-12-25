@@ -33,6 +33,7 @@ from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
 from .common import BaseWorkspaceTab, PictureTile, blend_attention, is_video_model_meta, pil_to_qpixmap
+from .guidance import resolve_default_model_dir, tooltip
 
 
 class ImageGenTab(BaseWorkspaceTab):
@@ -117,16 +118,20 @@ class ImageGenTab(BaseWorkspaceTab):
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
         self.combo_model.setMinimumWidth(260)
+        self.combo_model.setToolTip(tooltip("image", "combo_model"))
         self.combo_model.currentIndexChanged.connect(self._on_model_changed)
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
+        self.btn_load.setToolTip(tooltip("image", "btn_load"))
         self.btn_load.clicked.connect(self._on_load_clicked)
         self.btn_browse = QPushButton("Browse…")
         self.btn_browse.setObjectName("GhostBtn")
+        self.btn_browse.setToolTip(tooltip("image", "btn_browse"))
         self.btn_browse.clicked.connect(self._on_browse_model)
         self.btn_more = QPushButton("More Settings ▾")
         self.btn_more.setObjectName("GhostBtn")
         self.btn_more.setCheckable(True)
+        self.btn_more.setToolTip(tooltip("image", "btn_more"))
         self.btn_more.toggled.connect(self._toggle_drawer)
 
         mrow.addWidget(mlbl)
@@ -150,6 +155,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.spin_grid.setRange(1, 8)
         self.spin_grid.setValue(1)
         self.spin_grid.setFixedWidth(54)
+        self.spin_grid.setToolTip(tooltip("image", "spin_grid"))
         self.spin_grid.valueChanged.connect(self._on_grid_changed)
         self.lbl_grid_count = QLabel("1×1 = 1")
         self.lbl_grid_count.setObjectName("MutedText")
@@ -158,23 +164,27 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_gen = QPushButton("Generate")
         self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.setMinimumWidth(98)
+        self.btn_gen.setToolTip(tooltip("image", "btn_gen"))
         self.btn_gen.clicked.connect(self._on_generate_clicked)
 
         self.btn_live_mode = QPushButton("⚡ Live")
         self.btn_live_mode.setObjectName("ChipBtn")
         self.btn_live_mode.setCheckable(True)
+        self.btn_live_mode.setToolTip(tooltip("image", "btn_live_mode"))
         self.btn_live_mode.toggled.connect(self._on_live_mode_toggled)
 
         self.btn_lock_seed = QPushButton("🔓 Seed")
         self.btn_lock_seed.setObjectName("ChipBtn")
         self.btn_lock_seed.setCheckable(True)
+        self.btn_lock_seed.setToolTip(tooltip("image", "btn_lock_seed"))
         self.btn_lock_seed.toggled.connect(self._on_lock_seed_toggled)
 
         self.btn_next_seeds = QPushButton("New Random ↻")
+        self.btn_next_seeds.setToolTip(tooltip("image", "btn_next_seeds"))
         self.btn_next_seeds.clicked.connect(self._on_next_seeds)
 
         self.btn_compare = QPushButton("Compare A/B")
-        self.btn_compare.setToolTip("Side-by-side: Original vs Sculpted, same random seed (Ctrl+D)")
+        self.btn_compare.setToolTip(tooltip("image", "btn_compare"))
         self.btn_compare.clicked.connect(self._on_compare_clicked)
 
         pl.addWidget(self.edit_prompt, 1)
@@ -197,6 +207,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.slider_steps = QSlider(Qt.Orientation.Horizontal)
         self.slider_steps.setRange(1, 60)
         self.slider_steps.setValue(14)
+        self.slider_steps.setToolTip(tooltip("image", "slider_steps"))
         self.slider_steps.valueChanged.connect(self._on_steps_slider_changed)
 
         self.lbl_cfg_val = QLabel("CFG: 4.0")
@@ -205,6 +216,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.slider_cfg = QSlider(Qt.Orientation.Horizontal)
         self.slider_cfg.setRange(0, 30)
         self.slider_cfg.setValue(8)
+        self.slider_cfg.setToolTip(tooltip("image", "slider_cfg"))
         self.slider_cfg.valueChanged.connect(self._on_cfg_slider_changed)
 
         self.lbl_size_val = QLabel("Size: 768")
@@ -214,12 +226,14 @@ class ImageGenTab(BaseWorkspaceTab):
         self.slider_size.setRange(0, 4)
         self.slider_size.setValue(3)
         self.slider_size.setFixedWidth(96)
+        self.slider_size.setToolTip(tooltip("image", "slider_size"))
         self.slider_size.valueChanged.connect(self._on_size_slider_changed)
 
         self.combo_fast_dec = QComboBox()
-        self.combo_fast_dec.addItem("Fast RGB Stream", "latent_rgb")
-        self.combo_fast_dec.addItem("Full VAE (Slower)", "vae")
-        self.combo_fast_dec.setFixedWidth(142)
+        self.combo_fast_dec.addItem("Fast Color Preview", "latent_rgb")
+        self.combo_fast_dec.addItem("Exact Full Preview", "vae")
+        self.combo_fast_dec.setFixedWidth(156)
+        self.combo_fast_dec.setToolTip(tooltip("image", "combo_fast_dec"))
         self.combo_fast_dec.currentIndexChanged.connect(self._on_fast_dec_changed)
 
         sl_row.addWidget(self.lbl_steps_val)
@@ -237,35 +251,44 @@ class ImageGenTab(BaseWorkspaceTab):
         # Row 3: Real-time streaming accelerations + Presets
         rt_row = QHBoxLayout()
         rt_row.setSpacing(10)
-        self.chk_progressive = QCheckBox("Progressive 256→")
+        self.chk_progressive = QCheckBox("Progressive Upscale")
         self.chk_progressive.setChecked(True)
-        lbl_ecfg = QLabel("Early CFG")
+        self.chk_progressive.setToolTip(tooltip("image", "chk_progressive"))
+        lbl_ecfg = QLabel("Early Prompt Lock")
         lbl_ecfg.setObjectName("MutedText")
         self.combo_cfg_cutoff = QComboBox()
         self.combo_cfg_cutoff.addItem("Always", 1.0)
         self.combo_cfg_cutoff.addItem("First 50%", 0.50)
         self.combo_cfg_cutoff.addItem("First 35%", 0.35)
-        self.combo_cfg_cutoff.addItem("Off (1.0)", 0.0)
+        self.combo_cfg_cutoff.addItem("Off", 0.0)
         self.combo_cfg_cutoff.setCurrentIndex(2)
         self.combo_cfg_cutoff.setFixedWidth(98)
+        self.combo_cfg_cutoff.setToolTip(tooltip("image", "combo_cfg_cutoff"))
 
-        self.chk_half_step = QCheckBox("½-Step CFG")
+        self.chk_half_step = QCheckBox("Half-Step Guidance")
         self.chk_half_step.setChecked(True)
+        self.chk_half_step.setToolTip(tooltip("image", "chk_half_step"))
         self.chk_teacache = QCheckBox("Fast Cache")
         self.chk_teacache.setChecked(True)
-        self.chk_crisp_stages = QCheckBox("Live Crisp VAE")
+        self.chk_teacache.setToolTip(tooltip("image", "chk_teacache"))
+        self.chk_crisp_stages = QCheckBox("Crisp Mid-Preview")
         self.chk_crisp_stages.setChecked(True)
-        self.chk_morph = QCheckBox("Sub-steps")
+        self.chk_crisp_stages.setToolTip(tooltip("image", "chk_crisp_stages"))
+        self.chk_morph = QCheckBox("Smooth Sub-steps")
         self.chk_morph.setChecked(True)
+        self.chk_morph.setToolTip(tooltip("image", "chk_morph"))
 
         self.btn_save_model_cfg = QPushButton("Save for Model")
         self.btn_save_model_cfg.setObjectName("GhostBtn")
+        self.btn_save_model_cfg.setToolTip(tooltip("image", "btn_save_model_cfg"))
         self.btn_save_model_cfg.clicked.connect(self._on_save_for_model_clicked)
         self.btn_load_model_cfg = QPushButton("Load Saved")
         self.btn_load_model_cfg.setObjectName("GhostBtn")
+        self.btn_load_model_cfg.setToolTip(tooltip("image", "btn_load_model_cfg"))
         self.btn_load_model_cfg.clicked.connect(self._on_load_saved_model_cfg_clicked)
         self.btn_presets = QPushButton("Presets ▾")
         self.btn_presets.setObjectName("PresetPill")
+        self.btn_presets.setToolTip(tooltip("image", "btn_presets"))
         self.btn_presets.clicked.connect(self._show_presets_menu)
 
         rt_row.addWidget(self.chk_progressive)
@@ -311,10 +334,12 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.btn_to_vid = QPushButton("→ Video I2V")
         self.btn_to_vid.setObjectName("GhostBtn")
+        self.btn_to_vid.setToolTip(tooltip("image", "btn_to_vid"))
         self.btn_to_vid.clicked.connect(self._on_send_current_to_video)
 
         self.btn_save_img = QPushButton("Save PNG")
         self.btn_save_img.setObjectName("GhostBtn")
+        self.btn_save_img.setToolTip(tooltip("image", "btn_save_img"))
         self.btn_save_img.clicked.connect(self.save_png)
 
         wg_row.addWidget(wg_lbl)
@@ -328,9 +353,11 @@ class ImageGenTab(BaseWorkspaceTab):
         tl_row.setSpacing(8)
         self.btn_replay = QPushButton("▶ Replay")
         self.btn_replay.setObjectName("GhostBtn")
+        self.btn_replay.setToolTip(tooltip("image", "btn_replay"))
         self.btn_replay.clicked.connect(self.toggle_replay)
         self.slider_step = QSlider(Qt.Orientation.Horizontal)
         self.slider_step.setRange(0, 0)
+        self.slider_step.setToolTip(tooltip("image", "slider_step"))
         self.slider_step.valueChanged.connect(self._on_step_scrub)
         self.lbl_step = QLabel("Step 0/0")
         self.lbl_step.setObjectName("MutedText")
@@ -352,27 +379,33 @@ class ImageGenTab(BaseWorkspaceTab):
         self.spin_steps = QSpinBox()
         self.spin_steps.setRange(1, 80)
         self.spin_steps.setValue(14)
+        self.spin_steps.setToolTip(tooltip("image", "spin_steps"))
         self.spin_cfg = QDoubleSpinBox()
         self.spin_cfg.setRange(0.0, 16.0)
         self.spin_cfg.setSingleStep(0.5)
         self.spin_cfg.setValue(4.0)
+        self.spin_cfg.setToolTip(tooltip("image", "spin_cfg"))
         self.spin_seed = QSpinBox()
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        self.spin_seed.setToolTip(tooltip("image", "spin_seed"))
 
         self.combo_res = QComboBox()
         for w, h in ((512, 512), (640, 384), (704, 480), (768, 768), (832, 480), (1024, 1024), (256, 256)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
+        self.combo_res.setToolTip(tooltip("image", "combo_res"))
 
         self.combo_stage = QComboBox()
-        self.combo_stage.addItem("Predicted Image (smooth)", "x0")
-        self.combo_stage.addItem("Raw Noise Clearing", "xt")
+        self.combo_stage.addItem("Predicted Image (Smooth)", "x0")
+        self.combo_stage.addItem("Raw Denoising Steps", "xt")
+        self.combo_stage.setToolTip(tooltip("image", "combo_stage"))
 
         self.combo_decoder = QComboBox()
-        self.combo_decoder.addItem("Fast Preview (Latent RGB)", "latent_rgb")
-        self.combo_decoder.addItem("Crisp Preview (TAESD)", "taesd")
-        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        self.combo_decoder.addItem("Fast Color Preview", "latent_rgb")
+        self.combo_decoder.addItem("Balanced Fast Preview", "taesd")
+        self.combo_decoder.addItem("Exact Full Preview (Slower)", "vae")
+        self.combo_decoder.setToolTip(tooltip("image", "combo_decoder"))
 
         self.combo_sampler = QComboBox()
         self.combo_sampler.addItem("Euler · simple (Default)", "euler")
@@ -380,25 +413,30 @@ class ImageGenTab(BaseWorkspaceTab):
         self.combo_sampler.addItem("ER-SDE · simple", "er_sde")
         self.combo_sampler.addItem("DPM++ 2M · karras", "dpmpp_2m")
         self.combo_sampler.addItem("DDIM", "ddim")
+        self.combo_sampler.setToolTip(tooltip("image", "combo_sampler"))
 
         self.combo_te = QComboBox()
         self.combo_te.addItem("Auto (match model)", None)
         for enc in self._local_assets.get("text_encoders") or []:
             self.combo_te.addItem(enc["name"], enc["path"])
+        self.combo_te.setToolTip(tooltip("image", "combo_te"))
 
         self.combo_vae = QComboBox()
         self.combo_vae.addItem("Auto (match model)", None)
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
+        self.combo_vae.setToolTip(tooltip("image", "combo_vae"))
 
         self.edit_neg = QLineEdit()
         self.edit_neg.setPlaceholderText("Negative prompt (auto-seeded per model family)")
         self.combo_neg_preset = QComboBox()
         self.combo_neg_preset.setFixedWidth(210)
+        self.combo_neg_preset.setToolTip(tooltip("image", "combo_neg_preset"))
         self.combo_neg_preset.currentIndexChanged.connect(self._on_neg_preset_selected)
 
         self.btn_pick_img = QPushButton("Input Image (img2img)…")
         self.btn_pick_img.setObjectName("GhostBtn")
+        self.btn_pick_img.setToolTip(tooltip("image", "btn_pick_img"))
         self.btn_pick_img.clicked.connect(self._on_pick_input_image)
         self.lbl_input_img = QLabel("None")
         self.lbl_input_img.setObjectName("MutedText")
@@ -704,7 +742,9 @@ class ImageGenTab(BaseWorkspaceTab):
         self._last_auto_neg = text
 
     def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Image Model", resolve_default_model_dir(), "Models (*.safetensors *.ckpt)"
+        )
         if not path:
             return
         meta = classify_local_model(Path(path))
@@ -1035,12 +1075,14 @@ class ImageGenTab(BaseWorkspaceTab):
         btn_off.setObjectName("ChipBtn")
         btn_off.setCheckable(True)
         btn_off.setChecked(True)
+        btn_off.setToolTip(tooltip("image", "word_glow_off"))
         grp.addButton(btn_off, -1)
         self._word_strip_lay.addWidget(btn_off)
         for i, tm in enumerate(self._token_maps):
             b = QPushButton(tm["token"])
             b.setObjectName("ChipBtn")
             b.setCheckable(True)
+            b.setToolTip(tooltip("image", "word_glow_token"))
             grp.addButton(b, i)
             self._word_strip_lay.addWidget(b)
         self._word_strip_lay.addStretch(1)

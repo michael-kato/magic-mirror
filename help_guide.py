@@ -1,6 +1,9 @@
 """In-app Help, Model Tuning Cheat Sheet, Prompt Blueprints, Shortcuts & About dialog for Magic Mirror."""
 from __future__ import annotations
 
+import html
+import sys
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
@@ -116,110 +119,102 @@ _HTML_CSS = """
 """
 
 
+CLI_FORENSICS_CMD = f"{sys.executable} {Path(__file__).resolve().parent / 'model_forensics.py'} --all --weights"
+
 MODEL_CHEAT_SHEET_HTML = _HTML_CSS + """
-<h2>Model Tuning Cheat Sheet — Resolutions, CFG, CLIP Skip &amp; Skip-Layer Guidance</h2>
+<h2>Model Tuning Cheat Sheet — Recommended Magic Mirror Settings</h2>
 <p class="muted">
-  Tailored to your local architectures (Anima 2B/2.9B DiT, Krea 2 Single-Stream MMDiT, SDXL Illustrious/Pony UNet, and Cosmos/Wan Video).
-  Prioritizes full fine-tuned style fidelity and prompt adherence with zero quality compromises.
+  Practical starting points for the major local model families supported by Magic Mirror (Anima DiT, Krea 2 MMDiT, SDXL UNet, and Cosmos/Wan Video).
+  Adjust these values directly in the <b>Image Generation</b> or <b>Video Generation</b> toolbar and <b>More Settings</b> drawer.
 </p>
 
 <table>
   <tr>
-    <th style="width:17%">Setting</th>
-    <th style="width:28%">Anima<br><span class="muted">CyberAnima · CakePop · Anima-Gem</span></th>
-    <th style="width:27%">Krea 2<br><span class="muted">Krea2_RealismYogi · Turbo</span></th>
-    <th style="width:28%">SDXL Illustrious<br><span class="muted">prefect_illustrious_v8.fp16</span></th>
+    <th style="width:18%">Magic Mirror Control</th>
+    <th style="width:27%">Anima<br><span class="muted">2B / 2.9B DiT checkpoints</span></th>
+    <th style="width:27%">Krea 2<br><span class="muted">Single-stream MMDiT / Turbo</span></th>
+    <th style="width:28%">SDXL<br><span class="muted">Anime, Illustrious, &amp; Photoreal UNet</span></th>
   </tr>
   <tr>
-    <td><b>Sweet-Spot Resolutions</b></td>
+    <td><b>Size / Exact Size</b></td>
     <td>
-      <span class="good">896×1152</span> or <span class="good">832×1216</span> (~1.0 MP — sharpest anatomy &amp; ~2.3× faster attention)<br>
-      Square: <code>1024×1024</code><br>
-      Landscape: <code>1152×896</code>, <code>1216×832</code><br>
-      Hi-Res ceiling: <code>1024×1536</code><br>
-      <span class="muted">Multiple of 16</span>
+      <span class="good">768×768</span> or <span class="good">1024×1024</span><br>
+      Portrait / Landscape sweet spots: <code>896×1152</code>, <code>832×1216</code>, <code>1152×896</code><br>
+      <span class="muted">Keep dimensions a multiple of 16</span>
     </td>
     <td>
-      <span class="good">736×1120</span>, <span class="good">832×1216</span>, or <span class="good">896×1152</span><br>
-      Square: <code>1024×1024</code><br>
-      Landscape: <code>1120×736</code>, <code>1216×832</code>, <code>1344×768</code><br>
-      <span class="muted">Multiple of 16</span>
+      <span class="good">768×768</span> or <span class="good">1024×1024</span><br>
+      Portrait / Landscape: <code>736×1120</code>, <code>832×1216</code>, <code>1120×736</code><br>
+      <span class="muted">Keep dimensions a multiple of 16</span>
     </td>
     <td>
-      <span class="good">832×1216</span> (gold standard), <span class="good">896×1152</span>, <code>768×1344</code><br>
-      Square: <code>1024×1024</code><br>
-      Landscape: <code>1216×832</code>, <code>1152×896</code><br>
-      <span class="warn">Stay ≤1.1 MP single-pass</span> (higher causes double heads/limbs)<br>
-      <span class="muted">Multiple of 64</span>
+      <span class="good">768×768</span> or <span class="good">1024×1024</span><br>
+      Portrait / Landscape: <code>832×1216</code>, <code>896×1152</code>, <code>1216×832</code><br>
+      <span class="warn">Stay near ~1.0 MP single-pass</span> to avoid doubled anatomy.<br>
+      <span class="muted">Keep dimensions a multiple of 64</span>
     </td>
   </tr>
   <tr>
-    <td><b>Best CFG</b></td>
+    <td><b>CFG &amp; Early Prompt Lock</b></td>
     <td>
-      <span class="good">4.0 – 7.0</span><br>
-      <span class="warn">Keep FULL CFG on ALL steps.</span> Dropping CFG to 1.0 strips the fine-tuned checkpoint style and drops adherence.
+      <span class="good">CFG 4.0 – 7.0</span><br>
+      Set <b>Early Prompt Lock</b> to <code>Always</code> when you want full fine-tuned style fidelity across all steps.
     </td>
     <td>
-      <span class="good">1.0 ONLY</span><br>
-      Distilled flow model — <code>CFG &gt; 1.5</code> burns contrast and breaks lighting.
+      <span class="good">CFG 1.0</span><br>
+      Distilled flow models work best at <code>1.0</code> — higher CFG burns contrast and alters lighting.
     </td>
     <td>
-      <span class="good">4.0 – 6.0</span><br>
-      Illustrious/Pony fine-tunes saturate and fry quickly above <code>7.0</code>.
-    </td>
-  </tr>
-  <tr>
-    <td><b>CLIP Skip</b><br><span class="muted">CLIPSetLastLayer</span></td>
-    <td>
-      <span class="no">NO (Off)</span><br>
-      Qwen3-0.6B feeds a trained 6-layer <code>LLMAdapter</code>; skipping layers breaks its feature distribution.
-    </td>
-    <td>
-      <span class="no">NO (Off)</span><br>
-      Qwen3-VL-4B embeddings are directly aligned to Krea 2's MMDiT.
-    </td>
-    <td>
-      <span class="good">YES — set to -2 (CLIP Skip 2)</span><br>
-      Illustrious &amp; Pony models are trained on the penultimate CLIP layer. Leaving it at <code>-1</code> dulls tag adherence &amp; colors.
+      <span class="good">CFG 4.0 – 6.0</span><br>
+      Stylized SDXL fine-tunes oversaturate quickly above <code>7.0</code>.
     </td>
   </tr>
   <tr>
-    <td><b>Skip-Layer Guidance (SLG) / Guidance Nodes</b></td>
+    <td><b>Steps &amp; Sampler</b><br><span class="muted">More Settings ▾</span></td>
     <td>
-      <span class="warn">OPTIONAL:</span> <code>SkipLayerGuidanceDiT</code> on mid-blocks (typically blocks <code>7–10</code>, <code>scale=2.5</code>, <code>start=0.05</code>, <code>end=0.25</code>).<br>
-      Adds crisp structure/contrast at ~30% extra compute while active; keep <b>OFF</b> for pure baseline look.
+      <code>Euler · simple</code> or <code>ER-SDE · simple</code><br>
+      18–32 steps (use <b>Detail</b> preset for final renders)
     </td>
     <td>
-      <span class="no">NO SLG</span><br>
-      For negative-prompt steering at <code>CFG=1.0</code>, use <b>NAG</b> (<code>ComfyUI-Krea2-NAG</code>) instead.
+      <code>Euler · simple</code><br>
+      12–24 steps (turbo checkpoints converge in 8–16 steps)
     </td>
     <td>
-      <span class="no">NO DiT SLG</span> (SDXL is a UNet).<br>
-      Optional UNet analog: <code>PerturbedAttentionGuidance</code> (<b>PAG</b>, <code>scale 1.5–2.5</code>) for cleaner anatomy without CFG bloat.
+      <code>DPM++ 2M · karras</code> or <code>Euler a</code><br>
+      20–30 steps for crisp detail
     </td>
   </tr>
   <tr>
-    <td><b>Best Sampler &amp; Scheduler</b></td>
+    <td><b>Speed Toggles</b><br><span class="muted">Toolbar Row 3</span></td>
     <td>
-      <code>sa_solver</code>, <code>res_2m_ode</code>, <code>uni_pc_bh2</code>, or <code>lms</code><br>
-      + <code>simple</code> or <code>sgm_uniform</code> (28–40 steps)
+      Keep <b>Progressive Upscale</b> and <b>Fast Cache</b> on for fast exploration; turn <b>Fast Cache</b> off if fine textures soften.
     </td>
     <td>
-      <code>euler</code> + <code>simple</code><br>
-      (16–24 steps; turbo variants converge in 8–16 steps)
+      Use <b>Fast Color Preview</b> for instant feedback and <b>Exact Full Preview</b> when checking subtle lighting.
     </td>
     <td>
-      <code>dpmpp_2m_sde_gpu</code> + <code>karras</code> (24–30 steps)<br>
-      <span class="muted"><code>dpmpp_2m_sde_heun_gpu</code> is 2nd-order (2× slower, 60 NFEs)</span>
+      Leave <b>Half-Step Guidance</b> on for drafts and turn it off with <b>Early Prompt Lock = Always</b> for final outputs.
+    </td>
+  </tr>
+  <tr>
+    <td><b>Negative Prompt &amp; Concept Eraser</b></td>
+    <td>
+      Use <b>Avoid</b> presets in <b>More Settings</b>, or suppress recurring artifacts in the <b>Negative Sculpt</b> tab.
+    </td>
+    <td>
+      At <code>CFG = 1.0</code>, keep <b>Avoid</b> minimal and use the <b>Negative Sculpt</b> Concept Eraser to remove unwanted traits.
+    </td>
+    <td>
+      Pick an <b>Avoid</b> preset in <b>More Settings</b> (auto-seeded per family) and fine-tune with <b>Negative Sculpt</b>.
     </td>
   </tr>
 </table>
 
 <h3>Video Models (Cosmos-Predict2 Video2World &amp; Wan 2.x)</h3>
 <ul>
-  <li><b>Resolution:</b> <code>640×384</code> or <code>704×480</code> (mult. of 16), 17–33 frames at 16 FPS.</li>
-  <li><b>CFG:</b> Cosmos <code>6.0–6.5</code> · Wan 2.x <code>5.0–5.5</code> (keep full CFG across steps; avoid TeaCache if motion/identity drifts).</li>
-  <li><b>CLIP Skip / SLG:</b> Keep CLIP Skip OFF. Optional SLG on mid-blocks only if you want extra temporal edge contrast.</li>
+  <li><b>Resolution &amp; Length:</b> <code>640×384</code> or <code>704×416</code>, 17–33 frames at 16 FPS in the <b>Video Generation</b> tab.</li>
+  <li><b>CFG &amp; Speed:</b> Cosmos <code>6.0–6.5</code> · Wan 2.x <code>5.0–5.5</code>. Keep <b>CFG: Always</b> and leave <b>Fast Cache</b> off if motion or subject identity drifts.</li>
+  <li><b>Image-to-Video (I2V):</b> Click <b>Grab from Image Tab</b> or <b>Pick Start Frame…</b> to animate a still frame.</li>
 </ul>
 """
 
@@ -227,57 +222,57 @@ MODEL_CHEAT_SHEET_HTML = _HTML_CSS + """
 PROMPT_BLUEPRINTS_HTML = _HTML_CSS + """
 <h2>Prompting Blueprints — Playing to Each Architecture's Strengths</h2>
 
-<h3>1. Anima (CyberAnima · CakePop · Anima-Gem-2.9B-v3)</h3>
-<p><b>Strength:</b> Hybrid <b>Danbooru tag precision + concise natural-language lighting &amp; framing</b> via Qwen3 + LLMAdapter. Front-load subject &amp; style; avoid typos or contradictory style keywords.</p>
-<div class="box"><b>Positive:</b> masterpiece, best quality, score_9, score_8, highres, absurdres, &lt;subject, pose, expression&gt;, &lt;clothing &amp; materials&gt;, &lt;lighting &amp; color palette&gt;, &lt;camera framing &amp; lens&gt;</div>
-<div class="negbox"><b>Negative:</b> worst quality, low quality, score_1, score_2, score_3, blurry, lowres, bad anatomy, bad hands, extra digits, missing fingers, fused limbs, deformed face, watermark, text, jpeg artifacts</div>
+<h3>1. Anima (DiT Checkpoints)</h3>
+<p><b>Strength:</b> Hybrid <b>descriptive tags + concise natural-language lighting &amp; framing</b>. Front-load your main subject and style, and avoid contradictory keywords.</p>
+<div class="box"><b>Positive:</b> masterpiece, best quality, highres, &lt;subject, pose, expression&gt;, &lt;clothing &amp; materials&gt;, &lt;lighting &amp; color palette&gt;, &lt;camera framing &amp; lens&gt;</div>
+<div class="negbox"><b>Avoid (Negative Prompt):</b> worst quality, low quality, blurry, lowres, bad anatomy, bad hands, extra digits, missing fingers, deformed face, watermark, text, jpeg artifacts</div>
 
-<h3>2. Krea 2 (Krea2_RealismYogi · Turbo + Qwen3-VL-4B)</h3>
-<p><b>Strength:</b> <b>Rich, descriptive natural-language photography &amp; lighting prose</b> (1–3 full sentences). <span class="warn">Avoid Danbooru tag soup</span> (<code>score_9</code>, <code>1girl</code>, <code>masterpiece</code>) — Qwen3-VL responds dramatically stronger to vivid sentences describing lighting, fabrics, camera lens, and skin texture.</p>
+<h3>2. Krea 2 (Natural-Language MMDiT)</h3>
+<p><b>Strength:</b> <b>Rich, descriptive natural-language photography &amp; lighting prose</b> (1–3 full sentences). <span class="warn">Avoid comma-separated tag soup</span> — describe lighting, fabrics, camera lens, and texture in plain sentences.</p>
 <div class="box"><b>Positive:</b> A candid 35mm photograph of &lt;detailed subject and action&gt;, wearing &lt;specific fabrics and colors&gt;, set in &lt;specific environment and background depth&gt;. Natural &lt;direction &amp; quality of lighting&gt;, authentic skin texture, subtle film grain, shallow depth of field, crisp focus on the eyes.</div>
-<div class="negbox"><b>Negative:</b> Leave <code>ConditioningZeroOut</code> at pure <code>CFG=1.0</code>. If using <b>NAG</b> (<code>ComfyUI-Krea2-NAG</code>): blurry, out of focus, plastic skin, over-sharpened, oversaturated, artificial CGI, deformed hands, distorted face, watermark, text</div>
+<div class="negbox"><b>Avoid / Concept Eraser:</b> At <code>CFG = 1.0</code>, leave <b>Avoid</b> light or empty and use the <b>Negative Sculpt</b> tab (<b>Concept Eraser</b>) to remove watermarks, plastic skin, or artifacts.</div>
 
-<h3>3. SDXL Illustrious / Pony (prefect_illustrious_v8.fp16)</h3>
-<p><b>Strength:</b> <b>Ordered Danbooru/Illustrious tag hierarchy</b> (quality prefix → subject count → character traits/outfit → pose/framing → lighting → style). Keep prompts crisp — CLIP processes 75-token chunks, and earliest tokens carry the strongest weight. Always pair with <code>CLIPSetLastLayer = -2</code>.</p>
-<div class="box"><b>Positive:</b> masterpiece, best quality, newest, absurdres, highres, &lt;1girl / subject&gt;, &lt;appearance &amp; outfit&gt;, &lt;pose &amp; camera angle&gt;, &lt;lighting &amp; background&gt;, &lt;style / photoreal or illustration modifiers&gt;</div>
-<div class="negbox"><b>Negative:</b> worst quality, low quality, old, early, lowres, bad anatomy, bad hands, missing fingers, extra digits, blurry, watermark, signature, text, jpeg artifacts</div>
+<h3>3. SDXL (Illustrious / Stylized / Photoreal)</h3>
+<p><b>Strength:</b> <b>Ordered subject, outfit, pose, lighting, and style phrasing</b>. Keep prompts focused — earliest tokens carry the strongest weight, and you can pick a starter <b>Avoid</b> list from <b>Negative Presets…</b> in <b>More Settings</b>.</p>
+<div class="box"><b>Positive:</b> masterpiece, best quality, highres, &lt;subject&gt;, &lt;appearance &amp; outfit&gt;, &lt;pose &amp; camera angle&gt;, &lt;lighting &amp; background&gt;, &lt;style modifiers&gt;</div>
+<div class="negbox"><b>Avoid (Negative Prompt):</b> worst quality, low quality, lowres, bad anatomy, bad hands, missing fingers, extra digits, blurry, watermark, signature, text, jpeg artifacts</div>
 
 <h3>4. Cosmos-Predict2 / Wan 2.x Video</h3>
-<p><b>Strength:</b> Physical motion verbs, weight shift, camera trajectory, and secondary physics (hair, fabric, lighting parallax) in 1–3 clear sentences.</p>
+<p><b>Strength:</b> Physical motion verbs, weight shift, camera trajectory, and secondary physics (hair, fabric, lighting parallax) in 1–3 clear sentences. Try <b>Motion Presets ▾</b> in the <b>Video Generation</b> tab for ready-made templates.</p>
 <div class="box"><b>Positive:</b> A realistic 35mm daylight video of &lt;subject&gt; &lt;physical action with natural weight shift&gt;, subtle hair and clothing movement, &lt;camera motion&gt;, crisp focus.</div>
-<div class="negbox"><b>Negative:</b> static with no motion, frozen pose, blurry, motion blur, jittery, flickering, morphing face, deformed hands, extra limbs, low resolution, artifacts.</div>
+<div class="negbox"><b>Avoid (Negative Prompt):</b> static with no motion, frozen pose, blurry, motion blur, jittery, flickering, morphing face, deformed hands, extra limbs, low resolution, artifacts.</div>
 """
 
 
-INSPECTION_TOOLS_HTML = _HTML_CSS + """
-<h2>Weight Inspection &amp; Prompt-Discovery Tools in Magic Mirror</h2>
+INSPECTION_TOOLS_HTML = (
+    _HTML_CSS
+    + f"""
+<h2>Model Inspection &amp; Prompt-Discovery Tools in Magic Mirror</h2>
 
-<h3>1. Zero-VRAM Safetensors Forensics (Instant — No GPU Required)</h3>
+<h3>1. CPU-Only Safetensors Inspector (Instant — No GPU Required)</h3>
 <ul>
-  <li><b>In the UI:</b> Open the <b>🧪 Labs &amp; Future</b> tab and click <b>Inspect .safetensors…</b> to pick any checkpoint in <code>ComfyUI/models</code>.</li>
-  <li>Reads safetensors headers &amp; embedded <code>__metadata__</code> in &lt;20 ms: trained tag frequencies/trigger words (<code>ss_tag_frequency</code>), trained resolution buckets (<code>ss_bucket_info</code>), <code>ss_clip_skip</code>, <code>v_pred</code> vs <code>eps</code>, parameter count, quantization, and exact tuning recommendations.</li>
+  <li><b>In the UI:</b> Open the <b>🧪 Labs &amp; Future</b> tab and click <b>Inspect .safetensors…</b> to pick any local checkpoint.</li>
+  <li>Reads safetensors headers &amp; embedded training metadata in milliseconds: trained tag frequencies, resolution buckets, prediction type, parameter count, quantization, and tailored Magic Mirror recommendations.</li>
 </ul>
 
-<h3>2. Live Cross-Attention Prompt Prober</h3>
+<h3>2. Live Prompt Inspector</h3>
 <ul>
-  <li><b>In the UI:</b> Load any model (Image or Video), open <b>🧪 Labs &amp; Future</b>, and click <b>Probe Active Model</b>.</li>
-  <li>Projects prompt styles, quality boosters, motion cues, and negative anchors through the model's real cross-attention <code>W_k</code> / <code>W_v</code> weights to rank what fires strongest, builds an orthogonal complementary positive combo, and profiles per-block weight energy &amp; effective spectral rank (highlighting candidate SLG mid-blocks).</li>
+  <li><b>In the UI:</b> Load any Image or Video model, open <b>🧪 Labs &amp; Future</b>, and click <b>Probe Active Model</b>.</li>
+  <li>Tests how strongly the loaded model responds to prompt styles, quality boosters, motion cues, and negative anchors, then lets you apply the top recommendations in one click.</li>
 </ul>
 
-<h3>3. Brain X-Ray, 3D Model Viewer &amp; Reverse Lens</h3>
+<h3>3. 3D Model Viewer &amp; Concept Eraser</h3>
 <ul>
-  <li><b>🧠 Model Viewer 3D (<code>Ctrl+F</code>):</b> Search any individual tag/word to see which layers and attention heads actually respond (supports Anima <code>cross_attn</code>, Krea 2 <code>wk</code>/<code>wv</code>, SDXL <code>attn2</code>, Cosmos, and Wan).</li>
-  <li><b>✂ Negative Sculpt:</b> Dampen unwanted attention heads or build a closed-form Negative Concept LoRA without retraining.</li>
+  <li><b>🧠 Model Viewer 3D (<code>Ctrl+F</code>):</b> Search any word to see where it lives in the model's 3D concept map and which attention layers respond strongest.</li>
+  <li><b>✂ Negative Sculpt (Concept Eraser):</b> Remove unwanted concepts (like watermarks or blur) without retraining, or dampen individual attention heads found in 3D Layers.</li>
 </ul>
 
-<h3>4. CLI Batch Scanner (With Per-Block Weight Profiling)</h3>
-<p>Run <code>model_forensics.py</code> from your terminal to scan all local ComfyUI &amp; Magic Mirror checkpoints and compute per-block cross-attention energy &amp; SLG candidate blocks on CPU (0 VRAM):</p>
-<div class="box">/home/rawmeat/.venv/bin/python /opt/git/magic-mirror/model_forensics.py --all --weights</div>
-<p class="muted">Inspect a single file: pass its path instead of <code>--all</code>. Add <code>--json</code> for machine-readable output.</p>
+<h3>4. CLI Batch Scanner</h3>
+<p>Run <code>model_forensics.py</code> from your terminal to scan your local model folders on CPU (0 VRAM):</p>
+<div class="box">{html.escape(CLI_FORENSICS_CMD)}</div>
+<p class="muted">Inspect a single file by passing its path instead of <code>--all</code>. Add <code>--json</code> for machine-readable output.</p>
 """
-
-
-CLI_FORENSICS_CMD = "/home/rawmeat/.venv/bin/python /opt/git/magic-mirror/model_forensics.py --all --weights"
+)
 
 SHORTCUTS_ROWS: list[tuple[str, str]] = [
     ("Ctrl + 1 .. 6", "Switch workspace tabs (Image, Video, Comic & Sheet, Model Viewer 3D, Sculpt, Labs)"),

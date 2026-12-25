@@ -313,6 +313,14 @@ QSplitter::handle {
 QSplitter::handle:hover {
     background-color: #6f62ff;
 }
+QToolTip {
+    background-color: #1e1f25;
+    color: #e2e2e9;
+    border: 1px solid #4a4455;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+}
 """
 
 

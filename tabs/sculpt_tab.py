@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from xray import SuppressionRule
 
 from .common import BaseWorkspaceTab
+from .guidance import tooltip
 
 
 class SculptTab(BaseWorkspaceTab):
@@ -56,7 +57,7 @@ class SculptTab(BaseWorkspaceTab):
         al.setContentsMargins(14, 12, 14, 12)
         al.setSpacing(8)
 
-        hdr = QLabel("Closed-Form Negative Concept LoRA — Subtract Concepts Without Training")
+        hdr = QLabel("Concept Eraser — Remove Unwanted Concepts Without Retraining")
         hdr.setObjectName("SectionTitle")
         al.addWidget(hdr, 0, 0, 1, 6)
 
@@ -71,13 +72,16 @@ class SculptTab(BaseWorkspaceTab):
         self.spin_strength.setRange(0.1, 1.5)
         self.spin_strength.setSingleStep(0.1)
         self.spin_strength.setValue(1.0)
+        self.spin_strength.setToolTip(tooltip("sculpt", "spin_strength"))
 
         self.spin_rank = QSpinBox()
         self.spin_rank.setRange(2, 32)
         self.spin_rank.setValue(8)
+        self.spin_rank.setToolTip(tooltip("sculpt", "spin_rank"))
 
         self.btn_add = QPushButton("Add & Apply Rule")
         self.btn_add.setObjectName("EraseBtn")
+        self.btn_add.setToolTip(tooltip("sculpt", "btn_add"))
         self.btn_add.clicked.connect(self._on_add_rule)
 
         al.addWidget(QLabel("Erase"), 1, 0)
@@ -87,7 +91,7 @@ class SculptTab(BaseWorkspaceTab):
 
         al.addWidget(QLabel("Smooth Toward"), 2, 0)
         al.addWidget(self.edit_target, 2, 1, 1, 3)
-        al.addWidget(QLabel("Rank"), 2, 4)
+        al.addWidget(QLabel("Precision"), 2, 4)
         al.addWidget(self.spin_rank, 2, 5)
 
         al.addWidget(QLabel("Preserve"), 3, 0)
@@ -110,9 +114,11 @@ class SculptTab(BaseWorkspaceTab):
         r_lbl.setObjectName("SectionTitle")
         self.btn_remove_rule = QPushButton("Remove Selected")
         self.btn_remove_rule.setObjectName("GhostBtn")
+        self.btn_remove_rule.setToolTip(tooltip("sculpt", "btn_remove_rule"))
         self.btn_remove_rule.clicked.connect(self._on_remove_selected)
         self.btn_clear_rules = QPushButton("Clear All")
         self.btn_clear_rules.setObjectName("GhostBtn")
+        self.btn_clear_rules.setToolTip(tooltip("sculpt", "btn_clear_rules"))
         self.btn_clear_rules.clicked.connect(self._on_clear_rules)
         r_hdr.addWidget(r_lbl)
         r_hdr.addStretch(1)
@@ -135,6 +141,7 @@ class SculptTab(BaseWorkspaceTab):
         h_lbl.setObjectName("SectionTitle")
         self.btn_reset_heads = QPushButton("Restore All Heads")
         self.btn_reset_heads.setObjectName("GhostBtn")
+        self.btn_reset_heads.setToolTip(tooltip("sculpt", "btn_reset_heads"))
         self.btn_reset_heads.clicked.connect(self._on_reset_heads)
         h_hdr.addWidget(h_lbl)
         h_hdr.addStretch(1)
@@ -160,22 +167,27 @@ class SculptTab(BaseWorkspaceTab):
         self.slider_scale = QSlider(Qt.Orientation.Horizontal)
         self.slider_scale.setRange(0, 150)
         self.slider_scale.setValue(100)
+        self.slider_scale.setToolTip(tooltip("sculpt", "slider_scale"))
         self.slider_scale.valueChanged.connect(self._on_scale_changed)
 
-        self.btn_rebuild = QPushButton("Rebuild LoRA")
+        self.btn_rebuild = QPushButton("Rebuild Filter")
         self.btn_rebuild.setObjectName("TealBtn")
+        self.btn_rebuild.setToolTip(tooltip("sculpt", "btn_rebuild"))
         self.btn_rebuild.clicked.connect(self.rebuild_requested.emit)
 
         self.btn_save = QPushButton("Export .safetensors…")
         self.btn_save.setObjectName("PrimaryBtn")
+        self.btn_save.setToolTip(tooltip("sculpt", "btn_save"))
         self.btn_save.clicked.connect(self._on_save_clicked)
 
         self.btn_load = QPushButton("Load .safetensors…")
         self.btn_load.setObjectName("GhostBtn")
+        self.btn_load.setToolTip(tooltip("sculpt", "btn_load"))
         self.btn_load.clicked.connect(self._on_load_clicked)
 
         self.btn_compare = QPushButton("Compare A/B → Image Tab")
         self.btn_compare.setObjectName("GhostBtn")
+        self.btn_compare.setToolTip(tooltip("sculpt", "btn_compare"))
         self.btn_compare.clicked.connect(self.compare_in_image_requested.emit)
 
         bl.addWidget(self.lbl_scale)
@@ -200,10 +212,12 @@ class SculptTab(BaseWorkspaceTab):
             self.list_rules.addItem(it)
         else:
             for idx, r in enumerate(sc.rules):
-                name = r.label or r.erase or "carved SVD axis"
+                name = r.label or r.erase or "custom concept filter"
                 extra = f" → {r.target}" if r.target else " (neutral)"
                 pres = f" · keep [{r.preserve}]" if r.preserve else ""
-                item = QListWidgetItem(f"{idx + 1}.  − {name}{extra}   (str {r.strength:.1f}, r={r.rank}){pres}")
+                item = QListWidgetItem(
+                    f"{idx + 1}.  Remove {name}{extra} — Strength {r.strength:.1f}, Precision {r.rank}{pres}"
+                )
                 item.setData(Qt.ItemDataRole.UserRole, idx)
                 self.list_rules.addItem(item)
 

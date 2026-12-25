@@ -7,6 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -25,6 +26,7 @@ from model_forensics import inspect_checkpoint
 from resource_guard import ResourceGuard, ResourceSnapshot
 
 from .common import BaseWorkspaceTab
+from .guidance import format_engine_diagnostics, resolve_default_model_dir, tooltip
 
 
 class LabsTab(BaseWorkspaceTab):
@@ -43,6 +45,7 @@ class LabsTab(BaseWorkspaceTab):
         self.engine = engine
         self.guard = guard
         self._last_probe_report: Any = None
+        self._last_diag_status: dict[str, Any] = {}
         self._build_ui()
         self.refresh_diagnostics()
 
@@ -58,13 +61,14 @@ class LabsTab(BaseWorkspaceTab):
         gl.setContentsMargins(14, 12, 14, 12)
         gl.setSpacing(8)
 
-        g_title = QLabel("🛡 System Safety Guard — Pre-Flight VRAM/RAM Admission & Live Watchdog")
+        g_title = QLabel("🛡 System Safety Guard — Memory Protection & Live Watchdog")
         g_title.setObjectName("SectionTitle")
         self.chk_guard_enabled = QCheckBox("Guard Enabled (Blocks unsafe runs & auto-aborts on critical pressure)")
         self.chk_guard_enabled.setChecked(self.guard.policy.enabled)
+        self.chk_guard_enabled.setToolTip(tooltip("labs", "chk_guard_enabled"))
         self.chk_guard_enabled.toggled.connect(self._on_policy_changed)
 
-        self.lbl_live_telemetry = QLabel("Polling kernel sysfs & /proc/meminfo…")
+        self.lbl_live_telemetry = QLabel("Reading system memory…")
         self.lbl_live_telemetry.setObjectName("StatusPill")
 
         self.spin_min_vram = QDoubleSpinBox()
@@ -72,6 +76,7 @@ class LabsTab(BaseWorkspaceTab):
         self.spin_min_vram.setSingleStep(0.5)
         self.spin_min_vram.setSuffix(" GB")
         self.spin_min_vram.setValue(self.guard.policy.min_vram_free_gb)
+        self.spin_min_vram.setToolTip(tooltip("labs", "spin_min_vram"))
         self.spin_min_vram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_min_ram = QDoubleSpinBox()
@@ -79,6 +84,7 @@ class LabsTab(BaseWorkspaceTab):
         self.spin_min_ram.setSingleStep(1.0)
         self.spin_min_ram.setSuffix(" GB")
         self.spin_min_ram.setValue(self.guard.policy.min_ram_avail_gb)
+        self.spin_min_ram.setToolTip(tooltip("labs", "spin_min_ram"))
         self.spin_min_ram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_emerg_vram = QDoubleSpinBox()
@@ -86,12 +92,14 @@ class LabsTab(BaseWorkspaceTab):
         self.spin_emerg_vram.setSingleStep(0.15)
         self.spin_emerg_vram.setSuffix(" GB")
         self.spin_emerg_vram.setValue(self.guard.policy.emergency_vram_free_gb)
+        self.spin_emerg_vram.setToolTip(tooltip("labs", "spin_emerg_vram"))
         self.spin_emerg_vram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_max_other_gpu = QSpinBox()
         self.spin_max_other_gpu.setRange(40, 100)
         self.spin_max_other_gpu.setSuffix(" %")
         self.spin_max_other_gpu.setValue(self.guard.policy.max_other_gpu_busy_pct)
+        self.spin_max_other_gpu.setToolTip(tooltip("labs", "spin_max_other_gpu"))
         self.spin_max_other_gpu.valueChanged.connect(self._on_policy_changed)
 
         gl.addWidget(g_title, 0, 0, 1, 4)
@@ -108,10 +116,7 @@ class LabsTab(BaseWorkspaceTab):
         gl.addWidget(self.spin_max_other_gpu, 2, 7)
         root.addWidget(guard_card)
 
-        # 2) Cache stats + Future Feature Slots
-        top_row = QHBoxLayout()
-        top_row.setSpacing(10)
-
+        # 2) Cache stats
         cache_card = QFrame()
         cache_card.setObjectName("SectionCard")
         cl = QVBoxLayout(cache_card)
@@ -126,9 +131,11 @@ class LabsTab(BaseWorkspaceTab):
         c_btns = QHBoxLayout()
         btn_refresh = QPushButton("Refresh Stats")
         btn_refresh.setObjectName("GhostBtn")
+        btn_refresh.setToolTip(tooltip("labs", "btn_refresh"))
         btn_refresh.clicked.connect(self.refresh_diagnostics)
         btn_clear_snips = QPushButton("Clear Cached Snippets")
         btn_clear_snips.setObjectName("GhostBtn")
+        btn_clear_snips.setToolTip(tooltip("labs", "btn_clear_snips"))
         btn_clear_snips.clicked.connect(self._on_clear_snippets)
         c_btns.addWidget(btn_refresh)
         c_btns.addWidget(btn_clear_snips)
@@ -137,31 +144,9 @@ class LabsTab(BaseWorkspaceTab):
         cl.addWidget(c_title)
         cl.addWidget(self.lbl_cache_stats)
         cl.addLayout(c_btns)
-        top_row.addWidget(cache_card, 1)
+        root.addWidget(cache_card)
 
-        future_card = QFrame()
-        future_card.setObjectName("SectionCard")
-        fl = QVBoxLayout(future_card)
-        fl.setContentsMargins(14, 12, 14, 12)
-        fl.setSpacing(6)
-        f_title = QLabel("Modular Tab Architecture — Ready for Future Requests")
-        f_title.setObjectName("SectionTitle")
-        f_body = QLabel(
-            "Each workflow lives in its own isolated module under <code>tabs/</code>:<br>"
-            "• <b>Image Generation</b> (<code>tabs/image_tab.py</code>)<br>"
-            "• <b>Video Generation</b> (<code>tabs/video_tab.py</code>)<br>"
-            "• <b>Model Viewer 3D</b> (<code>tabs/model_viewer_tab.py</code>)<br>"
-            "• <b>Negative Sculpt</b> (<code>tabs/sculpt_tab.py</code>)<br>"
-            "• <b>Future Tabs</b> — subclass <code>BaseWorkspaceTab</code> and register in <code>magic_mirror.py</code>."
-        )
-        f_body.setObjectName("CardSub")
-        f_body.setWordWrap(True)
-        fl.addWidget(f_title)
-        fl.addWidget(f_body)
-        top_row.addWidget(future_card, 1)
-        root.addLayout(top_row)
-
-        # 3) Model Text-Activation Prober + Active Diagnostics
+        # 3) Model Prompt Inspector + Active Diagnostics
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(10)
 
@@ -171,28 +156,25 @@ class LabsTab(BaseWorkspaceTab):
         pl.setContentsMargins(14, 12, 14, 12)
         pl.setSpacing(6)
         p_hdr = QHBoxLayout()
-        p_title = QLabel("🔬 Model Text-Activation & Optimal Prompt Prober")
+        p_title = QLabel("🔬 Prompt & Checkpoint Inspector")
         p_title.setObjectName("SectionTitle")
         self.btn_probe = QPushButton("Probe Active Model")
         self.btn_probe.setObjectName("PrimaryBtn")
-        self.btn_probe.setToolTip(
-            "Measure cross-attention W_k/W_v alignment across prompt styles, positive boosters & negative anchors, "
-            "plus inspect checkpoint metadata, optimal resolutions, CFG, CLIP Skip & SLG blocks"
-        )
+        self.btn_probe.setToolTip(tooltip("labs", "btn_probe"))
         self.btn_probe.clicked.connect(self.probe_model_requested.emit)
         self.btn_inspect_file = QPushButton("Inspect .safetensors…")
         self.btn_inspect_file.setObjectName("GhostBtn")
-        self.btn_inspect_file.setToolTip(
-            "Zero-VRAM forensic inspection of any local .safetensors file (metadata, trained tags, resolutions, CFG, CLIP Skip, SLG)"
-        )
+        self.btn_inspect_file.setToolTip(tooltip("labs", "btn_inspect_file"))
         self.btn_inspect_file.clicked.connect(self._on_inspect_safetensors)
         self.btn_apply_neg = QPushButton("Apply Negative")
         self.btn_apply_neg.setObjectName("GhostBtn")
         self.btn_apply_neg.setEnabled(False)
+        self.btn_apply_neg.setToolTip(tooltip("labs", "btn_apply_neg"))
         self.btn_apply_neg.clicked.connect(self._on_apply_neg)
         self.btn_apply_combo = QPushButton("+ Append Best Combo")
         self.btn_apply_combo.setObjectName("GhostBtn")
         self.btn_apply_combo.setEnabled(False)
+        self.btn_apply_combo.setToolTip(tooltip("labs", "btn_apply_combo"))
         self.btn_apply_combo.clicked.connect(self._on_apply_combo)
         p_hdr.addWidget(p_title, 1)
         p_hdr.addWidget(self.btn_probe)
@@ -202,8 +184,8 @@ class LabsTab(BaseWorkspaceTab):
         self.txt_probe = QPlainTextEdit()
         self.txt_probe.setReadOnly(True)
         self.txt_probe.setPlaceholderText(
-            "Click 'Inspect .safetensors…' for instant zero-VRAM checkpoint forensics (trained tags, resolutions, CFG, CLIP Skip, SLG), "
-            "or load any model and click 'Probe Active Model' to also measure live cross-attention W_k/W_v prompt & negative activations."
+            "Click 'Inspect .safetensors…' for instant CPU-only checkpoint details (trained tags, recommended resolutions, and CFG), "
+            "or load a model and click 'Probe Active Model' to test which prompt styles and negative anchors respond strongest."
         )
         pl.addLayout(p_hdr)
         pl.addWidget(self.txt_probe, 1)
@@ -214,11 +196,18 @@ class LabsTab(BaseWorkspaceTab):
         dl = QVBoxLayout(diag_card)
         dl.setContentsMargins(14, 12, 14, 12)
         dl.setSpacing(6)
+        d_hdr = QHBoxLayout()
         d_title = QLabel("Active Engine & Loaded Model Diagnostics")
         d_title.setObjectName("SectionTitle")
+        self.btn_copy_diag_json = QPushButton("Copy Raw JSON")
+        self.btn_copy_diag_json.setObjectName("GhostBtn")
+        self.btn_copy_diag_json.setToolTip(tooltip("labs", "btn_copy_diag_json"))
+        self.btn_copy_diag_json.clicked.connect(self._on_copy_diag_json)
+        d_hdr.addWidget(d_title, 1)
+        d_hdr.addWidget(self.btn_copy_diag_json)
         self.txt_diag = QPlainTextEdit()
         self.txt_diag.setReadOnly(True)
-        dl.addWidget(d_title)
+        dl.addLayout(d_hdr)
         dl.addWidget(self.txt_diag, 1)
         bottom_row.addWidget(diag_card, 2)
         root.addLayout(bottom_row, 1)
@@ -260,7 +249,15 @@ class LabsTab(BaseWorkspaceTab):
         snap = self.guard.latest()
         self.update_telemetry(snap)
         st = self.engine.get_status()
-        self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))
+        self._last_diag_status = st if isinstance(st, dict) else {"status": st}
+        self.txt_diag.setPlainText(format_engine_diagnostics(self._last_diag_status))
+        self.btn_copy_diag_json.setText("Copy Raw JSON")
+
+    def _on_copy_diag_json(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(json.dumps(self._last_diag_status, indent=2, default=str))
+            self.btn_copy_diag_json.setText("✓ Copied JSON")
 
     def on_busy_changed(self, busy: bool) -> None:
         self.btn_probe.setEnabled(not busy)
@@ -282,8 +279,7 @@ class LabsTab(BaseWorkspaceTab):
             self.apply_recommended_combo_requested.emit(", ".join(rep.recommended_combo), bool(getattr(rep, "is_video", False)))
 
     def _on_inspect_safetensors(self) -> None:
-        default_dir = "/home/rawmeat/.comfy/ComfyUI/models"
-        start_dir = default_dir if Path(default_dir).is_dir() else str(Path.home())
+        start_dir = resolve_default_model_dir(prefer_comfy=True)
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Inspect Safetensors Checkpoint (Zero-VRAM Forensics)",

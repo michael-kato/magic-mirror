@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,11 +24,34 @@ from typing import Any
 import numpy as np
 
 
-DEFAULT_MODEL_SCAN_DIRS = [
-    Path("/home/rawmeat/.comfy/ComfyUI/models/diffusion_models"),
-    Path("/home/rawmeat/.comfy/ComfyUI/models/checkpoints"),
-    Path("/home/rawmeat/models"),
-]
+def _build_default_model_scan_dirs() -> list[Path]:
+    home = Path.home()
+    dirs: list[Path] = []
+    env_models = os.environ.get("MAGIC_MIRROR_MODELS_DIR")
+    if env_models:
+        dirs.append(Path(env_models).expanduser())
+    env_comfy = os.environ.get("COMFYUI_ROOT")
+    if env_comfy:
+        comfy_models = Path(env_comfy).expanduser() / "models"
+        dirs.extend([comfy_models / "diffusion_models", comfy_models / "checkpoints"])
+    dirs.extend(
+        [
+            home / ".comfy" / "ComfyUI" / "models" / "diffusion_models",
+            home / ".comfy" / "ComfyUI" / "models" / "checkpoints",
+            home / "ComfyUI" / "models" / "diffusion_models",
+            home / "ComfyUI" / "models" / "checkpoints",
+            home / "models",
+        ]
+    )
+    # Preserve order while deduplicating
+    unique: list[Path] = []
+    for d in dirs:
+        if d not in unique:
+            unique.append(d)
+    return unique
+
+
+DEFAULT_MODEL_SCAN_DIRS = _build_default_model_scan_dirs()
 
 
 @dataclass
@@ -474,12 +498,11 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
             ("Square", "1024×1024 (1.05 MP)"),
             ("Landscape", "1152×896 or 1216×832 or 1344×768"),
         ]
-        rep.recommended_cfg = "4.0–7.0 (Keep FULL CFG on ALL steps — dropping to 1.0 strips fine-tuned style!)"
-        rep.recommended_sampler = "sa_solver / res_2m_ode / uni_pc_bh2 + simple or sgm_uniform (28–40 steps)"
-        rep.clip_skip_advice = "DO NOT USE CLIP Skip (Anima feeds Qwen3 final layer into a trained 6-layer LLMAdapter; skipping breaks it)."
+        rep.recommended_cfg = "4.0–7.0 (Set Early Prompt Lock to Always for full fine-tuned style fidelity!)"
+        rep.recommended_sampler = "Euler · simple or ER-SDE · simple (20–36 steps)"
+        rep.clip_skip_advice = "Keep default text encoder settings (Anima feeds Qwen3's final layer into its trained adapter)."
         rep.slg_advice = (
-            "OPTIONAL: SkipLayerGuidanceDiT on mid-blocks (scale 2.5, start 0.05, end 0.25) can boost "
-            "structural sharpness & contrast, at ~30% extra compute while active. Keep OFF for pure baseline look."
+            "Keep standard guidance active; turn off Fast Cache if fine textures or faces soften."
         )
         rep.prompt_strategy = "Hybrid Danbooru tags + concise natural-language framing/lighting phrases; front-load subject & style."
         rep.positive_template = (
@@ -490,7 +513,7 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
             "worst quality, low quality, score_1, score_2, score_3, blurry, lowres, "
             "bad anatomy, bad hands, extra digits, deformed face, watermark, text, jpeg artifacts"
         )
-        rep.warnings.append("Keep TorchCompileModel ON without EasyCache for 100% lossless speedup (~10% on top of hipBLASLt).")
+        rep.warnings.append("For best quality, keep Early Prompt Lock on Always and disable Fast Cache for final renders.")
 
     elif fam == "krea2":
         rep.resolution_multiple = 16
@@ -500,11 +523,10 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
             ("Landscape", "1120×736 or 1216×832 or 1344×768"),
         ]
         rep.recommended_cfg = "1.0 ONLY (Distilled flow model — CFG > 1.5 burns contrast & breaks lighting!)"
-        rep.recommended_sampler = "euler + simple (16–24 steps; turbo variants converge in 8–16 steps)"
-        rep.clip_skip_advice = "DO NOT USE CLIP Skip (Qwen3-VL-4B embeddings are directly aligned to Krea 2 MMDiT)."
+        rep.recommended_sampler = "Euler · simple (12–24 steps; turbo variants converge in 8–16 steps)"
+        rep.clip_skip_advice = "Keep default text encoder settings (Qwen3-VL embeddings align directly to Krea 2)."
         rep.slg_advice = (
-            "DO NOT USE Skip-Layer Guidance (CFG=1.0 distilled). For negative prompt steering at CFG=1.0, "
-            "use NAG (ComfyUI-Krea2-NAG, already installed) instead!"
+            "Distilled CFG=1.0 model — use Magic Mirror's Negative Sculpt (Concept Eraser) to remove unwanted traits."
         )
         rep.prompt_strategy = "Rich natural-language photography/lighting prose (1–3 sentences). Avoid Danbooru tag soup & score_9 tags!"
         rep.positive_template = (
@@ -512,8 +534,8 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
             "Natural <lighting>, shallow depth of field, authentic skin texture, crisp focus."
         )
         rep.negative_template = (
-            "(At CFG=1.0 use ConditioningZeroOut; if using NAG node): blurry, plastic skin, oversaturated, "
-            "artificial CGI, deformed hands, distorted face, watermark, text"
+            "Keep Avoid minimal at CFG=1.0; use Negative Sculpt (Concept Eraser) to suppress blurry, plastic skin, "
+            "oversaturated, artificial CGI, deformed hands, distorted face, watermark, or text."
         )
         rep.warnings.append("Avoid booru tags like 'score_9, 1girl' on Krea 2 — Qwen3-VL responds much stronger to descriptive sentences.")
 
@@ -529,8 +551,8 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
         if is_anime:
             rep.recommended_cfg = "4.0–6.0 (Illustrious/Pony fine-tunes saturate & fry quickly above CFG 7.0)"
             rep.clip_skip_advice = (
-                f"USE CLIPSetLastLayer = -{meta_cs if meta_cs else 2} (CLIP Skip 2). "
-                "Illustrious/Pony models are trained on the penultimate CLIP layer; -1 hurts tag adherence & colors."
+                f"Trained with penultimate CLIP layer (clip skip {meta_cs if meta_cs else 2}); "
+                "Magic Mirror matches the model's default text encoder automatically."
             )
             rep.prompt_strategy = "Ordered Danbooru/Illustrious tags: quality prefix → count/subject → appearance → pose → setting → lighting/style."
             rep.positive_template = (
@@ -544,7 +566,7 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
         else:
             rep.recommended_cfg = "4.5–7.0 (5.0–6.0 sweet spot for photorealistic SDXL)"
             rep.clip_skip_advice = (
-                f"Default -1 (or -2 for softer/painterly phrasing){f' — metadata ss_clip_skip={meta_cs}' if meta_cs else ''}."
+                f"Standard CLIP encoding{f' (metadata ss_clip_skip={meta_cs})' if meta_cs else ''}."
             )
             rep.prompt_strategy = "Concise subject + medium + lighting + camera/lens modifiers (under 75 CLIP tokens per chunk)."
             rep.positive_template = (
@@ -555,14 +577,13 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
                 "anime, cartoon, 3d render, cgi, plastic skin, blurry, lowres, "
                 "bad anatomy, bad hands, deformed, watermark, text, jpeg artifacts"
             )
-        rep.recommended_sampler = "dpmpp_2m_sde_gpu + karras (24–30 steps) or dpmpp_2m_sde_heun_gpu (2× slower, 60 NFEs)"
+        rep.recommended_sampler = "DPM++ 2M · karras or Euler a (20–30 steps)"
         rep.slg_advice = (
-            "DO NOT USE DiT Skip-Layer Guidance (SDXL is a UNet). Optional: PerturbedAttentionGuidance (PAG, scale 1.5–2.5) "
-            "improves anatomy/coherence without bloating contrast."
+            "SDXL is a UNet architecture; keep CFG between 4.0 and 6.0 for clean anatomy without harsh contrast."
         )
         rep.warnings.append("Keep native SDXL single-pass near ~1.0 MP (e.g. 832×1216); >1.3 MP causes double-heads/extra limbs.")
         if "V-Prediction" in rep.prediction_type:
-            rep.warnings.append("V-PREDICTION checkpoint detected: add ModelSamplingDiscrete (sampling='v_prediction', zsnr=True) in ComfyUI!")
+            rep.warnings.append("V-Prediction checkpoint detected: use moderate CFG (4.0–6.0) and Euler or DPM++ 2M sampling.")
 
     else:
         rep.resolution_multiple = 16

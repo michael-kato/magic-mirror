@@ -32,6 +32,7 @@ from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 
 from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .guidance import tooltip
 
 
 STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -165,17 +166,21 @@ class ComicTab(BaseWorkspaceTab):
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
         self.combo_model.setMinimumWidth(240)
+        self.combo_model.setToolTip(tooltip("comic", "combo_model"))
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
+        self.btn_load.setToolTip(tooltip("comic", "btn_load"))
         self.btn_load.clicked.connect(self._on_load_clicked)
 
         self.btn_presets = QPushButton("Comic / Sheet Presets ▾")
         self.btn_presets.setObjectName("PresetPill")
+        self.btn_presets.setToolTip(tooltip("comic", "btn_presets"))
         self.btn_presets.clicked.connect(self._show_story_presets_menu)
 
         self.btn_gen = QPushButton("Generate Panels")
         self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.setMinimumWidth(134)
+        self.btn_gen.setToolTip(tooltip("comic", "btn_gen"))
         self.btn_gen.clicked.connect(self._on_generate_clicked)
 
         r0.addWidget(mlbl)
@@ -206,10 +211,7 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_style = QComboBox()
         self.combo_style.addItem("Crisp Comic (Shared KV)", "concat_rope")
         self.combo_style.addItem("Free Pose (Position-Free)", "blend")
-        self.combo_style.setToolTip(
-            "Crisp Comic: razor-sharp backgrounds + tight face/style match (best for 4-panel pages & turnarounds).\n"
-            "Free Pose: zero spatial bias (best for extreme angles & cross-page locked reference images)."
-        )
+        self.combo_style.setToolTip(tooltip("comic", "combo_style"))
         self.combo_style.setFixedWidth(182)
 
         self.lbl_cons = QLabel("Consistency: 65%")
@@ -219,6 +221,7 @@ class ComicTab(BaseWorkspaceTab):
         self.slider_cons.setRange(0, 100)
         self.slider_cons.setValue(65)
         self.slider_cons.setFixedWidth(110)
+        self.slider_cons.setToolTip(tooltip("comic", "slider_cons"))
         self.slider_cons.valueChanged.connect(lambda v: self.lbl_cons.setText(f"Consistency: {v}%"))
 
         lbl_n = QLabel("Panels")
@@ -228,6 +231,7 @@ class ComicTab(BaseWorkspaceTab):
             self.combo_count.addItem(f"{n}", n)
         self.combo_count.setCurrentIndex(1)  # 4 panels default
         self.combo_count.setFixedWidth(52)
+        self.combo_count.setToolTip(tooltip("comic", "combo_count"))
         self.combo_count.currentIndexChanged.connect(self._on_panel_count_changed)
 
         lbl_res = QLabel("Panel Size")
@@ -236,6 +240,7 @@ class ComicTab(BaseWorkspaceTab):
         for w, h in ((512, 512), (640, 640), (640, 448), (448, 640), (768, 512), (512, 768)):
             self.combo_res.addItem(f"{w}×{h}", (w, h))
         self.combo_res.setFixedWidth(96)
+        self.combo_res.setToolTip(tooltip("comic", "combo_res"))
 
         lbl_st = QLabel("Steps")
         lbl_st.setObjectName("MutedText")
@@ -243,6 +248,7 @@ class ComicTab(BaseWorkspaceTab):
         self.spin_steps.setRange(6, 40)
         self.spin_steps.setValue(16)
         self.spin_steps.setFixedWidth(54)
+        self.spin_steps.setToolTip(tooltip("comic", "spin_steps"))
 
         lbl_cfg = QLabel("CFG")
         lbl_cfg.setObjectName("MutedText")
@@ -251,6 +257,7 @@ class ComicTab(BaseWorkspaceTab):
         self.spin_cfg.setSingleStep(0.5)
         self.spin_cfg.setValue(4.5)
         self.spin_cfg.setFixedWidth(60)
+        self.spin_cfg.setToolTip(tooltip("comic", "spin_cfg"))
 
         lbl_sd = QLabel("Seed")
         lbl_sd.setObjectName("MutedText")
@@ -259,6 +266,7 @@ class ComicTab(BaseWorkspaceTab):
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
         self.spin_seed.setFixedWidth(84)
+        self.spin_seed.setToolTip(tooltip("comic", "spin_seed"))
 
         r2.addWidget(lbl_mode)
         r2.addWidget(self.combo_style)
@@ -289,16 +297,19 @@ class ComicTab(BaseWorkspaceTab):
 
         self.btn_pick_ref = QPushButton("Pick Ref Image…")
         self.btn_pick_ref.setObjectName("GhostBtn")
+        self.btn_pick_ref.setToolTip(tooltip("comic", "btn_pick_ref"))
         self.btn_pick_ref.clicked.connect(self._on_pick_ref)
 
         self.btn_lock_sel = QPushButton("📌 Lock Selected Panel")
         self.btn_lock_sel.setObjectName("GhostBtn")
         self.btn_lock_sel.setEnabled(False)
+        self.btn_lock_sel.setToolTip(tooltip("comic", "btn_lock_sel"))
         self.btn_lock_sel.clicked.connect(self._on_lock_selected_panel)
 
         self.btn_clear_ref = QPushButton("Clear Ref")
         self.btn_clear_ref.setObjectName("GhostBtn")
         self.btn_clear_ref.setVisible(False)
+        self.btn_clear_ref.setToolTip(tooltip("comic", "btn_clear_ref"))
         self.btn_clear_ref.clicked.connect(self._on_clear_ref)
 
         r3.addWidget(self.lbl_ref_thumb)
@@ -338,6 +349,7 @@ class ComicTab(BaseWorkspaceTab):
 
         self.chk_labels = QCheckBox("Stamp panel labels on exported page")
         self.chk_labels.setChecked(False)
+        self.chk_labels.setToolTip(tooltip("comic", "chk_labels"))
         ll.addWidget(self.chk_labels)
 
         exp_row = QHBoxLayout()
@@ -345,12 +357,13 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_save_page = QPushButton("Save Comic Page PNG")
         self.btn_save_page.setObjectName("PrimaryBtn")
         self.btn_save_page.setEnabled(False)
+        self.btn_save_page.setToolTip(tooltip("comic", "btn_save_page"))
         self.btn_save_page.clicked.connect(self._on_save_page)
 
         self.btn_to_vid = QPushButton("→ Animate Panel (I2V)")
         self.btn_to_vid.setObjectName("TealBtn")
         self.btn_to_vid.setEnabled(False)
-        self.btn_to_vid.setToolTip("Send the selected consistent character panel directly to Video Generation (I2V)")
+        self.btn_to_vid.setToolTip(tooltip("comic", "btn_to_vid"))
         self.btn_to_vid.clicked.connect(self._on_send_selected_to_video)
 
         exp_row.addWidget(self.btn_save_page, 1)

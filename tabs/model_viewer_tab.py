@@ -33,6 +33,7 @@ from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictiona
 from xray import ConceptXRayResult
 
 from .common import BaseWorkspaceTab, pil_to_qpixmap
+from .guidance import tooltip
 
 
 class ModelViewerTab(BaseWorkspaceTab):
@@ -85,8 +86,11 @@ class ModelViewerTab(BaseWorkspaceTab):
         row1.setSpacing(6)
 
         self.btn_mode_embed = QPushButton("Embedding Space")
+        self.btn_mode_embed.setToolTip(tooltip("model_viewer", "btn_mode_embed"))
         self.btn_mode_nbr = QPushButton("Neighborhood")
+        self.btn_mode_nbr.setToolTip(tooltip("model_viewer", "btn_mode_nbr"))
         self.btn_mode_layers = QPushButton("3D Layers")
+        self.btn_mode_layers.setToolTip(tooltip("model_viewer", "btn_mode_layers"))
         self._mode_grp = QButtonGroup(self)
         self._mode_grp.setExclusive(True)
         for b in (self.btn_mode_embed, self.btn_mode_nbr, self.btn_mode_layers):
@@ -106,6 +110,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
         self.btn_search = QPushButton("Heat Search")
         self.btn_search.setObjectName("PrimaryBtn")
+        self.btn_search.setToolTip(tooltip("model_viewer", "btn_search"))
         self.btn_search.clicked.connect(self._on_search_submit)
 
         self.combo_heat_mode = QComboBox()
@@ -113,11 +118,12 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.combo_heat_mode.addItem("Heat: Text Embeddings", "text")
         self.combo_heat_mode.addItem("Heat: Weight Energy", "weights")
         self.combo_heat_mode.setFixedWidth(164)
+        self.combo_heat_mode.setToolTip(tooltip("model_viewer", "combo_heat_mode"))
         self.combo_heat_mode.currentIndexChanged.connect(self._on_heat_mode_changed)
 
         self.btn_scan = QPushButton("Scan Model")
         self.btn_scan.setObjectName("TealBtn")
-        self.btn_scan.setToolTip("Encode concept embeddings & measure denoiser weights for the loaded model")
+        self.btn_scan.setToolTip(tooltip("model_viewer", "btn_scan"))
         self.btn_scan.clicked.connect(self.scan_requested.emit)
 
         row1.addWidget(self.btn_mode_embed)
@@ -136,26 +142,26 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_probe = QPushButton("◎ Probe Space")
         self.btn_probe.setObjectName("ChipBtn")
         self.btn_probe.setCheckable(True)
-        self.btn_probe.setToolTip("Click empty 3D space between words to interpolate embeddings and preview what lives there")
+        self.btn_probe.setToolTip(tooltip("model_viewer", "btn_probe"))
         self.btn_probe.toggled.connect(self._on_probe_toggled)
 
         self.chk_auto_resolve = QCheckBox("Auto-Resolve Visible Cards")
         self.chk_auto_resolve.setChecked(False)
-        self.chk_auto_resolve.setToolTip(
-            "When enabled (and GPU headroom is healthy), automatically resolves visible heatmap nodes into 3D cards after orbiting"
-        )
+        self.chk_auto_resolve.setToolTip(tooltip("model_viewer", "chk_auto_resolve"))
 
         self.btn_resolve_visible = QPushButton("Resolve Visible (4)")
         self.btn_resolve_visible.setObjectName("GhostBtn")
-        self.btn_resolve_visible.setToolTip("Generate fast visual glimpses for the 4 hottest unresolved nodes currently in view")
+        self.btn_resolve_visible.setToolTip(tooltip("model_viewer", "btn_resolve_visible"))
         self.btn_resolve_visible.clicked.connect(lambda: self._request_resolve_visible(limit=4, is_background=False))
 
         self.chk_billboards = QCheckBox("3D Image Cards")
         self.chk_billboards.setChecked(True)
+        self.chk_billboards.setToolTip(tooltip("model_viewer", "chk_billboards"))
         self.chk_billboards.toggled.connect(self._on_billboards_toggled)
 
         self.chk_autorot = QCheckBox("Orbit")
         self.chk_autorot.setChecked(True)
+        self.chk_autorot.setToolTip(tooltip("model_viewer", "chk_autorot"))
         self.chk_autorot.toggled.connect(self._on_autorot_toggled)
 
         lbl_csz = QLabel("Card Size")
@@ -164,10 +170,12 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.slider_card_sz.setRange(60, 180)
         self.slider_card_sz.setValue(105)
         self.slider_card_sz.setFixedWidth(90)
+        self.slider_card_sz.setToolTip(tooltip("model_viewer", "slider_card_sz"))
         self.slider_card_sz.valueChanged.connect(self._on_card_size_changed)
 
         self.btn_reset_cam = QPushButton("↺ Reset View")
         self.btn_reset_cam.setObjectName("GhostBtn")
+        self.btn_reset_cam.setToolTip(tooltip("model_viewer", "btn_reset_cam"))
         self.btn_reset_cam.clicked.connect(lambda: self.canvas.reset_camera())
 
         self.lbl_atlas_stats = QLabel("Load a model and click Scan Model to map embeddings in 3D")
@@ -287,11 +295,13 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_resolve_one = QPushButton("Preview Glimpse")
         self.btn_resolve_one.setObjectName("TealBtn")
         self.btn_resolve_one.setEnabled(False)
+        self.btn_resolve_one.setToolTip(tooltip("model_viewer", "btn_resolve_one"))
         self.btn_resolve_one.clicked.connect(lambda: self._resolve_selected("glimpse"))
 
         self.btn_refine_crisp = QPushButton("Refine Crisp")
         self.btn_refine_crisp.setObjectName("PrimaryBtn")
         self.btn_refine_crisp.setEnabled(False)
+        self.btn_refine_crisp.setToolTip(tooltip("model_viewer", "btn_refine_crisp"))
         self.btn_refine_crisp.clicked.connect(lambda: self._resolve_selected("crisp"))
         act1.addWidget(self.btn_resolve_one, 1)
         act1.addWidget(self.btn_refine_crisp, 1)
@@ -302,16 +312,19 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_send_img = QPushButton("→ Image Gen")
         self.btn_send_img.setObjectName("GhostBtn")
         self.btn_send_img.setEnabled(False)
+        self.btn_send_img.setToolTip(tooltip("model_viewer", "btn_send_img"))
         self.btn_send_img.clicked.connect(self._on_send_image)
 
         self.btn_send_vid = QPushButton("→ Video Gen")
         self.btn_send_vid.setObjectName("GhostBtn")
         self.btn_send_vid.setEnabled(False)
+        self.btn_send_vid.setToolTip(tooltip("model_viewer", "btn_send_vid"))
         self.btn_send_vid.clicked.connect(self._on_send_video)
 
         self.btn_erase = QPushButton("Erase")
         self.btn_erase.setObjectName("EraseBtn")
         self.btn_erase.setEnabled(False)
+        self.btn_erase.setToolTip(tooltip("model_viewer", "btn_erase"))
         self.btn_erase.clicked.connect(self._on_erase_clicked)
         act2.addWidget(self.btn_send_img, 1)
         act2.addWidget(self.btn_send_vid, 1)
@@ -324,10 +337,12 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_fade_head = QPushButton("Fade Head (20%)")
         self.btn_fade_head.setObjectName("GhostBtn")
         self.btn_fade_head.setVisible(False)
+        self.btn_fade_head.setToolTip(tooltip("model_viewer", "btn_fade_head"))
         self.btn_fade_head.clicked.connect(self._on_fade_head)
         self.btn_restore_head = QPushButton("Restore Head")
         self.btn_restore_head.setObjectName("GhostBtn")
         self.btn_restore_head.setVisible(False)
+        self.btn_restore_head.setToolTip(tooltip("model_viewer", "btn_restore_head"))
         self.btn_restore_head.clicked.connect(self._on_restore_head)
         head_row.addWidget(self.btn_fade_head, 1)
         head_row.addWidget(self.btn_restore_head, 1)
@@ -339,7 +354,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_nbr_title.setObjectName("SectionTitle")
         self.btn_clear_snips = QPushButton("Clear Cards")
         self.btn_clear_snips.setObjectName("GhostBtn")
-        self.btn_clear_snips.setToolTip("Clear cached image snippets for the current model")
+        self.btn_clear_snips.setToolTip(tooltip("model_viewer", "btn_clear_snips"))
         self.btn_clear_snips.clicked.connect(self._on_clear_model_snippets)
         nbr_hdr.addWidget(self.lbl_nbr_title)
         nbr_hdr.addStretch(1)
