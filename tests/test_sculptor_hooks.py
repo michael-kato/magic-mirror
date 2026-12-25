@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import math
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,7 +17,12 @@ from gpu_accel import has_active_hooks
 from native_runtime.backend import NativeLocalPipelineFacade
 from native_runtime.cosmos_dit import CosmosImageDiT
 from native_runtime.cosmos_video import CosmosPredict2VideoDiT
-from xray import NegativeLoRASculptor, discover_cross_attn_layers
+from xray import (
+    NegativeLoRASculptor,
+    SuppressionRule,
+    _svd_from_factors,
+    discover_cross_attn_layers,
+)
 
 
 def _make_cosmos_image_dit(num_blocks: int = 28) -> CosmosImageDiT:
@@ -337,3 +345,377 @@ def test_cosmos_28_block_idle_zero_callbacks_and_compile_eligible() -> None:
     video_dit._compile_enabled = True
     use_compiled_video = video_dit._compile_enabled and (not has_active_hooks(video_dit.blocks))
     assert use_compiled_video is True
+
+
+class _SyntheticCrossAttn(torch.nn.Module):
+    def __init__(self, d_out: int, d_in: int, num_heads: int) -> None:
+        super().__init__()
+        self.heads = num_heads
+        self.to_k = torch.nn.Linear(d_in, d_out, bias=False)
+        self.to_v = torch.nn.Linear(d_in, d_out, bias=False)
+
+
+class _SyntheticBlock(torch.nn.Module):
+    def __init__(self, d_out: int, d_in: int, num_heads: int) -> None:
+        super().__init__()
+        self.cross_attn = _SyntheticCrossAttn(d_out, d_in, num_heads)
+
+
+class _SyntheticTransformer(torch.nn.Module):
+    def __init__(self, num_blocks: int, d_out: int, d_in: int, num_heads: int) -> None:
+        super().__init__()
+        self.blocks = torch.nn.ModuleList(
+            [_SyntheticBlock(d_out, d_in, num_heads) for _ in range(num_blocks)]
+        )
+
+
+def _make_fake_encoder(text_dim: int, seq_len: int = 8):
+    """Deterministic mock for xray.encode_text_embeddings with no external model I/O."""
+    def _encode(_pipe: object, text: str, device: str = "cpu"):
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        seed = int.from_bytes(digest[:8], "little") % (2**31 - 1)
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        emb = torch.randn((1, seq_len, text_dim), generator=gen, dtype=torch.float32)
+        if not text.strip():
+            return emb, ["<bos>", "<eos>"] + ["<pad>"] * (seq_len - 2), [False] * seq_len
+        words = text.strip().split()[: seq_len - 2]
+        tokens = ["<bos>"] + words + ["<eos>"] + ["<pad>"] * (seq_len - 2 - len(words))
+        mask = [False] + [True] * len(words) + [False] * (seq_len - 1 - len(words))
+        return emb, tokens, mask
+
+    return _encode
+
+
+def _reference_dense_rebuild(
+    pipe: object,
+    rules: list[SuppressionRule],
+    encode_fn,
+    device: str = "cpu",
+) -> dict[str, torch.Tensor]:
+    """Dense torch.linalg.svd reference matching the original rebuild_negative_lora math."""
+    active_rules = [r for r in rules if r.enabled and (r.erase.strip() or r.axis_vector is not None)]
+    neutral_prompts = ["", "a", "the", "photo", "image", "object", "scene", "background", "light", "texture"]
+    anchor_vecs: list[torch.Tensor] = []
+    text_dim: int | None = None
+    for nprompt in neutral_prompts:
+        emb_n, _, mask_n = encode_fn(pipe, nprompt, device=device)
+        text_dim = int(emb_n.shape[-1])
+        if nprompt == "":
+            anchor_vecs.append(emb_n[0, 0:2, :].float().cpu())
+            anchor_vecs.append(emb_n[0, -1:, :].float().cpu())
+        else:
+            idx_n = [i for i, ok in enumerate(mask_n) if ok]
+            if idx_n:
+                anchor_vecs.append(emb_n[0, idx_n, :].float().cpu())
+            eos_i = min(emb_n.shape[1] - 1, (idx_n[-1] + 1) if idx_n else 1)
+            anchor_vecs.append(emb_n[0, eos_i : eos_i + 1, :].float().cpu())
+    base_anchors = torch.cat(anchor_vecs, dim=0)
+
+    encoded_rules: list[dict[str, object]] = []
+    for rule in active_rules:
+        erase_terms = [t.strip() for t in rule.erase.split(",") if t.strip()]
+        preserve_terms = [t.strip() for t in rule.preserve.split(",") if t.strip()]
+        target_text = rule.target.strip()
+        pres_vecs = [base_anchors]
+        for pterm in preserve_terms:
+            emb_p, _, mask_p = encode_fn(pipe, pterm, device=device)
+            idx_p = [i for i, ok in enumerate(mask_p) if ok]
+            if idx_p:
+                pres_vecs.append(emb_p[0, idx_p, :].float().cpu())
+                eos_p = min(emb_p.shape[1] - 1, idx_p[-1] + 1)
+                pres_vecs.append(emb_p[0, eos_p : eos_p + 1, :].float().cpu())
+        P_mat = torch.cat(pres_vecs, dim=0)
+        _, s_p, vh_p = torch.linalg.svd(P_mat, full_matrices=False)
+        keep_p = int((s_p > 1e-3 * s_p[0]).sum().item()) or 1
+        Q_pres = vh_p[:keep_p, :].T
+
+        if rule.axis_vector is not None:
+            raw_ax = torch.tensor(rule.axis_vector, dtype=torch.float32).view(1, -1).cpu()
+            ax_perp = raw_ax - (raw_ax @ Q_pres) @ Q_pres.T
+            ax_norm = ax_perp.norm()
+            if float(ax_norm.item()) < 1e-5:
+                ax_perp = raw_ax
+                ax_norm = ax_perp.norm().clamp(min=1e-6)
+            u_bad = (ax_perp / ax_norm).T
+            encoded_rules.append({"rule": rule, "U_bad": u_bad, "C_bad_mean": u_bad.T, "tgt_vec": None})
+            continue
+
+        tgt_vec = None
+        if target_text:
+            emb_t, _, mask_t = encode_fn(pipe, target_text, device=device)
+            idx_t = [i for i, ok in enumerate(mask_t) if ok]
+            tgt_vec = (
+                emb_t[0, idx_t, :].float().cpu().mean(dim=0, keepdim=True)
+                if idx_t
+                else emb_t[0, 1:2, :].float().cpu()
+            )
+        bad_vecs: list[torch.Tensor] = []
+        for term in erase_terms:
+            emb_e, _, mask_e = encode_fn(pipe, term, device=device)
+            idx_e = [i for i, ok in enumerate(mask_e) if ok] or [min(1, emb_e.shape[1] - 1)]
+            bad_vecs.append(emb_e[0, idx_e, :].float().cpu())
+            eos_e = min(emb_e.shape[1] - 1, idx_e[-1] + 1)
+            bad_vecs.append(emb_e[0, eos_e : eos_e + 1, :].float().cpu())
+        C_bad = torch.cat(bad_vecs, dim=0)
+        C_perp = C_bad - (C_bad @ Q_pres) @ Q_pres.T
+        _, s_b, vh_b = torch.linalg.svd(C_perp, full_matrices=False)
+        keep_b = min(int(rule.rank), int((s_b > 1e-2 * s_b[0]).sum().item()) or 1, vh_b.shape[0])
+        U_bad = vh_b[:keep_b, :].T
+        encoded_rules.append(
+            {"rule": rule, "U_bad": U_bad, "C_bad_mean": C_bad.mean(dim=0, keepdim=True), "tgt_vec": tgt_vec}
+        )
+
+    layers = discover_cross_attn_layers(pipe, text_dim=text_dim)
+    ref_deltas: dict[str, torch.Tensor] = {}
+    for layer in layers:
+        for proj_mod, proj_path in ((layer.to_k, layer.to_k_path), (layer.to_v, layer.to_v_path)):
+            matching = [
+                er
+                for er in encoded_rules
+                if er["rule"].target_layers is None or layer.index in er["rule"].target_layers
+            ]
+            if not matching:
+                continue
+            W = proj_mod.weight.detach().float().cpu()
+            delta_W = torch.zeros_like(W)
+            max_rank = 4
+            for er in matching:
+                rule = er["rule"]
+                max_rank = max(max_rank, int(rule.rank))
+                U_bad = er["U_bad"]
+                alpha = float(rule.strength)
+                tgt_vec = er["tgt_vec"]
+                if tgt_vec is None:
+                    delta_W += -alpha * ((W @ U_bad) @ U_bad.T)
+                else:
+                    u0 = U_bad[:, 0:1]
+                    c_mean = er["C_bad_mean"]
+                    proj_mag = float((c_mean @ u0).item())
+                    if abs(proj_mag) < 1e-4:
+                        proj_mag = 1.0 if proj_mag >= 0 else -1.0
+                    diff_out = W @ (tgt_vec - c_mean).T
+                    denom = math.copysign(max(abs(proj_mag), 1.0), proj_mag)
+                    delta_W += alpha * (diff_out @ (u0.T / denom))
+            U, S, Vh = torch.linalg.svd(delta_W, full_matrices=False)
+            if S.numel() == 0 or float(S[0].item()) < 1e-7:
+                continue
+            r = min(max_rank, int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
+            sq = torch.sqrt(S[:r])
+            ref_deltas[proj_path] = (U[:, :r] * sq.unsqueeze(0)) @ (sq.unsqueeze(1) * Vh[:r, :])
+    return ref_deltas
+
+
+def test_factored_rebuild_matches_dense_svd_erasure_steering_and_merges() -> None:
+    torch.manual_seed(1234)
+    transformer = _SyntheticTransformer(num_blocks=3, d_out=64, d_in=48, num_heads=4)
+    pipe = SimpleNamespace(transformer=transformer)
+    fake_encode = _make_fake_encoder(text_dim=48)
+
+    scenarios = [
+        # 1. Single-rule neutral erasure
+        [SuppressionRule(erase="watermark, logo", preserve="portrait", strength=0.9, rank=6)],
+        # 2. Neighbor steering
+        [SuppressionRule(erase="neon glare", target="soft daylight", strength=1.1, rank=4)],
+        # 3. Multi-rule merge (erasure + neighbor steering + layer-targeted raw axis)
+        [
+            SuppressionRule(erase="watermark", preserve="face", strength=0.8, rank=6),
+            SuppressionRule(erase="harsh flash", target="warm ambient light", strength=0.7, rank=4),
+            SuppressionRule(
+                erase="",
+                strength=0.6,
+                rank=4,
+                target_layers=[0, 2],
+                axis_vector=torch.randn(48).tolist(),
+            ),
+        ],
+    ]
+
+    with patch("xray.encode_text_embeddings", side_effect=fake_encode):
+        for rules in scenarios:
+            sculptor = NegativeLoRASculptor()
+            sculptor.rules = list(rules)
+            sculptor.rebuild_negative_lora(pipe, device="cpu")
+            ref_deltas = _reference_dense_rebuild(pipe, rules, fake_encode, device="cpu")
+
+            assert set(sculptor.lora_weights.keys()) == set(ref_deltas.keys())
+            for path, (lora_a, lora_b) in sculptor.lora_weights.items():
+                assert lora_a.device.type == "cpu" and lora_a.dtype == torch.float32 and lora_a.is_contiguous()
+                assert lora_b.device.type == "cpu" and lora_b.dtype == torch.float32 and lora_b.is_contiguous()
+                assert torch.isfinite(lora_a).all() and torch.isfinite(lora_b).all()
+                reconstructed = lora_b @ lora_a
+                assert torch.allclose(reconstructed, ref_deltas[path], atol=1e-4, rtol=1e-4)
+
+
+def test_factored_rebuild_skips_zero_strength_and_cancelling_rules_without_nans() -> None:
+    torch.manual_seed(42)
+    transformer = _SyntheticTransformer(num_blocks=2, d_out=64, d_in=48, num_heads=4)
+    pipe = SimpleNamespace(transformer=transformer)
+    fake_encode = _make_fake_encoder(text_dim=48)
+
+    with patch("xray.encode_text_embeddings", side_effect=fake_encode):
+        # Zero-strength rule
+        sculptor = NegativeLoRASculptor()
+        sculptor.rules = [SuppressionRule(erase="blur", strength=0.0, rank=4)]
+        summary = sculptor.rebuild_negative_lora(pipe, device="cpu")
+        assert summary["num_tensors"] == 0
+        assert len(sculptor.lora_weights) == 0
+
+        # Cancelling rules (+alpha and -alpha on identical axis)
+        axis = torch.randn(48).tolist()
+        sculptor.rules = [
+            SuppressionRule(axis_vector=axis, strength=0.75, rank=4),
+            SuppressionRule(axis_vector=axis, strength=-0.75, rank=4),
+        ]
+        summary = sculptor.rebuild_negative_lora(pipe, device="cpu")
+        assert summary["num_tensors"] == 0
+        assert len(sculptor.lora_weights) == 0
+
+
+def test_svd_from_factors_high_rank_fallback_matches_dense_svd() -> None:
+    torch.manual_seed(99)
+    d_out, d_in, k = 32, 24, 30  # k >= min(d_out, d_in) triggers torch.svd_lowrank fallback
+    left = torch.randn(d_out, k)
+    right = torch.randn(d_in, k)
+    factors = _svd_from_factors(left, right, max_rank=8)
+    assert factors is not None
+    lora_a, lora_b = factors
+    assert lora_a.shape == (8, d_in)
+    assert lora_b.shape == (d_out, 8)
+    assert torch.isfinite(lora_a).all() and torch.isfinite(lora_b).all()
+
+    dense = left @ right.T
+    U, S, Vh = torch.linalg.svd(dense, full_matrices=False)
+    ref = (U[:, :8] * S[:8].unsqueeze(0)) @ Vh[:8, :]
+    assert torch.allclose(lora_b @ lora_a, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_save_lora_baked_head_dampening_matches_dense_svd(tmp_path: Path) -> None:
+    torch.manual_seed(7)
+    # 1) Small dampened row count (<= 256) without and with existing LoRA
+    transformer = _SyntheticTransformer(num_blocks=2, d_out=128, d_in=96, num_heads=8)
+    pipe = SimpleNamespace(transformer=transformer)
+    layers = discover_cross_attn_layers(pipe)
+
+    for with_existing_lora in (False, True):
+        sculptor = NegativeLoRASculptor()
+        sculptor.attach(pipe)
+        sculptor.set_head_scale(layer_idx=0, head_idx=1, scale=0.25)
+        sculptor.set_head_scale(layer_idx=0, head_idx=5, scale=0.0)
+        sculptor.set_head_scale(layer_idx=1, head_idx=3, scale=0.5)
+
+        if with_existing_lora:
+            for layer in layers:
+                a = torch.randn((4, layer.in_features), dtype=torch.float32) * 0.1
+                b = torch.randn((layer.out_features, 4), dtype=torch.float32) * 0.1
+                sculptor.lora_weights[layer.to_v_path] = (a, b)
+
+        out_path = sculptor.save_lora(
+            tmp_path / f"baked_small_{with_existing_lora}.safetensors",
+            bake_head_dampening=True,
+        )
+        saved = load_safetensors(str(out_path))
+
+        for layer in layers:
+            W_v = layer.to_v.weight.detach().float().cpu()
+            shrink = torch.zeros_like(W_v)
+            for h in range(layer.num_heads):
+                s = sculptor.head_scales.get((layer.index, h), 1.0)
+                if s < 0.999:
+                    r0, r1 = h * layer.head_dim, (h + 1) * layer.head_dim
+                    shrink[r0:r1, :] = -(1.0 - s) * W_v[r0:r1, :]
+            if with_existing_lora:
+                a_orig, b_orig = sculptor.lora_weights[layer.to_v_path]
+                shrink = shrink + (b_orig * sculptor.global_lora_scale) @ a_orig
+            U, S, Vh = torch.linalg.svd(shrink, full_matrices=False)
+            r = min(32, int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
+            ref = (U[:, :r] * S[:r].unsqueeze(0)) @ Vh[:r, :]
+
+            got_a = saved[f"{layer.to_v_path}.lora_A.weight"]
+            got_b = saved[f"{layer.to_v_path}.lora_B.weight"]
+            assert torch.allclose(got_b @ got_a, ref, atol=1e-4, rtol=1e-4)
+
+    # 2) Large dampened row count (> 256) exercising torch.svd_lowrank path
+    big_transformer = _SyntheticTransformer(num_blocks=1, d_out=512, d_in=512, num_heads=8)
+    big_pipe = SimpleNamespace(transformer=big_transformer)
+    big_layer = discover_cross_attn_layers(big_pipe)[0]
+    # Use a low-rank weight matrix (rank 16) so svd_lowrank recovers exact truncated SVD
+    with torch.no_grad():
+        u_w = torch.randn(512, 16)
+        v_w = torch.randn(16, 512)
+        big_layer.to_v.weight.copy_(u_w @ v_w * 0.05)
+
+    sculptor_big = NegativeLoRASculptor()
+    sculptor_big.attach(big_pipe)
+    for h in range(6):  # 6 * 64 = 384 > 256 rows dampened
+        sculptor_big.set_head_scale(layer_idx=0, head_idx=h, scale=0.2)
+    out_big = sculptor_big.save_lora(tmp_path / "baked_large.safetensors", bake_head_dampening=True)
+    saved_big = load_safetensors(str(out_big))
+    got_a = saved_big[f"{big_layer.to_v_path}.lora_A.weight"]
+    got_b = saved_big[f"{big_layer.to_v_path}.lora_B.weight"]
+
+    W_v = big_layer.to_v.weight.detach().float().cpu()
+    shrink = torch.zeros_like(W_v)
+    shrink[: 6 * 64, :] = -0.8 * W_v[: 6 * 64, :]
+    assert torch.allclose(got_b @ got_a, shrink, atol=1e-3, rtol=1e-3)
+
+
+def test_cosmos_sized_2048_benchmark_subsecond_and_roundtrip(tmp_path: Path) -> None:
+    torch.manual_seed(2026)
+    # Before-and-after comparison on a single Cosmos-sized [2048, 2048] projection
+    w_sample = torch.randn(2048, 2048)
+    u_sample = torch.randn(2048, 8)
+    t_dense = time.perf_counter()
+    dense_delta = -0.9 * ((w_sample @ u_sample) @ u_sample.T)
+    torch.linalg.svd(dense_delta, full_matrices=False)
+    dense_single_sec = time.perf_counter() - t_dense
+
+    t_factored = time.perf_counter()
+    single_factors = _svd_from_factors(-0.9 * (w_sample @ u_sample), u_sample, max_rank=8)
+    factored_single_sec = time.perf_counter() - t_factored
+    assert single_factors is not None
+    assert factored_single_sec < dense_single_sec / 10.0
+
+    # Cosmos-sized [2048, 2048] cross-attention projections across 28 blocks (56 projections)
+    transformer = _SyntheticTransformer(num_blocks=28, d_out=2048, d_in=2048, num_heads=16)
+    pipe = SimpleNamespace(transformer=transformer)
+    fake_encode = _make_fake_encoder(text_dim=2048)
+
+    sculptor = NegativeLoRASculptor()
+    sculptor.rules = [
+        SuppressionRule(erase="watermark, text overlay", preserve="photograph", strength=0.9, rank=8),
+        SuppressionRule(erase="oversaturated glare", target="natural soft light", strength=0.7, rank=4),
+    ]
+
+    with patch("xray.encode_text_embeddings", side_effect=fake_encode):
+        t0 = time.perf_counter()
+        summary = sculptor.rebuild_negative_lora(pipe, device="cpu")
+        rebuild_sec = time.perf_counter() - t0
+
+    assert summary["num_layers"] == 28
+    assert summary["num_tensors"] == 56
+    assert rebuild_sec < 1.0, f"Factored rebuild took {rebuild_sec:.3f}s (expected < 1.0s)"
+    assert rebuild_sec < dense_single_sec, (
+        f"56-projection factored rebuild ({rebuild_sec:.3f}s) should beat a single dense SVD ({dense_single_sec:.3f}s)"
+    )
+
+    # Dampen heads on several layers and export with bake_head_dampening=True
+    for li in (0, 5, 14, 27):
+        sculptor.set_head_scale(layer_idx=li, head_idx=0, scale=0.2)
+    out_file = tmp_path / "cosmos_negative.safetensors"
+    t1 = time.perf_counter()
+    saved_path = sculptor.save_lora(out_file, model_id="cosmos-2048-bench", bake_head_dampening=True)
+    save_sec = time.perf_counter() - t1
+
+    assert saved_path.exists()
+    assert save_sec < 1.0, f"Factored save_lora took {save_sec:.3f}s (expected < 1.0s)"
+
+    # Verify save_lora -> load_lora round-trip
+    saved_tensors = load_safetensors(str(saved_path))
+    reloaded = NegativeLoRASculptor()
+    load_info = reloaded.load_lora(saved_path, pipe)
+    assert load_info["loaded_modules"] == 56
+    assert len(reloaded._handles) == 56
+    for path, (a, b) in reloaded.lora_weights.items():
+        assert torch.equal(a, saved_tensors[f"{path}.lora_A.weight"])
+        assert torch.equal(b, saved_tensors[f"{path}.lora_B.weight"])
+    reloaded.clear_hooks()
