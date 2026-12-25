@@ -205,7 +205,8 @@ class CosmosPredict2VideoDiT(nn.Module):
             h = h.float()
 
         n_b = len(self.blocks)
-        use_compiled = self._compile_enabled and (h.device.type == "cuda") and (not has_active_hooks(self.blocks))
+        has_skv = any(blk.self_attn._shared_kv is not None for blk in self.blocks)
+        use_compiled = self._compile_enabled and (h.device.type == "cuda") and (not has_active_hooks(self.blocks)) and (not has_skv)
 
         if isinstance(cache_state, LiteCaState):
             c_start, c_end = cache_state.cache_range
