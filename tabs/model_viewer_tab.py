@@ -359,12 +359,56 @@ class ModelViewerTab(BaseWorkspaceTab):
     # Lifecycle & Public Hooks
     # ------------------------------------------------------------------
 
-    def on_busy_changed(self, busy: bool) -> None:
+    def on_busy_changed(self, busy: bool, owner_tab_id: str | None = None) -> None:
         self._busy = busy
         self.canvas.is_generating = busy
         self.btn_scan.setEnabled(not busy)
         self.btn_search.setEnabled(not busy)
         self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
+        self.btn_clear_snips.setEnabled(not busy)
+        self._update_selection_action_buttons()
+
+    def _update_selection_action_buttons(self) -> None:
+        info = self._selected_info
+        if self._busy or info is None or info.get("is_demo"):
+            self.btn_resolve_one.setEnabled(False)
+            self.btn_refine_crisp.setEnabled(False)
+            self.btn_erase.setEnabled(False)
+            return
+        has_model = getattr(self.engine, "pipe", None) is not None
+        kind = info.get("kind")
+        if kind == "word":
+            erased = bool(info.get("erased", False))
+            self.btn_resolve_one.setEnabled(has_model)
+            self.btn_refine_crisp.setEnabled(has_model)
+            self.btn_erase.setEnabled(not erased)
+        elif kind == "probe":
+            self.btn_resolve_one.setEnabled(has_model)
+            self.btn_refine_crisp.setEnabled(has_model)
+            self.btn_erase.setEnabled(False)
+        elif kind == "head":
+            has_prompt = bool(self._item_prompt(info))
+            entry: HeadDictionaryEntry | None = info.get("entry")
+            self.btn_resolve_one.setEnabled(has_model and has_prompt)
+            self.btn_refine_crisp.setEnabled(has_model and has_prompt)
+            self.btn_erase.setEnabled(bool(entry is not None and entry.axes))
+        else:
+            self.btn_resolve_one.setEnabled(False)
+            self.btn_refine_crisp.setEnabled(False)
+            self.btn_erase.setEnabled(False)
+
+    def reset_scan_status(self, message: str | None = None) -> None:
+        if message:
+            self.lbl_atlas_stats.setText(message)
+        elif self._atlas is not None:
+            self.lbl_atlas_stats.setText(
+                f"{len(self._atlas.words)} concepts · {len(self.canvas.snippets)} cards in 3D"
+            )
+        else:
+            self.lbl_atlas_stats.setText("Load a model and click Scan Model to map embeddings in 3D")
+
+    def stop_timers(self) -> None:
+        self.canvas.stop_timers()
 
     def on_model_loaded(self, _status: dict[str, Any]) -> None:
         self._atlas = None
@@ -431,6 +475,19 @@ class ModelViewerTab(BaseWorkspaceTab):
         if self.canvas.resolving_keys:
             self.canvas.resolving_keys.clear()
             self.canvas.update()
+        if self.lbl_tier_badge.text() in ("Resolving…", "Refining…"):
+            info = self._selected_info
+            if info is None:
+                self.lbl_tier_badge.setText("No Preview")
+            elif info.get("is_demo"):
+                self.lbl_tier_badge.setText("Demo")
+            else:
+                skey = self._item_snippet_key(info)
+                snip = self.canvas.snippets.get(skey)
+                if snip is not None:
+                    self.lbl_tier_badge.setText("Crisp · cached" if snip[0] == "crisp" else "Glimpse · cached")
+                else:
+                    self.lbl_tier_badge.setText("Heatmap Only")
 
     def on_snippet_resolved(self, key: str, tier: str, pil_img: Image.Image, elapsed_ms: int) -> None:
         self.canvas.set_snippet(key, tier, pil_img)
@@ -536,6 +593,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_sel_sub.setText(f"Blended embeddings: {recipe_txt}")
         if not self._busy and getattr(self.engine, "pipe", None) is not None:
             self.canvas.resolving_keys.add(pkey)
+            self.lbl_tier_badge.setText("Resolving…")
+            self.canvas.update()
             self.resolve_snippets_requested.emit(
                 [{"key": pkey, "prompt": prompt_blend, "blend": recipe}],
                 "glimpse",
@@ -637,10 +696,11 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.btn_refine_crisp.setEnabled(has_model and not self._busy)
             self.btn_send_img.setEnabled(True)
             self.btn_send_vid.setEnabled(True)
-            self.btn_erase.setEnabled(not erased)
+            self.btn_erase.setEnabled(not erased and not self._busy)
             # Auto-resolve clicked node immediately if not cached yet!
             if snip is None and has_model and not self._busy and skey not in self.canvas.resolving_keys:
                 self.canvas.resolving_keys.add(skey)
+                self.lbl_tier_badge.setText("Resolving…")
                 self.canvas.update()
                 self.resolve_snippets_requested.emit([{"key": skey, "prompt": word, "blend": None}], "glimpse", False)
 
@@ -671,7 +731,7 @@ class ModelViewerTab(BaseWorkspaceTab):
                 neg = ", ".join(w for w, _ in entry.axes[0].neg_words[:3])
                 self.lbl_sel_title.setText(f"Head #{hi + 1}: {pos}")
                 self.lbl_sel_sub.setText(f"{friendly}\nOpposite of: {neg}  ·  Strength: {int(scale_val * 100)}%")
-                self.btn_erase.setEnabled(True)
+                self.btn_erase.setEnabled(not self._busy)
             else:
                 self.lbl_sel_title.setText(f"Layer {li + 1} · Head #{hi + 1}")
                 self.lbl_sel_sub.setText(f"{friendly}  ·  Strength: {int(scale_val * 100)}%")

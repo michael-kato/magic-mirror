@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QThreadPool, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -31,7 +31,7 @@ from native_runtime.backend import classify_local_model
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .common import BackgroundTask, BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
 
 
 STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -136,6 +136,9 @@ class ComicTab(BaseWorkspaceTab):
         self._preset_by_id: dict[str, dict[str, Any]] = {}
 
         self._busy = False
+        self._busy_is_owner = False
+        self._saving_page = False
+        self._bg_signals: set[Any] = set()
         self._panel_edits: list[QLineEdit] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
@@ -378,7 +381,12 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
+    def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        self._local_assets = local_assets
+        self._populate_models()
+
     def _populate_models(self) -> None:
+        prev_id = self.selected_model_id()
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
@@ -388,6 +396,11 @@ class ComicTab(BaseWorkspaceTab):
         for m in cosmos_m + other_m:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
+        if prev_id:
+            for i in range(self.combo_model.count()):
+                if self.combo_model.itemData(i) == prev_id:
+                    self.combo_model.setCurrentIndex(i)
+                    break
         self.combo_model.blockSignals(False)
 
     def selected_model_id(self) -> str:
@@ -516,7 +529,8 @@ class ComicTab(BaseWorkspaceTab):
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
-            self.cancel_requested.emit()
+            if self._busy_is_owner:
+                self.cancel_requested.emit()
             return
         char_txt = self.edit_char.text().strip()
         raw_scenes = [e.text().strip() for e in self._panel_edits]
@@ -553,14 +567,18 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_to_vid.setEnabled(False)
         self.generate_comic_requested.emit(kw)
 
-    def on_busy_changed(self, busy: bool) -> None:
+    def on_busy_changed(self, busy: bool, owner_tab_id: str | None = None) -> None:
         self._busy = busy
-        if busy:
+        is_owner = busy and (owner_tab_id == self.tab_id)
+        self._busy_is_owner = is_owner
+        if is_owner:
             self.btn_gen.setText("Stop")
             self.btn_gen.setObjectName("StopBtn")
+            self.btn_gen.setEnabled(True)
         else:
             self.btn_gen.setText("Generate Panels")
             self.btn_gen.setObjectName("PrimaryBtn")
+            self.btn_gen.setEnabled(not busy)
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
         self.btn_load.setEnabled(not busy)
@@ -616,13 +634,49 @@ class ComicTab(BaseWorkspaceTab):
             )
 
     def _on_save_page(self) -> None:
-        if not self._final_pils:
+        if not self._final_pils or self._saving_page:
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save Composed Comic Page", "comic_page.png", "PNG (*.png)")
         if not path:
             return
-        cols = 2 if len(self._final_pils) <= 4 else 3
-        labels = [f"Panel {i + 1}" for i in range(len(self._final_pils))] if self.chk_labels.isChecked() else None
-        page = compose_comic_page(self._final_pils, cols=cols, labels=labels)
-        page.save(path)
-        self.toast_requested.emit(f"Saved comic page: {Path(path).name}")
+        pils = [im.copy() for im in self._final_pils]
+        cols = 2 if len(pils) <= 4 else 3
+        labels = [f"Panel {i + 1}" for i in range(len(pils))] if self.chk_labels.isChecked() else None
+
+        self._saving_page = True
+        self.btn_save_page.setEnabled(False)
+        self.btn_save_page.setText("Saving…")
+        self.lbl_status.setText(f"Composing & saving {Path(path).name}…")
+
+        def _compose_and_save() -> str:
+            page = compose_comic_page(pils, cols=cols, labels=labels)
+            page.save(path)
+            return path
+
+        task = BackgroundTask(_compose_and_save)
+        sig = task.signals
+        self._bg_signals.add(sig)
+        sig.result.connect(self._on_save_page_done, Qt.ConnectionType.QueuedConnection)
+        sig.error.connect(self._on_save_page_error, Qt.ConnectionType.QueuedConnection)
+        sig.finished.connect(
+            lambda s=sig: self._on_save_page_finished(s),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object)
+    def _on_save_page_done(self, path: Any) -> None:
+        name = Path(str(path)).name
+        self.lbl_status.setText(f"Saved comic page: {name}")
+        self.toast_requested.emit(f"Saved comic page: {name}")
+
+    @Slot(object)
+    def _on_save_page_error(self, exc: Any) -> None:
+        self.lbl_status.setText(f"Failed to save comic page: {exc}")
+        self.toast_requested.emit(f"Failed to save comic page: {exc}")
+
+    def _on_save_page_finished(self, sig: Any) -> None:
+        self._bg_signals.discard(sig)
+        self._saving_page = False
+        self.btn_save_page.setText("Save Comic Page PNG")
+        self.btn_save_page.setEnabled(bool(self._final_pils))

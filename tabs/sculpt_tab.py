@@ -186,7 +186,7 @@ class SculptTab(BaseWorkspaceTab):
         bl.addWidget(self.btn_compare)
         root.addWidget(bar)
 
-    def on_busy_changed(self, busy: bool) -> None:
+    def on_busy_changed(self, busy: bool, owner_tab_id: str | None = None) -> None:
         self._busy = busy
         for b in (self.btn_add, self.btn_remove_rule, self.btn_clear_rules, self.btn_rebuild, self.btn_save, self.btn_load):
             b.setEnabled(not busy)

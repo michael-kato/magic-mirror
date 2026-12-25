@@ -894,6 +894,8 @@ class GPUWorker(QObject):
             self.export_finished.emit(str(saved))
         except Exception as exc:
             self.error_occurred.emit(f"Export failed: {exc}")
+        finally:
+            self.task_finished.emit()
 
 
 # ---------------------------------------------------------------------------

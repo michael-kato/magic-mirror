@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QFrame, QMenu, QSizePolicy, QWidget
 
@@ -526,6 +526,34 @@ class PictureTile(QFrame):
             self.context_action.emit(self.index, "compare")
 
 
+class _BackgroundTaskSignals(QObject):
+    result = Signal(object)
+    error = Signal(object)
+    finished = Signal()
+
+
+class BackgroundTask(QRunnable):
+    """Run a non-GPU callable on QThreadPool and emit queued signals back to the Qt main thread."""
+
+    def __init__(self, fn: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._fn = fn
+        self._args = args
+        self._kwargs = kwargs
+        self.signals = _BackgroundTaskSignals()
+
+    def run(self) -> None:
+        try:
+            res = self._fn(*self._args, **self._kwargs)
+        except Exception as exc:
+            self.signals.error.emit(exc)
+        else:
+            self.signals.result.emit(res)
+        finally:
+            self.signals.finished.emit()
+
+
 class BaseWorkspaceTab(QWidget):
     """Base interface for all Magic Mirror top-level workspace tabs (including future extensions)."""
 
@@ -538,5 +566,5 @@ class BaseWorkspaceTab(QWidget):
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Called when any model finishes loading into the shared engine."""
 
-    def on_busy_changed(self, busy: bool) -> None:
+    def on_busy_changed(self, busy: bool, owner_tab_id: str | None = None) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""

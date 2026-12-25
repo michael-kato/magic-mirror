@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, QThreadPool, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -24,7 +25,7 @@ from model_atlas import clear_snippet_cache, get_cache_stats
 from model_forensics import inspect_checkpoint
 from resource_guard import ResourceGuard, ResourceSnapshot
 
-from .common import BaseWorkspaceTab
+from .common import BackgroundTask, BaseWorkspaceTab
 
 
 class LabsTab(BaseWorkspaceTab):
@@ -43,6 +44,10 @@ class LabsTab(BaseWorkspaceTab):
         self.engine = engine
         self.guard = guard
         self._last_probe_report: Any = None
+        self._bg_signals: set[Any] = set()
+        self._cache_stats_busy = False
+        self._inspect_busy = False
+        self._clear_cache_busy = False
         self._build_ui()
         self.refresh_diagnostics()
 
@@ -124,14 +129,14 @@ class LabsTab(BaseWorkspaceTab):
         self.lbl_cache_stats.setWordWrap(True)
 
         c_btns = QHBoxLayout()
-        btn_refresh = QPushButton("Refresh Stats")
-        btn_refresh.setObjectName("GhostBtn")
-        btn_refresh.clicked.connect(self.refresh_diagnostics)
-        btn_clear_snips = QPushButton("Clear Cached Snippets")
-        btn_clear_snips.setObjectName("GhostBtn")
-        btn_clear_snips.clicked.connect(self._on_clear_snippets)
-        c_btns.addWidget(btn_refresh)
-        c_btns.addWidget(btn_clear_snips)
+        self.btn_refresh = QPushButton("Refresh Stats")
+        self.btn_refresh.setObjectName("GhostBtn")
+        self.btn_refresh.clicked.connect(self.refresh_diagnostics)
+        self.btn_clear_snips = QPushButton("Clear Cached Snippets")
+        self.btn_clear_snips.setObjectName("GhostBtn")
+        self.btn_clear_snips.clicked.connect(self._on_clear_snippets)
+        c_btns.addWidget(self.btn_refresh)
+        c_btns.addWidget(self.btn_clear_snips)
         c_btns.addStretch(1)
 
         cl.addWidget(c_title)
@@ -251,18 +256,47 @@ class LabsTab(BaseWorkspaceTab):
         p.max_other_gpu_busy_pct = int(self.spin_max_other_gpu.value())
 
     def refresh_diagnostics(self) -> None:
-        stats = get_cache_stats()
+        snap = self.guard.latest()
+        self.update_telemetry(snap)
+        st = self.engine.get_status()
+        self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))
+        self._start_cache_stats_refresh()
+
+    def _start_cache_stats_refresh(self) -> None:
+        if self._cache_stats_busy:
+            return
+        self._cache_stats_busy = True
+        self.btn_refresh.setEnabled(False)
+        self.lbl_cache_stats.setText("Checking cache…")
+        task = BackgroundTask(get_cache_stats)
+        sig = task.signals
+        self._bg_signals.add(sig)
+        sig.result.connect(self._on_cache_stats_ready, Qt.ConnectionType.QueuedConnection)
+        sig.error.connect(self._on_cache_stats_error, Qt.ConnectionType.QueuedConnection)
+        sig.finished.connect(
+            lambda s=sig: self._on_cache_stats_finished(s),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object)
+    def _on_cache_stats_ready(self, stats: Any) -> None:
         self.lbl_cache_stats.setText(
             f"Cached embedding atlases: {stats['atlas_count']}  ·  "
             f"Cached 3D image snippets: {stats['snippet_count']}  ·  "
             f"Disk usage: {stats['total_mb']:.2f} MB"
         )
-        snap = self.guard.latest()
-        self.update_telemetry(snap)
-        st = self.engine.get_status()
-        self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))
 
-    def on_busy_changed(self, busy: bool) -> None:
+    @Slot(object)
+    def _on_cache_stats_error(self, exc: Any) -> None:
+        self.lbl_cache_stats.setText(f"Failed to read cache stats: {exc}")
+
+    def _on_cache_stats_finished(self, sig: Any) -> None:
+        self._bg_signals.discard(sig)
+        self._cache_stats_busy = False
+        self.btn_refresh.setEnabled(not self._clear_cache_busy)
+
+    def on_busy_changed(self, busy: bool, owner_tab_id: str | None = None) -> None:
         self.btn_probe.setEnabled(not busy)
 
     def set_probe_report(self, report: Any) -> None:
@@ -282,6 +316,8 @@ class LabsTab(BaseWorkspaceTab):
             self.apply_recommended_combo_requested.emit(", ".join(rep.recommended_combo), bool(getattr(rep, "is_video", False)))
 
     def _on_inspect_safetensors(self) -> None:
+        if self._inspect_busy:
+            return
         default_dir = "/home/rawmeat/.comfy/ComfyUI/models"
         start_dir = default_dir if Path(default_dir).is_dir() else str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
@@ -292,13 +328,75 @@ class LabsTab(BaseWorkspaceTab):
         )
         if not path:
             return
-        try:
-            rep = inspect_checkpoint(path, profile_weights=False)
-            self.txt_probe.setPlainText(rep.format_report())
-        except Exception as exc:
-            self.txt_probe.setPlainText(f"Failed to inspect {path}:\n{exc}")
+        self._inspect_busy = True
+        self.btn_inspect_file.setEnabled(False)
+        self.txt_probe.setPlainText(f"Inspecting {Path(path).name}…")
+
+        task = BackgroundTask(inspect_checkpoint, path, profile_weights=False)
+        sig = task.signals
+        self._bg_signals.add(sig)
+        sig.result.connect(self._on_inspect_done, Qt.ConnectionType.QueuedConnection)
+        sig.error.connect(
+            lambda exc, p=path: self._on_inspect_error(p, exc),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        sig.finished.connect(
+            lambda s=sig: self._on_inspect_finished(s),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object)
+    def _on_inspect_done(self, rep: Any) -> None:
+        self.txt_probe.setPlainText(rep.format_report())
+
+    def _on_inspect_error(self, path: str, exc: Any) -> None:
+        self.txt_probe.setPlainText(f"Failed to inspect {path}:\n{exc}")
+
+    def _on_inspect_finished(self, sig: Any) -> None:
+        self._bg_signals.discard(sig)
+        self._inspect_busy = False
+        self.btn_inspect_file.setEnabled(True)
 
     def _on_clear_snippets(self) -> None:
-        n = clear_snippet_cache(None)
+        if self._clear_cache_busy:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Clear Cached Snippets",
+            "Delete all cached 3D image snippets from disk?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._clear_cache_busy = True
+        self.btn_clear_snips.setEnabled(False)
+        self.btn_refresh.setEnabled(False)
+        self.lbl_cache_stats.setText("Clearing cached snippets…")
+
+        task = BackgroundTask(clear_snippet_cache, None)
+        sig = task.signals
+        self._bg_signals.add(sig)
+        sig.result.connect(self._on_clear_snippets_done, Qt.ConnectionType.QueuedConnection)
+        sig.error.connect(self._on_clear_snippets_error, Qt.ConnectionType.QueuedConnection)
+        sig.finished.connect(
+            lambda s=sig: self._on_clear_snippets_finished(s),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object)
+    def _on_clear_snippets_done(self, count: Any) -> None:
+        self.cache_cleared.emit(int(count))
         self.refresh_diagnostics()
-        self.cache_cleared.emit(n)
+
+    @Slot(object)
+    def _on_clear_snippets_error(self, exc: Any) -> None:
+        self.lbl_cache_stats.setText(f"Failed to clear cached snippets: {exc}")
+
+    def _on_clear_snippets_finished(self, sig: Any) -> None:
+        self._bg_signals.discard(sig)
+        self._clear_cache_busy = False
+        self.btn_clear_snips.setEnabled(True)
+        self.btn_refresh.setEnabled(not self._cache_stats_busy)

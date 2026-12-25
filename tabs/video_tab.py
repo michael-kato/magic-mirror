@@ -62,6 +62,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._last_auto_neg: str = ""
 
         self._busy = False
+        self._busy_is_owner = False
         self._active_run_id = ""
         self._active_seeds: list[int] = []
         self._history: list[dict[str, Any]] = []
@@ -265,6 +266,7 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.btn_vid_play = QPushButton("▶ Play Clip")
         self.btn_vid_play.setObjectName("TealBtn")
+        self.btn_vid_play.setEnabled(False)
         self.btn_vid_play.clicked.connect(self._toggle_vid_play)
 
         self.slider_vid = QSlider(Qt.Orientation.Horizontal)
@@ -353,7 +355,37 @@ class VideoGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
+    def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        self._local_assets = local_assets
+        prev_te = self.combo_te.currentData()
+        self.combo_te.blockSignals(True)
+        self.combo_te.clear()
+        self.combo_te.addItem("Auto (match video model)", None)
+        for enc in self._local_assets.get("text_encoders") or []:
+            self.combo_te.addItem(enc["name"], enc["path"])
+        for i in range(self.combo_te.count()):
+            if self.combo_te.itemData(i) == prev_te:
+                self.combo_te.setCurrentIndex(i)
+                break
+        self.combo_te.blockSignals(False)
+
+        prev_vae = self.combo_vae.currentData()
+        self.combo_vae.blockSignals(True)
+        self.combo_vae.clear()
+        self.combo_vae.addItem("Auto (match video model)", None)
+        for v in self._local_assets.get("vaes") or []:
+            self.combo_vae.addItem(v["name"], v["path"])
+        for i in range(self.combo_vae.count()):
+            if self.combo_vae.itemData(i) == prev_vae:
+                self.combo_vae.setCurrentIndex(i)
+                break
+        self.combo_vae.blockSignals(False)
+
+        self._populate_models()
+
     def _populate_models(self) -> None:
+        prev_id = self.selected_model_id()
+        prev_meta = self._preset_by_id.get(prev_id) if prev_id else None
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
@@ -364,6 +396,14 @@ class VideoGenTab(BaseWorkspaceTab):
             prefix = "" if is_video_model_meta(m) else "[Other] "
             self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
             self._preset_by_id[m["id"]] = m
+        if prev_id and prev_meta and prev_id not in self._preset_by_id:
+            self.combo_model.insertItem(0, prev_meta["name"], prev_meta["id"])
+            self._preset_by_id[prev_id] = prev_meta
+        if prev_id:
+            for i in range(self.combo_model.count()):
+                if self.combo_model.itemData(i) == prev_id:
+                    self.combo_model.setCurrentIndex(i)
+                    break
         self.combo_model.blockSignals(False)
         self._on_model_changed()
 
@@ -392,14 +432,18 @@ class VideoGenTab(BaseWorkspaceTab):
         self.lbl_i2v_info.setText(f"Start Frame (I2V): {label}")
         self.btn_clear_i2v.setVisible(True)
 
-    def on_busy_changed(self, busy: bool) -> None:
+    def on_busy_changed(self, busy: bool, owner_tab_id: str | None = None) -> None:
         self._busy = busy
-        if busy:
+        is_owner = busy and (owner_tab_id == self.tab_id)
+        self._busy_is_owner = is_owner
+        if is_owner:
             self.btn_gen.setText("Stop")
             self.btn_gen.setObjectName("StopBtn")
+            self.btn_gen.setEnabled(True)
         else:
             self.btn_gen.setText("Generate Video")
             self.btn_gen.setObjectName("PrimaryBtn")
+            self.btn_gen.setEnabled(not busy)
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
         for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
@@ -410,6 +454,7 @@ class VideoGenTab(BaseWorkspaceTab):
         if t == "run_start":
             self._stop_replay()
             self._stop_vid()
+            self.btn_vid_play.setEnabled(False)
             self._active_run_id = ev["run_id"]
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
             self._history = []
@@ -537,7 +582,8 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
-            self.cancel_requested.emit()
+            if self._busy_is_owner:
+                self.cancel_requested.emit()
             return
         if not self.edit_prompt.text().strip() and self._input_pil is None:
             self.edit_prompt.setFocus()
@@ -625,6 +671,7 @@ class VideoGenTab(BaseWorkspaceTab):
         if vids and vids[0]:
             frames = vids[0]
             n_f = len(frames)
+            self.btn_vid_play.setEnabled(True)
             self.slider_vid.blockSignals(True)
             self.slider_vid.setRange(0, max(0, n_f - 1))
             self.slider_vid.blockSignals(False)
@@ -633,10 +680,19 @@ class VideoGenTab(BaseWorkspaceTab):
             self.tile.set_progress(prog)
             self.tile.set_content(frames[fi], f"Frame {fi + 1}/{n_f}", fast_scale=is_live, morph=False)
         else:
+            self.btn_vid_play.setEnabled(False)
             imgs = rec.get("pil_images") or []
             if imgs:
                 self.tile.set_progress(prog)
                 self.tile.set_content(imgs[0], "", fast_scale=is_live, morph=False)
+
+    def _current_video_frames(self) -> list[Any]:
+        if self._step_idx < 0 or self._step_idx >= len(self._history):
+            return []
+        vids = self._history[self._step_idx].get("pil_videos") or []
+        if not vids or not vids[0]:
+            return []
+        return vids[0]
 
     def _toggle_vid_play(self) -> None:
         if self._vid_playing:
@@ -645,6 +701,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self._start_vid_play()
 
     def _start_vid_play(self) -> None:
+        if not self._current_video_frames():
+            self._stop_vid()
+            return
         self._vid_playing = True
         self.btn_vid_play.setText("⏸ Pause")
         self._vid_timer.start(max(20, int(1000 / max(1, int(self.spin_fps.value())))))
@@ -659,12 +718,11 @@ class VideoGenTab(BaseWorkspaceTab):
         self._render_step(self._step_idx)
 
     def _on_vid_tick(self) -> None:
-        if self._step_idx < 0 or self._step_idx >= len(self._history):
+        frames = self._current_video_frames()
+        if not frames:
+            self._stop_vid()
             return
-        vids = self._history[self._step_idx].get("pil_videos") or []
-        if not vids or not vids[0]:
-            return
-        self._vid_frame_idx = (self._vid_frame_idx + 1) % len(vids[0])
+        self._vid_frame_idx = (self._vid_frame_idx + 1) % len(frames)
         self.slider_vid.blockSignals(True)
         self.slider_vid.setValue(self._vid_frame_idx)
         self.slider_vid.blockSignals(False)

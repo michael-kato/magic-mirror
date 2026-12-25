@@ -184,11 +184,10 @@ class Embedding3DCanvas(QWidget):
         self._demo_layers = 10
         self._demo_heads = 8
 
-        # Smooth animation timer
+        # Smooth animation timer (started on showEvent, paused on hideEvent)
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(33)
         self._anim_timer.timeout.connect(self._on_tick)
-        self._anim_timer.start()
 
         # Debounce timer to notify parent when camera settles (for Auto-Resolve Visible!)
         self._settle_timer = QTimer(self)
@@ -196,7 +195,22 @@ class Embedding3DCanvas(QWidget):
         self._settle_timer.setInterval(620)
         self._settle_timer.timeout.connect(self.viewport_settled.emit)
 
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def hideEvent(self, event: Any) -> None:
+        self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def stop_timers(self) -> None:
+        self._anim_timer.stop()
+        self._settle_timer.stop()
+
     def _on_tick(self) -> None:
+        if not self.isVisible():
+            return
         dirty = False
         if self.auto_rotate and not self._dragging and self.hover_key is None and self.probe_info is None:
             self.yaw += 0.0032

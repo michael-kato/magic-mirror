@@ -31,7 +31,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEventLoop, QObject, Qt, QThread, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -70,6 +70,7 @@ from native_runtime.consistent_char import run_consistent_cosmos_panels
 from native_runtime.sampler import CancelledError
 from tabs import (
     MAGIC_MIRROR_STYLE,
+    BackgroundTask,
     BaseWorkspaceTab,
     ComicTab,
     ImageGenTab,
@@ -166,14 +167,24 @@ class MirrorWorker(QObject):
 
             self.engine.generate_stream(GenerateRequest(**b_kw), emit=_emit_a)
             if cancelled:
-                self.ab_done.emit()
+                self.status_msg.emit("Compare cancelled")
                 return
 
             s_kw = dict(kw, run_id=f"{base_id}_b", seed=seed, grid=1, bypass_sculptor=False)
-            self.engine.generate_stream(
-                GenerateRequest(**s_kw), emit=lambda ev: self.ab_ev.emit("edited", ev)
-            )
+
+            def _emit_b(ev: dict[str, Any]) -> None:
+                nonlocal cancelled
+                if ev.get("type") == "cancelled":
+                    cancelled = True
+                self.ab_ev.emit("edited", ev)
+
+            self.engine.generate_stream(GenerateRequest(**s_kw), emit=_emit_b)
+            if cancelled:
+                self.status_msg.emit("Compare cancelled")
+                return
             self.ab_done.emit()
+        except CancelledError:
+            self.status_msg.emit("Compare cancelled")
         except Exception as exc:
             self.error.emit(f"Compare failed: {exc}")
         finally:
@@ -418,10 +429,14 @@ class MagicMirrorWindow(QMainWindow):
         apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
 
         self.engine = DiffusionEngine()
-        self._local_assets = self.engine.list_local_assets()
+        self._local_assets: dict[str, Any] = {"models": [], "text_encoders": [], "vaes": []}
         self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
         self._busy = False
+        self._busy_owner_tab: str | None = None
         self._pending_auto_scan = False
+        self._scan_3d_in_flight = False
+        self._closing = False
+        self._bg_signals: set[Any] = set()
         self._tab_specs: list[TabSpec] = []
         self._tab_by_id: dict[str, BaseWorkspaceTab] = {}
 
@@ -475,6 +490,30 @@ class MagicMirrorWindow(QMainWindow):
 
         for btn in self.findChildren(QPushButton):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        QTimer.singleShot(0, self._start_local_assets_discovery)
+
+    def _start_local_assets_discovery(self) -> None:
+        if self._closing:
+            return
+        task = BackgroundTask(self.engine.list_local_assets)
+        sig = task.signals
+        self._bg_signals.add(sig)
+        sig.result.connect(self._on_local_assets_loaded, Qt.ConnectionType.QueuedConnection)
+        sig.finished.connect(
+            lambda s=sig: self._bg_signals.discard(s),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object)
+    def _on_local_assets_loaded(self, assets: Any) -> None:
+        if self._closing or not isinstance(assets, dict):
+            return
+        self._local_assets = assets
+        self.image_tab.set_local_assets(assets)
+        self.video_tab.set_local_assets(assets)
+        self.comic_tab.set_local_assets(assets)
 
     # ------------------------------------------------------------------
     # Settings Persistence
@@ -709,11 +748,12 @@ class MagicMirrorWindow(QMainWindow):
     # Busy & Status Coordination
     # ------------------------------------------------------------------
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, owner_tab_id: str | None = None) -> None:
         self._busy = busy
+        self._busy_owner_tab = owner_tab_id if busy else None
         self.guard.set_job_active(busy)
         for spec in self._tab_specs:
-            spec.widget.on_busy_changed(busy)
+            spec.widget.on_busy_changed(busy, self._busy_owner_tab)
 
     @Slot(object)
     def _on_telemetry_snapshot(self, snap: ResourceSnapshot) -> None:
@@ -788,7 +828,7 @@ class MagicMirrorWindow(QMainWindow):
         if not self._preflight_or_notify("load_model", model_path=mid):
             return
         self._pending_auto_scan = True
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id=None)
         self.sig_load.emit(mid, offload, te, vae)
 
     def _start_generate(self, tab_id: str, kw: dict[str, Any]) -> None:
@@ -805,7 +845,7 @@ class MagicMirrorWindow(QMainWindow):
             is_video=(tab_id == "video_gen"),
         ):
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id=tab_id)
         self.sig_generate.emit(tab_id, kw)
 
     def _start_compare(self, kw: dict[str, Any]) -> None:
@@ -818,7 +858,7 @@ class MagicMirrorWindow(QMainWindow):
             grid=1,
         ):
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="image_gen")
         self.sig_compare.emit(kw)
 
     def _start_scan_3d(self) -> None:
@@ -832,8 +872,10 @@ class MagicMirrorWindow(QMainWindow):
             self._start_load_model(mid, "auto", None, None)
             return
         if not self._preflight_or_notify("scan_3d"):
+            self.viewer_tab.reset_scan_status("3D scan blocked by Safety Guard — click Scan Model to retry")
             return
-        self._set_busy(True)
+        self._scan_3d_in_flight = True
+        self._set_busy(True, owner_tab_id="model_viewer")
         self.sig_scan_3d.emit()
 
     def _start_search_heatmap(self, query: str, heat_mode: str) -> None:
@@ -841,7 +883,7 @@ class MagicMirrorWindow(QMainWindow):
             return
         if not self._preflight_or_notify("scan_3d"):
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="model_viewer")
         self.sig_search_heatmap.emit(query, heat_mode)
 
     def _start_resolve_snippets(self, items: list[dict[str, Any]], tier: str, is_background: bool = False) -> None:
@@ -851,7 +893,7 @@ class MagicMirrorWindow(QMainWindow):
         if not self._preflight_or_notify("resolve_snippets", is_background=is_background, snippet_count=len(items)):
             self.viewer_tab.clear_pending_resolving()
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="model_viewer")
         self.sig_resolve_snippets.emit(items, tier)
 
     def _start_rebuild_lora(self) -> None:
@@ -859,25 +901,25 @@ class MagicMirrorWindow(QMainWindow):
             return
         if not self._preflight_or_notify("rebuild_lora"):
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="sculpt")
         self.sig_rebuild_lora.emit()
 
     def _start_save_lora(self, path: str) -> None:
         if self._busy:
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="sculpt")
         self.sig_save_lora.emit(path, str(self.engine.model_id or ""))
 
     def _start_load_lora(self, path: str) -> None:
         if self._busy:
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="sculpt")
         self.sig_load_lora.emit(path)
 
     def _start_export_video(self, run_id: str, tile_idx: int, path: str, fps: int) -> None:
         if self._busy:
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id=None)
         self.sig_export_video.emit(run_id, tile_idx, path, fps)
 
     def _start_generate_comic(self, kw: dict[str, Any]) -> None:
@@ -891,7 +933,7 @@ class MagicMirrorWindow(QMainWindow):
             grid=2,
         ):
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="comic_sheet")
         self.sig_generate_comic.emit(kw)
 
     @Slot(object)
@@ -904,7 +946,7 @@ class MagicMirrorWindow(QMainWindow):
         if getattr(self.engine, "pipe", None) is None:
             self._show_toast("Load an image or video model first")
             return
-        self._set_busy(True)
+        self._set_busy(True, owner_tab_id="labs")
         self.sig_probe_activations.emit()
 
     @Slot(object)
@@ -946,13 +988,23 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot()
     def _on_busy_done(self) -> None:
+        self._scan_3d_in_flight = False
+        self.viewer_tab.clear_pending_resolving()
         self._set_busy(False)
+        if self._closing:
+            return
         self._refresh_hw_pill()
-        if self._pending_auto_scan and getattr(self.engine, "pipe", None) is not None:
+        if self._pending_auto_scan:
             self._pending_auto_scan = False
-            if self._preflight_or_notify("scan_3d", is_background=True):
-                self._set_busy(True)
-                self.sig_scan_3d.emit()
+            if getattr(self.engine, "pipe", None) is not None:
+                if self._preflight_or_notify("scan_3d", is_background=True):
+                    self._scan_3d_in_flight = True
+                    self._set_busy(True, owner_tab_id="model_viewer")
+                    self.sig_scan_3d.emit()
+                else:
+                    self.viewer_tab.reset_scan_status(
+                        "3D scan skipped — insufficient VRAM/RAM (click Scan Model to retry)"
+                    )
 
     @Slot(str, object)
     def _on_stream_ev(self, target_tab: str, ev: dict[str, Any]) -> None:
@@ -1009,6 +1061,13 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(str)
     def _on_error(self, msg: str) -> None:
+        self._pending_auto_scan = False
+        self.viewer_tab.clear_pending_resolving()
+        if self._scan_3d_in_flight or msg.startswith("3D model scan failed"):
+            self._scan_3d_in_flight = False
+            self.viewer_tab.reset_scan_status("3D scan failed — click Scan Model to retry")
+        if self._closing:
+            return
         self._set_status_text("Error")
         QMessageBox.warning(self, "Magic Mirror", msg)
 
@@ -1089,12 +1148,20 @@ class MagicMirrorWindow(QMainWindow):
         self._show_toast(f"Cleared {count} cached 3D snippets")
 
     def closeEvent(self, event: Any) -> None:
+        self._closing = True
+        self._pending_auto_scan = False
         self.guard.stop_polling()
+        self._toast_timer.stop()
         self.image_tab.stop_timers()
         self.video_tab.stop_timers()
+        self.viewer_tab.stop_timers()
         self._cancel_active()
         self._thread.quit()
-        self._thread.wait(3000)
+        while self._thread.isRunning():
+            if self._thread.wait(200):
+                break
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        QThreadPool.globalInstance().waitForDone()
         super().closeEvent(event)
 
 
