@@ -714,9 +714,6 @@ class BaseWorkspaceTab(QWidget):
         for tile in self.findChildren(PictureTile):
             tile.pause_morph()
 
-    def on_deactivated(self) -> None:
-        """Called when the user switches away from this tab."""
-
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Called when any model finishes loading into the shared engine."""
 
