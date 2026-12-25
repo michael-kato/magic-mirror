@@ -191,10 +191,15 @@ class TAEW21Decoder(nn.Module):
         return out.clamp_(0.0, 1.0)
 
     @torch.inference_mode()
+    def decode_video_to_uint8_gpu(self, z_5d: torch.Tensor) -> torch.Tensor:
+        """Decode (B, 16, T_lat, H, W) -> contiguous (B, T_out, 8*H, 8*W, 3) uint8 tensor on device."""
+        rgb = self.decode_video(z_5d)  # (B, T_out, 3, H, W)
+        return rgb.mul_(255.0).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous()
+
+    @torch.inference_mode()
     def decode_video_to_pils(self, z_5d: torch.Tensor) -> list[list[Image.Image]]:
         """Decode (B, 16, T_lat, H, W) -> list[batch][frame] of PIL RGB images."""
-        rgb = self.decode_video(z_5d)  # (B, T_out, 3, H, W)
-        arr = rgb.mul_(255.0).to(torch.uint8).permute(0, 1, 3, 4, 2).cpu().numpy()
+        arr = self.decode_video_to_uint8_gpu(z_5d).cpu().numpy()
         return [[Image.fromarray(arr[bi, fi], mode="RGB") for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
 
 
