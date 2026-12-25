@@ -126,9 +126,9 @@ MODEL_CHEAT_SHEET_HTML = _HTML_CSS + """
 <table>
   <tr>
     <th style="width:17%">Setting</th>
-    <th style="width:28%">Anima<br><span class="muted">CyberAnima · CakePop · Anima-Gem</span></th>
-    <th style="width:27%">Krea 2<br><span class="muted">Krea2_RealismYogi · Turbo</span></th>
-    <th style="width:28%">SDXL Illustrious<br><span class="muted">prefect_illustrious_v8.fp16</span></th>
+    <th style="width:28%">Anima<br><span class="muted">Anima 2B / 2.9B DiT checkpoints</span></th>
+    <th style="width:27%">Krea 2<br><span class="muted">Krea 2 Base / Turbo checkpoints</span></th>
+    <th style="width:28%">SDXL Illustrious<br><span class="muted">SDXL Illustrious / Pony checkpoints</span></th>
   </tr>
   <tr>
     <td><b>Sweet-Spot Resolutions</b></td>
@@ -227,17 +227,17 @@ MODEL_CHEAT_SHEET_HTML = _HTML_CSS + """
 PROMPT_BLUEPRINTS_HTML = _HTML_CSS + """
 <h2>Prompting Blueprints — Playing to Each Architecture's Strengths</h2>
 
-<h3>1. Anima (CyberAnima · CakePop · Anima-Gem-2.9B-v3)</h3>
+<h3>1. Anima (2B / 2.9B DiT Checkpoints)</h3>
 <p><b>Strength:</b> Hybrid <b>Danbooru tag precision + concise natural-language lighting &amp; framing</b> via Qwen3 + LLMAdapter. Front-load subject &amp; style; avoid typos or contradictory style keywords.</p>
 <div class="box"><b>Positive:</b> masterpiece, best quality, score_9, score_8, highres, absurdres, &lt;subject, pose, expression&gt;, &lt;clothing &amp; materials&gt;, &lt;lighting &amp; color palette&gt;, &lt;camera framing &amp; lens&gt;</div>
 <div class="negbox"><b>Negative:</b> worst quality, low quality, score_1, score_2, score_3, blurry, lowres, bad anatomy, bad hands, extra digits, missing fingers, fused limbs, deformed face, watermark, text, jpeg artifacts</div>
 
-<h3>2. Krea 2 (Krea2_RealismYogi · Turbo + Qwen3-VL-4B)</h3>
+<h3>2. Krea 2 (Base / Turbo + Qwen3-VL-4B)</h3>
 <p><b>Strength:</b> <b>Rich, descriptive natural-language photography &amp; lighting prose</b> (1–3 full sentences). <span class="warn">Avoid Danbooru tag soup</span> (<code>score_9</code>, <code>1girl</code>, <code>masterpiece</code>) — Qwen3-VL responds dramatically stronger to vivid sentences describing lighting, fabrics, camera lens, and skin texture.</p>
 <div class="box"><b>Positive:</b> A candid 35mm photograph of &lt;detailed subject and action&gt;, wearing &lt;specific fabrics and colors&gt;, set in &lt;specific environment and background depth&gt;. Natural &lt;direction &amp; quality of lighting&gt;, authentic skin texture, subtle film grain, shallow depth of field, crisp focus on the eyes.</div>
 <div class="negbox"><b>Negative:</b> Leave <code>ConditioningZeroOut</code> at pure <code>CFG=1.0</code>. If using <b>NAG</b> (<code>ComfyUI-Krea2-NAG</code>): blurry, out of focus, plastic skin, over-sharpened, oversaturated, artificial CGI, deformed hands, distorted face, watermark, text</div>
 
-<h3>3. SDXL Illustrious / Pony (prefect_illustrious_v8.fp16)</h3>
+<h3>3. SDXL Illustrious / Pony Checkpoints</h3>
 <p><b>Strength:</b> <b>Ordered Danbooru/Illustrious tag hierarchy</b> (quality prefix → subject count → character traits/outfit → pose/framing → lighting → style). Keep prompts crisp — CLIP processes 75-token chunks, and earliest tokens carry the strongest weight. Always pair with <code>CLIPSetLastLayer = -2</code>.</p>
 <div class="box"><b>Positive:</b> masterpiece, best quality, newest, absurdres, highres, &lt;1girl / subject&gt;, &lt;appearance &amp; outfit&gt;, &lt;pose &amp; camera angle&gt;, &lt;lighting &amp; background&gt;, &lt;style / photoreal or illustration modifiers&gt;</div>
 <div class="negbox"><b>Negative:</b> worst quality, low quality, old, early, lowres, bad anatomy, bad hands, missing fingers, extra digits, blurry, watermark, signature, text, jpeg artifacts</div>
@@ -254,7 +254,7 @@ INSPECTION_TOOLS_HTML = _HTML_CSS + """
 
 <h3>1. Zero-VRAM Safetensors Forensics (Instant — No GPU Required)</h3>
 <ul>
-  <li><b>In the UI:</b> Open the <b>🧪 Labs &amp; Future</b> tab and click <b>Inspect .safetensors…</b> to pick any checkpoint in <code>ComfyUI/models</code>.</li>
+  <li><b>In the UI:</b> Open the <b>🧪 Labs &amp; Future</b> tab and click <b>Inspect .safetensors…</b> to pick any local checkpoint in <code>~/models</code> or your configured model folders.</li>
   <li>Reads safetensors headers &amp; embedded <code>__metadata__</code> in &lt;20 ms: trained tag frequencies/trigger words (<code>ss_tag_frequency</code>), trained resolution buckets (<code>ss_bucket_info</code>), <code>ss_clip_skip</code>, <code>v_pred</code> vs <code>eps</code>, parameter count, quantization, and exact tuning recommendations.</li>
 </ul>
 
@@ -271,13 +271,13 @@ INSPECTION_TOOLS_HTML = _HTML_CSS + """
 </ul>
 
 <h3>4. CLI Batch Scanner (With Per-Block Weight Profiling)</h3>
-<p>Run <code>model_forensics.py</code> from your terminal to scan all local ComfyUI &amp; Magic Mirror checkpoints and compute per-block cross-attention energy &amp; SLG candidate blocks on CPU (0 VRAM):</p>
-<div class="box">/home/rawmeat/.venv/bin/python /opt/git/magic-mirror/model_forensics.py --all --weights</div>
+<p>Run <code>model_forensics.py</code> from your Magic Mirror directory to scan all local checkpoints and compute per-block cross-attention energy &amp; SLG candidate blocks on CPU (0 VRAM):</p>
+<div class="box">uv run python model_forensics.py --all --weights</div>
 <p class="muted">Inspect a single file: pass its path instead of <code>--all</code>. Add <code>--json</code> for machine-readable output.</p>
 """
 
 
-CLI_FORENSICS_CMD = "/home/rawmeat/.venv/bin/python /opt/git/magic-mirror/model_forensics.py --all --weights"
+CLI_FORENSICS_CMD = "uv run python model_forensics.py --all --weights"
 
 SHORTCUTS_ROWS: list[tuple[str, str]] = [
     ("Ctrl + 1 .. 6", "Switch workspace tabs (Image, Video, Comic & Sheet, Model Viewer 3D, Sculpt, Labs)"),

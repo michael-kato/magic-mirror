@@ -31,43 +31,177 @@ from .t5_old import OldT5XXLEncoder, find_oldt5_path, load_oldt5_xxl
 from .taew21 import TAEW21Decoder, find_taew21_path, load_taew21
 from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_pils, load_wan_vae
 
-# Model data folders (reads .safetensors weights directly; add extra roots via MAGIC_MIRROR_MODEL_ROOTS)
+# Model data folders (reads .safetensors weights directly; add extra roots via MAGIC_MIRROR_MODEL_ROOTS or model_roots.json)
 _APP_DIR = Path(__file__).resolve().parent.parent
 _USER_MODELS_ROOT = Path.home() / "models"
+MODEL_ROOTS_PATH = _APP_DIR / "model_roots.json"
 
 
-def _extra_model_roots() -> list[Path]:
+def _read_saved_model_roots() -> list[Path]:
     roots: list[Path] = []
-    env_val = os.environ.get("MAGIC_MIRROR_MODEL_ROOTS", "")
-    for raw in env_val.split(":"):
-        if raw.strip():
-            roots.append(Path(raw.strip()).expanduser())
-    cfg = _APP_DIR / "model_roots.json"
-    if cfg.is_file():
+    if MODEL_ROOTS_PATH.is_file():
         try:
-            data = json.loads(cfg.read_text(encoding="utf-8"))
+            data = json.loads(MODEL_ROOTS_PATH.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                roots.extend(Path(str(p)).expanduser() for p in data if str(p).strip())
+                for raw in data:
+                    s = str(raw).strip()
+                    if s:
+                        roots.append(Path(s).expanduser())
         except Exception:
             pass
     return roots
 
 
-_BASE_ROOTS = [_USER_MODELS_ROOT, _APP_DIR / "models", *_extra_model_roots()]
+def _env_model_roots() -> list[Path]:
+    roots: list[Path] = []
+    env_val = os.environ.get("MAGIC_MIRROR_MODEL_ROOTS", "")
+    for raw in env_val.split(":"):
+        if raw.strip():
+            roots.append(Path(raw.strip()).expanduser())
+    return roots
 
-LOCAL_MODEL_DIRS = [
-    _USER_MODELS_ROOT,
-    _APP_DIR / "models",
-    *[r / "diffusion_models" for r in _BASE_ROOTS],
-    *[r / "checkpoints" for r in _BASE_ROOTS],
-]
-LOCAL_TEXT_ENCODER_DIRS = [
-    *[r / "text_encoders" for r in _BASE_ROOTS],
-    *[r / "clip" for r in _BASE_ROOTS],
-]
-LOCAL_VAE_DIRS = [
-    *[r / "vae" for r in _BASE_ROOTS],
-]
+
+def _extra_model_roots() -> list[Path]:
+    return [*_env_model_roots(), *_read_saved_model_roots()]
+
+
+def _format_display_root(path: Path) -> str:
+    try:
+        resolved = path.expanduser().resolve()
+    except Exception:
+        resolved = path.expanduser()
+    try:
+        app_models = (_APP_DIR / "models").resolve()
+        if resolved == app_models:
+            return "./models"
+    except Exception:
+        pass
+    try:
+        home = Path.home().resolve()
+        rel = resolved.relative_to(home)
+        return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+    except Exception:
+        return str(path)
+
+
+def get_model_root_entries() -> list[dict[str, Any]]:
+    """Return deduplicated scanned model root metadata for UI display and scanning."""
+    raw_entries: list[tuple[Path, str]] = [
+        (_USER_MODELS_ROOT, "Default"),
+        (_APP_DIR / "models", "Workspace"),
+        *[(p, "Env") for p in _env_model_roots()],
+        *[(p, "Custom") for p in _read_saved_model_roots()],
+    ]
+    seen: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for path, source in raw_entries:
+        expanded = path.expanduser()
+        try:
+            key = str(expanded.resolve())
+        except Exception:
+            key = str(expanded)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(
+            {
+                "path": str(expanded),
+                "display_path": _format_display_root(expanded),
+                "source": source,
+                "exists": expanded.is_dir(),
+            }
+        )
+    return entries
+
+
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in paths:
+        expanded = p.expanduser()
+        try:
+            key = str(expanded.resolve())
+        except Exception:
+            key = str(expanded)
+        if key not in seen:
+            seen.add(key)
+            out.append(expanded)
+    return out
+
+
+_BASE_ROOTS: list[Path] = []
+LOCAL_MODEL_DIRS: list[Path] = []
+LOCAL_TEXT_ENCODER_DIRS: list[Path] = []
+LOCAL_VAE_DIRS: list[Path] = []
+
+
+def refresh_model_roots() -> list[Path]:
+    """Reload model roots from environment and model_roots.json, updating directory lists in-place."""
+    base = _dedupe_paths([_USER_MODELS_ROOT, _APP_DIR / "models", *_extra_model_roots()])
+    _BASE_ROOTS[:] = base
+    LOCAL_MODEL_DIRS[:] = _dedupe_paths(
+        [
+            *base,
+            *[r / "diffusion_models" for r in base],
+            *[r / "checkpoints" for r in base],
+        ]
+    )
+    LOCAL_TEXT_ENCODER_DIRS[:] = _dedupe_paths(
+        [
+            *[r / "text_encoders" for r in base],
+            *[r / "clip" for r in base],
+        ]
+    )
+    LOCAL_VAE_DIRS[:] = _dedupe_paths([r / "vae" for r in base])
+    return list(_BASE_ROOTS)
+
+
+def add_model_root(folder: str | Path) -> tuple[bool, Path]:
+    """Persist a custom model root folder to model_roots.json and refresh scanned roots immediately."""
+    target = Path(str(folder)).expanduser()
+    try:
+        resolved = target.resolve()
+    except Exception:
+        resolved = target
+
+    existing = _read_saved_model_roots()
+    existing_keys: set[str] = set()
+    for p in existing:
+        try:
+            existing_keys.add(str(p.resolve()))
+        except Exception:
+            existing_keys.add(str(p))
+
+    added = str(resolved) not in existing_keys
+    if added:
+        existing.append(resolved)
+        MODEL_ROOTS_PATH.write_text(
+            json.dumps([str(p) for p in existing], indent=2) + "\n",
+            encoding="utf-8",
+        )
+    refresh_model_roots()
+    return added, resolved
+
+
+def get_default_browse_dir() -> str:
+    """Return an existing portable starting directory for file/folder dialogs."""
+    refresh_model_roots()
+    # Prefer custom/env roots, then ~/models, then <app>/models, finally Path.home()
+    candidates = [
+        *_read_saved_model_roots(),
+        *_env_model_roots(),
+        _USER_MODELS_ROOT,
+        _APP_DIR / "models",
+        Path.home(),
+    ]
+    for p in candidates:
+        expanded = p.expanduser()
+        if expanded.is_dir():
+            return str(expanded)
+    return str(Path.home())
+
+
+refresh_model_roots()
 
 
 def _read_safetensors_keys(path: Path) -> set[str]:
@@ -301,6 +435,7 @@ def classify_local_model(path: Path) -> dict[str, Any]:
 
 
 def discover_local_models() -> dict[str, Any]:
+    refresh_model_roots()
     seen_names: set[str] = set()
     models: list[dict[str, Any]] = []
     for d in LOCAL_MODEL_DIRS:
@@ -319,6 +454,7 @@ def discover_local_models() -> dict[str, Any]:
         "models": models,
         "text_encoders": list_local_text_encoders(),
         "vaes": list_local_vaes(),
+        "roots": get_model_root_entries(),
     }
 
 

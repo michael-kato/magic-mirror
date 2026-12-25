@@ -4,7 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .comic_tab import ComicTab
-from .common import MAGIC_MIRROR_STYLE, BaseWorkspaceTab, PictureTile, is_video_model_meta
+from .common import (
+    MAGIC_MIRROR_STYLE,
+    BaseWorkspaceTab,
+    ModelSetupCard,
+    PictureTile,
+    build_centered_setup_page,
+    is_video_model_meta,
+)
 from .image_tab import ImageGenTab
 from .labs_tab import LabsTab
 from .model_viewer_tab import ModelViewerTab
@@ -22,6 +29,7 @@ class TabSpec:
 __all__ = [
     "MAGIC_MIRROR_STYLE",
     "BaseWorkspaceTab",
+    "ModelSetupCard",
     "PictureTile",
     "TabSpec",
     "ImageGenTab",
@@ -30,5 +38,6 @@ __all__ = [
     "ModelViewerTab",
     "SculptTab",
     "LabsTab",
+    "build_centered_setup_page",
     "is_video_model_meta",
 ]

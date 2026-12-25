@@ -16,10 +16,10 @@ from PIL import Image
 from privacy import configure_private_logging, log_generic_warning, silent_stdio
 
 
-COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", "/home/rawmeat/.comfy/ComfyUI"))
+COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", str(Path.home() / ".comfy" / "ComfyUI"))).expanduser()
 
 LOCAL_MODEL_DIRS = [
-    Path("/home/rawmeat/models"),
+    Path.home() / "models",
 ]
 LOCAL_TEXT_ENCODER_DIRS = [
     COMFY_ROOT / "models" / "text_encoders",

@@ -36,6 +36,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -66,6 +67,7 @@ from reverse_lens import (
     compute_3d_galaxy_layout,
     decode_model_dictionary,
 )
+from native_runtime.backend import add_model_root, get_default_browse_dir
 from native_runtime.consistent_char import run_consistent_cosmos_panels
 from native_runtime.sampler import CancelledError
 from tabs import (
@@ -595,6 +597,8 @@ class MagicMirrorWindow(QMainWindow):
         self.image_tab.cancel_requested.connect(self._cancel_active)
         self.image_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
         self.image_tab.toast_requested.connect(self._show_toast)
+        self.image_tab.add_model_folder_requested.connect(self._on_add_model_folder)
+        self.image_tab.rescan_models_requested.connect(self._on_rescan_models)
 
         # Video Generation tab
         self.video_tab.load_model_requested.connect(self._start_load_model)
@@ -603,6 +607,8 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.export_video_requested.connect(self._start_export_video)
         self.video_tab.grab_from_image_requested.connect(self._grab_image_for_video)
         self.video_tab.toast_requested.connect(self._show_toast)
+        self.video_tab.add_model_folder_requested.connect(self._on_add_model_folder)
+        self.video_tab.rescan_models_requested.connect(self._on_rescan_models)
 
         # Comic & Character Sheet tab
         self.comic_tab.load_model_requested.connect(self._start_load_model)
@@ -610,6 +616,8 @@ class MagicMirrorWindow(QMainWindow):
         self.comic_tab.cancel_requested.connect(self._cancel_active)
         self.comic_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
         self.comic_tab.toast_requested.connect(self._show_toast)
+        self.comic_tab.add_model_folder_requested.connect(self._on_add_model_folder)
+        self.comic_tab.rescan_models_requested.connect(self._on_rescan_models)
 
         # Model Viewer 3D tab
         self.viewer_tab.scan_requested.connect(self._start_scan_3d)
@@ -775,6 +783,39 @@ class MagicMirrorWindow(QMainWindow):
             self._tab_specs[idx].widget.on_activated()
 
     # ------------------------------------------------------------------
+    # Local Model Folder Setup & Live Refresh
+    # ------------------------------------------------------------------
+
+    def refresh_local_assets(self) -> dict[str, Any]:
+        """Rescan local model folders and repopulate all generation tabs live in memory."""
+        self._local_assets = self.engine.list_local_assets()
+        for spec in self._tab_specs:
+            spec.widget.update_local_assets(self._local_assets)
+        return self._local_assets
+
+    def _on_add_model_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Add Local Model Folder",
+            get_default_browse_dir(),
+        )
+        if not folder:
+            return
+        added, resolved = add_model_root(folder)
+        assets = self.refresh_local_assets()
+        n_models = len(assets.get("models") or [])
+        prefix = "Added model folder" if added else "Model folder already configured"
+        if n_models > 0:
+            self._show_toast(f"{prefix}: {resolved.name} ({n_models} model{'s' if n_models != 1 else ''} ready)")
+        else:
+            self._show_toast(f"{prefix}: {resolved.name} (0 checkpoints found yet)")
+
+    def _on_rescan_models(self) -> None:
+        assets = self.refresh_local_assets()
+        n_models = len(assets.get("models") or [])
+        self._show_toast(f"Rescanned model folders — {n_models} model{'s' if n_models != 1 else ''} found")
+
+    # ------------------------------------------------------------------
     # Worker Dispatchers
     # ------------------------------------------------------------------
 
@@ -795,6 +836,9 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             self._cancel_active()
             return
+        if not kw.get("model_id") and getattr(self.engine, "pipe", None) is None:
+            self._show_toast("Select a local model folder or browse for a checkpoint first")
+            return
         action = "video_gen" if tab_id == "video_gen" else "image_gen"
         if not self._preflight_or_notify(
             action,
@@ -810,6 +854,9 @@ class MagicMirrorWindow(QMainWindow):
 
     def _start_compare(self, kw: dict[str, Any]) -> None:
         if self._busy:
+            return
+        if not kw.get("model_id") and getattr(self.engine, "pipe", None) is None:
+            self._show_toast("Select a local model folder or browse for a checkpoint first")
             return
         if not self._preflight_or_notify(
             "image_gen",

@@ -1314,13 +1314,11 @@ class DiffusionEngine:
                 vae_path=req.vae_path,
             )
         elif self.pipe is None:
-            self.load_model(
-                MODEL_PRESETS[0]["id"],
-                emit=emit,
-                offload_mode=req.offload_mode,
-                text_encoder_path=req.text_encoder_path,
-                vae_path=req.vae_path,
-            )
+            msg = "No local model is loaded. Add a model folder or browse for a local checkpoint, then click Load Model."
+            self.status_message = msg
+            emit({"type": "error", "run_id": req.run_id, "message": msg})
+            emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+            return
 
         with self._lock:
             self._cancel_event.clear()

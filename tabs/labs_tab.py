@@ -282,8 +282,10 @@ class LabsTab(BaseWorkspaceTab):
             self.apply_recommended_combo_requested.emit(", ".join(rep.recommended_combo), bool(getattr(rep, "is_video", False)))
 
     def _on_inspect_safetensors(self) -> None:
-        default_dir = "/home/rawmeat/.comfy/ComfyUI/models"
-        start_dir = default_dir if Path(default_dir).is_dir() else str(Path.home())
+        from native_runtime.backend import get_default_browse_dir
+
+        comfy_dir = Path.home() / ".comfy" / "ComfyUI" / "models"
+        start_dir = str(comfy_dir) if comfy_dir.is_dir() else get_default_browse_dir()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Inspect Safetensors Checkpoint (Zero-VRAM Forensics)",

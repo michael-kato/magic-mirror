@@ -21,7 +21,10 @@ if [[ "${1:-}" == "--classic" ]]; then
     ENTRY="viewer.py"
 fi
 
-if [[ -x "/home/rawmeat/.venv/bin/python" ]]; then
-    exec /home/rawmeat/.venv/bin/python "$ENTRY" "$@"
+if [[ -x "./.venv/bin/python" ]]; then
+    exec ./.venv/bin/python "$ENTRY" "$@"
+fi
+if [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+    exec "${VIRTUAL_ENV}/bin/python" "$ENTRY" "$@"
 fi
 exec uv run python "$ENTRY" "$@"

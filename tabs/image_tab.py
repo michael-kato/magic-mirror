@@ -25,14 +25,23 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
+from native_runtime.backend import classify_local_model, get_default_browse_dir
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, blend_attention, is_video_model_meta, pil_to_qpixmap
+from .common import (
+    BaseWorkspaceTab,
+    ModelSetupCard,
+    PictureTile,
+    blend_attention,
+    build_centered_setup_page,
+    is_video_model_meta,
+    pil_to_qpixmap,
+)
 
 
 class ImageGenTab(BaseWorkspaceTab):
@@ -47,6 +56,8 @@ class ImageGenTab(BaseWorkspaceTab):
     cancel_requested = Signal()
     send_frame_to_video_requested = Signal(object, str)  # (PIL, label)
     toast_requested = Signal(str)
+    add_model_folder_requested = Signal()
+    rescan_models_requested = Signal()
 
     _SIZE_STEPS = (256, 512, 640, 768, 1024)
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -70,6 +81,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._browsed_models: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
 
         self._busy = False
@@ -283,14 +295,24 @@ class ImageGenTab(BaseWorkspaceTab):
 
         root.addWidget(pbar)
 
-        # 2) Full-Width Hero Image Grid Canvas
+        # 2) Full-Width Hero Image Grid Canvas (with inline Model Setup empty state)
+        self.canvas_stack = QStackedWidget()
+        self.setup_card = ModelSetupCard()
+        self.setup_card.add_folder_requested.connect(self.add_model_folder_requested.emit)
+        self.setup_card.rescan_requested.connect(self.rescan_models_requested.emit)
+        self.setup_card.browse_file_requested.connect(self._on_browse_model)
+        self.setup_page = build_centered_setup_page(self.setup_card)
+
         self.tile_area = QWidget()
         self.tile_grid = QGridLayout(self.tile_area)
         self.tile_grid.setContentsMargins(0, 0, 0, 0)
         self.tile_grid.setSpacing(8)
         self.tiles: list[PictureTile] = []
         self._rebuild_tiles(1)
-        root.addWidget(self.tile_area, 1)
+
+        self.canvas_stack.addWidget(self.setup_page)
+        self.canvas_stack.addWidget(self.tile_area)
+        root.addWidget(self.canvas_stack, 1)
 
         # 3) Word Cross-Attention Glow Strip + Save / Send-to-Video
         wg_row = QHBoxLayout()
@@ -441,24 +463,84 @@ class ImageGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
+    def _populate_models(self, preserve_id: str | None = None) -> None:
+        prev_id = preserve_id if preserve_id is not None else self.selected_model_id()
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
         all_m = list(self._local_assets.get("models") or [])
+        seen_ids = {m["id"] for m in all_m}
+        for mid, meta in list(self._browsed_models.items()):
+            if mid not in seen_ids and Path(mid).is_file():
+                all_m.insert(0, meta)
+                seen_ids.add(mid)
         img_models = [m for m in all_m if not is_video_model_meta(m)]
         vid_models = [m for m in all_m if is_video_model_meta(m)]
-        for m in img_models + vid_models:
-            self.combo_model.addItem(m["name"], m["id"])
-            self._preset_by_id[m["id"]] = m
+        ordered = img_models + vid_models
+        if ordered:
+            for m in ordered:
+                self.combo_model.addItem(m["name"], m["id"])
+                self._preset_by_id[m["id"]] = m
+            if prev_id:
+                idx = self.combo_model.findData(prev_id)
+                if idx >= 0:
+                    self.combo_model.setCurrentIndex(idx)
+        else:
+            self.combo_model.addItem("No local models found", "")
         self.combo_model.blockSignals(False)
 
-        if self.combo_model.count() > 0:
-            mid = self.selected_model_id()
+        self.setup_card.update_assets(self._local_assets)
+        self._sync_empty_state()
+
+        mid = self.selected_model_id()
+        if mid:
             preset = self._preset_by_id.get(mid) or {}
             initial = self._model_settings.get(mid, preset)
             self._apply_settings_dict(initial)
             self._on_model_changed()
+        else:
+            self._refresh_model_cfg_buttons()
+
+    def _populate_companion_combos(self) -> None:
+        cur_te = self.combo_te.currentData()
+        self.combo_te.blockSignals(True)
+        self.combo_te.clear()
+        self.combo_te.addItem("Auto (match model)", None)
+        for enc in self._local_assets.get("text_encoders") or []:
+            self.combo_te.addItem(enc["name"], enc["path"])
+        if cur_te is not None:
+            idx = self.combo_te.findData(cur_te)
+            if idx >= 0:
+                self.combo_te.setCurrentIndex(idx)
+        self.combo_te.blockSignals(False)
+
+        cur_vae = self.combo_vae.currentData()
+        self.combo_vae.blockSignals(True)
+        self.combo_vae.clear()
+        self.combo_vae.addItem("Auto (match model)", None)
+        for v in self._local_assets.get("vaes") or []:
+            self.combo_vae.addItem(v["name"], v["path"])
+        if cur_vae is not None:
+            idx = self.combo_vae.findData(cur_vae)
+            if idx >= 0:
+                self.combo_vae.setCurrentIndex(idx)
+        self.combo_vae.blockSignals(False)
+
+    def update_local_assets(self, local_assets: dict[str, Any]) -> None:
+        self._local_assets = local_assets
+        self._populate_companion_combos()
+        self._populate_models()
+
+    def _sync_empty_state(self) -> None:
+        has_model = bool(self.selected_model_id()) or any(
+            bool(self.combo_model.itemData(i)) for i in range(self.combo_model.count())
+        )
+        self.canvas_stack.setCurrentWidget(self.tile_area if has_model else self.setup_page)
+
+    def _prompt_select_model(self, message: str) -> None:
+        self.canvas_stack.setCurrentWidget(self.setup_page)
+        self.setup_card.show_inline_prompt(message)
+        self.toast_requested.emit(message)
 
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
@@ -704,13 +786,27 @@ class ImageGenTab(BaseWorkspaceTab):
         self._last_auto_neg = text
 
     def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Image Model", get_default_browse_dir(), "Models (*.safetensors *.ckpt)"
+        )
         if not path:
             return
         meta = classify_local_model(Path(path))
+        self._browsed_models[meta["id"]] = meta
         self._preset_by_id[meta["id"]] = meta
-        self.combo_model.insertItem(0, meta["name"], meta["id"])
-        self.combo_model.setCurrentIndex(0)
+        self.combo_model.blockSignals(True)
+        empty_idx = self.combo_model.findData("")
+        if empty_idx >= 0:
+            self.combo_model.removeItem(empty_idx)
+        existing_idx = self.combo_model.findData(meta["id"])
+        if existing_idx >= 0:
+            self.combo_model.setCurrentIndex(existing_idx)
+        else:
+            self.combo_model.insertItem(0, meta["name"], meta["id"])
+            self.combo_model.setCurrentIndex(0)
+        self.combo_model.blockSignals(False)
+        self._sync_empty_state()
+        self._on_model_changed()
 
     def _on_pick_input_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
@@ -878,12 +974,17 @@ class ImageGenTab(BaseWorkspaceTab):
         if self._busy:
             return
         mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
+        if not mid:
+            self._prompt_select_model("Select a local model folder or browse for a checkpoint file before loading.")
+            return
+        self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
             self.cancel_requested.emit()
+            return
+        if not self.selected_model_id() and getattr(self.engine, "pipe", None) is None:
+            self._prompt_select_model("Add a model folder or browse for a local checkpoint first, then click Load Model.")
             return
         if not self.edit_prompt.text().strip() and self._input_pil is None:
             self.edit_prompt.setFocus()
@@ -893,6 +994,9 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _on_compare_clicked(self) -> None:
         if self._busy:
+            return
+        if not self.selected_model_id() and getattr(self.engine, "pipe", None) is None:
+            self._prompt_select_model("Add a model folder or browse for a local checkpoint first, then click Load Model.")
             return
         if not self.edit_prompt.text().strip():
             self.edit_prompt.setFocus()

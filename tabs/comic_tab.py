@@ -23,15 +23,23 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
+from native_runtime.backend import classify_local_model, get_default_browse_dir
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .common import (
+    BaseWorkspaceTab,
+    ModelSetupCard,
+    PictureTile,
+    build_centered_setup_page,
+    is_video_model_meta,
+    pil_to_qpixmap,
+)
 
 
 STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -119,6 +127,8 @@ class ComicTab(BaseWorkspaceTab):
     cancel_requested = Signal()
     send_frame_to_video_requested = Signal(object, str)    # (PIL, label)
     toast_requested = Signal(str)
+    add_model_folder_requested = Signal()
+    rescan_models_requested = Signal()
 
     def __init__(
         self,
@@ -134,6 +144,7 @@ class ComicTab(BaseWorkspaceTab):
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._browsed_models: dict[str, dict[str, Any]] = {}
 
         self._busy = False
         self._panel_edits: list[QLineEdit] = []
@@ -169,6 +180,10 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_load.setObjectName("TealBtn")
         self.btn_load.clicked.connect(self._on_load_clicked)
 
+        self.btn_browse = QPushButton("Browse…")
+        self.btn_browse.setObjectName("GhostBtn")
+        self.btn_browse.clicked.connect(self._on_browse_model)
+
         self.btn_presets = QPushButton("Comic / Sheet Presets ▾")
         self.btn_presets.setObjectName("PresetPill")
         self.btn_presets.clicked.connect(self._show_story_presets_menu)
@@ -181,6 +196,7 @@ class ComicTab(BaseWorkspaceTab):
         r0.addWidget(mlbl)
         r0.addWidget(self.combo_model, 1)
         r0.addWidget(self.btn_load)
+        r0.addWidget(self.btn_browse)
         r0.addWidget(self.btn_presets)
         r0.addWidget(self.btn_gen)
         tl.addLayout(r0)
@@ -364,12 +380,22 @@ class ComicTab(BaseWorkspaceTab):
 
         body.addWidget(left_card)
 
-        # Right: Multi-panel live canvas
+        # Right: Multi-panel live canvas (with inline Model Setup empty state)
+        self.canvas_stack = QStackedWidget()
+        self.setup_card = ModelSetupCard()
+        self.setup_card.add_folder_requested.connect(self.add_model_folder_requested.emit)
+        self.setup_card.rescan_requested.connect(self.rescan_models_requested.emit)
+        self.setup_card.browse_file_requested.connect(self._on_browse_model)
+        self.setup_page = build_centered_setup_page(self.setup_card)
+
         self.grid_host = QWidget()
         self.grid_lay = QGridLayout(self.grid_host)
         self.grid_lay.setContentsMargins(0, 0, 0, 0)
         self.grid_lay.setSpacing(8)
-        body.addWidget(self.grid_host, 1)
+
+        self.canvas_stack.addWidget(self.setup_page)
+        self.canvas_stack.addWidget(self.grid_host)
+        body.addWidget(self.canvas_stack, 1)
         root.addLayout(body, 1)
 
         self._rebuild_panel_slots(4)
@@ -378,17 +404,71 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
+    def _populate_models(self, preserve_id: str | None = None) -> None:
+        prev_id = preserve_id if preserve_id is not None else self.selected_model_id()
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
         all_m = list(self._local_assets.get("models") or [])
+        seen_ids = {m["id"] for m in all_m}
+        for mid, meta in list(self._browsed_models.items()):
+            if mid not in seen_ids and Path(mid).is_file():
+                all_m.insert(0, meta)
+                seen_ids.add(mid)
         cosmos_m = [m for m in all_m if m.get("family") == "cosmos_image"]
         other_m = [m for m in all_m if m.get("family") != "cosmos_image" and not is_video_model_meta(m)]
-        for m in cosmos_m + other_m:
-            self.combo_model.addItem(m["name"], m["id"])
-            self._preset_by_id[m["id"]] = m
+        ordered = cosmos_m + other_m
+        if ordered:
+            for m in ordered:
+                self.combo_model.addItem(m["name"], m["id"])
+                self._preset_by_id[m["id"]] = m
+            if prev_id:
+                idx = self.combo_model.findData(prev_id)
+                if idx >= 0:
+                    self.combo_model.setCurrentIndex(idx)
+        else:
+            self.combo_model.addItem("No local models found", "")
         self.combo_model.blockSignals(False)
+        self.setup_card.update_assets(self._local_assets)
+        self._sync_empty_state()
+
+    def update_local_assets(self, local_assets: dict[str, Any]) -> None:
+        self._local_assets = local_assets
+        self._populate_models()
+
+    def _sync_empty_state(self) -> None:
+        has_model = bool(self.selected_model_id()) or any(
+            bool(self.combo_model.itemData(i)) for i in range(self.combo_model.count())
+        )
+        self.canvas_stack.setCurrentWidget(self.grid_host if has_model else self.setup_page)
+
+    def _prompt_select_model(self, message: str) -> None:
+        self.canvas_stack.setCurrentWidget(self.setup_page)
+        self.setup_card.show_inline_prompt(message)
+        self.lbl_status.setText(message)
+        self.toast_requested.emit(message)
+
+    def _on_browse_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Cosmos / Image Model", get_default_browse_dir(), "Models (*.safetensors *.ckpt)"
+        )
+        if not path:
+            return
+        meta = classify_local_model(Path(path))
+        self._browsed_models[meta["id"]] = meta
+        self._preset_by_id[meta["id"]] = meta
+        self.combo_model.blockSignals(True)
+        empty_idx = self.combo_model.findData("")
+        if empty_idx >= 0:
+            self.combo_model.removeItem(empty_idx)
+        existing_idx = self.combo_model.findData(meta["id"])
+        if existing_idx >= 0:
+            self.combo_model.setCurrentIndex(existing_idx)
+        else:
+            self.combo_model.insertItem(0, meta["name"], meta["id"])
+            self.combo_model.setCurrentIndex(0)
+        self.combo_model.blockSignals(False)
+        self._sync_empty_state()
 
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
@@ -511,12 +591,17 @@ class ComicTab(BaseWorkspaceTab):
         if self._busy:
             return
         mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", None, None)
+        if not mid:
+            self._prompt_select_model("Select a local model folder or browse for a Cosmos checkpoint before loading.")
+            return
+        self.load_model_requested.emit(mid, "auto", None, None)
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
             self.cancel_requested.emit()
+            return
+        if not self.selected_model_id() and getattr(self.engine, "pipe", None) is None:
+            self._prompt_select_model("Add a model folder or browse for a local Cosmos checkpoint first, then click Load Model.")
             return
         char_txt = self.edit_char.text().strip()
         raw_scenes = [e.text().strip() for e in self._panel_edits]
@@ -564,6 +649,7 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
         self.btn_load.setEnabled(not busy)
+        self.btn_browse.setEnabled(not busy)
         self.btn_presets.setEnabled(not busy)
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:

@@ -1,28 +1,33 @@
 # Magic Mirror
 
-Live streaming image diffusion & **Diffusion Transformer (DiT)** viewer that displays images **as the model visualizes and refines them step-by-step**, in **1×1**, **2×2**, or **3×3 parallel grid** mode.
+Local-only, offline live streaming image & video diffusion studio, 3D Model Viewer, and consistent multi-panel comic workbench built with PySide6 and PyTorch.
 
-## Universal DiT & Multimodal Input Support
+## Key Capabilities
 
-- **Any Hugging Face `diffusers` model or DiT architecture**:
-  - **Text-to-Image DiTs & UNets**: FLUX.1, SD 3 / 3.5 (MMDiT), PixArt-Σ, Sana (32-ch linear DiT), AuraFlow, Hunyuan-DiT, Lumina, SD 1.5, SDXL, SDXL-Turbo, SD-Turbo.
-  - **Class-Conditional DiTs**: `facebook/DiT-XL-2-256` & `facebook/DiT-XL-2-512` (live ImageNet class autocomplete, numeric class IDs, or comma-separated multi-class 3×3 grids).
-  - **Image-to-Image & Edit DiTs**: Upload, drop, or feed back any generated tile as an input image (auto-switches T2I models via zero-copy `AutoPipelineForImage2Image.from_pipe`, or uses native edit pipelines like `FLUX.1-Kontext`).
-  - **Inpainting DiTs**: Paint a mask directly over the input image (auto-switches via `AutoPipelineForInpainting.from_pipe` or native fill/inpaint DiTs like `FLUX.1-Fill`).
-  - **Control / Conditioning DiTs**: Dedicated Control Image slot + conditioning scale for ControlNet / FLUX-Depth / FLUX-Canny pipelines.
-  - **Arbitrary Custom Pipeline Kwargs**: Automatic `inspect.signature(pipe.__call__)` introspection + Custom DiT Kwargs JSON editor.
-- **Universal Live Step Streaming**:
-  - Hooks `scheduler.step` + `transformer`/`unet` pre-hook (`with_kwargs=True`), so **every** diffusers pipeline streams live — even ones without `callback_on_step_end` (like `DiTPipeline` and `PixArtSigmaPipeline`).
-  - Computes exact **`x₀` Mental Image** for **Flow-Matching DiTs** ($x_0 = x_t - \sigma_t \cdot v$) as well as classic noise-prediction schedulers.
-  - Automatically unpacks 3D packed DiT latents (e.g. FLUX `[B, L, 64]`), supports 4-ch / 16-ch / 32-ch / arbitrary-channel Latent RGB, pixel-space DiTs, and auto-matches `taesd` / `taesdxl` / `taesd3` / `taef1`.
-  - Auto-selects `bfloat16` for DiTs and auto-enables CPU offload when a large DiT (e.g. 12B FLUX) exceeds free GPU VRAM.
+- **100% Local & Offline**: Runs with `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` enabled by default using your own local `.safetensors` / `.ckpt` weights.
+- **Image, Video & Comic Workspaces**:
+  - **Image Generation**: Live step-by-step streaming (`1×1`..`N×N` grid), cross-attention word glow, step replay, and A/B compare.
+  - **Video Generation**: Native Cosmos-Predict2 Video2World & local video diffusion with I2V start-frame handoff and MP4/GIF export.
+  - **Comic & Sheet**: Consistent multi-panel character sheets and comic pages with cross-page reference locking.
+  - **Model Viewer 3D & Negative Sculpt**: 3D concept/attention explorer, Brain X-Ray, and closed-form Negative Concept LoRA builder.
+  - **Labs & Future**: Zero-VRAM `.safetensors` forensics, live cross-attention prompt prober, and Safety Guard VRAM/RAM telemetry.
+
+## Local Model Folder Setup
+
+Magic Mirror automatically scans `~/models` and `./models` (inside the repository directory), plus any custom folders you add in-app or via `MAGIC_MIRROR_MODEL_ROOTS`.
+
+Recommended subfolder layout inside any model root:
+- `diffusion_models/` or `checkpoints/` — image/video diffusion checkpoints (`.safetensors`, `.ckpt`)
+- `text_encoders/` or `clip/` — companion text encoders (e.g. Qwen3, T5)
+- `vae/` — companion VAE weights
+
+If no local weights are found on first launch, the **Model Setup** card appears inline so you can click **Add Model Folder…** (saved automatically to `model_roots.json`) or **Browse Single File…** without restarting.
 
 ## Quick Start
 
 ### Standalone Native Python Desktop App (PySide6)
-Includes Wan 2.x Video streaming, Brain X-Ray visual concept search, Spatial Cross-Attention overlays, Closed-Form Negative Concept LoRA builder (`.safetensors`), and Interactive Strictly-Negative Head/Region Dampening:
 
 ```bash
-cd /opt/git/magic-mirror
+cd magic-mirror
 ./app.sh
 ```

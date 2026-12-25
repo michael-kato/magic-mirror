@@ -23,10 +23,16 @@ from typing import Any
 import numpy as np
 
 
+_APP_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL_SCAN_DIRS = [
-    Path("/home/rawmeat/.comfy/ComfyUI/models/diffusion_models"),
-    Path("/home/rawmeat/.comfy/ComfyUI/models/checkpoints"),
-    Path("/home/rawmeat/models"),
+    Path.home() / "models",
+    Path.home() / "models" / "diffusion_models",
+    Path.home() / "models" / "checkpoints",
+    _APP_DIR / "models",
+    _APP_DIR / "models" / "diffusion_models",
+    _APP_DIR / "models" / "checkpoints",
+    Path.home() / ".comfy" / "ComfyUI" / "models" / "diffusion_models",
+    Path.home() / ".comfy" / "ComfyUI" / "models" / "checkpoints",
 ]
 
 

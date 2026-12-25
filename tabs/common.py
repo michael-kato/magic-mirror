@@ -7,7 +7,17 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QFrame, QMenu, QSizePolicy, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 
 MAGIC_MIRROR_STYLE = """
@@ -313,6 +323,61 @@ QSplitter::handle {
 QSplitter::handle:hover {
     background-color: #6f62ff;
 }
+#ModelSetupCard {
+    background-color: #101420;
+    border: 1px solid #242e48;
+    border-radius: 14px;
+}
+#ModelSetupCard[highlighted="true"] {
+    border: 2px solid #46e0cd;
+}
+#SetupTitle {
+    font-size: 18px;
+    font-weight: 700;
+    color: #f0f4ff;
+    background: transparent;
+}
+#SetupSubtitle {
+    font-size: 13px;
+    color: #93a0bd;
+    background: transparent;
+}
+#SetupRow {
+    background-color: #0b0e18;
+    border: 1px solid #1e2538;
+    border-radius: 8px;
+}
+#SetupChecklist {
+    background-color: #0b0e18;
+    border: 1px solid #1e2538;
+    border-radius: 8px;
+}
+#SetupDivider {
+    background-color: #1e2538;
+    min-height: 1px;
+    max-height: 1px;
+}
+#SetupStatusBanner {
+    background-color: #152538;
+    border: 1px solid #46e0cd;
+    border-radius: 8px;
+    padding: 8px 12px;
+    color: #d4fff8;
+    font-size: 12px;
+    font-weight: 600;
+}
+#SetupCountReady {
+    color: #46e0cd;
+    font-size: 12px;
+    font-weight: 600;
+    background: transparent;
+}
+#SetupCountEmpty {
+    color: #8492b0;
+    font-size: 12px;
+    font-weight: 500;
+    background: transparent;
+}
 """
 
 
@@ -526,6 +591,232 @@ class PictureTile(QFrame):
             self.context_action.emit(self.index, "compare")
 
 
+class ModelSetupCard(QFrame):
+    """Inline dark-studio setup card shown in the canvas area when no local models are found."""
+
+    add_folder_requested = Signal()
+    rescan_requested = Signal()
+    browse_file_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ModelSetupCard")
+        self.setProperty("highlighted", False)
+        self.setMaximumWidth(580)
+        self.setMinimumWidth(440)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+
+        self._highlight_timer = QTimer(self)
+        self._highlight_timer.setSingleShot(True)
+        self._highlight_timer.setInterval(2600)
+        self._highlight_timer.timeout.connect(self._clear_highlight)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 20)
+        root.setSpacing(16)
+
+        # Header
+        hdr_box = QVBoxLayout()
+        hdr_box.setSpacing(4)
+        self.lbl_title = QLabel("Connect your local models")
+        self.lbl_title.setObjectName("SetupTitle")
+        self.lbl_subtitle = QLabel("Magic Mirror runs completely offline using your own local model weights.")
+        self.lbl_subtitle.setObjectName("SetupSubtitle")
+        self.lbl_subtitle.setWordWrap(True)
+        hdr_box.addWidget(self.lbl_title)
+        hdr_box.addWidget(self.lbl_subtitle)
+        root.addLayout(hdr_box)
+
+        # Inline feedback banner (shown when user clicks Load Model / Generate with no model)
+        self.lbl_status_banner = QLabel("")
+        self.lbl_status_banner.setObjectName("SetupStatusBanner")
+        self.lbl_status_banner.setWordWrap(True)
+        self.lbl_status_banner.hide()
+        root.addWidget(self.lbl_status_banner)
+
+        # Scanned Folders section
+        folders_sec = QVBoxLayout()
+        folders_sec.setSpacing(8)
+        f_hdr = QHBoxLayout()
+        f_hdr.setSpacing(8)
+        lbl_scanned = QLabel("Scanned Folders")
+        lbl_scanned.setObjectName("SectionTitle")
+        self.btn_add_folder = QPushButton("Add Model Folder…")
+        self.btn_add_folder.setObjectName("TealBtn")
+        self.btn_add_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_folder.clicked.connect(self.add_folder_requested.emit)
+        self.btn_rescan = QPushButton("Rescan Folders")
+        self.btn_rescan.setObjectName("GhostBtn")
+        self.btn_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rescan.clicked.connect(self.rescan_requested.emit)
+        f_hdr.addWidget(lbl_scanned)
+        f_hdr.addStretch(1)
+        f_hdr.addWidget(self.btn_add_folder)
+        f_hdr.addWidget(self.btn_rescan)
+        folders_sec.addLayout(f_hdr)
+
+        self._roots_container = QWidget()
+        self._roots_container.setStyleSheet("background: transparent;")
+        self._roots_layout = QVBoxLayout(self._roots_container)
+        self._roots_layout.setContentsMargins(0, 0, 0, 0)
+        self._roots_layout.setSpacing(6)
+        folders_sec.addWidget(self._roots_container)
+        root.addLayout(folders_sec)
+
+        # Folder Readiness checklist
+        ready_sec = QVBoxLayout()
+        ready_sec.setSpacing(8)
+        lbl_ready = QLabel("Folder Readiness")
+        lbl_ready.setObjectName("SectionTitle")
+        ready_sec.addWidget(lbl_ready)
+
+        checklist = QFrame()
+        checklist.setObjectName("SetupChecklist")
+        cl = QVBoxLayout(checklist)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+
+        self._check_rows: dict[str, tuple[QLabel, QLabel]] = {}
+        rows_spec = (
+            ("models", "Diffusion Models (diffusion_models/ · checkpoints/)"),
+            ("text_encoders", "Text Encoders (text_encoders/ · clip/)"),
+            ("vaes", "VAE (vae/)"),
+        )
+        for idx, (key, title) in enumerate(rows_spec):
+            if idx > 0:
+                div = QFrame()
+                div.setObjectName("SetupDivider")
+                cl.addWidget(div)
+            row = QWidget()
+            row.setStyleSheet("background: transparent;")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 9, 12, 9)
+            rl.setSpacing(8)
+            dot = QLabel()
+            dot.setFixedSize(8, 8)
+            dot.setStyleSheet("background-color: #69748f; border-radius: 4px;")
+            lbl = QLabel(title)
+            lbl.setStyleSheet("color: #e4eaf8; font-size: 12px; background: transparent;")
+            cnt = QLabel("0 found")
+            cnt.setObjectName("SetupCountEmpty")
+            rl.addWidget(dot)
+            rl.addWidget(lbl, 1)
+            rl.addWidget(cnt)
+            cl.addWidget(row)
+            self._check_rows[key] = (dot, cnt)
+
+        ready_sec.addWidget(checklist)
+        root.addLayout(ready_sec)
+
+        # Footer divider + Browse Single File + note
+        foot_div = QFrame()
+        foot_div.setObjectName("SetupDivider")
+        root.addWidget(foot_div)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        self.btn_browse_file = QPushButton("Browse Single File…")
+        self.btn_browse_file.setObjectName("GhostBtn")
+        self.btn_browse_file.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_browse_file.clicked.connect(self.browse_file_requested.emit)
+        lbl_note = QLabel("Changes save automatically without restarting.")
+        lbl_note.setObjectName("MutedText")
+        footer.addWidget(self.btn_browse_file)
+        footer.addStretch(1)
+        footer.addWidget(lbl_note)
+        root.addLayout(footer)
+
+    def update_assets(self, local_assets: dict[str, Any]) -> None:
+        """Refresh scanned roots list and three-row readiness checklist from local_assets."""
+        while self._roots_layout.count():
+            item = self._roots_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        roots = list(local_assets.get("roots") or [])
+        if not roots:
+            roots = [
+                {"display_path": "~/models", "path": "~/models", "source": "Default", "exists": False},
+                {"display_path": "./models", "path": "./models", "source": "Workspace", "exists": False},
+            ]
+
+        for entry in roots:
+            row = QFrame()
+            row.setObjectName("SetupRow")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(8)
+            icon = QLabel("📁")
+            icon.setStyleSheet("background: transparent; color: #8492b0; font-size: 12px;")
+            path_lbl = QLabel(str(entry.get("display_path") or entry.get("path") or ""))
+            path_lbl.setStyleSheet("background: transparent; color: #e9eef8; font-size: 12px; font-weight: 500;")
+            path_lbl.setToolTip(str(entry.get("path") or ""))
+            src_lbl = QLabel(str(entry.get("source") or "Custom"))
+            src_lbl.setObjectName("MutedText")
+            rl.addWidget(icon)
+            rl.addWidget(path_lbl, 1)
+            rl.addWidget(src_lbl)
+            self._roots_layout.addWidget(row)
+
+        counts = {
+            "models": len(local_assets.get("models") or []),
+            "text_encoders": len(local_assets.get("text_encoders") or []),
+            "vaes": len(local_assets.get("vaes") or []),
+        }
+        for key, n in counts.items():
+            dot, cnt = self._check_rows[key]
+            ready = n > 0
+            dot.setStyleSheet(
+                "background-color: #46e0cd; border-radius: 4px;"
+                if ready
+                else "background-color: #69748f; border-radius: 4px;"
+            )
+            cnt.setText(f"{n} found")
+            cnt.setObjectName("SetupCountReady" if ready else "SetupCountEmpty")
+            cnt.style().unpolish(cnt)
+            cnt.style().polish(cnt)
+
+        if counts["models"] > 0:
+            self.lbl_status_banner.hide()
+
+    def show_inline_prompt(self, message: str) -> None:
+        """Display an inline status message and briefly highlight the card border."""
+        self.lbl_status_banner.setText(message)
+        self.lbl_status_banner.show()
+        self.setProperty("highlighted", True)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self._highlight_timer.start()
+
+    def _clear_highlight(self) -> None:
+        self.setProperty("highlighted", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+def build_centered_setup_page(card: ModelSetupCard) -> QScrollArea:
+    """Wrap a ModelSetupCard centered inside a transparent scroll area for canvas empty states."""
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    host = QWidget()
+    host.setStyleSheet("background: transparent;")
+    v = QVBoxLayout(host)
+    v.setContentsMargins(20, 20, 20, 20)
+    v.addStretch(1)
+    h = QHBoxLayout()
+    h.addStretch(1)
+    h.addWidget(card)
+    h.addStretch(1)
+    v.addLayout(h)
+    v.addStretch(1)
+    scroll.setWidget(host)
+    return scroll
+
+
 class BaseWorkspaceTab(QWidget):
     """Base interface for all Magic Mirror top-level workspace tabs (including future extensions)."""
 
@@ -540,3 +831,6 @@ class BaseWorkspaceTab(QWidget):
 
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
+
+    def update_local_assets(self, local_assets: dict[str, Any]) -> None:
+        """Called when local model roots are rescanned or updated in memory."""
