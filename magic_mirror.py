@@ -12,8 +12,6 @@ Top-level workspace tabs (extensible via `tabs/`):
 
 from __future__ import annotations
 
-import os
-
 from gpu_accel import configure_gpu_env
 
 configure_gpu_env()
@@ -35,9 +33,7 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,

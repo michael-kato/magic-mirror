@@ -20,12 +20,7 @@ import torch
 from PIL import Image
 
 from logging_utils import configure_logging, log_warning, suppress_stdio
-from native_runtime.backend import (
-    LOCAL_MODEL_DIRS,
-    LOCAL_TEXT_ENCODER_DIRS,
-    LOCAL_VAE_DIRS,
-    classify_local_model,
-)
+from native_runtime.backend import classify_local_model
 
 EXT_BACKEND_ROOT = Path(os.environ.get("MAGIC_MIRROR_EXT_BACKEND", "")).expanduser() if os.environ.get("MAGIC_MIRROR_EXT_BACKEND") else None
 

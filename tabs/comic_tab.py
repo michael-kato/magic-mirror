@@ -20,14 +20,12 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
-    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 

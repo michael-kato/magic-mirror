@@ -5,7 +5,6 @@ Standalone pure-PyTorch Qwen3-0.6B text encoder + local Qwen2.5 & T5 tokenizers 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import torch
 import torch.nn as nn

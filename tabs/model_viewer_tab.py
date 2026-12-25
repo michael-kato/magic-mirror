@@ -3,7 +3,6 @@ Model Viewer Tab — Full-Viewport 3D Embedding Word-Search Heatmap & Resolving 
 """
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from PIL import Image

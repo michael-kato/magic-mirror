@@ -6,8 +6,6 @@ Subtractive Diffusion · Reverse Model Dictionary · Brain X-Ray · Wan 2.x Vide
 
 from __future__ import annotations
 
-import os
-
 from gpu_accel import configure_gpu_env
 
 configure_gpu_env()
@@ -39,9 +37,7 @@ from PySide6.QtCore import (
     QObject,
     QPoint,
     QPointF,
-    QRect,
     QRectF,
-    QSize,
     QStringListModel,
     Qt,
     QThread,
@@ -59,7 +55,6 @@ from PySide6.QtGui import (
     QLinearGradient,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPen,
     QPixmap,
 )
