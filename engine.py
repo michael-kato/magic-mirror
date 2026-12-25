@@ -895,7 +895,7 @@ class DiffusionEngine:
                     self.default_scheduler_config = None
 
                     self.sculptor.clear_hooks()
-                    self.sculptor.lora_weights.clear()
+                    self.sculptor.clear_lora_weights()
                     self.sculptor.reset_head_scales()
                     self.sculptor.attach(facade)
 
@@ -1026,7 +1026,7 @@ class DiffusionEngine:
                 self.capabilities = self._inspect_capabilities(pipe, family, is_dit)
 
                 self.sculptor.clear_hooks()
-                self.sculptor.lora_weights.clear()
+                self.sculptor.clear_lora_weights()
                 self.sculptor.reset_head_scales()
                 self.sculptor.attach(self.pipe)
                 if getattr(pipe, "scheduler", None) is not None:
@@ -1448,19 +1448,25 @@ class DiffusionEngine:
 
     @contextmanager
     def _sculptor_context(self, pipe: Any, *, bypass: bool) -> Iterator[None]:
-        prev_lora_enabled = self.sculptor.lora_enabled
-        prev_dampen_enabled = self.sculptor.dampen_enabled
-        if bypass:
-            self.sculptor.lora_enabled = False
-            self.sculptor.dampen_enabled = False
-        self.sculptor.attach(pipe)
+        with self.sculptor._lock:
+            if bypass:
+                prev_lora_enabled, prev_dampen_enabled = self.sculptor.set_enabled_flags(
+                    lora_enabled=False,
+                    dampen_enabled=False,
+                )
+            else:
+                prev_lora_enabled, prev_dampen_enabled = self.sculptor.set_enabled_flags()
+            self.sculptor.attach(pipe)
         try:
             yield
         finally:
             if bypass:
-                self.sculptor.lora_enabled = prev_lora_enabled
-                self.sculptor.dampen_enabled = prev_dampen_enabled
-                self.sculptor.attach(pipe)
+                with self.sculptor._lock:
+                    self.sculptor.set_enabled_flags(
+                        lora_enabled=prev_lora_enabled,
+                        dampen_enabled=prev_dampen_enabled,
+                    )
+                    self.sculptor.attach(pipe)
 
     @staticmethod
     def _spatial_attention_context(

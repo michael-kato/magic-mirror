@@ -240,21 +240,26 @@ def test_sculpt_tab_busy_guards_disable_reset_heads_and_compare(qapp: QApplicati
     engine = _make_dummy_engine()
     engine.sculptor.set_head_scale(1, 2, 0.25)
     tab = SculptTab(engine)
+    reset_signals: list[bool] = []
+    tab.reset_heads_requested.connect(lambda: reset_signals.append(True))
 
     tab.on_busy_changed(True)
     assert tab.btn_reset_heads.isEnabled() is False
     assert tab.btn_compare.isEnabled() is False
 
-    # Guard prevents resetting heads while busy
+    # Guard prevents emitting reset_heads_requested while busy
     tab._on_reset_heads()
+    assert reset_signals == []
     assert (1, 2) in engine.sculptor.head_scales
 
     tab.on_busy_changed(False)
     assert tab.btn_reset_heads.isEnabled() is True
     assert tab.btn_compare.isEnabled() is True
 
+    # SculptTab emits signal rather than mutating engine.sculptor directly
     tab._on_reset_heads()
-    assert engine.sculptor.head_scales == {}
+    assert reset_signals == [True]
+    assert (1, 2) in engine.sculptor.head_scales
 
 
 def test_window_erase_and_carve_blocked_when_busy(qapp: QApplication) -> None:

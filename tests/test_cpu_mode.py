@@ -410,6 +410,15 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
             win._set_busy(False)
             assert win.combo_device.isEnabled() is True
 
+            def _wait_until(predicate: Any, timeout_s: float = 5.0) -> None:
+                import time
+                from PySide6.QtCore import QEventLoop
+                deadline = time.monotonic() + timeout_s
+                while not predicate():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Timed out waiting for async device switch")
+                    qapp.processEvents(QEventLoop.ProcessEventsFlag.WaitForMoreEvents, 10)
+
             # 4) Switching from CPU -> GPU while idle unloads model and applies VRAM ceiling
             unloaded = []
             win.engine.pipe = SimpleNamespace(unload=lambda: unloaded.append(True))
@@ -417,7 +426,7 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
             idx_gpu = win.combo_device.findData("auto")
             assert idx_gpu >= 0
             win.combo_device.setCurrentIndex(idx_gpu)
-            qapp.processEvents()
+            _wait_until(lambda: not win._busy and win.engine.device == "cuda")
             assert unloaded == [True]
             assert win.engine.device == "cuda"
             assert win.guard.execution_device == "cuda"
@@ -426,7 +435,7 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
             # 5) Switching back to CPU updates guard and pills
             idx_cpu = win.combo_device.findData("cpu")
             win.combo_device.setCurrentIndex(idx_cpu)
-            qapp.processEvents()
+            _wait_until(lambda: not win._busy and win.engine.device == "cpu")
             assert win.engine.device == "cpu"
             assert win.guard.execution_device == "cpu"
             assert "CPU Mode" in win.pill_health.text()
