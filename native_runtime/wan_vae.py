@@ -381,15 +381,19 @@ class Encoder3d(nn.Module):
         dim: int = 96,
         z_dim: int = 32,
         input_channels: int = 3,
-        dim_mult: list[int] = [1, 2, 4, 4],
+        dim_mult: list[int] | None = None,
         num_res_blocks: int = 2,
-        temperal_downsample: list[bool] = [False, True, True],
+        temperal_downsample: list[bool] | None = None,
     ) -> None:
         super().__init__()
+        if dim_mult is None:
+            dim_mult = [1, 2, 4, 4]
+        if temperal_downsample is None:
+            temperal_downsample = [False, True, True]
         dims = [dim * u for u in [1] + dim_mult]
         self.conv1 = CausalConv3d(input_channels, dims[0], 3, padding=1)
         downs: list[nn.Module] = []
-        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
+        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:], strict=True)):
             for _ in range(num_res_blocks):
                 downs.append(ResidualBlock(in_d, out_d))
                 in_d = out_d
@@ -432,16 +436,20 @@ class Decoder3d(nn.Module):
         dim: int = 96,
         z_dim: int = 16,
         output_channels: int = 3,
-        dim_mult: list[int] = [1, 2, 4, 4],
+        dim_mult: list[int] | None = None,
         num_res_blocks: int = 2,
-        temperal_upsample: list[bool] = [True, True, False],
+        temperal_upsample: list[bool] | None = None,
     ) -> None:
         super().__init__()
+        if dim_mult is None:
+            dim_mult = [1, 2, 4, 4]
+        if temperal_upsample is None:
+            temperal_upsample = [True, True, False]
         dims = [dim * u for u in [dim_mult[-1]] + dim_mult[::-1]]
         self.conv1 = CausalConv3d(z_dim, dims[0], 3, padding=1)
         self.middle = nn.Sequential(ResidualBlock(dims[0], dims[0]), AttentionBlock(dims[0]), ResidualBlock(dims[0], dims[0]))
         ups: list[nn.Module] = []
-        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
+        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:], strict=True)):
             if i in (1, 2, 3):
                 in_d = in_d // 2
             for _ in range(num_res_blocks + 1):

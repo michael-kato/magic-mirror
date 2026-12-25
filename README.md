@@ -76,6 +76,20 @@ Defined in `pyproject.toml`:
 - Magic Mirror scans `~/models` (`C:\Users\<your-user>\models` on Windows) for local checkpoints, VAEs, and LoRAs.
 - Launch scripts set `HF_HUB_OFFLINE=1` by default to prevent background network traffic. To download models from Hugging Face, use the in-app **Model Hub** or launch with `HF_HUB_OFFLINE=0`.
 
+### Lint (`ruff`)
+
+Run the standalone Ruff linter locally (uses `[tool.ruff]` in `pyproject.toml`, no ROCm/PyTorch environment required):
+
+```bash
+uvx ruff check .
+```
+
+Or with `ruff` installed directly:
+
+```bash
+ruff check .
+```
+
 ### Run Tests (`pytest`)
 
 Run the automated unit, regression, and headless PySide6 test suite in `tests/`:

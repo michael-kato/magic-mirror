@@ -491,8 +491,8 @@ def decode_model_dictionary(
             axes: list[AxisDecoding] = []
             for ai in range(k):
                 sv = float(s_head[ai])
-                pos_list = [(words[int(i)], float(val)) for i, val in zip(pos_idx_list[hi][ai], pos_vals_list[hi][ai])]
-                neg_list = [(words[int(i)], float(-val)) for i, val in zip(neg_idx_list[hi][ai], neg_vals_list[hi][ai])]
+                pos_list = [(words[int(i)], float(val)) for i, val in zip(pos_idx_list[hi][ai], pos_vals_list[hi][ai], strict=True)]
+                neg_list = [(words[int(i)], float(-val)) for i, val in zip(neg_idx_list[hi][ai], neg_vals_list[hi][ai], strict=True)]
 
                 axes.append(
                     AxisDecoding(
@@ -690,13 +690,13 @@ def compute_3d_galaxy_layout(
 
     stars: list[ConceptStar3D] = []
     word_to_pos: dict[str, tuple[float, float, float]] = {}
-    for w, xyz in zip(words_sub, word_coords):
+    for w, xyz in zip(words_sub, word_coords, strict=True):
         p = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
         stars.append(ConceptStar3D(word=w, category=categorize_concept_word(w), pos=p))
         word_to_pos[w.lower()] = p
 
     heads: list[HeadNode3D] = []
-    for entry, xyz in zip(dict_res.entries, head_coords):
+    for entry, xyz in zip(dict_res.entries, head_coords, strict=True):
         # Slightly pull head position toward its top linked positive words for visual clarity
         linked = [w for w, _ in (entry.axes[0].pos_words[:3] if entry.axes else [])]
         p = np.array(xyz, dtype=np.float32) * 0.75

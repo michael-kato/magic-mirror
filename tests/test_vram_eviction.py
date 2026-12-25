@@ -11,7 +11,6 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import pytest
 from PySide6.QtCore import QEventLoop, Qt
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -27,7 +26,6 @@ from resource_guard import (
     ResourceGuard,
     VramProcess,
     evict_vram_process,
-    evict_vram_processes,
     list_vram_processes,
 )
 from tabs.common import MAGIC_MIRROR_STYLE

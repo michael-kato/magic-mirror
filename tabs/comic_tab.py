@@ -595,7 +595,7 @@ class ComicTab(BaseWorkspaceTab):
             self.btn_save_page,
             self.btn_to_vid,
         ]
-        for first, second in zip(tab_chain, tab_chain[1:]):
+        for first, second in zip(tab_chain, tab_chain[1:], strict=False):
             self.setTabOrder(first, second)
 
     def _on_panel_count_changed(self) -> None:

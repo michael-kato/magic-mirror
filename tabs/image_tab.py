@@ -764,7 +764,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self.combo_neg_preset,
             self.combo_liteca_mode,
         )
-        for first, second in zip(tab_chain, tab_chain[1:]):
+        for first, second in zip(tab_chain, tab_chain[1:], strict=False):
             self.setTabOrder(first, second)
 
         dl.addWidget(self.mask_panel, 4, 0, 1, 8)
@@ -1019,7 +1019,8 @@ class ImageGenTab(BaseWorkspaceTab):
         for i, (label, cfg) in enumerate(self._WORKFLOW_PRESETS):
             shortcut_hint = f"   Alt+{i + 1}" if i < 4 else ""
             act = menu.addAction(f"{label}{shortcut_hint}")
-            act.triggered.connect(lambda _c=False, name=label.split("  ")[0], d=cfg: self._apply_preset(name, d))
+            preset_name = label.split("  ")[0]
+            act.triggered.connect(lambda _c=False, name=preset_name, d=cfg: self._apply_preset(name, d))
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
 
     def _apply_preset(self, name: str, cfg: dict[str, Any]) -> None:

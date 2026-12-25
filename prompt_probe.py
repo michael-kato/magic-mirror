@@ -368,7 +368,7 @@ def _fast_encode_phrases(pipe: Any, texts: list[str], device: torch.device) -> d
                     max_batch_size=32,
                 )
                 out: dict[str, torch.Tensor] = {}
-                for text, ctx_raw in zip(unique_texts, batch_ctx):
+                for text, ctx_raw in zip(unique_texts, batch_ctx, strict=True):
                     ctx = ctx_raw.float().detach().cpu()
                     if ctx.ndim == 3:
                         ctx = ctx[0]
@@ -390,7 +390,7 @@ def _fast_encode_phrases(pipe: Any, texts: list[str], device: torch.device) -> d
     # Universal diffusers batched path with automatic fallback
     batch_results = encode_text_embeddings_batch(pipe, unique_texts, device=device, max_batch_size=16)
     out = {}
-    for text, (emb, _toks, valid_mask) in zip(unique_texts, batch_results):
+    for text, (emb, _toks, valid_mask) in zip(unique_texts, batch_results, strict=True):
         ctx = emb.float().detach().cpu()[0]
         if valid_mask and len(valid_mask) == ctx.shape[0] and any(valid_mask):
             idx = [i for i, ok in enumerate(valid_mask) if ok]

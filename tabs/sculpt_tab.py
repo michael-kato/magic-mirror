@@ -237,7 +237,7 @@ class SculptTab(BaseWorkspaceTab):
             self.btn_save,
             self.btn_compare,
         )
-        for first, second in zip(tab_chain, tab_chain[1:]):
+        for first, second in zip(tab_chain, tab_chain[1:], strict=False):
             self.setTabOrder(first, second)
 
     def _has_loaded_model(self) -> bool:

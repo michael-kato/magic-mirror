@@ -527,7 +527,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.combo_vae,
             self.combo_decoder,
         )
-        for first, second in zip(tab_chain, tab_chain[1:]):
+        for first, second in zip(tab_chain, tab_chain[1:], strict=False):
             self.setTabOrder(first, second)
 
     # ------------------------------------------------------------------

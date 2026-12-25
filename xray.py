@@ -188,7 +188,7 @@ def _extract_tokens(pipe: Any, text: str) -> tuple[list[str], list[bool]]:
         raw_tokens = tokenizer.convert_ids_to_tokens(ids)
         clean_tokens: list[str] = []
         valid_mask: list[bool] = []
-        for tid, tok in zip(ids, raw_tokens):
+        for tid, tok in zip(ids, raw_tokens, strict=True):
             tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
             is_special = tid in special_ids or tok_str in ("", "<|endoftext|>", "<|startoftext|>", "<pad>", "</s>", "<s>")
             clean_tokens.append(tok_str if tok_str else str(tok))
@@ -228,7 +228,7 @@ def _extract_tokens_batch(pipe: Any, texts: list[str]) -> list[tuple[list[str], 
             raw_tokens = tokenizer.convert_ids_to_tokens(ids)
             clean_tokens: list[str] = []
             valid_mask: list[bool] = []
-            for tid, tok in zip(ids, raw_tokens):
+            for tid, tok in zip(ids, raw_tokens, strict=True):
                 tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
                 is_special = tid in special_ids or tok_str in ("", "<|endoftext|>", "<|startoftext|>", "<pad>", "</s>", "<s>")
                 clean_tokens.append(tok_str if tok_str else str(tok))

@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import threading
 import time
-import types
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch

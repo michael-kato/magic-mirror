@@ -72,13 +72,13 @@ class CheckpointForensics:
 
     def format_report(self) -> str:
         lines: list[str] = [
-            f"════════════════════════════════════════════════════════════════════",
+            "════════════════════════════════════════════════════════════════════",
             f"CHECKPOINT FORENSICS: {self.filename} ({self.size_gb:.2f} GB)",
-            f"════════════════════════════════════════════════════════════════════",
+            "════════════════════════════════════════════════════════════════════",
             f"Architecture : {self.arch}  [{self.family} / {self.sub_variant}]",
             f"Parameters   : ~{self.param_count_m:.0f}M  |  Blocks: {self.num_blocks}  |  Hidden dim: {self.hidden_dim}",
             f"Prediction   : {self.prediction_type}  |  Quantization: {self.quantization}",
-            f"Tensor Dtypes: " + ", ".join(f"{k}:{v}" for k, v in sorted(self.dtype_summary.items(), key=lambda kv: -kv[1])[:5]),
+            "Tensor Dtypes: " + ", ".join(f"{k}:{v}" for k, v in sorted(self.dtype_summary.items(), key=lambda kv: -kv[1])[:5]),
         ]
 
         if self.embedded_metadata:

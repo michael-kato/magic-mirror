@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import numpy as np
 import pytest
 import torch
 from PIL import Image, ImageDraw

@@ -154,7 +154,7 @@ def test_crisp_batch_four_uses_two_residency_phases_and_preserves_order(
     assert [t for _, t, _, _ in emitted] == ["crisp"] * 4
 
     cdir = model_atlas.snippet_cache_dir_for_model(engine.model_id)
-    for (k, tier, im), (_, _, em_im, elapsed_ms) in zip(results, emitted):
+    for (k, tier, im), (_, _, em_im, elapsed_ms) in zip(results, emitted, strict=True):
         assert tier == "crisp"
         assert im.mode == "RGB"
         assert im.size == (256, 256)

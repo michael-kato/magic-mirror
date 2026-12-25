@@ -62,7 +62,6 @@ except Exception:
 
 from device_config import resolve_compute_device
 from hosted_backend import (
-    HOSTED_MODEL_PRESETS,
     HostedPipelineFacade,
     is_hosted_model_id,
     load_hosted_model,

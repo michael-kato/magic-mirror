@@ -923,7 +923,7 @@ class NativeLocalPipelineFacade:
 
         self.dit.llm_adapter.to(self.device)
         adapter_buckets: dict[tuple[int, int], list[int]] = {}
-        for idx, (h, t5_ids) in enumerate(zip(hiddens, t5_ids_list)):
+        for idx, (h, t5_ids) in enumerate(zip(hiddens, t5_ids_list, strict=True)):
             adapter_buckets.setdefault((h.shape[0], len(t5_ids)), []).append(idx)
 
         out: torch.Tensor | None = None

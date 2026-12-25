@@ -1103,7 +1103,7 @@ class Embedding3DCanvas(QWidget):
         # Subtle floating cosmic dust (batch-projected with NumPy)
         dsx, dsy, dsz, _ = self._project_batch(self._dust_scaled, w, h, trig)
         p.setPen(Qt.PenStyle.NoPen)
-        for sx, sy, sz, da in zip(dsx.tolist(), dsy.tolist(), dsz.tolist(), self._dust_alpha.tolist()):
+        for sx, sy, sz, da in zip(dsx.tolist(), dsy.tolist(), dsz.tolist(), self._dust_alpha.tolist(), strict=True):
             if 0.0 <= sx <= w and 0.0 <= sy <= h:
                 a = int(255 * da * max(0.2, 1.0 - sz / 7.5))
                 p.setBrush(QColor(175, 198, 255, a))

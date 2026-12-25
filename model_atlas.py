@@ -247,7 +247,7 @@ class EmbeddingAtlas:
         nearest = np.argsort(dists)[:kk]
         inv = 1.0 / (dists[nearest] + 0.08)
         weights = inv / float(inv.sum())
-        return [(self.words[indices[int(j)]], float(w)) for j, w in zip(nearest, weights)]
+        return [(self.words[indices[int(j)]], float(w)) for j, w in zip(nearest, weights, strict=True)]
 
 
 @torch.inference_mode()
@@ -767,7 +767,7 @@ class SnippetResolver:
                 pils = latent_to_rgb_pils(last_x0, side, side, max_preview_side=256)
 
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            for (it, _), im in zip(chunk, pils):
+            for (it, _), im in zip(chunk, pils, strict=True):
                 key = str(it["key"]).lower()
                 self._store(model_key, key, tier, im)
                 out_all.append((key, tier, im))
@@ -787,7 +787,7 @@ class SnippetResolver:
                 pils = [Image.fromarray(arr[i]) for i in range(len(chunk))]
                 del z_out, dec
                 elapsed_ms = int((denoise_s + (time.perf_counter() - t_dec0)) * 1000)
-                for (it, _), im in zip(chunk, pils):
+                for (it, _), im in zip(chunk, pils, strict=True):
                     key = str(it["key"]).lower()
                     self._store(model_key, key, tier, im)
                     out_all.append((key, tier, im))
@@ -824,14 +824,14 @@ class SnippetResolver:
             seed = int(hashlib.sha1(key.encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
             last_img: list[Image.Image] = []
 
-            def _cap(ev: dict[str, Any]) -> None:
+            def _cap(ev: dict[str, Any], *, _last_img: list[Image.Image] = last_img) -> None:
                 if ev.get("type") == "step":
                     imgs = ev.get("pil_images") or []
                     if imgs:
-                        last_img[:] = [imgs[0]]
+                        _last_img[:] = [imgs[0]]
                     elif ev.get("pil_videos") and ev["pil_videos"][0]:
                         v0 = ev["pil_videos"][0]
-                        last_img[:] = [v0[0]]
+                        _last_img[:] = [v0[0]]
 
             req = GenerateRequest(
                 run_id=f"snip_{seed}",

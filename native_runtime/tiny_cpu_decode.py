@@ -30,7 +30,6 @@ import math
 import os
 import random
 import struct
-import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path

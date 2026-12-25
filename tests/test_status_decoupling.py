@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication
 import engine
 from engine import DiffusionEngine
 import magic_mirror
-from resource_guard import GuardPolicy, ResourceGuard, ResourceSnapshot
+from resource_guard import ResourceSnapshot
 from tabs.guard_dialog import SystemGuardDialog
 
 

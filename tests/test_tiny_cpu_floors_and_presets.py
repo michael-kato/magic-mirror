@@ -324,7 +324,7 @@ def test_engine_diffusers_and_native_floors_and_ext_backend(monkeypatch: pytest.
             self.model = SimpleNamespace(latent_format=None)
             self.model_options: dict[str, Any] = {}
 
-        def clone(self) -> "_FakePatcher":
+        def clone(self) -> _FakePatcher:
             return self
 
     fake_ext_facade = SimpleNamespace(

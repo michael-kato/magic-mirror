@@ -18,7 +18,7 @@ if _REPO_ROOT not in sys.path:
 import numpy as np
 from PIL import Image
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QSize, QTimer
 from PySide6.QtGui import QPaintEvent, QPixmap, QResizeEvent
 from PySide6.QtWidgets import QApplication, QTabWidget, QVBoxLayout
 
