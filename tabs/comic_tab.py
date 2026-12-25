@@ -177,17 +177,22 @@ class ComicTab(BaseWorkspaceTab):
         mlbl = QLabel("Cosmos Model")
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
+        self.combo_model.setAccessibleName("Cosmos model selector")
         self.combo_model.setMinimumWidth(240)
+        mlbl.setBuddy(self.combo_model)
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
+        self.btn_load.setAccessibleName("Load selected Cosmos model")
         self.btn_load.clicked.connect(self._on_load_clicked)
 
         self.btn_presets = QPushButton("Comic / Sheet Presets ▾")
         self.btn_presets.setObjectName("PresetPill")
+        self.btn_presets.setAccessibleName("Choose comic or sheet preset")
         self.btn_presets.clicked.connect(self._show_story_presets_menu)
 
         self.btn_gen = QPushButton("Generate Panels")
         self.btn_gen.setObjectName("PrimaryBtn")
+        self.btn_gen.setAccessibleName("Generate comic panels")
         self.btn_gen.setMinimumWidth(134)
         self.btn_gen.clicked.connect(self._on_generate_clicked)
 
@@ -204,8 +209,10 @@ class ComicTab(BaseWorkspaceTab):
         clbl = QLabel("Character + Style")
         clbl.setObjectName("MutedText")
         self.edit_char = QLineEdit()
+        self.edit_char.setAccessibleName("Shared character and art style prompt")
         self.edit_char.setPlaceholderText("Shared character appearance, outfit & art style kept identical across every panel…")
         self.edit_char.returnPressed.connect(self._on_generate_clicked)
+        clbl.setBuddy(self.edit_char)
         r1.addWidget(clbl)
         r1.addWidget(self.edit_char, 1)
         tl.addLayout(r1)
@@ -217,6 +224,7 @@ class ComicTab(BaseWorkspaceTab):
         lbl_mode = QLabel("Mode")
         lbl_mode.setObjectName("MutedText")
         self.combo_style = QComboBox()
+        self.combo_style.setAccessibleName("Consistency mode")
         self.combo_style.addItem("Crisp Comic (Shared KV)", "concat_rope")
         self.combo_style.addItem("Free Pose (Position-Free)", "blend")
         self.combo_style.setToolTip(
@@ -224,54 +232,67 @@ class ComicTab(BaseWorkspaceTab):
             "Free Pose: zero spatial bias (best for extreme angles & cross-page locked reference images)."
         )
         self.combo_style.setFixedWidth(182)
+        lbl_mode.setBuddy(self.combo_style)
 
         self.lbl_cons = QLabel("Consistency: 65%")
         self.lbl_cons.setObjectName("MutedText")
         self.lbl_cons.setFixedWidth(104)
         self.slider_cons = QSlider(Qt.Orientation.Horizontal)
+        self.slider_cons.setAccessibleName("Character consistency strength")
         self.slider_cons.setRange(0, 100)
         self.slider_cons.setValue(65)
         self.slider_cons.setFixedWidth(110)
         self.slider_cons.valueChanged.connect(lambda v: self.lbl_cons.setText(f"Consistency: {v}%"))
+        self.lbl_cons.setBuddy(self.slider_cons)
 
         lbl_n = QLabel("Panels")
         lbl_n.setObjectName("MutedText")
         self.combo_count = QComboBox()
+        self.combo_count.setAccessibleName("Number of comic panels")
         for n in (2, 4, 6):
             self.combo_count.addItem(f"{n}", n)
         self.combo_count.setCurrentIndex(1)  # 4 panels default
         self.combo_count.setFixedWidth(52)
         self.combo_count.currentIndexChanged.connect(self._on_panel_count_changed)
+        lbl_n.setBuddy(self.combo_count)
 
         lbl_res = QLabel("Panel Size")
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
+        self.combo_res.setAccessibleName("Panel resolution")
         for w, h in ((512, 512), (640, 640), (640, 448), (448, 640), (768, 512), (512, 768)):
             self.combo_res.addItem(f"{w}×{h}", (w, h))
         self.combo_res.setFixedWidth(96)
+        lbl_res.setBuddy(self.combo_res)
 
         lbl_st = QLabel("Steps")
         lbl_st.setObjectName("MutedText")
         self.spin_steps = QSpinBox()
+        self.spin_steps.setAccessibleName("Comic panel inference steps")
         self.spin_steps.setRange(6, 40)
         self.spin_steps.setValue(16)
         self.spin_steps.setFixedWidth(54)
+        lbl_st.setBuddy(self.spin_steps)
 
         lbl_cfg = QLabel("CFG")
         lbl_cfg.setObjectName("MutedText")
         self.spin_cfg = QDoubleSpinBox()
+        self.spin_cfg.setAccessibleName("Comic guidance scale CFG")
         self.spin_cfg.setRange(1.0, 12.0)
         self.spin_cfg.setSingleStep(0.5)
         self.spin_cfg.setValue(4.5)
         self.spin_cfg.setFixedWidth(60)
+        lbl_cfg.setBuddy(self.spin_cfg)
 
         lbl_sd = QLabel("Seed")
         lbl_sd.setObjectName("MutedText")
         self.spin_seed = QSpinBox()
+        self.spin_seed.setAccessibleName("Comic generation seed")
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
         self.spin_seed.setFixedWidth(84)
+        lbl_sd.setBuddy(self.spin_seed)
 
         r2.addWidget(lbl_mode)
         r2.addWidget(self.combo_style)
@@ -302,15 +323,18 @@ class ComicTab(BaseWorkspaceTab):
 
         self.btn_pick_ref = QPushButton("Pick Ref Image…")
         self.btn_pick_ref.setObjectName("GhostBtn")
+        self.btn_pick_ref.setAccessibleName("Pick reference character image")
         self.btn_pick_ref.clicked.connect(self._on_pick_ref)
 
         self.btn_lock_sel = QPushButton("📌 Lock Selected Panel")
         self.btn_lock_sel.setObjectName("GhostBtn")
+        self.btn_lock_sel.setAccessibleName("Lock selected panel as reference")
         self.btn_lock_sel.setEnabled(False)
         self.btn_lock_sel.clicked.connect(self._on_lock_selected_panel)
 
         self.btn_clear_ref = QPushButton("Clear Ref")
         self.btn_clear_ref.setObjectName("GhostBtn")
+        self.btn_clear_ref.setAccessibleName("Clear locked reference image")
         self.btn_clear_ref.setVisible(False)
         self.btn_clear_ref.clicked.connect(self._on_clear_ref)
 
@@ -354,10 +378,13 @@ class ComicTab(BaseWorkspaceTab):
         neg_lbl = QLabel("Avoid (Negative Prompt)")
         neg_lbl.setObjectName("MutedText")
         self.edit_neg = QLineEdit(get_family_presets("cosmos_image")["default_negative"])
+        self.edit_neg.setAccessibleName("Comic negative prompt")
+        neg_lbl.setBuddy(self.edit_neg)
         ll.addWidget(neg_lbl)
         ll.addWidget(self.edit_neg)
 
         self.chk_labels = QCheckBox("Stamp panel labels on exported page")
+        self.chk_labels.setAccessibleName("Stamp panel labels on exported page")
         self.chk_labels.setChecked(False)
         ll.addWidget(self.chk_labels)
 
@@ -365,11 +392,13 @@ class ComicTab(BaseWorkspaceTab):
         exp_row.setSpacing(6)
         self.btn_save_page = QPushButton("Save Comic Page PNG")
         self.btn_save_page.setObjectName("PrimaryBtn")
+        self.btn_save_page.setAccessibleName("Save comic page as PNG")
         self.btn_save_page.setEnabled(False)
         self.btn_save_page.clicked.connect(self._on_save_page)
 
         self.btn_to_vid = QPushButton("→ Animate Panel (I2V)")
         self.btn_to_vid.setObjectName("TealBtn")
+        self.btn_to_vid.setAccessibleName("Animate selected panel in Video tab")
         self.btn_to_vid.setEnabled(False)
         self.btn_to_vid.setToolTip("Send the selected consistent character panel directly to Video Generation (I2V)")
         self.btn_to_vid.clicked.connect(self._on_send_selected_to_video)
@@ -443,13 +472,16 @@ class ComicTab(BaseWorkspaceTab):
             lbl = QLabel(tag)
             lbl.setObjectName("MutedText")
             ed = QLineEdit(old_texts[i] if i < len(old_texts) else "")
+            ed.setAccessibleName(f"Panel {i + 1} scene and pose prompt")
             ed.setPlaceholderText(f"Scene, pose, expression & camera for panel {i + 1}…")
             ed.returnPressed.connect(self._on_generate_clicked)
+            lbl.setBuddy(ed)
             rl.addWidget(lbl)
             rl.addWidget(ed)
             self.panel_prompt_lay.addWidget(row_w)
             self._panel_edits.append(ed)
         self.panel_prompt_lay.addStretch(1)
+        self._wire_tab_order()
 
         # Rebuild preview tiles
         while self.grid_lay.count():
@@ -467,6 +499,32 @@ class ComicTab(BaseWorkspaceTab):
         self._selected_panel = 0
         if self._tiles:
             self._tiles[0].set_selected(True)
+
+    def _wire_tab_order(self) -> None:
+        tab_chain: list[QWidget] = [
+            self.combo_model,
+            self.btn_load,
+            self.btn_presets,
+            self.btn_gen,
+            self.edit_char,
+            self.combo_style,
+            self.slider_cons,
+            self.combo_count,
+            self.combo_res,
+            self.spin_steps,
+            self.spin_cfg,
+            self.spin_seed,
+            self.btn_pick_ref,
+            self.btn_lock_sel,
+            self.btn_clear_ref,
+            *self._panel_edits,
+            self.edit_neg,
+            self.chk_labels,
+            self.btn_save_page,
+            self.btn_to_vid,
+        ]
+        for first, second in zip(tab_chain, tab_chain[1:]):
+            self.setTabOrder(first, second)
 
     def _on_panel_count_changed(self) -> None:
         n = int(self.combo_count.currentData() or 4)

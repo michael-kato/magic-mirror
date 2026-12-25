@@ -1,36 +1,36 @@
 QWidget {
-    background-color: #090b12;
-    color: #e9eef8;
+    background-color: ${surface_base};
+    color: ${text_primary};
     font-family: "Inter", "Segoe UI", "Cantarell", sans-serif;
     font-size: 13px;
 }
 QMainWindow {
-    background-color: #07090f;
+    background-color: ${surface_window};
 }
 #BrandLabel {
     font-size: 14px;
     font-weight: 800;
     letter-spacing: 1.8px;
-    color: #f3f6ff;
+    color: ${text_brand};
 }
 #TopBar, #PromptBar, #BottomBar, #SettingsDrawer, #SidePanel, #SectionCard, #InsightsDrawer {
-    background-color: #101420;
-    border: 1px solid #1e2538;
+    background-color: ${surface_card};
+    border: 1px solid ${border_subtle};
     border-radius: 12px;
 }
 #MetaCard {
-    background-color: #0b0e18;
-    border: 1px solid #222b44;
+    background-color: ${surface_input};
+    border: 1px solid ${border_card};
     border-radius: 8px;
 }
 QGroupBox {
-    background-color: #0d111c;
-    border: 1px solid #1e2538;
+    background-color: ${surface_group};
+    border: 1px solid ${border_subtle};
     border-radius: 10px;
     margin-top: 10px;
     padding: 12px 10px 10px 10px;
     font-weight: 600;
-    color: #d6e0f8;
+    color: ${text_section};
 }
 QGroupBox::title {
     subcontrol-origin: margin;
@@ -38,147 +38,148 @@ QGroupBox::title {
     padding: 0 6px;
 }
 #GuardPillBtn {
-    background-color: #141c2e;
-    border: 1px solid #2f8580;
+    background-color: ${guard_bg};
+    border: 1px solid ${guard_border};
     border-radius: 12px;
     padding: 4px 12px;
     font-size: 11px;
     font-weight: 600;
-    color: #9debe0;
+    color: ${guard_fg};
 }
-#GuardPillBtn:hover {
-    background-color: #1a263e;
-    border-color: #46e0cd;
-    color: #e9fffb;
+#GuardPillBtn:hover:enabled {
+    background-color: ${guard_hover_bg};
+    border-color: ${guard_hover_border};
+    color: ${guard_hover_fg};
 }
 #BoosterChip {
-    background-color: #141a2b;
-    border: 1px solid #25304d;
+    background-color: ${booster_bg};
+    border: 1px solid ${booster_border};
     border-radius: 12px;
     padding: 4px 10px;
     font-size: 11px;
-    color: #c5d0ec;
+    color: ${booster_fg};
     text-align: left;
 }
 #BoosterChip:hover:enabled {
-    border-color: #46e0cd;
-    color: #ffffff;
-    background-color: #1b243b;
+    border-color: ${booster_hover_border};
+    color: ${booster_hover_fg};
+    background-color: ${booster_hover_bg};
 }
 #Canvas3DFrame {
-    background-color: #070912;
-    border: 1px solid #222b44;
+    background-color: ${surface_canvas};
+    border: 1px solid ${border_card};
     border-radius: 14px;
 }
 #InspectorCard {
     background-color: rgba(14, 18, 30, 235);
-    border-top: 1px solid #222b44;
+    border-top: 1px solid ${border_card};
     border-bottom-left-radius: 13px;
     border-bottom-right-radius: 13px;
 }
 #CardTitle {
     font-size: 13px;
     font-weight: 600;
-    color: #f0f4ff;
+    color: ${text_card_title};
     background: transparent;
 }
 #CardSub {
     font-size: 11px;
-    color: #93a0bd;
+    color: ${text_card_sub};
     background: transparent;
 }
 #SectionTitle {
     font-size: 12px;
     font-weight: 700;
-    color: #d6e0f8;
+    color: ${text_section};
     background: transparent;
 }
 #TileFrame {
-    background-color: #0c101b;
-    border: 1px solid #1f273d;
+    background-color: ${surface_tile};
+    border: 1px solid ${border_tile};
     border-radius: 12px;
 }
 #TileFrame[selected="true"] {
-    border: 2px solid #7c6cff;
+    border: 2px solid ${accent_purple_bright};
 }
 #StatusPill {
-    background-color: #121828;
-    border: 1px solid #242f4a;
+    background-color: ${surface_status};
+    border: 1px solid ${border_status};
     border-radius: 11px;
     padding: 4px 11px;
     font-size: 11px;
-    color: #9debe0;
+    color: ${accent_teal_soft};
 }
 #StatusPill[error="true"] {
-    background-color: #36131c;
-    border: 1px solid #ce023c;
-    color: #ffdad6;
+    background-color: ${error_status_bg};
+    border: 1px solid ${error_status_border};
+    color: ${error_status_fg};
     font-weight: 600;
 }
 #ErrorBanner {
-    background-color: #271018;
-    border: 1px solid #b81d48;
+    background-color: ${error_banner_bg};
+    border: 1px solid ${error_banner_border};
     border-radius: 10px;
 }
 #ErrorBannerIcon {
-    color: #ffb3b6;
+    color: ${error_banner_icon};
     font-size: 15px;
     font-weight: 700;
     background: transparent;
 }
 #ErrorBannerTitle {
-    color: #ffdad6;
+    color: ${error_banner_title};
     font-size: 13px;
     font-weight: 700;
     background: transparent;
 }
 #ErrorBannerBody {
-    color: #ccc3d8;
+    color: ${error_banner_body};
     font-size: 12px;
     background: transparent;
 }
 #ErrorRetryBtn {
-    background-color: #7c3aed;
-    border: 1px solid #9162ff;
+    background-color: ${error_retry_bg};
+    border: 1px solid ${error_retry_border};
     border-radius: 8px;
     padding: 4px 12px;
-    color: #ede0ff;
+    color: ${error_retry_fg};
     font-size: 12px;
     font-weight: 600;
 }
 #ErrorRetryBtn:hover:enabled {
-    background-color: #6d28d9;
-    border-color: #a78bfa;
+    background-color: ${error_retry_hover_bg};
+    border-color: ${error_retry_hover_border};
+    color: ${error_retry_hover_fg};
 }
 #ErrorCopyBtn {
-    background-color: #171b26;
-    border: 1px solid #4a4455;
+    background-color: ${error_copy_bg};
+    border: 1px solid ${error_copy_border};
     border-radius: 8px;
     padding: 4px 10px;
-    color: #ccc3d8;
+    color: ${error_copy_fg};
     font-size: 12px;
     font-weight: 500;
 }
 #ErrorCopyBtn:hover:enabled {
-    background-color: #232838;
-    color: #dfe2f2;
-    border-color: #6f6680;
+    background-color: ${error_copy_hover_bg};
+    color: ${error_copy_hover_fg};
+    border-color: ${error_copy_hover_border};
 }
 #ErrorHelpBtn, #ErrorDismissBtn {
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 8px;
     padding: 4px 8px;
-    color: #ccc3d8;
+    color: ${error_copy_fg};
     font-size: 12px;
     font-weight: 500;
 }
 #ErrorHelpBtn:hover:enabled, #ErrorDismissBtn:hover:enabled {
-    background-color: #1b1f2b;
-    color: #dfe2f2;
+    background-color: ${error_ghost_hover_bg};
+    color: ${error_copy_hover_fg};
 }
 #MutedText {
-    color: #8492b0;
+    color: ${text_muted};
     font-size: 11px;
     background: transparent;
 }
@@ -188,9 +189,9 @@ QTabWidget#MainTabs::pane {
     margin-top: 4px;
 }
 QTabWidget#MainTabs > QTabBar::tab {
-    background-color: #0f1320;
-    color: #8f9dbd;
-    border: 1px solid #1d253a;
+    background-color: ${surface_tab_idle};
+    color: ${text_tab_idle};
+    border: 1px solid ${border_tab};
     border-bottom: none;
     border-top-left-radius: 10px;
     border-top-right-radius: 10px;
@@ -200,218 +201,337 @@ QTabWidget#MainTabs > QTabBar::tab {
     font-weight: 600;
 }
 QTabWidget#MainTabs > QTabBar::tab:selected {
-    background-color: #171e32;
-    color: #ffffff;
-    border-color: #36446e;
-    border-top: 2px solid #46e0cd;
+    background-color: ${surface_tab_selected};
+    color: ${text_bright};
+    border-color: ${border_tab_selected};
+    border-top: 2px solid ${accent_teal};
 }
 QTabWidget#MainTabs > QTabBar::tab:hover:!selected {
-    background-color: #141a2b;
-    color: #d6e0f8;
+    background-color: ${surface_tab_hover};
+    color: ${text_section};
+}
+QTabWidget#MainTabs > QTabBar::tab:focus {
+    border: 2px solid ${focus_ring};
+    color: ${text_bright};
 }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
-    background-color: #0b0e18;
-    border: 1px solid #232b42;
+    background-color: ${surface_input};
+    border: 1px solid ${border_input};
     border-radius: 9px;
     padding: 6px 10px;
-    color: #eef2fc;
-    selection-background-color: #7c6cff;
+    color: ${text_input};
+    selection-background-color: ${accent_purple_bright};
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: #7c6cff;
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
+    border: 2px solid ${focus_ring};
+}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled {
+    background-color: ${surface_disabled};
+    border-color: ${border_disabled};
+    color: ${text_disabled};
 }
 #Search3D {
-    background-color: #0d111e;
-    border: 1px solid #25304d;
+    background-color: ${surface_search};
+    border: 1px solid ${border_search};
     border-radius: 14px;
     padding: 5px 12px;
     font-size: 12px;
+}
+#Search3D:focus {
+    border: 2px solid ${focus_ring};
 }
 QComboBox::drop-down {
     border: none;
     width: 20px;
 }
 QComboBox QAbstractItemView {
-    background-color: #121728;
-    color: #eef2fc;
-    border: 1px solid #2b3556;
-    selection-background-color: #5b4fe0;
+    background-color: ${surface_status};
+    color: ${text_input};
+    border: 1px solid ${border_combo_popup};
+    selection-background-color: ${accent_purple_selection};
 }
 QPushButton {
-    background-color: #171d2f;
-    border: 1px solid #27314c;
+    background-color: ${btn_bg};
+    border: 1px solid ${btn_border};
     border-radius: 9px;
     padding: 6px 13px;
-    color: #e4eaf8;
+    color: ${btn_fg};
     font-weight: 500;
 }
 QPushButton:hover:enabled {
-    border-color: #6f62ff;
-    background-color: #1e263e;
-}
-QPushButton:disabled {
-    opacity: 0.45;
-    color: #69748f;
+    border-color: ${btn_hover_border};
+    background-color: ${btn_hover_bg};
 }
 #PrimaryBtn {
-    background-color: #7262ff;
-    border: 1px solid #8a7dff;
-    color: #ffffff;
+    background-color: ${primary_bg};
+    border: 1px solid ${primary_border};
+    color: ${primary_fg};
     font-weight: 700;
     padding: 7px 18px;
 }
 #PrimaryBtn:hover:enabled {
-    background-color: #8476ff;
+    background-color: ${primary_hover_bg};
+    border-color: ${primary_hover_border};
 }
 #TealBtn {
-    background-color: #133237;
-    border: 1px solid #2f8580;
-    color: #68f0df;
+    background-color: ${teal_bg};
+    border: 1px solid ${teal_border};
+    color: ${teal_fg};
     font-weight: 600;
     padding: 6px 13px;
 }
 #TealBtn:hover:enabled {
-    background-color: #1a434a;
-    border-color: #46e0cd;
+    background-color: ${teal_hover_bg};
+    border-color: ${teal_hover_border};
 }
 #StopBtn {
-    background-color: #d94a5a;
-    border: 1px solid #ef6575;
-    color: #ffffff;
+    background-color: ${stop_bg};
+    border: 1px solid ${stop_border};
+    color: ${stop_fg};
     font-weight: 700;
     padding: 7px 18px;
 }
+#StopBtn:hover:enabled {
+    background-color: ${stop_hover_bg};
+    border-color: ${stop_hover_border};
+}
 #EraseBtn {
-    background-color: #b83a50;
-    border: 1px solid #e0526b;
-    color: #fff2f4;
+    background-color: ${erase_bg};
+    border: 1px solid ${erase_border};
+    color: ${erase_fg};
     font-weight: 600;
     padding: 6px 14px;
 }
 #EraseBtn:hover:enabled {
-    background-color: #cf455e;
+    background-color: ${erase_hover_bg};
+    border-color: ${erase_hover_border};
 }
 #GhostBtn {
-    background-color: #121727;
-    border: 1px solid #242e48;
-    color: #cdd6ec;
+    background-color: ${ghost_bg};
+    border: 1px solid ${ghost_border};
+    color: ${ghost_fg};
     padding: 5px 11px;
     font-size: 12px;
 }
+#GhostBtn:hover:enabled {
+    background-color: ${ghost_hover_bg};
+    border-color: ${ghost_hover_border};
+}
 #SegBtn {
-    background-color: #111625;
-    border: 1px solid #222c46;
-    color: #9ba8c6;
+    background-color: ${seg_bg};
+    border: 1px solid ${seg_border};
+    color: ${seg_fg};
     padding: 5px 12px;
     font-size: 12px;
     font-weight: 600;
 }
 #SegBtn:checked {
-    background-color: #252f52;
-    border-color: #7c6cff;
-    color: #ffffff;
+    background-color: ${seg_checked_bg};
+    border-color: ${seg_checked_border};
+    color: ${seg_checked_fg};
 }
 #ChipBtn {
-    background-color: #141a2b;
-    border: 1px solid #25304d;
+    background-color: ${chip_bg};
+    border: 1px solid ${chip_border};
     border-radius: 12px;
     padding: 3px 10px;
     font-size: 11px;
-    color: #c5d0ec;
+    color: ${chip_fg};
 }
 #ChipBtn:checked {
-    background-color: #5b4fe0;
-    border-color: #8c82ff;
-    color: #ffffff;
+    background-color: ${chip_checked_bg};
+    border-color: ${chip_checked_border};
+    color: ${chip_checked_fg};
 }
 #RemovedPill {
-    background-color: #2a1721;
-    border: 1px solid #6e2b40;
+    background-color: ${removed_bg};
+    border: 1px solid ${removed_border};
     border-radius: 12px;
     padding: 3px 10px;
     font-size: 11px;
-    color: #ffb8c6;
+    color: ${removed_fg};
 }
-#RemovedPill:hover {
-    background-color: #3d1d2b;
-    border-color: #e0526b;
+#RemovedPill:hover:enabled {
+    background-color: ${removed_hover_bg};
+    border-color: ${removed_hover_border};
 }
 #ToastPill {
     background-color: rgba(20, 26, 44, 240);
-    border: 1px solid #46e0cd;
+    border: 1px solid ${accent_teal};
     border-radius: 14px;
     padding: 6px 16px;
     font-size: 12px;
     font-weight: 600;
-    color: #e9fffb;
+    color: ${accent_teal_bright};
 }
 #PresetPill {
-    background-color: #141a2b;
-    border: 1px solid #26314f;
+    background-color: ${preset_bg};
+    border: 1px solid ${preset_border};
     border-radius: 9px;
     padding: 4px 10px;
     font-size: 11px;
     font-weight: 600;
-    color: #c5d1ef;
+    color: ${preset_fg};
 }
 #PresetPill:hover:enabled {
-    border-color: #46e0cd;
-    color: #ffffff;
-    background-color: #1d263e;
+    border-color: ${preset_hover_border};
+    color: ${preset_hover_fg};
+    background-color: ${preset_hover_bg};
+}
+${disabled_btn_selectors} {
+    background-color: ${surface_disabled};
+    border: 1px solid ${border_disabled};
+    color: ${text_disabled};
+}
+${focus_btn_selectors} {
+    border: 2px solid ${focus_ring};
+}
+QCheckBox {
+    spacing: 6px;
+    color: ${text_checkbox};
+    background: transparent;
+}
+QCheckBox:disabled {
+    color: ${text_disabled};
+}
+QCheckBox:focus {
+    color: ${text_bright};
+}
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid ${border_checkbox};
+    background-color: ${surface_input};
+}
+QCheckBox::indicator:hover:enabled {
+    border-color: ${accent_teal};
+}
+QCheckBox::indicator:checked {
+    background-color: ${accent_purple};
+    border-color: ${accent_purple_border};
+}
+QCheckBox::indicator:focus {
+    border: 2px solid ${focus_ring};
+}
+QCheckBox::indicator:disabled {
+    background-color: ${surface_checkbox_disabled};
+    border-color: ${border_disabled};
+}
+QCheckBox::indicator:checked:disabled {
+    background-color: ${surface_checkbox_checked_disabled};
+    border-color: ${border_checkbox_checked_disabled};
 }
 QListWidget {
-    background-color: #0b0e18;
-    border: 1px solid #20283e;
+    background-color: ${surface_input};
+    border: 1px solid ${border_list};
     border-radius: 9px;
     padding: 4px;
-    outline: none;
+}
+QListWidget:focus {
+    border: 2px solid ${focus_ring};
 }
 QListWidget::item {
     border-radius: 6px;
     padding: 5px 8px;
 }
 QListWidget::item:selected {
-    background-color: #242e4f;
-    color: #ffffff;
+    background-color: ${surface_list_selected};
+    color: ${text_bright};
 }
 QListWidget::item:hover:!selected {
-    background-color: #161c2e;
+    background-color: ${surface_list_hover};
 }
 QProgressBar {
-    background-color: #0b0e18;
-    border: 1px solid #222a40;
+    background-color: ${surface_input};
+    border: 1px solid ${border_progress};
     border-radius: 5px;
     height: 8px;
     text-align: center;
 }
 QProgressBar::chunk {
-    background-color: #46e0cd;
+    background-color: ${accent_teal};
     border-radius: 4px;
+}
+QSlider:focus {
+    border: 1px solid ${focus_ring};
+    border-radius: 6px;
 }
 QSlider::groove:horizontal {
     height: 4px;
-    background: #1e263c;
+    background: ${slider_groove};
     border-radius: 2px;
+}
+QSlider::groove:horizontal:disabled {
+    background: ${slider_groove_disabled};
 }
 QSlider::handle:horizontal {
     width: 14px;
     height: 14px;
     margin: -5px 0;
     border-radius: 7px;
-    background: #46e0cd;
+    background: ${slider_handle};
+}
+QSlider::handle:horizontal:focus {
+    border: 2px solid ${focus_ring_bright};
+    background: ${focus_ring};
+}
+QSlider::handle:horizontal:disabled {
+    background: ${slider_handle_disabled};
 }
 QSlider::sub-page:horizontal {
-    background: #7262ff;
+    background: ${slider_subpage};
     border-radius: 2px;
 }
 QScrollArea {
     border: none;
     background: transparent;
 }
+QScrollBar:vertical {
+    background: ${surface_scrollbar_track};
+    width: 8px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical {
+    background: ${surface_scrollbar_handle};
+    min-height: 24px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: ${surface_scrollbar_handle_hover};
+}
+QScrollBar::handle:vertical:disabled {
+    background: ${surface_scrollbar_handle_disabled};
+}
+QScrollBar:horizontal {
+    background: ${surface_scrollbar_track};
+    height: 8px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal {
+    background: ${surface_scrollbar_handle};
+    min-width: 24px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: ${surface_scrollbar_handle_hover};
+}
+QScrollBar::handle:horizontal:disabled {
+    background: ${surface_scrollbar_handle_disabled};
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    height: 0px;
+    width: 0px;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+}
 QMenu {
-    background-color: #101420;
-    color: #e9eef8;
-    border: 1px solid #2b3654;
+    background-color: ${surface_card};
+    color: ${text_primary};
+    border: 1px solid ${border_menu};
     border-radius: 8px;
     padding: 4px;
 }
@@ -420,25 +540,25 @@ QMenu::item {
     border-radius: 5px;
 }
 QMenu::item:selected {
-    background-color: #1d2742;
-    color: #46e0cd;
+    background-color: ${surface_menu_hover};
+    color: ${accent_teal};
 }
 QMenu::separator {
     height: 1px;
-    background: #222b44;
+    background: ${border_card};
     margin: 4px 8px;
 }
 QSplitter::handle {
-    background-color: #192033;
+    background-color: ${splitter_handle};
     border-radius: 3px;
 }
 QSplitter::handle:hover {
-    background-color: #6f62ff;
+    background-color: ${accent_purple_hover_border};
 }
 QToolTip {
-    background-color: #151b2c;
-    color: #e9eef8;
-    border: 1px solid #334066;
+    background-color: ${surface_tooltip};
+    color: ${text_primary};
+    border: 1px solid ${border_tooltip};
     border-radius: 6px;
     padding: 5px 8px;
 }
