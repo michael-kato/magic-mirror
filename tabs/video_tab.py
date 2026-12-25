@@ -940,6 +940,7 @@ class VideoGenTab(BaseWorkspaceTab):
             "teacache": False,
             "liteca_mode": "off",
             "crisp_stages": True,
+            "allow_online": self.allow_online_download(),
         }
         self.generate_requested.emit(kw)
 

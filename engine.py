@@ -345,6 +345,7 @@ class GenerateRequest:
     teacache: bool = False
     liteca_mode: str = "balanced"  # "off" | "balanced" | "fast" (only active when teacache=True)
     crisp_stages: bool = True
+    allow_online: bool = False
 
 
 def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtype, bool, str]:
@@ -1625,7 +1626,7 @@ class DiffusionEngine:
                 offload_mode=req.offload_mode,
                 text_encoder_path=req.text_encoder_path,
                 vae_path=req.vae_path,
-                allow_online=is_hosted_model_id(req.model_id),
+                allow_online=bool(req.allow_online or is_hosted_model_id(req.model_id)),
             )
         elif self.pipe is None:
             raise ValueError(
