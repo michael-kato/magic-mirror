@@ -51,6 +51,18 @@ class VideoGenTab(BaseWorkspaceTab):
     probe_model_requested = Signal()
     toast_requested = Signal(str)
 
+    _LITECA_CHECK_TOOLTIP = (
+        "Experimental opt-in speed cache (OFF by default for maximum quality & motion fidelity). "
+        "Low-rank AdaLN gate caching + online TTC (~160 MB cache VRAM)."
+    )
+    _LITECA_MODE_TOOLTIP = "Select LiteCa caching aggressiveness when LiteCa Cache is enabled."
+    _LITECA_UNSUPPORTED_CHECK_TOOLTIP = (
+        "LiteCa Cache is not supported by Wan 2.2 video models (Cosmos-Predict2 only)."
+    )
+    _LITECA_UNSUPPORTED_MODE_TOOLTIP = (
+        "LiteCa Mode is not supported by Wan 2.2 video models (Cosmos-Predict2 only)."
+    )
+
     def __init__(
         self,
         engine: Any,
@@ -73,6 +85,7 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self._busy = False
         self._active_run_id = ""
+        self._exportable_run_id = ""
         self._active_seeds: list[int] = []
         self._history: list[dict[str, Any]] = []
         self._step_idx = -1
@@ -195,6 +208,11 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_frames.setSingleStep(4)
         self.spin_frames.setValue(25)
         self.spin_frames.setFixedWidth(64)
+        self.spin_frames.setToolTip(
+            "Number of frames to generate. Wan 2.2 requires 4n + 1 frames (e.g. 5, 9, 13, 17, 21, 25…); "
+            "unaligned values are snapped automatically."
+        )
+        self.spin_frames.editingFinished.connect(self._on_frames_editing_finished)
 
         lbl_fps = QLabel("FPS")
         lbl_fps.setObjectName("MutedText")
@@ -202,6 +220,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_fps.setRange(6, 30)
         self.spin_fps.setValue(16)
         self.spin_fps.setFixedWidth(58)
+        self.spin_fps.valueChanged.connect(self._on_fps_changed)
 
         lbl_res = QLabel("Resolution")
         lbl_res.setObjectName("MutedText")
@@ -237,10 +256,7 @@ class VideoGenTab(BaseWorkspaceTab):
         )
         self.chk_teacache = QCheckBox("LiteCa Cache (Exp)")
         self.chk_teacache.setChecked(False)
-        self.chk_teacache.setToolTip(
-            "Experimental opt-in speed cache (OFF by default for maximum quality & motion fidelity). "
-            "Low-rank AdaLN gate caching + online TTC (~160 MB cache VRAM)."
-        )
+        self.chk_teacache.setToolTip(self._LITECA_CHECK_TOOLTIP)
 
         vrow.addWidget(lbl_fr)
         vrow.addWidget(self.spin_frames)
@@ -329,10 +345,12 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.btn_mp4 = QPushButton("Save MP4")
         self.btn_mp4.setObjectName("PrimaryBtn")
+        self.btn_mp4.setEnabled(False)
         self.btn_mp4.clicked.connect(lambda: self._export_video("mp4"))
 
         self.btn_gif = QPushButton("Save GIF")
         self.btn_gif.setObjectName("GhostBtn")
+        self.btn_gif.setEnabled(False)
         self.btn_gif.clicked.connect(lambda: self._export_video("gif"))
 
         tl.addWidget(self.btn_vid_play)
@@ -393,7 +411,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.combo_liteca_mode = QComboBox()
         self.combo_liteca_mode.addItem("LiteCa Balanced (K=2)", "balanced")
         self.combo_liteca_mode.addItem("LiteCa Fast (K=2, 2× skip)", "fast")
-        self.combo_liteca_mode.setToolTip("Select LiteCa caching aggressiveness when LiteCa Cache is enabled.")
+        self.combo_liteca_mode.setToolTip(self._LITECA_MODE_TOOLTIP)
 
         dl.addWidget(QLabel("Seed"), 0, 0)
         dl.addWidget(self.spin_seed, 0, 1)
@@ -518,6 +536,11 @@ class VideoGenTab(BaseWorkspaceTab):
         self.lbl_i2v_info.setText(f"Start Frame (I2V): {label}")
         self.btn_clear_i2v.setVisible(True)
 
+    def _sync_export_buttons(self) -> None:
+        can_export = (not self._busy) and bool(self._exportable_run_id)
+        self.btn_mp4.setEnabled(can_export)
+        self.btn_gif.setEnabled(can_export)
+
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
         if busy:
@@ -528,8 +551,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
+        for b in (self.btn_load, self.btn_browse, self.btn_next):
             b.setEnabled(not busy)
+        self._sync_export_buttons()
         self.insights_drawer.set_busy(busy)
 
     def on_deactivated(self) -> None:
@@ -551,7 +575,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self._stop_replay()
             self._stop_vid()
             self._frame_pixmap_cache.clear()
-            self._active_run_id = ev["run_id"]
+            self._active_run_id = str(ev.get("run_id") or "")
+            self._exportable_run_id = ""
+            self._sync_export_buttons()
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
             self._history = []
             self._step_idx = -1
@@ -564,11 +590,17 @@ class VideoGenTab(BaseWorkspaceTab):
             self._render_step(len(self._history) - 1)
             if not self._vid_playing and ev.get("pil_videos") and ev["pil_videos"][0] and len(ev["pil_videos"][0]) > 1:
                 self._start_vid_play()
+        elif t in ("cancelled", "error"):
+            self._exportable_run_id = ""
+            self._sync_export_buttons()
         elif t == "run_complete":
             if self._history:
                 vids = self._history[-1].get("pil_videos") or []
-                if vids and len(vids[0]) > 1:
-                    self._start_vid_play()
+                if vids and vids[0]:
+                    self._exportable_run_id = str(ev.get("run_id") or self._active_run_id)
+                    if len(vids[0]) > 1:
+                        self._start_vid_play()
+            self._sync_export_buttons()
 
     def stop_timers(self) -> None:
         self._stop_vid()
@@ -578,19 +610,59 @@ class VideoGenTab(BaseWorkspaceTab):
     # Actions
     # ------------------------------------------------------------------
 
+    def _active_model_preset(self) -> dict[str, Any]:
+        mid = self.selected_model_id()
+        return self._preset_by_id.get(mid) or {}
+
+    def _active_model_family(self) -> str:
+        return str(self._active_model_preset().get("family", "cosmos_video"))
+
+    def _supports_liteca(self, family: str | None = None) -> bool:
+        fam = self._active_model_family() if family is None else family
+        return fam == "cosmos_video"
+
+    def _default_scheduler_for_model(self) -> str:
+        preset = self._active_model_preset()
+        sched = str(preset.get("default_scheduler") or "").strip()
+        if sched:
+            return sched
+        if str(preset.get("family", "cosmos_video")) == "wan22_video":
+            return "euler"
+        return "res_multistep"
+
+    def _snap_frames_for_model(self, *, notify: bool = False) -> int:
+        val = max(5, min(81, int(self.spin_frames.value())))
+        if self._active_model_family() != "wan22_video":
+            return val
+        snapped = ((val - 1) // 4) * 4 + 1
+        if snapped != val:
+            self.spin_frames.blockSignals(True)
+            self.spin_frames.setValue(snapped)
+            self.spin_frames.blockSignals(False)
+            if notify:
+                self.toast_requested.emit(f"Wan 2.2 requires 4n + 1 frames — adjusted {val} → {snapped}")
+        return snapped
+
+    def _on_frames_editing_finished(self) -> None:
+        self._snap_frames_for_model(notify=True)
+
+    def _on_fps_changed(self, fps: int) -> None:
+        if self._vid_playing and self._vid_timer.isActive():
+            self._vid_timer.setInterval(max(20, int(1000 / max(1, int(fps)))))
+
     def _on_model_changed(self) -> None:
         is_custom = str(self.combo_model.currentData() or "") == "__custom__"
         self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
-        mid = self.selected_model_id()
-        preset = self._preset_by_id.get(mid) or {}
+        preset = self._active_model_preset()
         family = str(preset.get("family", "cosmos_video"))
+        supports_liteca = self._supports_liteca(family)
         fam_presets = get_family_presets(family)
         if preset:
             self.spin_frames.setValue(int(preset.get("default_frames", 25)))
             self.spin_fps.setValue(int(preset.get("default_fps", 16)))
             self.spin_steps.setValue(int(preset.get("default_steps", 24)))
             self.spin_cfg.setValue(float(preset.get("default_cfg", 6.5)))
-            if "default_teacache" in preset:
+            if supports_liteca and "default_teacache" in preset:
                 self.chk_teacache.setChecked(bool(preset["default_teacache"]))
             dw = int(preset.get("default_width", 640))
             dh = int(preset.get("default_height", 384))
@@ -598,6 +670,20 @@ class VideoGenTab(BaseWorkspaceTab):
                 if self.combo_res.itemData(i) == (dw, dh):
                     self.combo_res.setCurrentIndex(i)
                     break
+
+        if supports_liteca:
+            self.chk_teacache.setEnabled(True)
+            self.chk_teacache.setToolTip(self._LITECA_CHECK_TOOLTIP)
+            self.combo_liteca_mode.setEnabled(True)
+            self.combo_liteca_mode.setToolTip(self._LITECA_MODE_TOOLTIP)
+        else:
+            self.chk_teacache.setChecked(False)
+            self.chk_teacache.setEnabled(False)
+            self.chk_teacache.setToolTip(self._LITECA_UNSUPPORTED_CHECK_TOOLTIP)
+            self.combo_liteca_mode.setEnabled(False)
+            self.combo_liteca_mode.setToolTip(self._LITECA_UNSUPPORTED_MODE_TOOLTIP)
+
+        self._snap_frames_for_model(notify=False)
 
         # Refresh negative preset dropdown for this model family
         self.combo_neg_preset.blockSignals(True)
@@ -640,6 +726,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self._last_auto_neg = str(cfg["negative"])
         if "frames" in cfg:
             self.spin_frames.setValue(int(cfg["frames"]))
+            self._snap_frames_for_model(notify=False)
         if "fps" in cfg:
             self.spin_fps.setValue(int(cfg["fps"]))
         if "steps" in cfg:
@@ -647,7 +734,7 @@ class VideoGenTab(BaseWorkspaceTab):
         if "cfg" in cfg:
             self.spin_cfg.setValue(float(cfg["cfg"]))
         if "teacache" in cfg:
-            self.chk_teacache.setChecked(bool(cfg["teacache"]))
+            self.chk_teacache.setChecked(bool(cfg["teacache"]) if self._supports_liteca() else False)
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
 
     def _on_browse_model(self) -> None:
@@ -692,6 +779,8 @@ class VideoGenTab(BaseWorkspaceTab):
         if not self.edit_prompt.text().strip() and self._input_pil is None:
             self.edit_prompt.setFocus()
             return
+        num_frames = self._snap_frames_for_model(notify=True)
+        supports_liteca = self._supports_liteca()
         w, h = self.combo_res.currentData() or (640, 384)
         kw = {
             "run_id": uuid.uuid4().hex[:10],
@@ -702,20 +791,20 @@ class VideoGenTab(BaseWorkspaceTab):
             "guidance_scale": float(self.spin_cfg.value()),
             "width": int(w),
             "height": int(h),
-            "num_frames": int(self.spin_frames.value()),
+            "num_frames": num_frames,
             "fps": int(self.spin_fps.value()),
             "seed": int(self.spin_seed.value()),
             "preview_decoder": "latent_rgb",
             "preview_stage": "x0",
-            "scheduler": "res_multistep",
+            "scheduler": self._default_scheduler_for_model(),
             "model_id": self.selected_model_id(),
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self._input_pil,
             "capture_spatial_attn": False,
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
-            "teacache": bool(self.chk_teacache.isChecked()),
-            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
+            "teacache": bool(self.chk_teacache.isChecked()) if supports_liteca else False,
+            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced") if supports_liteca else "off",
             "crisp_stages": True,
         }
         self.generate_requested.emit(kw)
@@ -901,11 +990,21 @@ class VideoGenTab(BaseWorkspaceTab):
         self._render_step(nxt)
 
     def _export_video(self, fmt: str) -> None:
-        if not self._active_run_id:
-            self.toast_requested.emit("Generate a video clip first before exporting")
+        if self._busy:
+            self.toast_requested.emit("Wait for video generation to finish before exporting")
+            return
+        run_id = self._exportable_run_id
+        if not run_id:
+            self.toast_requested.emit("Generate a completed video clip first before exporting")
+            return
+        get_saved = getattr(self.engine, "get_saved_video", None)
+        if callable(get_saved) and not get_saved(run_id, 0):
+            self._exportable_run_id = ""
+            self._sync_export_buttons()
+            self.toast_requested.emit("Video clip is no longer in cache — generate a new clip to export")
             return
         path, _ = QFileDialog.getSaveFileName(
             self, f"Save {fmt.upper()}", f"magic_mirror.{fmt}", f"{fmt.upper()} (*.{fmt})"
         )
         if path:
-            self.export_video_requested.emit(self._active_run_id, 0, path, int(self.spin_fps.value()))
+            self.export_video_requested.emit(run_id, 0, path, int(self.spin_fps.value()))

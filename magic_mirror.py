@@ -1291,6 +1291,8 @@ class MagicMirrorWindow(QMainWindow):
     @Slot(str, object)
     def _on_stream_ev(self, target_tab: str, ev: dict[str, Any]) -> None:
         if ev.get("type") == "error":
+            if target_tab == "video_gen" or ev.get("is_video"):
+                self.video_tab.handle_stream_event(ev)
             msg = str(ev.get("message", "Unknown error"))
             record_diagnostic(f"stream:{target_tab}", "StreamError", msg, level="error")
             self._on_error(map_exception_to_recovery(msg, operation="generate"))
