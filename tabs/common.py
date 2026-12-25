@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from typing import Any
+import weakref
 
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QFrame, QMenu, QSizePolicy, QWidget
+from shiboken6 import isValid
 
 
 MAGIC_MIRROR_STYLE = """
@@ -364,6 +366,75 @@ def is_video_model_meta(meta: dict[str, Any]) -> bool:
     return any(tok in blob for tok in ("cosmos", "video", "wan", "t2v", "i2v", "ti2v"))
 
 
+class _SharedMorphClock:
+    """Single 16 ms QTimer shared across all actively morphing PictureTile widgets."""
+
+    def __init__(self, interval_ms: int = 16) -> None:
+        self._interval_ms = interval_ms
+        self._timer: QTimer | None = None
+        self._active: dict[int, weakref.ref[PictureTile]] = {}
+
+    def _ensure_timer(self) -> QTimer:
+        if self._timer is None or not isValid(self._timer):
+            self._timer = QTimer(QCoreApplication.instance())
+            self._timer.setInterval(self._interval_ms)
+            self._timer.timeout.connect(self._on_tick)
+        return self._timer
+
+    def register(self, tile: PictureTile) -> None:
+        tid = id(tile)
+        if tid not in self._active:
+            self._active[tid] = weakref.ref(tile, lambda _ref, k=tid: self._remove_key(k))
+            if not tile._morph_destroyed_hooked:
+                tile._morph_destroyed_hooked = True
+                tile.destroyed.connect(lambda _obj=None, k=tid: self._remove_key(k))
+        timer = self._ensure_timer()
+        if self._active and not timer.isActive():
+            timer.start(self._interval_ms)
+
+    def unregister(self, tile: PictureTile) -> None:
+        self._remove_key(id(tile))
+
+    def _remove_key(self, tid: int) -> None:
+        self._active.pop(tid, None)
+        if not self._active and self._timer is not None and isValid(self._timer) and self._timer.isActive():
+            self._timer.stop()
+
+    def is_active(self) -> bool:
+        return self._timer is not None and isValid(self._timer) and self._timer.isActive()
+
+    def active_count(self) -> int:
+        return len(self._active)
+
+    def _on_tick(self) -> None:
+        stale: list[int] = []
+        tiles: list[PictureTile] = []
+        for tid, ref in list(self._active.items()):
+            tile = ref()
+            if tile is None or not isValid(tile):
+                stale.append(tid)
+            else:
+                tiles.append(tile)
+        for tid in stale:
+            self._active.pop(tid, None)
+        for tile in tiles:
+            if isValid(tile):
+                tile._on_morph_tick()
+        if not self._active and self._timer is not None and isValid(self._timer) and self._timer.isActive():
+            self._timer.stop()
+
+
+_SHARED_MORPH_CLOCK: _SharedMorphClock | None = None
+
+
+def get_shared_morph_clock() -> _SharedMorphClock:
+    """Return the process-wide shared morph clock for PictureTile widgets."""
+    global _SHARED_MORPH_CLOCK
+    if _SHARED_MORPH_CLOCK is None:
+        _SHARED_MORPH_CLOCK = _SharedMorphClock(interval_ms=16)
+    return _SHARED_MORPH_CLOCK
+
+
 class PictureTile(QFrame):
     """Clean aspect-preserving live streaming picture / video tile with smooth morphing."""
 
@@ -380,15 +451,68 @@ class PictureTile(QFrame):
         self.setMinimumSize(140, 140)
         self._pix: QPixmap | None = None
         self._prev_pix: QPixmap | None = None
+        self._scaled_pix: QPixmap | None = None
+        self._scaled_pix_key: tuple[int, int, int, Qt.TransformationMode] | None = None
+        self._scaled_prev_pix: QPixmap | None = None
+        self._scaled_prev_pix_key: tuple[int, int, int, Qt.TransformationMode] | None = None
         self._morph_t: float = 1.0
-        self._morph_timer = QTimer(self)
-        self._morph_timer.setInterval(16)
-        self._morph_timer.timeout.connect(self._on_morph_tick)
+        self._morph_suppressed: bool = False
+        self._morph_destroyed_hooked: bool = False
         self._caption: str = ""
         self._placeholder: str = placeholder
         self._fast_scale: bool = False
         self._progress: float = 0.0
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _invalidate_scale_cache(self) -> None:
+        self._scaled_pix = None
+        self._scaled_pix_key = None
+        self._scaled_prev_pix = None
+        self._scaled_prev_pix_key = None
+
+    def _get_scaled_pixmap(
+        self,
+        pix: QPixmap,
+        size: QSize,
+        mode: Qt.TransformationMode,
+        *,
+        is_prev: bool = False,
+    ) -> QPixmap:
+        key = (pix.cacheKey(), size.width(), size.height(), mode)
+        if is_prev:
+            if self._scaled_prev_pix is not None and self._scaled_prev_pix_key == key:
+                return self._scaled_prev_pix
+            scaled = pix.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, mode)
+            self._scaled_prev_pix = scaled
+            self._scaled_prev_pix_key = key
+            return scaled
+        if self._scaled_pix is not None and self._scaled_pix_key == key:
+            return self._scaled_pix
+        scaled = pix.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, mode)
+        self._scaled_pix = scaled
+        self._scaled_pix_key = key
+        return scaled
+
+    def _is_morph_suppressed(self) -> bool:
+        if self._morph_suppressed:
+            return True
+        p = self.parentWidget()
+        while p is not None:
+            if isinstance(p, BaseWorkspaceTab):
+                return not p._tab_active
+            p = p.parentWidget()
+        return False
+
+    def pause_morph(self) -> None:
+        """Pause active morphing (e.g. when the enclosing tab is hidden)."""
+        self._morph_suppressed = True
+        get_shared_morph_clock().unregister(self)
+
+    def resume_morph(self) -> None:
+        """Resume any paused morphing when the enclosing tab becomes active again."""
+        self._morph_suppressed = False
+        if self._prev_pix is not None and self._morph_t < 1.0:
+            get_shared_morph_clock().register(self)
 
     def set_progress(self, frac: float) -> None:
         self._progress = max(0.0, min(1.0, float(frac)))
@@ -397,49 +521,76 @@ class PictureTile(QFrame):
     def _on_morph_tick(self) -> None:
         self._morph_t = min(1.0, self._morph_t + 0.25)
         if self._morph_t >= 1.0:
-            self._morph_timer.stop()
+            get_shared_morph_clock().unregister(self)
             self._prev_pix = None
-        self.repaint()
+            self._scaled_prev_pix = None
+            self._scaled_prev_pix_key = None
+        self.update()
 
     def set_selected(self, sel: bool) -> None:
         self.setProperty("selected", sel)
         self.style().unpolish(self)
         self.style().polish(self)
 
-    def set_content(
+    def set_pixmap(
         self,
-        img: Image.Image | None,
+        pix: QPixmap | None,
         caption: str = "",
         fast_scale: bool = False,
         morph: bool = False,
     ) -> None:
         self._caption = caption
         self._fast_scale = fast_scale
-        if img is None:
-            self._morph_timer.stop()
+        clock = get_shared_morph_clock()
+        if pix is None:
+            clock.unregister(self)
             self._prev_pix = None
             self._pix = None
+            self._invalidate_scale_cache()
             self._morph_t = 1.0
             self.update()
             return
 
-        new_pix = pil_to_qpixmap(img)
-        if morph and self._pix is not None and not new_pix.isNull():
+        if morph and self._pix is not None and not pix.isNull():
             self._prev_pix = self._pix
-            self._pix = new_pix
+            self._scaled_prev_pix = self._scaled_pix
+            self._scaled_prev_pix_key = self._scaled_pix_key
+            self._pix = pix
+            self._scaled_pix = None
+            self._scaled_pix_key = None
             self._morph_t = 0.20
-            self._morph_timer.start()
-            self.repaint()
+            if not self._is_morph_suppressed():
+                clock.register(self)
+            else:
+                clock.unregister(self)
+            self.update()
         else:
-            self._morph_timer.stop()
+            clock.unregister(self)
             self._prev_pix = None
-            self._pix = new_pix
+            self._pix = pix
+            self._invalidate_scale_cache()
             self._morph_t = 1.0
-            self.repaint()
+            self.update()
+
+    def set_content(
+        self,
+        img: Image.Image | QPixmap | None,
+        caption: str = "",
+        fast_scale: bool = False,
+        morph: bool = False,
+    ) -> None:
+        if img is None or isinstance(img, QPixmap):
+            self.set_pixmap(img, caption=caption, fast_scale=fast_scale, morph=morph)
+            return
+        self.set_pixmap(pil_to_qpixmap(img), caption=caption, fast_scale=fast_scale, morph=morph)
 
     def set_placeholder(self, text: str) -> None:
         self._placeholder = text
         self.update()
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._invalidate_scale_cache()
 
     def paintEvent(self, event: Any) -> None:
         super().paintEvent(event)
@@ -458,13 +609,13 @@ class PictureTile(QFrame):
                 else Qt.TransformationMode.SmoothTransformation
             )
             if self._prev_pix is not None and self._morph_t < 1.0:
-                prev_s = self._prev_pix.scaled(rect.size(), Qt.AspectRatioMode.KeepAspectRatio, mode)
+                prev_s = self._get_scaled_pixmap(self._prev_pix, rect.size(), mode, is_prev=True)
                 px = rect.left() + (rect.width() - prev_s.width()) // 2
                 py = rect.top() + (rect.height() - prev_s.height()) // 2
                 p.setOpacity(1.0)
                 p.drawPixmap(px, py, prev_s)
                 p.setOpacity(self._morph_t)
-            scaled = self._pix.scaled(rect.size(), Qt.AspectRatioMode.KeepAspectRatio, mode)
+            scaled = self._get_scaled_pixmap(self._pix, rect.size(), mode, is_prev=False)
             x = rect.left() + (rect.width() - scaled.width()) // 2
             y = rect.top() + (rect.height() - scaled.height()) // 2
             p.drawPixmap(x, y, scaled)
@@ -532,8 +683,21 @@ class BaseWorkspaceTab(QWidget):
     tab_id: str = "base"
     tab_title: str = "Workspace"
 
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._tab_active: bool = True
+
     def on_activated(self) -> None:
         """Called when the user switches to this tab."""
+        self._tab_active = True
+        for tile in self.findChildren(PictureTile):
+            tile.resume_morph()
+
+    def on_deactivated(self) -> None:
+        """Called when the user switches away from this tab."""
+        self._tab_active = False
+        for tile in self.findChildren(PictureTile):
+            tile.pause_morph()
 
     def on_deactivated(self) -> None:
         """Called when the user switches away from this tab."""

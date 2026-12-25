@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import random
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -76,6 +78,9 @@ class VideoGenTab(BaseWorkspaceTab):
         self._vid_timer.timeout.connect(self._on_vid_tick)
         self._vid_frame_idx = 0
         self._vid_playing = False
+        self._resume_vid_on_activate = False
+        self._frame_pixmap_cache: OrderedDict[tuple[int, int], QPixmap] = OrderedDict()
+        self._max_frame_pixmap_cache = 64
 
         self._replay_timer = QTimer(self)
         self._replay_timer.setInterval(200)
@@ -458,11 +463,25 @@ class VideoGenTab(BaseWorkspaceTab):
         for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
             b.setEnabled(not busy)
 
+    def on_deactivated(self) -> None:
+        super().on_deactivated()
+        if self._vid_playing:
+            self._resume_vid_on_activate = True
+            self._vid_timer.stop()
+
+    def on_activated(self) -> None:
+        super().on_activated()
+        if self._resume_vid_on_activate:
+            self._resume_vid_on_activate = False
+            if self._vid_playing and self._history:
+                self._start_vid_play()
+
     def handle_stream_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
         if t == "run_start":
             self._stop_replay()
             self._stop_vid()
+            self._frame_pixmap_cache.clear()
             self._active_run_id = ev["run_id"]
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
             self._history = []
@@ -684,13 +703,33 @@ class VideoGenTab(BaseWorkspaceTab):
             self.slider_vid.blockSignals(False)
             fi = min(self._vid_frame_idx, max(0, n_f - 1))
             self.lbl_vid.setText(f"Frame {fi + 1}/{n_f}")
+            key = (idx, fi)
+            pix = self._frame_pixmap_cache.get(key)
+            if pix is None:
+                pix = pil_to_qpixmap(frames[fi])
+                self._cache_frame_pixmap(key, pix)
+            else:
+                self._frame_pixmap_cache.move_to_end(key)
             self.tile.set_progress(prog)
-            self.tile.set_content(frames[fi], f"Frame {fi + 1}/{n_f}", fast_scale=is_live, morph=False)
+            self.tile.set_pixmap(pix, f"Frame {fi + 1}/{n_f}", fast_scale=is_live, morph=False)
         else:
             imgs = rec.get("pil_images") or []
             if imgs:
+                key = (idx, 0)
+                pix = self._frame_pixmap_cache.get(key)
+                if pix is None:
+                    pix = pil_to_qpixmap(imgs[0])
+                    self._cache_frame_pixmap(key, pix)
+                else:
+                    self._frame_pixmap_cache.move_to_end(key)
                 self.tile.set_progress(prog)
-                self.tile.set_content(imgs[0], "", fast_scale=is_live, morph=False)
+                self.tile.set_pixmap(pix, "", fast_scale=is_live, morph=False)
+
+    def _cache_frame_pixmap(self, key: tuple[int, int], pix: QPixmap) -> None:
+        self._frame_pixmap_cache[key] = pix
+        self._frame_pixmap_cache.move_to_end(key)
+        while len(self._frame_pixmap_cache) > self._max_frame_pixmap_cache:
+            self._frame_pixmap_cache.popitem(last=False)
 
     def _toggle_vid_play(self) -> None:
         if self._vid_playing:
@@ -701,10 +740,15 @@ class VideoGenTab(BaseWorkspaceTab):
     def _start_vid_play(self) -> None:
         self._vid_playing = True
         self.btn_vid_play.setText("⏸ Pause")
+        if not self._tab_active:
+            self._resume_vid_on_activate = True
+            self._vid_timer.stop()
+            return
         self._vid_timer.start(max(20, int(1000 / max(1, int(self.spin_fps.value())))))
 
     def _stop_vid(self) -> None:
         self._vid_playing = False
+        self._resume_vid_on_activate = False
         self._vid_timer.stop()
         self.btn_vid_play.setText("▶ Play Clip")
 
