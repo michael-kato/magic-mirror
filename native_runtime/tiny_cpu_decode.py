@@ -23,9 +23,11 @@ directly as a CLI:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -565,8 +567,15 @@ def _pick_cpu_compute_dtype(torch_mod: Any) -> Any:
     return _CPU_COMPUTE_DTYPE_CACHE
 
 
+_INT8_CONV2D_CLS: type[Any] | None = None
+
+
 def _build_int8_conv2d_cls() -> type[Any]:
     """Lazily construct Int8Conv2d subclass of torch.nn.Module."""
+    global _INT8_CONV2D_CLS
+    if _INT8_CONV2D_CLS is not None:
+        return _INT8_CONV2D_CLS
+
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -599,14 +608,28 @@ def _build_int8_conv2d_cls() -> type[Any]:
             self.dilation = conv.dilation
             self.groups = conv.groups
             self.compute_dtype = compute_dtype
+            self._cached_weight: torch.Tensor | None = None
+
+        def _dequantize_weight(self) -> torch.Tensor:
+            return self.qweight.to(self.compute_dtype).mul_(self.scale.to(self.compute_dtype))
+
+        def cache_dequantized_weight(self) -> None:
+            self._cached_weight = self._dequantize_weight()
+
+        def clear_cached_weight(self) -> None:
+            self._cached_weight = None
 
         @property
         def weight(self) -> torch.Tensor:
-            return self.qweight.to(self.compute_dtype) * self.scale.to(self.compute_dtype)
+            cached = self._cached_weight
+            if cached is not None:
+                return cached
+            return self._dequantize_weight()
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
 
+    _INT8_CONV2D_CLS = Int8Conv2d
     return Int8Conv2d
 
 
@@ -683,11 +706,27 @@ class TinyCPUTAEDecoder:
 
         tae_model = tae_model.to(device="cpu", dtype=self.compute_dtype, memory_format=torch.channels_last).eval()
         self.quantized_layers = 0
+        self._int8_layers: list[Any] = []
         if quantize_int8:
             self.quantized_layers = _quantize_tae_convs_inplace(tae_model, self.compute_dtype)
+            int8_cls = _build_int8_conv2d_cls()
+            self._int8_layers = [m for m in tae_model.modules() if isinstance(m, int8_cls)]
         self.model = tae_model
         self._mean = torch.tensor(WAN21_LATENTS_MEAN, dtype=torch.float32).view(1, 16, 1, 1)
         self._std = torch.tensor(WAN21_LATENTS_STD, dtype=torch.float32).view(1, 16, 1, 1)
+
+    @contextlib.contextmanager
+    def _cached_dequantized_weights(self) -> Iterator[None]:
+        if not self._int8_layers:
+            yield
+            return
+        try:
+            for layer in self._int8_layers:
+                layer.cache_dequantized_weight()
+            yield
+        finally:
+            for layer in self._int8_layers:
+                layer.clear_cached_weight()
 
     def resident_bytes(self) -> int:
         total = 0
@@ -745,27 +784,28 @@ class TinyCPUTAEDecoder:
         accum = torch.zeros((b, 3, out_h, out_w), dtype=torch.float32)
         weight = torch.zeros((1, 1, out_h, out_w), dtype=torch.float32)
 
-        for yi, y0 in enumerate(y_starts):
-            y1 = min(h, y0 + tile)
-            oy0, oy1 = y0 * scale, y1 * scale
-            pad_top = ov * scale if yi > 0 else 0
-            pad_bot = ov * scale if yi < len(y_starts) - 1 else 0
-            wy = _make_tile_feather_1d(oy1 - oy0, pad_top, pad_bot)
+        with self._cached_dequantized_weights():
+            for yi, y0 in enumerate(y_starts):
+                y1 = min(h, y0 + tile)
+                oy0, oy1 = y0 * scale, y1 * scale
+                pad_top = ov * scale if yi > 0 else 0
+                pad_bot = ov * scale if yi < len(y_starts) - 1 else 0
+                wy = _make_tile_feather_1d(oy1 - oy0, pad_top, pad_bot)
 
-            for xi, x0 in enumerate(x_starts):
-                x1 = min(w, x0 + tile)
-                ox0, ox1 = x0 * scale, x1 * scale
-                pad_left = ov * scale if xi > 0 else 0
-                pad_right = ov * scale if xi < len(x_starts) - 1 else 0
-                wx = _make_tile_feather_1d(ox1 - ox0, pad_left, pad_right)
+                for xi, x0 in enumerate(x_starts):
+                    x1 = min(w, x0 + tile)
+                    ox0, ox1 = x0 * scale, x1 * scale
+                    pad_left = ov * scale if xi > 0 else 0
+                    pad_right = ov * scale if xi < len(x_starts) - 1 else 0
+                    wx = _make_tile_feather_1d(ox1 - ox0, pad_left, pad_right)
 
-                patch = z_f32[:, :, y0:y1, x0:x1].to(dtype=self.compute_dtype).contiguous(
-                    memory_format=torch.channels_last
-                )
-                dec_patch = self.model.decode_2d(patch).float()  # (B, 3, ph, pw)
-                mask = torch.from_numpy((wy[:, None] * wx[None, :])[None, None, :, :])
-                accum[:, :, oy0:oy1, ox0:ox1] += dec_patch * mask
-                weight[:, :, oy0:oy1, ox0:ox1] += mask
+                    patch = z_f32[:, :, y0:y1, x0:x1].to(dtype=self.compute_dtype).contiguous(
+                        memory_format=torch.channels_last
+                    )
+                    dec_patch = self.model.decode_2d(patch).float()  # (B, 3, ph, pw)
+                    mask = torch.from_numpy((wy[:, None] * wx[None, :])[None, None, :, :])
+                    accum[:, :, oy0:oy1, ox0:ox1] += dec_patch * mask
+                    weight[:, :, oy0:oy1, ox0:ox1] += mask
 
         return (accum / weight.clamp_min(1e-6)).clamp_(0.0, 1.0)
 
