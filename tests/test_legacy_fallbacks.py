@@ -20,6 +20,35 @@ def _make_stub_class(name: str) -> type:
     return type(name, (), {"__init__": lambda self, *args, **kwargs: None})
 
 
+class _StubSignalInstance:
+    def __init__(self) -> None:
+        self._callbacks: list[Any] = []
+
+    def connect(self, callback: Any) -> None:
+        self._callbacks.append(callback)
+
+    def emit(self, *args: Any) -> None:
+        for callback in list(self._callbacks):
+            callback(*args)
+
+
+class _StubSignal:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._attr_name = ""
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self._attr_name = f"_stub_signal_{name}"
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> Any:
+        if obj is None:
+            return self
+        inst = obj.__dict__.get(self._attr_name)
+        if inst is None:
+            inst = _StubSignalInstance()
+            obj.__dict__[self._attr_name] = inst
+        return inst
+
+
 def _make_qt_module(mod_name: str) -> types.ModuleType:
     mod = types.ModuleType(mod_name)
     cache: dict[str, Any] = {}
@@ -28,7 +57,7 @@ def _make_qt_module(mod_name: str) -> types.ModuleType:
         if attr in cache:
             return cache[attr]
         if attr == "Signal":
-            val: Any = lambda *args, **kwargs: MagicMock()
+            val: Any = _StubSignal
         elif attr == "Slot":
             val = lambda *args, **kwargs: (lambda fn: fn)
         elif attr == "Qt":
@@ -111,6 +140,9 @@ def _make_missing_dep_stubs() -> dict[str, types.ModuleType]:
             "native_runtime.sampler",
             "native_runtime.t5_old",
             "native_runtime.taew21",
+            "native_runtime.umt5",
+            "native_runtime.wan22_dit",
+            "native_runtime.wan22_vae",
             "native_runtime.wan_vae",
         ):
             mod = types.ModuleType(submod)
@@ -149,111 +181,79 @@ def _import_native_backend() -> types.ModuleType:
         return importlib.import_module("native_runtime.backend")
 
 
-def _import_viewer_module() -> types.ModuleType:
+def _import_magic_mirror_module() -> types.ModuleType:
     stubs = _make_missing_dep_stubs()
-    if importlib.util.find_spec("torch") is None:
-        for mod_name in ("engine", "reverse_lens", "xray"):
+    if importlib.util.find_spec("torch") is None or importlib.util.find_spec("PySide6") is None:
+        for mod_name in (
+            "engine",
+            "help_guide",
+            "model_atlas",
+            "native_runtime.consistent_char",
+            "native_runtime.sampler",
+            "prompt_probe",
+            "reverse_lens",
+            "tabs",
+            "xray",
+        ):
             mod = types.ModuleType(mod_name)
             mod.__getattr__ = lambda attr: MagicMock()  # type: ignore[method-assign]
             stubs[mod_name] = mod
     if not stubs:
-        return importlib.import_module("viewer")
+        return importlib.import_module("magic_mirror")
     with patch.dict(sys.modules, stubs):
-        sys.modules.pop("viewer", None)
-        return importlib.import_module("viewer")
+        sys.modules.pop("magic_mirror", None)
+        return importlib.import_module("magic_mirror")
 
 
-class TestViewerDiscoverLocalAssetsFallback(unittest.TestCase):
+class TestAssetDiscoveryThreadFallback(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.viewer_mod = _import_viewer_module()
+        cls.magic_mirror_mod = _import_magic_mirror_module()
 
-    def _make_dummy_viewer(self, engine: Any) -> Any:
-        dummy = types.SimpleNamespace(engine=engine)
-        dummy._discover_local_assets = types.MethodType(
-            self.viewer_mod.MainWindow._discover_local_assets, dummy
-        )
-        return dummy
+    def _run_discovery(self, discover_fn: Any) -> list[Any]:
+        received: list[Any] = []
+        thread = self.magic_mirror_mod._AssetDiscoveryThread(discover_fn)
+        thread.assets_ready.connect(received.append)
+        thread.run()
+        return received
 
-    def test_uses_engine_list_local_assets_when_available(self) -> None:
+    def test_emits_discovered_assets_dict_on_success(self) -> None:
         expected = {
             "models": [{"name": "cosmos-img"}],
             "text_encoders": ["qwen.safetensors"],
             "vaes": ["wan_vae.safetensors"],
             "native_runtime": True,
         }
-        engine = MagicMock()
-        engine.list_local_assets.return_value = expected
-        dummy = self._make_dummy_viewer(engine)
+        discover_fn = MagicMock(return_value=expected)
 
-        with patch.object(self.viewer_mod.local_backend, "discover_local_models") as mock_discover:
-            result = dummy._discover_local_assets()
+        emitted = self._run_discovery(discover_fn)
 
-        self.assertEqual(result, expected)
-        mock_discover.assert_not_called()
+        discover_fn.assert_called_once_with()
+        self.assertEqual(emitted, [expected])
 
-    def test_falls_back_to_local_backend_when_engine_lacks_method(self) -> None:
-        fallback_assets = {
-            "models": [{"name": "local-cosmos"}],
-            "text_encoders": ["qwen_3_06b_base.safetensors"],
-            "vaes": ["qwen_image_vae.safetensors"],
-        }
-        dummy = self._make_dummy_viewer(object())
+    def test_emits_empty_fallback_when_discover_fn_raises(self) -> None:
+        discover_fn = MagicMock(side_effect=RuntimeError("engine scan error"))
 
-        with patch.object(
-            self.viewer_mod.local_backend,
-            "discover_local_models",
-            return_value=fallback_assets,
-        ) as mock_discover:
-            result = dummy._discover_local_assets()
+        emitted = self._run_discovery(discover_fn)
 
-        self.assertEqual(result, fallback_assets)
-        mock_discover.assert_called_once_with()
-
-    def test_falls_back_to_local_backend_when_engine_raises(self) -> None:
-        fallback_assets = {
-            "models": [],
-            "text_encoders": ["qwen.safetensors"],
-            "vaes": [],
-        }
-        engine = MagicMock()
-        engine.list_local_assets.side_effect = RuntimeError("engine scan error")
-        dummy = self._make_dummy_viewer(engine)
-
-        with (
-            patch.object(self.viewer_mod, "log_warning") as mock_warn,
-            patch.object(
-                self.viewer_mod.local_backend,
-                "discover_local_models",
-                return_value=fallback_assets,
-            ) as mock_discover,
-        ):
-            result = dummy._discover_local_assets()
-
-        self.assertEqual(result, fallback_assets)
-        mock_discover.assert_called_once_with()
-        mock_warn.assert_called_once_with("local asset scan failed")
-
-    def test_returns_empty_asset_dict_when_both_discovery_paths_fail(self) -> None:
-        engine = MagicMock()
-        engine.list_local_assets.side_effect = RuntimeError("engine scan error")
-        dummy = self._make_dummy_viewer(engine)
-
-        with (
-            patch.object(self.viewer_mod, "log_warning") as mock_warn,
-            patch.object(
-                self.viewer_mod.local_backend,
-                "discover_local_models",
-                side_effect=OSError("disk error"),
-            ),
-        ):
-            result = dummy._discover_local_assets()
-
+        discover_fn.assert_called_once_with()
         self.assertEqual(
-            result,
-            {"models": [], "text_encoders": [], "vaes": []},
+            emitted,
+            [{"models": [], "text_encoders": [], "vaes": [], "native_runtime": True}],
         )
-        self.assertEqual(mock_warn.call_count, 2)
+
+    def test_emits_empty_fallback_when_discover_fn_returns_non_dict(self) -> None:
+        for invalid_value in (None, ["not-a-dict"], "unexpected"):
+            with self.subTest(invalid_value=invalid_value):
+                discover_fn = MagicMock(return_value=invalid_value)
+
+                emitted = self._run_discovery(discover_fn)
+
+                discover_fn.assert_called_once_with()
+                self.assertEqual(
+                    emitted,
+                    [{"models": [], "text_encoders": [], "vaes": [], "native_runtime": True}],
+                )
 
 
 class TestNativeBackendCompileWarning(unittest.TestCase):
