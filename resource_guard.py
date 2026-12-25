@@ -216,10 +216,6 @@ class ResourceGuard:
         with self._lock:
             return bool(self._emergency_reason)
 
-    def emergency_reason(self) -> str:
-        with self._lock:
-            return self._emergency_reason
-
     def sample_now(self) -> ResourceSnapshot:
         """Read current VRAM, GTT, GPU busy %, temp, and System RAM with zero GPU context overhead."""
         now = time.time()

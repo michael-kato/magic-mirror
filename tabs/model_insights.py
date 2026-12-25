@@ -62,8 +62,6 @@ class ModelInsightsDrawer(QFrame):
         super().__init__(parent)
         self.setObjectName("InsightsDrawer")
         self.setMinimumWidth(300)
-        self._last_probe_report: Any = None
-        self._last_forensics: CheckpointForensics | None = None
         self._recommended_neg: str = ""
         self._recommended_combo: str = ""
         self._build_ui()
@@ -218,9 +216,7 @@ class ModelInsightsDrawer(QFrame):
         self.btn_probe.setEnabled(not busy)
 
     def set_probe_report(self, report: Any) -> None:
-        self._last_probe_report = report
         forensics = getattr(report, "forensics", None)
-        self._last_forensics = forensics
         self._update_metadata_cards(forensics)
 
         boosters: list[str] = []
@@ -250,7 +246,6 @@ class ModelInsightsDrawer(QFrame):
         self.btn_apply_combo.setEnabled(bool(self._recommended_combo))
 
     def set_forensics_report(self, forensics: CheckpointForensics) -> None:
-        self._last_forensics = forensics
         self._update_metadata_cards(forensics)
         boosters = [str(tag) for tag, _cnt in (forensics.top_trained_tags or [])[:6]]
         self._set_boosters(boosters)

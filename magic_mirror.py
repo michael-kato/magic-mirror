@@ -871,9 +871,6 @@ class MagicMirrorWindow(QMainWindow):
         dlg = HelpAboutDialog(self, initial_tab=initial_tab)
         dlg.exec()
 
-    def _show_shortcuts_dialog(self) -> None:
-        self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT)
-
     def _show_guard_dialog(self) -> None:
         dlg = SystemGuardDialog(self.engine, self.guard, parent=self)
         self._guard_dialog = dlg

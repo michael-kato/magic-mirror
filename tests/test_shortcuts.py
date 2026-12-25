@@ -60,7 +60,6 @@ def _import_magic_mirror() -> types.ModuleType:
             "BaseWorkspaceTab": QWidget,
             "ComicTab": QWidget,
             "ImageGenTab": QWidget,
-            "LabsTab": QWidget,
             "ModelViewerTab": QWidget,
             "SculptTab": QWidget,
             "TabSpec": object,
@@ -121,7 +120,7 @@ class _ShortcutTestWindow(MagicMirrorWindow):
         self.tabs = QTabWidget(self)
         self.setCentralWidget(self.tabs)
 
-        # Build 6 workspace tabs with real focusable widgets
+        # Build 5 workspace tabs with real focusable widgets
         self.image_tab = QWidget()
         img_layout = QVBoxLayout(self.image_tab)
         self.image_prompt = QLineEdit("a scenic mountain")
@@ -133,6 +132,9 @@ class _ShortcutTestWindow(MagicMirrorWindow):
         self.image_combo_readonly.addItems(["a", "b"])
         self.image_plain_edit = QPlainTextEdit("editable notes")
         self.image_text_edit = QTextEdit("rich editable notes")
+        # Mirrors ModelInsightsDrawer.txt_report (tabs/model_insights.py)
+        self.image_readonly_report = QPlainTextEdit("probe / forensics report")
+        self.image_readonly_report.setReadOnly(True)
         self.image_btn = QPushButton("Generate")
         for w in (
             self.image_prompt,
@@ -142,6 +144,7 @@ class _ShortcutTestWindow(MagicMirrorWindow):
             self.image_combo_readonly,
             self.image_plain_edit,
             self.image_text_edit,
+            self.image_readonly_report,
             self.image_btn,
         ):
             img_layout.addWidget(w)
@@ -156,22 +159,12 @@ class _ShortcutTestWindow(MagicMirrorWindow):
 
         self.sculpt_tab = QWidget()
 
-        self.labs_tab = QWidget()
-        labs_layout = QVBoxLayout(self.labs_tab)
-        self.labs_tab.txt_probe = QPlainTextEdit("probe output")
-        self.labs_tab.txt_probe.setReadOnly(True)
-        self.labs_tab.txt_diag = QPlainTextEdit("diag output")
-        self.labs_tab.txt_diag.setReadOnly(True)
-        labs_layout.addWidget(self.labs_tab.txt_probe)
-        labs_layout.addWidget(self.labs_tab.txt_diag)
-
         self._tab_by_id = {
             "image_gen": self.image_tab,
             "video_gen": self.video_tab,
             "comic_sheet": self.comic_tab,
             "model_viewer": self.viewer_tab,
             "sculpt": self.sculpt_tab,
-            "labs": self.labs_tab,
         }
         for label, tab in [
             ("Image", self.image_tab),
@@ -179,7 +172,6 @@ class _ShortcutTestWindow(MagicMirrorWindow):
             ("Comic", self.comic_tab),
             ("Viewer", self.viewer_tab),
             ("Sculpt", self.sculpt_tab),
-            ("Labs", self.labs_tab),
         ]:
             self.tabs.addTab(tab, label)
 
@@ -288,12 +280,9 @@ def test_is_typing_focus_ignores_readonly_and_non_inputs(win: _ShortcutTestWindo
     assert win._is_typing_focus() is False
     win.image_text_edit.setReadOnly(False)
 
-    # Read-only QPlainTextEdit widgets in LabsTab (txt_probe, txt_diag)
-    win.tabs.setCurrentWidget(win.labs_tab)
-    qapp.processEvents()
-    for ro_widget in (win.labs_tab.txt_probe, win.labs_tab.txt_diag):
-        _focus(qapp, ro_widget)
-        assert win._is_typing_focus() is False
+    # Read-only QPlainTextEdit widget (mirrors ModelInsightsDrawer.txt_report)
+    _focus(qapp, win.image_readonly_report)
+    assert win._is_typing_focus() is False
 
 
 def test_ctrl_z_blocked_in_line_edit_with_empty_and_nonempty_undo_stack(
@@ -346,12 +335,12 @@ def test_ctrl_z_pops_sculpt_rule_when_focus_outside_editable_inputs(
     win._start_rebuild_lora.assert_called_once()
 
 
-def test_ctrl_z_pops_sculpt_rule_when_focus_in_readonly_labs_plain_text(
+def test_ctrl_z_pops_sculpt_rule_when_focus_in_readonly_plain_text(
     win: _ShortcutTestWindow, qapp: QApplication
 ) -> None:
-    win.tabs.setCurrentWidget(win.labs_tab)
+    win.tabs.setCurrentWidget(win.image_tab)
     qapp.processEvents()
-    _focus(qapp, win.labs_tab.txt_probe)
+    _focus(qapp, win.image_readonly_report)
     _trigger(win, "Ctrl+Z", qapp)
     assert len(win.engine.sculptor.rules) == 0
     win._start_rebuild_lora.assert_called_once()
@@ -377,7 +366,7 @@ def test_ctrl_r_dispatches_by_active_tab(win: _ShortcutTestWindow, qapp: QApplic
     assert win.tabs.currentWidget() is win.video_tab
 
     win.video_tab._on_next_seed.reset_mock()
-    for tab in (win.comic_tab, win.viewer_tab, win.sculpt_tab, win.labs_tab):
+    for tab in (win.comic_tab, win.viewer_tab, win.sculpt_tab):
         win.tabs.setCurrentWidget(tab)
         _trigger(win, "Ctrl+R", qapp)
         assert win.tabs.currentWidget() is tab
@@ -411,7 +400,7 @@ def test_ctrl_s_dispatches_by_active_tab(win: _ShortcutTestWindow, qapp: QApplic
     ):
         m.reset_mock()
 
-    for tab in (win.viewer_tab, win.labs_tab):
+    for tab in (win.viewer_tab,):
         win.tabs.setCurrentWidget(tab)
         _trigger(win, "Ctrl+S", qapp)
         assert win.tabs.currentWidget() is tab
@@ -430,7 +419,7 @@ def test_ctrl_d_scoped_to_image_tab_and_handoff_preserved(
     assert win.tabs.currentWidget() is win.image_tab
 
     win.image_tab.trigger_compare.reset_mock()
-    for tab in (win.video_tab, win.comic_tab, win.viewer_tab, win.sculpt_tab, win.labs_tab):
+    for tab in (win.video_tab, win.comic_tab, win.viewer_tab, win.sculpt_tab):
         win.tabs.setCurrentWidget(tab)
         _trigger(win, "Ctrl+D", qapp)
         assert win.tabs.currentWidget() is tab
@@ -444,7 +433,7 @@ def test_ctrl_d_scoped_to_image_tab_and_handoff_preserved(
 
 
 def test_ctrl_f_scoped_to_viewer_tab(win: _ShortcutTestWindow, qapp: QApplication) -> None:
-    for tab in (win.image_tab, win.video_tab, win.comic_tab, win.sculpt_tab, win.labs_tab):
+    for tab in (win.image_tab, win.video_tab, win.comic_tab, win.sculpt_tab):
         win.tabs.setCurrentWidget(tab)
         _focus(qapp, win.image_btn)
         _trigger(win, "Ctrl+F", qapp)
@@ -466,7 +455,7 @@ def test_alt_1_to_4_scoped_to_image_tab(win: _ShortcutTestWindow, qapp: QApplica
     assert [c.args[0] for c in win.image_tab.apply_preset_index.call_args_list] == [0, 1, 2, 3]
 
     win.image_tab.apply_preset_index.reset_mock()
-    for tab in (win.video_tab, win.comic_tab, win.viewer_tab, win.sculpt_tab, win.labs_tab):
+    for tab in (win.video_tab, win.comic_tab, win.viewer_tab, win.sculpt_tab):
         win.tabs.setCurrentWidget(tab)
         for i in range(4):
             _trigger(win, f"Alt+{i + 1}", qapp)
@@ -488,7 +477,7 @@ def test_global_shortcuts_remain_active_from_any_tab(
     win.video_tab._on_generate_clicked.assert_called_once()
 
     # Escape cancels active busy job from any tab
-    win.tabs.setCurrentWidget(win.labs_tab)
+    win.tabs.setCurrentWidget(win.sculpt_tab)
     win._busy = True
     _trigger(win, "Escape", qapp)
     win._cancel_active.assert_called_once()

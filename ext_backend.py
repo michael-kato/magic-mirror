@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import gc
 import importlib
-import math
 import os
 import sys
 import time
@@ -46,11 +45,6 @@ def _resolve_ext_pkg() -> tuple[Path | None, str]:
         if child.is_dir() and (child / "sd.py").is_file() and (child / "sample.py").is_file():
             return root, child.name
     return None, ""
-
-
-def external_backend_available() -> bool:
-    root, pkg = _resolve_ext_pkg()
-    return root is not None and bool(pkg)
 
 
 def _ensure_external_imported() -> tuple[Any, Any, Any, Any, Any, Path]:

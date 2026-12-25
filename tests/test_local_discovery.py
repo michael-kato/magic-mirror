@@ -424,9 +424,7 @@ def test_magic_mirror_window_async_startup_and_manual_browse_preservation(
 
     monkeypatch.setattr("engine.discover_local_models", gated_discover)
 
-    t0 = time.perf_counter()
     win = magic_mirror.MagicMirrorWindow()
-    init_ms = (time.perf_counter() - t0) * 1000.0
     try:
         # Must stay non-blocking during __init__ even while discovery is gated
         assert win._assets_ready is False

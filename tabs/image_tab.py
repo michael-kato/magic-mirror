@@ -736,15 +736,6 @@ class ImageGenTab(BaseWorkspaceTab):
             label, cfg = self._WORKFLOW_PRESETS[idx]
             self._apply_preset(label.split()[0], cfg)
 
-    def step_delta(self, delta: int) -> None:
-        if not self._history:
-            return
-        nxt = max(0, min(len(self._history) - 1, self._step_idx + delta))
-        self.slider_step.blockSignals(True)
-        self.slider_step.setValue(nxt)
-        self.slider_step.blockSignals(False)
-        self._render_step(nxt)
-
     def stop_timers(self) -> None:
         self._stop_replay()
         self._live_timer.stop()

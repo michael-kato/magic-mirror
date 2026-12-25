@@ -923,10 +923,6 @@ class PictureTile(QFrame):
             return
         self.set_pixmap(pil_to_qpixmap(img), caption=caption, fast_scale=fast_scale, morph=morph)
 
-    def set_placeholder(self, text: str) -> None:
-        self._placeholder = text
-        self.update()
-
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         self._invalidate_scale_cache()

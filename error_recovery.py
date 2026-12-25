@@ -9,7 +9,6 @@ from logging_utils import format_diagnostics_summary, sanitize_message
 
 # HelpAboutDialog tab indices (kept decoupled from PySide6 imports)
 HELP_TAB_CHEAT_SHEET = 0
-HELP_TAB_PROMPTS = 1
 HELP_TAB_TOOLS = 2
 HELP_TAB_SHORTCUTS = 3
 

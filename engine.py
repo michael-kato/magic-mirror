@@ -459,7 +459,6 @@ class DiffusionEngine:
         self._inpaint_pipe: Any = None
         self._i2v_pipe: Any = None
         self.taesd: AutoencoderTiny | None = None
-        self.taesd_id: str | None = None
         self.model_id: str | None = None
         self.family: str = "sd15"
         self.offload_mode: str = "auto"
@@ -758,7 +757,6 @@ class DiffusionEngine:
                     if obj is not None:
                         del obj
                         setattr(self, attr, None)
-                self.taesd_id = None
                 gc.collect()
                 if self.device == "cuda":
                     torch.cuda.empty_cache()
@@ -946,11 +944,9 @@ class DiffusionEngine:
                         taesd = AutoencoderTiny.from_pretrained(taesd_id, dtype=target_dtype, local_files_only=True)
                         self.taesd = taesd.to(self.device)
                         self.taesd.eval()
-                        self.taesd_id = taesd_id
                     except Exception:
                         log_warning("preview decoder load failed")
                         self.taesd = None
-                        self.taesd_id = None
 
                 self.loading = False
                 offload_note = f" [{chosen_offload}]" if chosen_offload != "gpu" else ""
