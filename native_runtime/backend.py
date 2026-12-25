@@ -1101,7 +1101,7 @@ class _AsyncFramePresenter:
                 if ready is not None:
                     ready.synchronize()
                 if isinstance(payload, torch.Tensor):
-                    arr = payload.numpy()
+                    arr = payload.cpu().numpy() if payload.device.type != "cpu" else payload.numpy()
                     # Image.fromarray copies pixel bytes into Pillow's own buffer, so payload can be recycled safely
                     pils = [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
                     if is_pooled:
