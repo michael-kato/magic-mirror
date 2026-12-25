@@ -34,6 +34,7 @@ from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
 from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap, safe_open_image
+from .export_service import CATEGORY_VIDEOS, build_export_path, set_export_dir
 from .model_insights import ModelInsightsDrawer
 
 
@@ -301,6 +302,8 @@ class VideoGenTab(BaseWorkspaceTab):
         self.insights_drawer.probe_model_requested.connect(self.probe_model_requested.emit)
         self.insights_drawer.apply_negative_requested.connect(self._on_apply_insight_negative)
         self.insights_drawer.append_prompt_requested.connect(self._on_append_insight_prompt)
+        self.insights_drawer.toast_requested.connect(self.toast_requested.emit)
+        self.insights_drawer.recovery_requested.connect(self.recovery_requested.emit)
 
         self.workspace_splitter.addWidget(self.tile)
         self.workspace_splitter.addWidget(self.insights_drawer)
@@ -904,8 +907,24 @@ class VideoGenTab(BaseWorkspaceTab):
         if not self._active_run_id:
             self.toast_requested.emit("Generate a video clip first before exporting")
             return
+        seed = int(self._active_seeds[0]) if self._active_seeds else (
+            int(self.spin_seed.value()) if int(self.spin_seed.value()) >= 0 else None
+        )
+        slug_src = (
+            self.edit_prompt.text().strip()
+            or Path(self.selected_model_id() or str(getattr(self.engine, "model_id", "") or "")).stem
+            or "magic_mirror"
+        )
+        default_path = build_export_path(
+            CATEGORY_VIDEOS,
+            slug_src,
+            fmt,
+            seed=seed,
+            fallback="magic_mirror",
+        )
         path, _ = QFileDialog.getSaveFileName(
-            self, f"Save {fmt.upper()}", f"magic_mirror.{fmt}", f"{fmt.upper()} (*.{fmt})"
+            self, f"Save {fmt.upper()}", default_path, f"{fmt.upper()} (*.{fmt})"
         )
         if path:
+            set_export_dir(CATEGORY_VIDEOS, path)
             self.export_video_requested.emit(self._active_run_id, 0, path, int(self.spin_fps.value()))

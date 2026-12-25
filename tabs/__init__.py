@@ -19,6 +19,19 @@ from .common import (
     safe_open_image,
     safe_save_image,
 )
+from .export_service import (
+    CATEGORY_COMICS,
+    CATEGORY_IMAGES,
+    CATEGORY_LORAS,
+    CATEGORY_REPORTS,
+    CATEGORY_VIDEOS,
+    build_export_filename,
+    build_export_path,
+    build_png_info,
+    get_export_dir,
+    sanitize_slug,
+    set_export_dir,
+)
 from .guard_dialog import SystemGuardDialog
 from .image_tab import ImageGenTab
 from .model_insights import ModelInsightsDrawer
@@ -60,4 +73,15 @@ __all__ = [
     "is_video_model_meta",
     "safe_open_image",
     "safe_save_image",
+    "CATEGORY_COMICS",
+    "CATEGORY_IMAGES",
+    "CATEGORY_LORAS",
+    "CATEGORY_REPORTS",
+    "CATEGORY_VIDEOS",
+    "build_export_filename",
+    "build_export_path",
+    "build_png_info",
+    "get_export_dir",
+    "sanitize_slug",
+    "set_export_dir",
 ]

@@ -1,6 +1,7 @@
 """Comic & Character Sheet Tab — Consistent multi-panel Cosmos workflow with Shared KV & Reference Lock."""
 from __future__ import annotations
 
+import math
 import random
 import uuid
 from pathlib import Path
@@ -43,6 +44,11 @@ from .common import (
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+)
+from .export_service import (
+    CATEGORY_COMICS,
+    build_export_path,
+    set_export_dir,
 )
 
 
@@ -152,6 +158,7 @@ class ComicTab(BaseWorkspaceTab):
         self._panel_edits: list[QLineEdit] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
+        self._last_seeds: list[int] = []
         self._ref_pil: Image.Image | None = None
         self._selected_panel = 0
 
@@ -587,6 +594,7 @@ class ComicTab(BaseWorkspaceTab):
             "reference_pil": self._ref_pil,
         }
         self._final_pils = []
+        self._last_seeds = list(seeds)
         self.btn_save_page.setEnabled(False)
         self.btn_lock_sel.setEnabled(False)
         self.btn_to_vid.setEnabled(False)
@@ -631,17 +639,76 @@ class ComicTab(BaseWorkspaceTab):
         for i, t in enumerate(self._tiles):
             t.set_selected(i == idx)
 
+    def _panel_seed(self, idx: int) -> int | None:
+        if 0 <= idx < len(self._last_seeds):
+            return int(self._last_seeds[idx])
+        sv = int(self.spin_seed.value())
+        return sv if sv >= 0 else None
+
+    def _build_comic_metadata(
+        self,
+        im: Image.Image,
+        *,
+        panel_idx: int | None = None,
+        cols: int | None = None,
+    ) -> dict[str, Any]:
+        model_id = self.selected_model_id() or str(getattr(self.engine, "model_id", "") or "")
+        char_txt = self.edit_char.text().strip()
+        panel_count = len(self._final_pils) or int(self.combo_count.currentData() or 4)
+        w, h = im.size
+        meta: dict[str, Any] = {
+            "character_prompt": char_txt,
+            "negative_prompt": self.edit_neg.text().strip(),
+            "steps": int(self.spin_steps.value()),
+            "guidance_scale": float(self.spin_cfg.value()),
+            "scheduler": str(self.combo_style.currentData() or "concat_rope"),
+            "width": int(w),
+            "height": int(h),
+            "model_id": model_id,
+            "panel_count": int(panel_count),
+        }
+        if panel_idx is not None:
+            scene_txt = self._panel_edits[panel_idx].text().strip() if 0 <= panel_idx < len(self._panel_edits) else ""
+            meta["prompt"] = self._panel_prompt_text(panel_idx)
+            meta["panel_prompt"] = scene_txt
+            meta["panel_index"] = int(panel_idx + 1)
+            meta["panel_layout"] = f"panel {panel_idx + 1} of {panel_count}"
+            meta["seed"] = self._panel_seed(panel_idx)
+        else:
+            panel_prompts = [e.text().strip() for e in self._panel_edits[:panel_count]]
+            eff_cols = cols or (2 if panel_count <= 4 else 3)
+            rows = max(1, math.ceil(panel_count / eff_cols))
+            meta["prompt"] = char_txt
+            meta["panel_prompt"] = " | ".join(p for p in panel_prompts if p)
+            meta["panel_prompts"] = panel_prompts
+            meta["panel_layout"] = f"{rows}x{eff_cols} ({panel_count} panels)"
+            meta["seed"] = self._panel_seed(0)
+            if self._last_seeds:
+                meta["seeds"] = list(self._last_seeds)
+        return meta
+
     def _save_panel(self, idx: int) -> None:
         if not (0 <= idx < len(self._final_pils)):
             return
         im = self._final_pils[idx]
-        path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", f"panel_{idx + 1}.png", "PNG (*.png)")
+        meta = self._build_comic_metadata(im, panel_idx=idx)
+        slug_src = meta.get("panel_prompt") or meta.get("character_prompt") or "comic"
+        default_path = build_export_path(
+            CATEGORY_COMICS,
+            slug_src,
+            "png",
+            suffix=f"panel{idx + 1}",
+            seed=meta.get("seed"),
+            fallback=f"panel_{idx + 1}",
+        )
+        path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", default_path, "PNG (*.png)")
         if not path:
             return
-        err = safe_save_image(im, path)
+        err = safe_save_image(im, path, metadata=meta)
         if err is not None:
             self.recovery_requested.emit(err, lambda i=idx: self._save_panel(i))
             return
+        set_export_dir(CATEGORY_COMICS, path)
         self.toast_requested.emit(f"Saved {Path(path).name}")
 
     def _panel_prompt_text(self, idx: int) -> str:
@@ -681,14 +748,25 @@ class ComicTab(BaseWorkspaceTab):
     def _on_save_page(self) -> None:
         if not self._final_pils:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Composed Comic Page", "comic_page.png", "PNG (*.png)")
+        slug_src = self.edit_char.text().strip() or "comic_page"
+        default_path = build_export_path(
+            CATEGORY_COMICS,
+            slug_src,
+            "png",
+            suffix="page",
+            seed=self._panel_seed(0),
+            fallback="comic_page",
+        )
+        path, _ = QFileDialog.getSaveFileName(self, "Save Composed Comic Page", default_path, "PNG (*.png)")
         if not path:
             return
         cols = 2 if len(self._final_pils) <= 4 else 3
         labels = [f"Panel {i + 1}" for i in range(len(self._final_pils))] if self.chk_labels.isChecked() else None
         page = compose_comic_page(self._final_pils, cols=cols, labels=labels)
-        err = safe_save_image(page, path)
+        meta = self._build_comic_metadata(page, cols=cols)
+        err = safe_save_image(page, path, metadata=meta)
         if err is not None:
             self.recovery_requested.emit(err, self._on_save_page)
             return
+        set_export_dir(CATEGORY_COMICS, path)
         self.toast_requested.emit(f"Saved comic page: {Path(path).name}")
