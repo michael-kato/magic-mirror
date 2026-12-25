@@ -519,6 +519,13 @@ class ComicTab(BaseWorkspaceTab):
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
 
+    def select_model_by_id(self, model_id: str) -> bool:
+        idx = self.combo_model.findData(model_id)
+        if idx >= 0:
+            self.combo_model.setCurrentIndex(idx)
+            return True
+        return False
+
     def _rebuild_panel_slots(self, count: int) -> None:
         old_texts = [e.text() for e in self._panel_edits]
         while self.panel_prompt_lay.count():

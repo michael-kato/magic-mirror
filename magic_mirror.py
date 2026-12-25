@@ -1164,9 +1164,10 @@ class MagicMirrorWindow(QMainWindow):
         if self._pending_select_model_path:
             target_path = self._pending_select_model_path
             self._pending_select_model_path = ""
-            selected = self.image_tab.select_model_by_id(target_path)
-            self.video_tab.select_model_by_id(target_path)
-            if selected:
+            selected_img = self.image_tab.select_model_by_id(target_path)
+            selected_vid = self.video_tab.select_model_by_id(target_path)
+            selected_comic = self.comic_tab.select_model_by_id(target_path)
+            if selected_img or selected_vid or selected_comic:
                 self._show_toast(f"Model ready: {Path(target_path).name}")
         if not self._busy:
             if not self._refresh_hw_pill():
