@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap, safe_open_image
 
 
 class VideoGenTab(BaseWorkspaceTab):
@@ -593,8 +593,14 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _on_pick_start_frame(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Video Start Frame", "", "Images (*.png *.jpg *.jpeg *.webp)")
-        if path:
-            self.set_start_frame(Image.open(path), Path(path).name)
+        if not path:
+            return
+        img, err = safe_open_image(path, convert_rgb=True)
+        if err is not None or img is None:
+            if err is not None:
+                self.recovery_requested.emit(err, self._on_pick_start_frame)
+            return
+        self.set_start_frame(img, Path(path).name)
 
     def _on_clear_start_frame(self) -> None:
         self._input_pil = None

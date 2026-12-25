@@ -9,6 +9,7 @@ from typing import Any
 from PIL import Image
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -31,7 +32,19 @@ from native_runtime.backend import classify_local_model
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .common import (
+    TILE_ACTION_COMPARE,
+    TILE_ACTION_COPY,
+    TILE_ACTION_INPUT,
+    TILE_ACTION_SAVE,
+    TILE_ACTION_SEND_VIDEO,
+    BaseWorkspaceTab,
+    PictureTile,
+    is_video_model_meta,
+    pil_to_qpixmap,
+    safe_open_image,
+    safe_save_image,
+)
 
 
 STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -118,6 +131,7 @@ class ComicTab(BaseWorkspaceTab):
     generate_comic_requested = Signal(object)              # dict of comic run kwargs
     cancel_requested = Signal()
     send_frame_to_video_requested = Signal(object, str)    # (PIL, label)
+    compare_panel_requested = Signal(str)                  # panel prompt for A/B compare
     toast_requested = Signal(str)
 
     def __init__(
@@ -492,8 +506,14 @@ class ComicTab(BaseWorkspaceTab):
 
     def _on_pick_ref(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Character Reference Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
-        if path:
-            self.set_reference_image(Image.open(path), Path(path).name)
+        if not path:
+            return
+        img, err = safe_open_image(path, convert_rgb=True)
+        if err is not None or img is None:
+            if err is not None:
+                self.recovery_requested.emit(err, self._on_pick_ref)
+            return
+        self.set_reference_image(img, Path(path).name)
 
     def _on_lock_selected_panel(self) -> None:
         if 0 <= self._selected_panel < len(self._final_pils):
@@ -592,21 +612,45 @@ class ComicTab(BaseWorkspaceTab):
         for i, t in enumerate(self._tiles):
             t.set_selected(i == idx)
 
+    def _save_panel(self, idx: int) -> None:
+        if not (0 <= idx < len(self._final_pils)):
+            return
+        im = self._final_pils[idx]
+        path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", f"panel_{idx + 1}.png", "PNG (*.png)")
+        if not path:
+            return
+        err = safe_save_image(im, path)
+        if err is not None:
+            self.recovery_requested.emit(err, lambda i=idx: self._save_panel(i))
+            return
+        self.toast_requested.emit(f"Saved {Path(path).name}")
+
+    def _panel_prompt_text(self, idx: int) -> str:
+        char_txt = self.edit_char.text().strip()
+        scene_txt = self._panel_edits[idx].text().strip() if 0 <= idx < len(self._panel_edits) else ""
+        if char_txt and scene_txt:
+            return f"{char_txt}, {scene_txt}"
+        return char_txt or scene_txt
+
     def _on_tile_context(self, idx: int, action: str) -> None:
         self._on_tile_clicked(idx)
         if not (0 <= idx < len(self._final_pils)):
             return
         im = self._final_pils[idx]
-        if action == "save":
-            path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", f"panel_{idx + 1}.png", "PNG (*.png)")
-            if path:
-                im.save(path)
-                self.toast_requested.emit(f"Saved {Path(path).name}")
-        elif action == "use_i2i":
+        if action == TILE_ACTION_SAVE:
+            self._save_panel(idx)
+        elif action == TILE_ACTION_COPY:
+            QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
+            self.toast_requested.emit(f"Copied Panel {idx + 1} to clipboard")
+        elif action == TILE_ACTION_INPUT:
             self.set_reference_image(im, f"Panel {idx + 1}")
             self.toast_requested.emit(f"Locked Panel {idx + 1} as character reference")
-        elif action == "to_video":
-            self.send_frame_to_video_requested.emit(im, f"Comic Panel {idx + 1}")
+        elif action == TILE_ACTION_SEND_VIDEO:
+            self.send_frame_to_video_requested.emit(im.copy(), f"Comic Panel {idx + 1}")
+            self.toast_requested.emit(f"Sent Panel {idx + 1} to Video Start Frame (I2V)")
+        elif action == TILE_ACTION_COMPARE:
+            self.compare_panel_requested.emit(self._panel_prompt_text(idx))
+            self.toast_requested.emit(f"Comparing Panel {idx + 1} vs Original")
 
     def _on_send_selected_to_video(self) -> None:
         if 0 <= self._selected_panel < len(self._final_pils):
@@ -624,5 +668,8 @@ class ComicTab(BaseWorkspaceTab):
         cols = 2 if len(self._final_pils) <= 4 else 3
         labels = [f"Panel {i + 1}" for i in range(len(self._final_pils))] if self.chk_labels.isChecked() else None
         page = compose_comic_page(self._final_pils, cols=cols, labels=labels)
-        page.save(path)
+        err = safe_save_image(page, path)
+        if err is not None:
+            self.recovery_requested.emit(err, self._on_save_page)
+            return
         self.toast_requested.emit(f"Saved comic page: {Path(path).name}")

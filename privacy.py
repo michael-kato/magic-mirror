@@ -37,8 +37,19 @@ def configure_privacy_env() -> None:
         os.environ[key] = val
 
 
-def _private_excepthook(exc_type: type[BaseException], _exc_val: BaseException, _exc_tb: object) -> None:
-    """Emit only the exception class name without paths, prompts, or local usage context."""
+from logging_utils import (
+    clear_diagnostic_entries,
+    get_diagnostic_entries,
+    install_qt_log_handler,
+    record_diagnostic,
+    register_ui_error_callback,
+    sanitize_message,
+)
+
+
+def _private_excepthook(exc_type: type[BaseException], exc_val: BaseException, _exc_tb: object) -> None:
+    """Record a sanitized in-memory summary and emit only the exception class name to stderr."""
+    record_diagnostic("privacy_excepthook", exc_type.__name__, str(exc_val or ""), level="error")
     try:
         sys.stderr.write(f"[error] {exc_type.__name__}\n")
         sys.stderr.flush()
@@ -104,13 +115,8 @@ def configure_private_logging() -> None:
 
 
 def install_qt_privacy_handler() -> None:
-    """Suppress Qt console/journald diagnostic messages that could contain file paths or UI state."""
-    try:
-        from PySide6.QtCore import qInstallMessageHandler
-
-        qInstallMessageHandler(lambda *_args: None)
-    except Exception:
-        pass
+    """Suppress Qt console/journald output while recording sanitized critical messages in memory."""
+    install_qt_log_handler()
 
 
 def log_generic_warning(category: str) -> None:
