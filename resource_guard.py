@@ -750,7 +750,7 @@ class MemoryWatchdogContext:
         lbl = f"{self.context}:{step_tag}" if step_tag else self.context
         return assert_memory_safe(lbl, check_gpu=self.check_gpu)
 
-    def __enter__(self) -> "MemoryWatchdogContext":
+    def __enter__(self) -> MemoryWatchdogContext:
         protect_host_from_oom()
         if self.check_gpu:
             apply_safe_vram_ceiling(self.vram_fraction, reserve_gb=self.vram_reserve_gb)

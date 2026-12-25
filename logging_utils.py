@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 import contextlib
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import logging
 import os
 from pathlib import Path
@@ -101,7 +101,7 @@ def record_diagnostic(
 ) -> DiagnosticEntry:
     """Append a sanitized diagnostic record to the bounded in-memory ring buffer."""
     entry = DiagnosticEntry(
-        timestamp=datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
+        timestamp=datetime.now(UTC).strftime("%H:%M:%SZ"),
         source=str(source or "app"),
         level=str(level or "error"),
         category=str(category or "Error"),
