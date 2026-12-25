@@ -4,6 +4,7 @@ Reuses our optimized DiTBlock (fused self-attn QKV + pre-split 3D RoPE + TeaCach
 """
 from __future__ import annotations
 
+import gc
 import math
 import time
 from typing import Any, Callable
@@ -14,7 +15,15 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 
 from gpu_accel import has_active_hooks
-from resource_guard import apply_safe_vram_ceiling, compute_video_token_count, get_safe_video_token_limit
+from resource_guard import (
+    MemoryWatchdogContext,
+    apply_safe_vram_ceiling,
+    assert_memory_safe,
+    assert_ram_for_file,
+    compute_video_token_count,
+    emergency_release_memory,
+    get_safe_video_token_limit,
+)
 
 from .cosmos_dit import (
     DiTBlock,
@@ -26,6 +35,7 @@ from .cosmos_dit import (
     VideoRopePosition3DEmb,
     _BlockSegment,
 )
+from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
 from .sampler import CancelledError, _make_seeded_noise
 
 
@@ -110,8 +120,14 @@ class CosmosPredict2VideoDiT(nn.Module):
                 runner = torch.compile(seg, mode=self._compile_mode, dynamic=self._compile_dynamic)
                 self._compiled_segments[key] = runner
             return runner(h, t_emb, context, rope[0], rope[1], adaln_lora)
+        is_gpu_video = (h.device.type == "cuda") and (h.shape[1] > 1)
         for bi in range(start, end):
             h = self.blocks[bi](h, t_emb, context, rope, adaln_lora)
+            if is_gpu_video and ((bi + 1) % 4 == 0):
+                # Periodic AMD GPU command-ring drain + <0.3ms sysfs OOM check prevents desktop freezes
+                torch.cuda.synchronize()
+                time.sleep(0.002)
+                assert_memory_safe(f"cosmos_video_block_{bi}")
         return h
 
     def unpatchify(self, x: torch.Tensor) -> torch.Tensor:
@@ -145,9 +161,11 @@ class CosmosPredict2VideoDiT(nn.Module):
         context: torch.Tensor,
         cond_mask_inv: torch.Tensor | None = None,
         *,
-        cache_state: dict[str, Any] | None = None,
+        cache_state: LiteCaState | None = None,
         use_cache: bool = False,
-        cache_range: tuple[int, int] = (4, 24),
+        step_idx: int = 0,
+        record_anchor: bool = True,
+        has_i2v_frame0: bool | None = None,
     ) -> torch.Tensor:
         """
         x_lat: (B, 16, T, H, W) scaled model input
@@ -186,27 +204,34 @@ class CosmosPredict2VideoDiT(nn.Module):
             h = h.float()
 
         n_b = len(self.blocks)
-        c_start = max(1, min(n_b - 2, int(cache_range[0])))
-        c_end = max(c_start + 1, min(n_b - 1, int(cache_range[1])))
         use_compiled = self._compile_enabled and (h.device.type == "cuda") and (not has_active_hooks(self.blocks))
 
-        if cache_state is not None:
+        if isinstance(cache_state, LiteCaState):
+            c_start, c_end = cache_state.cache_range
+            i2v_f0 = (cond_mask_inv is not None) if has_i2v_frame0 is None else bool(has_i2v_frame0)
             h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, use_compiled)
-            h_mid_in = h
-            prev_delta = cache_state.get("delta")
-            if use_cache and isinstance(prev_delta, torch.Tensor) and prev_delta.shape == h.shape:
-                h = h_mid_in + prev_delta
+            if use_cache and cache_state.can_predict(h.shape):
+                h = h + cache_state.predict_delta(step_idx, has_i2v_frame0=i2v_f0)
+            elif record_anchor:
+                h_mid_in = h
+                cache_state.begin_anchor(h_mid_in, step_idx, has_i2v_frame0=i2v_f0, defer_c_res=True)
+                is_gpu_video = (h.device.type == "cuda") and (h.shape[1] > 1)
+                for bi in range(c_start, c_end):
+                    h = self.blocks[bi].forward_with_liteca(
+                        h, t_emb, context, rope, adaln_lora, cache_state, bi - c_start
+                    )
+                    if is_gpu_video and ((bi + 1) % 4 == 0):
+                        torch.cuda.synchronize()
+                        time.sleep(0.002)
+                        assert_memory_safe(f"cosmos_video_liteca_block_{bi}")
+                cache_state.finish_anchor(true_delta=(h - h_mid_in).detach())
             else:
                 h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, use_compiled)
-                cache_state["delta"] = (h - h_mid_in).detach()
             h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, use_compiled)
         elif use_compiled:
-            h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, True)
-            h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, True)
-            h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, True)
+            h = self._run_block_range(0, n_b, h, t_emb, context, rope, adaln_lora, True)
         else:
-            for blk in self.blocks:
-                h = blk(h, t_emb, context, rope, adaln_lora)
+            h = self._run_block_range(0, n_b, h, t_emb, context, rope, adaln_lora, False)
 
         out = self.final_layer(h.to(context.dtype), t_emb, adaln_lora)
         return self.unpatchify(out)[:, :, :orig_t, :orig_h, :orig_w]
@@ -214,6 +239,7 @@ class CosmosPredict2VideoDiT(nn.Module):
 
 def load_cosmos_video_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> CosmosPredict2VideoDiT:
     """Load cosmos_predict2_2B_video2world_*.safetensors purely with PyTorch."""
+    assert_ram_for_file(path, "load_cosmos_video_dit")
     sd = safetensors_load_file(path, device="cpu")
     clean_sd: dict[str, torch.Tensor] = {}
     for k, v in sd.items():
@@ -251,7 +277,14 @@ def load_cosmos_video_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> Cos
     model.pos_embedder.register_buffer("dim_spatial_range", torch.arange(0, dim_h, 2)[: (dim_h // 2)].float() / dim_h, persistent=False)
     model.pos_embedder.register_buffer("dim_temporal_range", torch.arange(0, dim_t, 2)[: (dim_t // 2)].float() / dim_t, persistent=False)
     model.to(dtype=dtype).eval()
-    model.prepare_for_inference()
+    del sd, clean_sd
+    gc.collect()
+    # Skip duplicating ~704 MB of _qkv_fused weights on <=18 GB GPUs to preserve VRAM headroom
+    try:
+        if torch.cuda.is_available() and (torch.cuda.mem_get_info()[1] / (1024.0**3)) > 18.0:
+            model.prepare_for_inference()
+    except Exception:
+        pass
     return model
 
 
@@ -275,7 +308,6 @@ def sample_cosmos_video_streaming(
     num_frames: int,
     steps: int,
     cfg: float,
-    cfg_cutoff: float,
     half_step_cfg: bool,
     use_teacache: bool,
     device: torch.device,
@@ -284,6 +316,8 @@ def sample_cosmos_video_streaming(
     emit_video_preview: Callable[[torch.Tensor, float, str, int, int], None],
     cond_frame0_lat_in: torch.Tensor | None = None,
     sampler_name: str = "res_multistep",
+    liteca_mode: str = "balanced",
+    liteca_config: LiteCaConfig | None = None,
 ) -> torch.Tensor:
     """
     Pure-PyTorch FLOW_COSMOS sampler for Cosmos-Predict2 2B Video2World (T2V & I2V).
@@ -293,9 +327,9 @@ def sample_cosmos_video_streaming(
     t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
     lh, lw = height // 8, width // 8
 
-    # Hard GPU-hang safety guard: prevent oversized 3D attention launches on <=16 GB GPUs
+    # Hard GPU-hang & OOM safety guard: prevent oversized 3D attention launches on <=16 GB GPUs
     if device.type == "cuda":
-        apply_safe_vram_ceiling(0.85)
+        apply_safe_vram_ceiling(0.75, reserve_gb=2.5)
         n_tokens = compute_video_token_count(width, height, num_frames) * max(1, batch_size)
         max_tokens = get_safe_video_token_limit()
         if n_tokens > max_tokens:
@@ -303,9 +337,9 @@ def sample_cosmos_video_streaming(
                 f"Blocked video generation ({num_frames}f @ {width}×{height}, batch={batch_size} -> {n_tokens:,} 3D tokens > safe GPU limit {max_tokens:,}). "
                 f"Use 640×384 (up to 33 frames) or lower resolution/frames to prevent a GPU hang."
             )
+        assert_memory_safe("cosmos_video_preflight")
 
     sigmas = build_cosmos_sigmas(steps)
-    cutoff_step = int(math.ceil(steps * max(0.0, min(1.0, cfg_cutoff))))
 
     init_noise = _make_seeded_noise((batch_size, 16, t_lat, lh, lw), seeds, offset=0).to(device=device, dtype=torch.float32)
     # COSMOS_RFLOW noise_scaling: x_start = sigma_max * noise
@@ -324,8 +358,28 @@ def sample_cosmos_video_streaming(
 
     emit_video_preview(init_noise, 0, "noise", width, height)
 
-    cache_pos: dict[str, Any] = {}
-    cache_neg: dict[str, Any] = {}
+    use_liteca = bool(use_teacache) and str(liteca_mode or "balanced").lower() != "off"
+    lc_cfg: LiteCaConfig | None = None
+    lc_sched: LiteCaSchedule | None = None
+    cache_pos: LiteCaState | None = None
+    cache_neg: LiteCaState | None = None
+    if use_liteca:
+        lc_cfg = liteca_config or LiteCaConfig.from_mode(liteca_mode, is_video=True)
+        if lc_cfg.mode == "off":
+            use_liteca = False
+        else:
+            t_flow_schedule = [float(s / (s + 1.0)) for s in sigmas[:-1]]
+            lc_sched = LiteCaSchedule.from_dit(
+                dit,
+                t_flow_schedule,
+                lc_cfg,
+                include_zero_t=has_i2v,
+                device=device,
+                dtype=dtype,
+            )
+            cache_pos = LiteCaState(lc_sched, lc_cfg)
+            cache_neg = LiteCaState(lc_sched, lc_cfg)
+
     has_distinct_cond = bool((cond_pos.float() - cond_neg.float()).abs().max().item() > 1e-6)
     use_res_multistep = str(sampler_name or "res_multistep").lower() in ("res_multistep", "res", "default")
     old_denoised: torch.Tensor | None = None
@@ -340,94 +394,133 @@ def sample_cosmos_video_streaming(
     def _phi2(h_val: float) -> float:
         return (_phi1(h_val) - 1.0) / h_val
 
-    with torch.inference_mode():
-        for step_i in range(steps):
-            if cancel_event.is_set():
-                raise CancelledError("Cancelled")
-
-            sigma = float(sigmas[step_i])
-            sigma_next = float(sigmas[step_i + 1])
-            t_flow = sigma / (sigma + 1.0)
-
-            # Build per-frame timesteps (B, T_lat): 0.0 on I2V frame 0, t_flow on generated frames
-            t_vec = torch.full((batch_size, t_lat), t_flow, device=device, dtype=torch.float32)
-            x_model_in = x * (1.0 - t_flow)
-            if has_i2v and frame0_clean is not None:
-                t_vec[:, 0] = 0.0
-                x_model_in[:, :, :1] = frame0_clean
-
-            is_final_polish = step_i >= steps - 2
-            can_cache = use_teacache and (not is_final_polish) and (step_i >= 2) and (step_i % 2 == 1)
-
-            v_pos = dit(
-                x_model_in.to(dtype=dtype),
-                t_vec,
-                cond_pos,
-                cond_mask_inv=cond_mask_inv,
-                cache_state=(cache_pos if use_teacache else None),
-                use_cache=can_cache,
-            ).float()
-            x0_pos = x * (1.0 - t_flow) - v_pos * t_flow
-            if has_i2v and frame0_clean is not None:
-                x0_pos[:, :, :1] = frame0_clean
-
-            allow_cfg = has_distinct_cond and cfg > 1.01 and step_i < cutoff_step
-            if allow_cfg:
-                if half_step_cfg and step_i < steps:
-                    emit_video_preview(x0_pos, step_i + 0.5, "vid·½", width, height)
+    try:
+        with MemoryWatchdogContext(
+            cancel_event=cancel_event,
+            context="cosmos_video",
+            check_gpu=(device.type == "cuda"),
+            vram_fraction=0.75,
+            vram_reserve_gb=2.5,
+        ) as watchdog, torch.inference_mode():
+            for step_i in range(steps):
                 if cancel_event.is_set():
+                    if watchdog.abort_reason:
+                        raise RuntimeError(watchdog.abort_reason)
                     raise CancelledError("Cancelled")
-                v_neg = dit(
+                watchdog.check_or_raise(f"step_{step_i}")
+
+                sigma = float(sigmas[step_i])
+                sigma_next = float(sigmas[step_i + 1])
+                t_flow = sigma / (sigma + 1.0)
+
+                # Build per-frame timesteps (B, T_lat): 0.0 on I2V frame 0, t_flow on generated frames
+                t_vec = torch.full((batch_size, t_lat), t_flow, device=device, dtype=torch.float32)
+                x_model_in = x * (1.0 - t_flow)
+                if has_i2v and frame0_clean is not None:
+                    t_vec[:, 0] = 0.0
+                    x_model_in[:, :, :1] = frame0_clean
+
+                allow_cfg = has_distinct_cond and cfg > 1.01
+
+                can_cache = False
+                record_anchor = False
+                if use_liteca and lc_cfg is not None and cache_pos is not None and cache_neg is not None:
+                    is_final_polish = step_i >= max(0, steps - lc_cfg.polish_steps)
+                    neg_ready = (not allow_cfg) or (cache_neg.anchor_step is not None and cache_neg.anchor_step == cache_pos.anchor_step)
+                    errs = [e for e in (cache_pos.last_rel_error, cache_neg.last_rel_error if allow_cfg else None) if e is not None]
+                    joint_err = max(errs) if errs else None
+                    can_cache = neg_ready and should_skip_step(
+                        step_i,
+                        steps,
+                        lc_cfg,
+                        cache_pos.anchor_step,
+                        last_rel_error=joint_err,
+                    )
+                    # Record anchors starting 2 steps before warmup ends so TTC is calibrated before first skip
+                    record_anchor = (not is_final_polish) and (step_i >= max(0, lc_cfg.warmup_steps - 2))
+
+                v_pos = dit(
                     x_model_in.to(dtype=dtype),
                     t_vec,
-                    cond_neg,
+                    cond_pos,
                     cond_mask_inv=cond_mask_inv,
-                    cache_state=(cache_neg if use_teacache else None),
+                    cache_state=(cache_pos if use_liteca else None),
                     use_cache=can_cache,
+                    step_idx=step_i,
+                    record_anchor=record_anchor,
+                    has_i2v_frame0=has_i2v,
                 ).float()
-                x0_neg = x * (1.0 - t_flow) - v_neg * t_flow
+                x0_pos = x * (1.0 - t_flow) - v_pos * t_flow
                 if has_i2v and frame0_clean is not None:
-                    x0_neg[:, :, :1] = frame0_clean
-                denoised = x0_neg + cfg * (x0_pos - x0_neg)
-            else:
-                denoised = x0_pos
+                    x0_pos[:, :, :1] = frame0_clean
 
-            if has_i2v and frame0_clean is not None:
-                denoised[:, :, :1] = frame0_clean
+                if allow_cfg:
+                    if half_step_cfg and step_i < steps:
+                        emit_video_preview(x0_pos, step_i + 0.5, "vid·½", width, height)
+                    if cancel_event.is_set():
+                        raise CancelledError("Cancelled")
+                    v_neg = dit(
+                        x_model_in.to(dtype=dtype),
+                        t_vec,
+                        cond_neg,
+                        cond_mask_inv=cond_mask_inv,
+                        cache_state=(cache_neg if use_liteca else None),
+                        use_cache=can_cache,
+                        step_idx=step_i,
+                        record_anchor=record_anchor,
+                        has_i2v_frame0=has_i2v,
+                    ).float()
+                    x0_neg = x * (1.0 - t_flow) - v_neg * t_flow
+                    if has_i2v and frame0_clean is not None:
+                        x0_neg[:, :, :1] = frame0_clean
+                    denoised = x0_neg + cfg * (x0_pos - x0_neg)
+                else:
+                    denoised = x0_pos
 
-            # Deterministic EDM step: 2nd-order RES exponential multistep (default) or 1st-order Euler
-            if sigma_next <= 1e-6:
-                x = denoised
-            elif use_res_multistep and old_denoised is not None and old_sigma_down is not None and step_i > 0:
-                t_cur = _t_fn(sigma)
-                t_old = _t_fn(old_sigma_down)
-                t_nxt = _t_fn(sigma_next)
-                t_prv = _t_fn(float(sigmas[step_i - 1]))
-                h_step = t_nxt - t_cur
-                c2 = (t_prv - t_old) / h_step
-                phi1_v = _phi1(-h_step)
-                phi2_v = _phi2(-h_step)
-                b1 = phi1_v - phi2_v / c2
-                b2 = phi2_v / c2
-                x = math.exp(-h_step) * x + h_step * (b1 * denoised + b2 * old_denoised)
                 if has_i2v and frame0_clean is not None:
-                    x[:, :, :1] = frame0_clean
-            else:
-                d = (x - denoised) / max(sigma, 1e-6)
-                x = x + d * (sigma_next - sigma)
-                if has_i2v and frame0_clean is not None:
-                    x[:, :, :1] = frame0_clean
+                    denoised[:, :, :1] = frame0_clean
 
-            old_denoised = denoised
-            old_sigma_down = sigma_next
+                # Deterministic EDM step: 2nd-order RES exponential multistep (default) or 1st-order Euler
+                if sigma_next <= 1e-6:
+                    x = denoised
+                elif use_res_multistep and old_denoised is not None and old_sigma_down is not None and step_i > 0:
+                    t_cur = _t_fn(sigma)
+                    t_old = _t_fn(old_sigma_down)
+                    t_nxt = _t_fn(sigma_next)
+                    t_prv = _t_fn(float(sigmas[step_i - 1]))
+                    h_step = t_nxt - t_cur
+                    c2 = (t_prv - t_old) / h_step
+                    phi1_v = _phi1(-h_step)
+                    phi2_v = _phi2(-h_step)
+                    b1 = phi1_v - phi2_v / c2
+                    b2 = phi2_v / c2
+                    x = math.exp(-h_step) * x + h_step * (b1 * denoised + b2 * old_denoised)
+                    if has_i2v and frame0_clean is not None:
+                        x[:, :, :1] = frame0_clean
+                else:
+                    d = (x - denoised) / max(sigma, 1e-6)
+                    x = x + d * (sigma_next - sigma)
+                    if has_i2v and frame0_clean is not None:
+                        x[:, :, :1] = frame0_clean
 
-            step_done = step_i + 1
-            # Drain GPU command ring every step + brief cooperative yield so desktop compositor never starves/hangs
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-                time.sleep(0.005)
-            if step_done < steps:
-                tag = "vid·⚡" if can_cache else "vid·tae"
-                emit_video_preview(denoised, step_done, tag, width, height)
+                old_denoised = denoised
+                old_sigma_down = sigma_next
+
+                step_done = step_i + 1
+                # Drain GPU command ring every step + brief cooperative yield so desktop compositor never starves/hangs
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                    time.sleep(0.005)
+                if step_done < steps:
+                    tag = "vid·⚡" if can_cache else "vid·tae"
+                    emit_video_preview(denoised, step_done, tag, width, height)
+    finally:
+        if cache_pos is not None:
+            cache_pos.clear()
+        if cache_neg is not None:
+            cache_neg.clear()
+        if lc_sched is not None:
+            lc_sched.clear()
+        emergency_release_memory()
 
     return x

@@ -2,9 +2,8 @@
 Pure-PyTorch Flow-Matching (CONST) sampler with native real-time streaming:
   - Default: deterministic euler / simple (with shift=3.0 for Cosmos DiT)
   - Also supports: euler_a, dpmpp_2m, er_sde, ddim
-  - Native Progressive Coarse-to-Fine (256 -> 512 -> target)
-  - Native Early-Only CFG (cfg_cutoff)
-  - Native CFG Half-Step Streaming (streams positive x0 at step + 0.5)
+  - Full CFG on every step at native target resolution (zero trajectory-altering shortcuts)
+  - Lossless CFG Half-Step Preview (streams positive x0 at step + 0.5)
 """
 from __future__ import annotations
 
@@ -16,6 +15,9 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from resource_guard import MemoryWatchdogContext, emergency_release_memory
+
+from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
 from .wan_vae import Wan21LatentFormat, latent_to_rgb_pils
 
 
@@ -48,62 +50,6 @@ def build_flow_sigmas(
     return torch.tensor(sigs, dtype=torch.float32)
 
 
-def build_progressive_stages(width: int, height: int, total_steps: int) -> list[tuple[int, int, int, int]]:
-    """Build coarse-to-fine resolution stages: (stage_w, stage_h, start_step, end_step)."""
-    max_side = max(width, height)
-    if total_steps < 6 or max_side < 512:
-        return [(width, height, 0, total_steps)]
-
-    def _snap(val: float) -> int:
-        return max(256, (int(round(val)) // 32) * 32)
-
-    aspect = height / max(1.0, float(width))
-    if max_side <= 576:
-        raw_sizes = [(_snap(width * 0.5), _snap(width * 0.5 * aspect)), (width, height)]
-        fracs = [0.42, 0.58]
-    elif max_side <= 832:
-        raw_sizes = [
-            (_snap(256 if width >= height else 256 / aspect), _snap(256 * aspect if width >= height else 256)),
-            (_snap(width * 0.67), _snap(height * 0.67)),
-            (width, height),
-        ]
-        # Proven A/B sweet spot: fast 256p + rich 512p + crisp 3-step 768p polish (faster & equally sharp!)
-        fracs = [0.28, 0.48, 0.24]
-    else:
-        raw_sizes = [
-            (_snap(320 if width >= height else 320 / aspect), _snap(320 * aspect if width >= height else 320)),
-            (_snap(width * 0.62), _snap(height * 0.62)),
-            (width, height),
-        ]
-        fracs = [0.25, 0.48, 0.27]
-
-    unique_sizes: list[tuple[int, int]] = []
-    unique_fracs: list[float] = []
-    for sz, fr in zip(raw_sizes, fracs):
-        if unique_sizes and unique_sizes[-1] == sz:
-            unique_fracs[-1] += fr
-        else:
-            unique_sizes.append(sz)
-            unique_fracs.append(fr)
-
-    if len(unique_sizes) == 1:
-        return [(width, height, 0, total_steps)]
-
-    total_f = sum(unique_fracs)
-    stages: list[tuple[int, int, int, int]] = []
-    cur = 0
-    for i, (sz, fr) in enumerate(zip(unique_sizes, unique_fracs)):
-        if i == len(unique_sizes) - 1:
-            end = total_steps
-        else:
-            n_st = max(2, int(round(total_steps * (fr / total_f))))
-            end = min(total_steps - (len(unique_sizes) - 1 - i) * 2, cur + n_st)
-        if end > cur:
-            stages.append((sz[0], sz[1], cur, end))
-            cur = end
-    return stages if stages else [(width, height, 0, total_steps)]
-
-
 def _make_seeded_noise(shape: tuple[int, ...], seeds: list[int], offset: int = 0) -> torch.Tensor:
     slices = []
     for s in seeds:
@@ -126,8 +72,6 @@ def sample_flow_streaming(
     steps: int,
     cfg: float,
     sampler_name: str,
-    progressive: bool,
-    cfg_cutoff: float,
     half_step_cfg: bool,
     preview_stage: str,
     step_delay_ms: int,
@@ -137,14 +81,17 @@ def sample_flow_streaming(
     emit_preview: Callable[[torch.Tensor, float, str, int, int], None],
     emit_crisp_stage: Callable[[torch.Tensor, float, str, int, int], None] | None = None,
     has_fast_tae: bool = False,
-    use_teacache: bool = True,
+    use_teacache: bool = False,
     base_latent_in: torch.Tensor | None = None,
     denoise_strength: float = 1.0,
     shift: float = 3.0,
     multiplier: float = 1.0,
+    liteca_mode: str = "balanced",
+    liteca_config: LiteCaConfig | None = None,
 ) -> torch.Tensor:
     """
-    Run pure-PyTorch flow-matching sampling and return final denoised latent in process_in space.
+    Run pure-PyTorch flow-matching sampling at native target resolution with full CFG
+    on every step, returning final denoised latent in process_in space.
     """
     batch_size = len(seeds)
     downscale = 8
@@ -157,178 +104,204 @@ def sample_flow_streaming(
     if base_latent_in is not None and denoise_strength < 0.999:
         effective_steps = max(1, int(round(steps * denoise_strength)))
         start_idx = max(0, steps - effective_steps)
-        stages = [(width, height, start_idx, steps)]
-    elif progressive:
-        stages = build_progressive_stages(width, height, steps)
-    else:
-        stages = [(width, height, 0, steps)]
-
-    cutoff_step = int(math.ceil(steps * max(0.0, min(1.0, cfg_cutoff))))
 
     # Initial noise preview (Step 0)
-    st0_w, st0_h, _, _ = stages[0]
-    init_shape = (batch_size, latent_ch, 1, st0_h // downscale, st0_w // downscale)
+    lh, lw = height // downscale, width // downscale
+    init_shape = (batch_size, latent_ch, 1, lh, lw)
     init_noise = _make_seeded_noise(init_shape, seeds, offset=0).to(device=device, dtype=torch.float32)
-    emit_preview(init_noise, 0, "noise", st0_w, st0_h)
+    emit_preview(init_noise, 0, "noise", width, height)
 
-    x: torch.Tensor | None = None
-    last_x0: torch.Tensor | None = None
     crisp_reached = False
     rng_sde = torch.Generator(device="cpu").manual_seed(int(seeds[0]) + 7777)
 
-    with torch.inference_mode():
-        for si, (sw, sh, s0, s1) in enumerate(stages):
+    use_liteca = (
+        bool(use_teacache)
+        and str(liteca_mode or "balanced").lower() != "off"
+        and hasattr(dit, "t_embedder")
+        and hasattr(dit, "blocks")
+    )
+    lc_cfg: LiteCaConfig | None = None
+    lc_sched: LiteCaSchedule | None = None
+    if use_liteca:
+        lc_cfg = liteca_config or LiteCaConfig.from_mode(liteca_mode, is_video=False)
+        if lc_cfg.mode == "off":
+            use_liteca = False
+        else:
+            t_schedule = [float(s) * float(multiplier) for s in full_sigmas[:-1]]
+            lc_sched = LiteCaSchedule.from_dit(
+                dit,
+                t_schedule,
+                lc_cfg,
+                include_zero_t=False,
+                device=device,
+                dtype=dtype,
+            )
+
+    x: torch.Tensor | None = None
+    cache_pos: LiteCaState | None = None
+    cache_neg: LiteCaState | None = None
+    try:
+        with MemoryWatchdogContext(
+            cancel_event=cancel_event,
+            context="cosmos_image",
+            check_gpu=(device.type == "cuda"),
+            vram_fraction=0.75,
+            vram_reserve_gb=2.5,
+        ) as watchdog, torch.inference_mode():
             if cancel_event.is_set():
+                if watchdog.abort_reason:
+                    raise RuntimeError(watchdog.abort_reason)
                 raise CancelledError("Cancelled")
+            watchdog.check_or_raise("init")
 
-            is_last = si == len(stages) - 1
-            st_tag = f"{sw}p" if len(stages) > 1 else ""
-            lh, lw = sh // downscale, sw // downscale
-            sig0 = float(full_sigmas[s0])
-
-            if si == 0:
-                if base_latent_in is not None:
-                    lat0 = base_latent_in.to(device=device, dtype=torch.float32)
-                    x = sig0 * init_noise + (1.0 - sig0) * lat0
-                else:
-                    # Pure txt2img at sigma_max == 1.0 -> x = init_noise
-                    x = init_noise
+            sig0 = float(full_sigmas[start_idx])
+            if base_latent_in is not None:
+                lat0 = base_latent_in.to(device=device, dtype=torch.float32)
+                x = sig0 * init_noise + (1.0 - sig0) * lat0
             else:
-                # Upscale clean x0 prediction cleanly into next stage resolution & re-noise to sig0
-                assert last_x0 is not None
-                up_2d = F.interpolate(last_x0[:, :, 0].float(), size=(lh, lw), mode="bilinear", align_corners=False)
-                up_x0 = up_2d.unsqueeze(2)
-                n_stage = _make_seeded_noise(up_x0.shape, seeds, offset=1000 * (si + 1)).to(device=device, dtype=torch.float32)
-                x = sig0 * n_stage + (1.0 - sig0) * up_x0
+                x = init_noise
 
             old_denoised: torch.Tensor | None = None
             h_last: float = 0.0
-            cache_pos: dict[str, Any] = {}
-            cache_neg: dict[str, Any] = {}
-            cache_cfg: dict[str, Any] = {}
+            if use_liteca and lc_sched is not None and lc_cfg is not None:
+                cache_pos = LiteCaState(lc_sched, lc_cfg)
+                cache_neg = LiteCaState(lc_sched, lc_cfg)
 
-            for local_i, g_step in enumerate(range(s0, s1)):
-                if cancel_event.is_set():
-                    raise CancelledError("Cancelled")
+            try:
+                for local_i, g_step in enumerate(range(start_idx, steps)):
+                    if cancel_event.is_set():
+                        if watchdog.abort_reason:
+                            raise RuntimeError(watchdog.abort_reason)
+                        raise CancelledError("Cancelled")
+                    watchdog.check_or_raise(f"step_{g_step}")
 
-                sigma = float(full_sigmas[g_step])
-                sigma_next = float(full_sigmas[g_step + 1])
-                t_vec = torch.full((batch_size,), sigma * multiplier, device=device, dtype=torch.float32)
+                    sigma = float(full_sigmas[g_step])
+                    sigma_next = float(full_sigmas[g_step + 1])
+                    t_vec = torch.full((batch_size,), sigma * multiplier, device=device, dtype=torch.float32)
 
-                # Lossless TeaCache: cache middle blocks [4..24] on alternating mid-stage steps
-                # Never cache on first stage (already ~85ms), stage entry, or final 2 polish steps!
-                is_final_polish = g_step >= steps - 2
-                can_cache = (
-                    use_teacache
-                    and (si > 0 or len(stages) == 1)
-                    and (not is_final_polish)
-                    and (local_i > 0)
-                    and (local_i % 2 == 1)
-                )
+                    allow_cfg = cfg > 1.01
+                    want_half_step = allow_cfg and half_step_cfg and g_step < steps and (has_fast_tae or not crisp_reached)
+                    # Batched CFG is mathematically identical to separate pos/neg passes; keep pos/neg separate when LiteCa is opted in
+                    use_batched_cfg = allow_cfg and (not want_half_step) and (not use_liteca)
 
-                allow_cfg = cfg > 1.01 and g_step < cutoff_step
-                want_half_step = allow_cfg and half_step_cfg and g_step < steps and (has_fast_tae or not crisp_reached)
+                    can_cache = False
+                    record_anchor = False
+                    if use_liteca and lc_cfg is not None and cache_pos is not None and cache_neg is not None:
+                        is_final_polish = g_step >= max(0, steps - lc_cfg.polish_steps)
+                        pos_anchor = cache_pos.anchor_step
+                        neg_ready = (not allow_cfg) or (cache_neg.anchor_step is not None and cache_neg.anchor_step == pos_anchor)
+                        errs = [e for e in (cache_pos.last_rel_error, cache_neg.last_rel_error if allow_cfg else None) if e is not None]
+                        joint_err = max(errs) if errs else None
+                        can_cache = neg_ready and should_skip_step(
+                            g_step,
+                            steps,
+                            lc_cfg,
+                            pos_anchor,
+                            local_step=local_i,
+                            last_rel_error=joint_err,
+                        )
+                        record_anchor = (not is_final_polish) and (g_step >= max(0, lc_cfg.warmup_steps - 2))
 
-                if allow_cfg and not want_half_step:
-                    # Batched CFG (single 2*B pass) when half-step streaming isn't needed — better GPU occupancy on AMD & NVIDIA!
-                    x_dt = x.to(dtype=dtype)
-                    v_both = dit(
-                        torch.cat([x_dt, x_dt], dim=0),
-                        torch.cat([t_vec, t_vec], dim=0),
-                        torch.cat([cond_pos, cond_neg], dim=0),
-                        cache_state=(cache_cfg if use_teacache else None),
-                        use_cache=can_cache,
-                    ).float()
-                    v_pos, v_neg = v_both.chunk(2, dim=0)
-                    x0_pos = x - sigma * v_pos
-                    x0_neg = x - sigma * v_neg
-                    denoised = x0_neg + cfg * (x0_pos - x0_neg)
-                else:
-                    # Positive pass FIRST
-                    v_pos = dit(
-                        x.to(dtype=dtype),
-                        t_vec,
-                        cond_pos,
-                        cache_state=(cache_pos if use_teacache else None),
-                        use_cache=can_cache,
-                    ).float()
-                    x0_pos = x - sigma * v_pos
-
-                    if allow_cfg:
-                        if want_half_step:
-                            htag = f"{st_tag}·½" if st_tag else "cfg½"
-                            emit_preview(x0_pos, g_step + 0.5, htag, sw, sh)
-                        if cancel_event.is_set():
-                            raise CancelledError("Cancelled")
-                        v_neg = dit(
-                            x.to(dtype=dtype),
-                            t_vec,
-                            cond_neg,
-                            cache_state=(cache_neg if use_teacache else None),
-                            use_cache=can_cache,
+                    if use_batched_cfg:
+                        x_dt = x.to(dtype=dtype)
+                        v_both = dit(
+                            torch.cat([x_dt, x_dt], dim=0),
+                            torch.cat([t_vec, t_vec], dim=0),
+                            torch.cat([cond_pos, cond_neg], dim=0),
                         ).float()
+                        v_pos, v_neg = v_both.chunk(2, dim=0)
+                        x0_pos = x - sigma * v_pos
                         x0_neg = x - sigma * v_neg
                         denoised = x0_neg + cfg * (x0_pos - x0_neg)
                     else:
-                        denoised = x0_pos
+                        v_pos = dit(
+                            x.to(dtype=dtype),
+                            t_vec,
+                            cond_pos,
+                            cache_state=(cache_pos if use_liteca else None),
+                            use_cache=can_cache,
+                            step_idx=g_step,
+                            record_anchor=record_anchor,
+                        ).float()
+                        x0_pos = x - sigma * v_pos
 
-                last_x0 = denoised
+                        if allow_cfg:
+                            if want_half_step:
+                                emit_preview(x0_pos, g_step + 0.5, "cfg½", width, height)
+                            if cancel_event.is_set():
+                                raise CancelledError("Cancelled")
+                            v_neg = dit(
+                                x.to(dtype=dtype),
+                                t_vec,
+                                cond_neg,
+                                cache_state=(cache_neg if use_liteca else None),
+                                use_cache=can_cache,
+                                step_idx=g_step,
+                                record_anchor=record_anchor,
+                            ).float()
+                            x0_neg = x - sigma * v_neg
+                            denoised = x0_neg + cfg * (x0_pos - x0_neg)
+                        else:
+                            denoised = x0_pos
 
-                # Step integration
-                if sigma_next <= 1e-6:
-                    x = denoised
-                elif sampler_name == "euler_a":
-                    # Ancestral step: deterministic jump + small injected noise
-                    s_up = min(sigma_next, math.sqrt(max(0.0, (sigma_next**2) * (sigma**2 - sigma_next**2) / max(sigma**2, 1e-8))))
-                    s_down = math.sqrt(max(0.0, sigma_next**2 - s_up**2))
-                    d = (x - denoised) / max(sigma, 1e-6)
-                    x = x + d * (s_down - sigma)
-                    if s_up > 1e-6:
-                        eps = torch.randn(x.shape, generator=rng_sde, dtype=torch.float32).to(device=device)
-                        x = x + eps * s_up
-                elif sampler_name == "dpmpp_2m" and old_denoised is not None and h_last > 1e-6:
-                    t_cur = -math.log(max(sigma, 1e-6))
-                    t_nxt = -math.log(max(sigma_next, 1e-6))
-                    h = t_nxt - t_cur
-                    r = h_last / max(h, 1e-6)
-                    denoised_d = (1.0 + 1.0 / (2.0 * r)) * denoised - (1.0 / (2.0 * r)) * old_denoised
-                    x = (sigma_next / max(sigma, 1e-6)) * x - math.expm1(-h) * denoised_d
-                    h_last = h
-                elif sampler_name == "er_sde":
-                    # Smooth stochastic exponential-integrator flow step
-                    d = (x - denoised) / max(sigma, 1e-6)
-                    dt = sigma_next - sigma
-                    x = x + d * dt
-                    if sigma_next > 0.08:
-                        s_noise = 0.12 * math.sqrt(abs(dt) * sigma_next)
-                        eps = torch.randn(x.shape, generator=rng_sde, dtype=torch.float32).to(device=device)
-                        x = x + eps * s_noise
-                else:
-                    # Deterministic Euler / DDIM (default! Fast, clean, monotonic)
-                    d = (x - denoised) / max(sigma, 1e-6)
-                    x = x + d * (sigma_next - sigma)
-                    if sampler_name == "dpmpp_2m":
-                        h_last = (-math.log(max(sigma_next, 1e-6))) - (-math.log(max(sigma, 1e-6)))
+                    # Step integration
+                    if sigma_next <= 1e-6:
+                        x = denoised
+                    elif sampler_name == "euler_a":
+                        s_up = min(sigma_next, math.sqrt(max(0.0, (sigma_next**2) * (sigma**2 - sigma_next**2) / max(sigma**2, 1e-8))))
+                        s_down = math.sqrt(max(0.0, sigma_next**2 - s_up**2))
+                        d = (x - denoised) / max(sigma, 1e-6)
+                        x = x + d * (s_down - sigma)
+                        if s_up > 1e-6:
+                            eps = torch.randn(x.shape, generator=rng_sde, dtype=torch.float32).to(device=device)
+                            x = x + eps * s_up
+                    elif sampler_name == "dpmpp_2m" and old_denoised is not None and h_last > 1e-6:
+                        t_cur = -math.log(max(sigma, 1e-6))
+                        t_nxt = -math.log(max(sigma_next, 1e-6))
+                        h = t_nxt - t_cur
+                        r = h_last / max(h, 1e-6)
+                        denoised_d = (1.0 + 1.0 / (2.0 * r)) * denoised - (1.0 / (2.0 * r)) * old_denoised
+                        x = (sigma_next / max(sigma, 1e-6)) * x - math.expm1(-h) * denoised_d
+                        h_last = h
+                    elif sampler_name == "er_sde":
+                        d = (x - denoised) / max(sigma, 1e-6)
+                        dt = sigma_next - sigma
+                        x = x + d * dt
+                        if sigma_next > 0.08:
+                            s_noise = 0.12 * math.sqrt(abs(dt) * sigma_next)
+                            eps = torch.randn(x.shape, generator=rng_sde, dtype=torch.float32).to(device=device)
+                            x = x + eps * s_noise
+                    else:
+                        # Deterministic Euler / DDIM (default! Fast, clean, monotonic)
+                        d = (x - denoised) / max(sigma, 1e-6)
+                        x = x + d * (sigma_next - sigma)
+                        if sampler_name == "dpmpp_2m":
+                            h_last = (-math.log(max(sigma_next, 1e-6))) - (-math.log(max(sigma, 1e-6)))
 
-                old_denoised = denoised
+                    old_denoised = denoised
 
-                step_done = g_step + 1
-                if not (is_last and step_done >= steps):
-                    use_x0 = preview_stage == "x0"
-                    target = denoised if use_x0 else x
-                    # With 4.3x faster 2D WanVAE (17ms @256p, 63ms @512p, 150ms @768p),
-                    # run the REAL neural WanVAE progressively on EVERY >=512p step!
-                    # Keep 256p on instant 0.3ms latent_rgb so early high-sigma fog stays super clean.
-                    if emit_crisp_stage is not None and max(sw, sh) >= 512:
-                        suffix = "tae" if has_fast_tae else "vae"
-                        tag = f"{st_tag}·{suffix}" if st_tag else suffix
-                        emit_crisp_stage(denoised, step_done, tag, sw, sh)
-                        crisp_reached = True
-                    elif not crisp_reached:
-                        lbl = f"{st_tag}·⚡" if (can_cache and st_tag) else (st_tag if st_tag else ("x0" if use_x0 else "xt"))
-                        emit_preview(target, step_done, lbl, sw, sh)
-                    if step_delay_ms > 0:
-                        time.sleep(min(2.0, step_delay_ms / 1000.0))
+                    step_done = g_step + 1
+                    if step_done < steps:
+                        use_x0 = preview_stage == "x0"
+                        target = denoised if use_x0 else x
+                        if emit_crisp_stage is not None and max(width, height) >= 512:
+                            tag = "tae" if has_fast_tae else "vae"
+                            emit_crisp_stage(denoised, step_done, tag, width, height)
+                            crisp_reached = True
+                        elif not crisp_reached:
+                            lbl = "x0" if use_x0 else "xt"
+                            emit_preview(target, step_done, lbl, width, height)
+                        if step_delay_ms > 0:
+                            time.sleep(min(2.0, step_delay_ms / 1000.0))
+            finally:
+                if cache_pos is not None:
+                    cache_pos.clear()
+                if cache_neg is not None:
+                    cache_neg.clear()
+    finally:
+        if lc_sched is not None:
+            lc_sched.clear()
+        emergency_release_memory()
 
     assert x is not None
     return x

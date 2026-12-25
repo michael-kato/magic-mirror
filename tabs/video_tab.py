@@ -171,8 +171,12 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_res = QLabel("Resolution")
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
-        for w, h in ((640, 384), (512, 512), (704, 416), (480, 640), (384, 640)):
+        for w, h in ((832, 480), (960, 544), (1024, 576), (704, 416), (640, 384), (512, 512), (480, 640), (384, 640)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
+        self.combo_res.setToolTip(
+            "Cosmos 720p checkpoints need >=832×480 (13–17f) or 1024×576 (9f) for crisp detail; "
+            "480p checkpoints work cleanly at 640×384 (up to 25–33f)."
+        )
         self.combo_res.setFixedWidth(116)
 
         lbl_st = QLabel("Steps")
@@ -190,18 +194,17 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_cfg.setValue(6.5)
         self.spin_cfg.setFixedWidth(66)
 
-        self.combo_cfg_cutoff = QComboBox()
-        self.combo_cfg_cutoff.addItem("CFG: Always", 1.0)
-        self.combo_cfg_cutoff.addItem("CFG: First 50%", 0.50)
-        self.combo_cfg_cutoff.addItem("CFG: First 35%", 0.35)
-        self.combo_cfg_cutoff.setCurrentIndex(0)
-        self.combo_cfg_cutoff.setFixedWidth(122)
-
         self.chk_half_step = QCheckBox("½-Step")
         self.chk_half_step.setChecked(True)
-        self.chk_teacache = QCheckBox("Fast Cache")
+        self.chk_half_step.setToolTip(
+            "Lossless live preview: shows the positive-pass preview halfway through each full CFG step."
+        )
+        self.chk_teacache = QCheckBox("LiteCa Cache (Exp)")
         self.chk_teacache.setChecked(False)
-        self.chk_teacache.setToolTip("Off by default for realistic motion (skips middle DiT blocks on alternating steps when enabled)")
+        self.chk_teacache.setToolTip(
+            "Experimental opt-in speed cache (OFF by default for maximum quality & motion fidelity). "
+            "Low-rank AdaLN gate caching + online TTC (~160 MB cache VRAM)."
+        )
 
         vrow.addWidget(lbl_fr)
         vrow.addWidget(self.spin_frames)
@@ -213,7 +216,6 @@ class VideoGenTab(BaseWorkspaceTab):
         vrow.addWidget(self.spin_steps)
         vrow.addWidget(lbl_cfg)
         vrow.addWidget(self.spin_cfg)
-        vrow.addWidget(self.combo_cfg_cutoff)
         vrow.addWidget(self.chk_half_step)
         vrow.addWidget(self.chk_teacache)
         vrow.addStretch(1)
@@ -338,6 +340,11 @@ class VideoGenTab(BaseWorkspaceTab):
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
 
+        self.combo_liteca_mode = QComboBox()
+        self.combo_liteca_mode.addItem("LiteCa Balanced (K=2)", "balanced")
+        self.combo_liteca_mode.addItem("LiteCa Fast (K=2, 2× skip)", "fast")
+        self.combo_liteca_mode.setToolTip("Select LiteCa caching aggressiveness when LiteCa Cache is enabled.")
+
         dl.addWidget(QLabel("Seed"), 0, 0)
         dl.addWidget(self.spin_seed, 0, 1)
         dl.addWidget(QLabel("Avoid"), 0, 2)
@@ -347,6 +354,8 @@ class VideoGenTab(BaseWorkspaceTab):
         dl.addWidget(self.combo_te, 1, 1, 1, 2)
         dl.addWidget(QLabel("VAE"), 1, 3)
         dl.addWidget(self.combo_vae, 1, 4, 1, 2)
+        dl.addWidget(QLabel("LiteCa Mode"), 2, 0)
+        dl.addWidget(self.combo_liteca_mode, 2, 1, 1, 2)
         root.addWidget(self.drawer)
 
     # ------------------------------------------------------------------
@@ -447,12 +456,6 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_fps.setValue(int(preset.get("default_fps", 16)))
             self.spin_steps.setValue(int(preset.get("default_steps", 24)))
             self.spin_cfg.setValue(float(preset.get("default_cfg", 6.5)))
-            if "default_cfg_cutoff" in preset:
-                cc = float(preset["default_cfg_cutoff"])
-                for i in range(self.combo_cfg_cutoff.count()):
-                    if abs(float(self.combo_cfg_cutoff.itemData(i)) - cc) < 0.05:
-                        self.combo_cfg_cutoff.setCurrentIndex(i)
-                        break
             if "default_teacache" in preset:
                 self.chk_teacache.setChecked(bool(preset["default_teacache"]))
             dw = int(preset.get("default_width", 640))
@@ -509,12 +512,6 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps.setValue(int(cfg["steps"]))
         if "cfg" in cfg:
             self.spin_cfg.setValue(float(cfg["cfg"]))
-        if "cfg_cutoff" in cfg:
-            cc = float(cfg["cfg_cutoff"])
-            for i in range(self.combo_cfg_cutoff.count()):
-                if abs(float(self.combo_cfg_cutoff.itemData(i)) - cc) < 0.05:
-                    self.combo_cfg_cutoff.setCurrentIndex(i)
-                    break
         if "teacache" in cfg:
             self.chk_teacache.setChecked(bool(cfg["teacache"]))
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
@@ -564,10 +561,9 @@ class VideoGenTab(BaseWorkspaceTab):
             "input_image_pil": self._input_pil,
             "emit_pil": True,
             "capture_spatial_attn": False,
-            "progressive": False,
-            "cfg_cutoff": float(self.combo_cfg_cutoff.currentData() or 1.0),
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
             "teacache": bool(self.chk_teacache.isChecked()),
+            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
             "crisp_stages": True,
         }
         self.generate_requested.emit(kw)

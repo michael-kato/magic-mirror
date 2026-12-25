@@ -14,6 +14,7 @@ Provides:
 """
 from __future__ import annotations
 
+import gc
 import os
 import threading
 import time
@@ -22,26 +23,30 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+class MemorySafetyError(RuntimeError):
+    """Raised when live System RAM, GPU VRAM, or AMD GTT spillover crosses safety limits."""
+
+
 @dataclass
 class GuardPolicy:
     """Configurable safety reserves (in GiB) to protect desktop compositor & Linux kernel."""
 
     enabled: bool = True
     # Pre-flight minimum free headroom required AFTER estimated job cost (or before starting)
-    min_vram_free_gb: float = 2.0
-    min_ram_avail_gb: float = 4.0
+    min_vram_free_gb: float = 2.5
+    min_ram_avail_gb: float = 6.0
     # Strict background auto-resolve gate (defers if another workstream is active)
-    bg_min_vram_free_gb: float = 3.2
+    bg_min_vram_free_gb: float = 3.5
     bg_max_gpu_busy_pct: int = 60
     # Contention warning/block when another process is hammering the GPU before a new heavy job
     max_other_gpu_busy_pct: int = 88
     # Emergency mid-run abort thresholds (sustained for `emergency_strikes` consecutive polls)
-    emergency_vram_free_gb: float = 0.85
-    emergency_ram_avail_gb: float = 2.0
-    emergency_gtt_spill_gb: float = 4.5
+    emergency_vram_free_gb: float = 1.25
+    emergency_ram_avail_gb: float = 4.0
+    emergency_gtt_spill_gb: float = 3.0
     emergency_strikes: int = 2
     # PyTorch per-process VRAM ceiling fraction (raises clean Python OOM before starving compositor)
-    process_vram_fraction: float = 0.85
+    process_vram_fraction: float = 0.75
     # Hard 3D video self-attention token cap on <=18 GB GPUs (prevents AMD ROCm GPU ring hangs)
     max_safe_video_tokens_16g: int = 9000
 
@@ -352,6 +357,7 @@ class ResourceGuard:
         is_video: bool = False,
         is_background: bool = False,
         snippet_count: int = 1,
+        use_liteca: bool = False,
     ) -> PreflightDecision:
         """
         Estimate VRAM & System RAM needed for `action` and compare against live system headroom.
@@ -472,7 +478,7 @@ class ResourceGuard:
                     False,
                     "block",
                     f"Blocked video run ({frames}f @ {width}×{height} = {tokens:,} 3D tokens > safe limit {max_toks:,}).",
-                    suggestion="Use 640×384 (up to 33 frames) or lower frames/resolution to prevent an AMD ROCm GPU hang.",
+                    suggestion="Use 832×480 (up to 17f), 1024×576 (9f), or 640×384 (up to 33f) to stay safely within 16 GB ROCm limits.",
                     estimated_vram_gb=est_vram,
                     snapshot=snap,
                 )
@@ -480,6 +486,9 @@ class ResourceGuard:
             # 5D DiT temporal attention (scales super-linearly with 3D tokens) + 3D Causal VAE decode
             tok_scale = (tokens / 6720.0) ** 1.35
             est_vram = 1.2 + 2.8 * tok_scale + 1.5 * mpix
+            if use_liteca:
+                # LiteCa K=2 compact cache (~0.18 GB total across pos/neg at 640x384x25f)
+                est_vram += 0.18 * max(1.0, tokens / 6720.0)
             if not model_loaded:
                 est_vram += 4.5
             if snap.vram_free_gb is not None and (snap.vram_free_gb - est_vram) < p.min_vram_free_gb:
@@ -541,19 +550,239 @@ def get_safe_video_token_limit(vram_total_gb: float | None = None, default_16g: 
     return 24000
 
 
-def apply_safe_vram_ceiling(fraction: float = 0.85) -> bool:
+def apply_safe_vram_ceiling(fraction: float = 0.75, reserve_gb: float = 2.5) -> bool:
     """
-    Ask PyTorch to cap per-process VRAM allocation at `fraction` of physical VRAM
-    so Python raises a clean OOM instead of starving the Linux desktop compositor.
+    Ask PyTorch to cap per-process VRAM allocation well below physical VRAM so Python
+    raises a clean OOM instead of starving the Linux desktop compositor or triggering
+    AMD GTT spillover into System RAM.
+    Dynamically accounts for VRAM already used by other desktop processes via sysfs.
     Safe no-op if CUDA/ROCm is unavailable.
     """
     try:
         import torch
 
         if torch.cuda.is_available() and hasattr(torch.cuda, "set_per_process_memory_fraction"):
-            frac = max(0.50, min(0.95, float(fraction)))
+            frac = max(0.35, min(0.85, float(fraction)))
+            # Dynamically subtract desktop compositor VRAM from allowed fraction
+            gpu_dev, _ = _discover_drm_gpu_device()
+            if gpu_dev is not None:
+                vt_b = _read_int_file(gpu_dev / "mem_info_vram_total")
+                vu_b = _read_int_file(gpu_dev / "mem_info_vram_used")
+                if vt_b is not None and vt_b > 0 and vu_b is not None:
+                    total_gb = vt_b / (1024.0**3)
+                    used_sys_gb = vu_b / (1024.0**3)
+                    self_res_gb = torch.cuda.memory_reserved(0) / (1024.0**3)
+                    other_gb = max(0.0, used_sys_gb - self_res_gb)
+                    max_allowed_gb = max(2.0, total_gb - other_gb - max(1.0, float(reserve_gb)))
+                    dyn_frac = max(0.35, min(frac, max_allowed_gb / total_gb))
+                    frac = dyn_frac
             torch.cuda.set_per_process_memory_fraction(frac, 0)
             return True
     except Exception:
         pass
     return False
+
+
+_OOM_ADJ_SET = False
+_SHARED_GUARD: ResourceGuard | None = None
+
+
+def _get_shared_guard() -> ResourceGuard:
+    global _SHARED_GUARD
+    if _SHARED_GUARD is None:
+        _SHARED_GUARD = ResourceGuard()
+    return _SHARED_GUARD
+
+
+def protect_host_from_oom(oom_score_adj: int = 500) -> bool:
+    """
+    Raise this Python process's Linux OOM score (+500) so if the system ever runs
+    low on memory (especially on 0-swap machines), the kernel terminates only this
+    process rather than freezing or killing the desktop compositor.
+    """
+    global _OOM_ADJ_SET
+    if _OOM_ADJ_SET:
+        return True
+    try:
+        p = Path("/proc/self/oom_score_adj")
+        if p.is_file():
+            val = max(0, min(1000, int(oom_score_adj)))
+            cur = int(p.read_text(encoding="ascii").strip())
+            if cur < val:
+                p.write_text(str(val), encoding="ascii")
+            _OOM_ADJ_SET = True
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def emergency_release_memory() -> None:
+    """Best-effort immediate release of Python & GPU caching allocator memory."""
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def assert_memory_safe(
+    context: str = "",
+    *,
+    min_ram_avail_gb: float | None = None,
+    min_vram_free_gb: float | None = None,
+    max_gtt_used_gb: float | None = None,
+    check_gpu: bool = True,
+    guard: ResourceGuard | None = None,
+) -> ResourceSnapshot:
+    """
+    Fast (<0.3 ms) synchronous RAM / VRAM / GTT safety check via /proc/meminfo & sysfs.
+    Never initializes ROCm/CUDA. Raises MemorySafetyError immediately before OOM/freeze.
+    """
+    g = guard or _get_shared_guard()
+    if not g.policy.enabled:
+        return g.sample_now()
+
+    snap = g.sample_now()
+    p = g.policy
+    ctx = f" [{context}]" if context else ""
+
+    # On 0-swap Linux machines, require a stricter System RAM floor so the kernel never locks up
+    no_swap = snap.swap_total_gb < 0.5
+    ram_floor = float(min_ram_avail_gb if min_ram_avail_gb is not None else p.emergency_ram_avail_gb)
+    if no_swap:
+        ram_floor = max(ram_floor, 4.0)
+
+    if snap.ram_total_gb > 0 and snap.ram_avail_gb < ram_floor:
+        emergency_release_memory()
+        raise MemorySafetyError(
+            f"OOM safeguard aborted{ctx}: System RAM critically low "
+            f"({snap.ram_avail_gb:.2f} GB available < {ram_floor:.1f} GB floor; swap={snap.swap_total_gb:.1f} GB)."
+        )
+
+    if check_gpu:
+        vram_floor = float(min_vram_free_gb if min_vram_free_gb is not None else p.emergency_vram_free_gb)
+        gtt_cap = float(max_gtt_used_gb if max_gtt_used_gb is not None else p.emergency_gtt_spill_gb)
+        if snap.vram_free_gb is not None and snap.vram_free_gb < vram_floor:
+            emergency_release_memory()
+            raise MemorySafetyError(
+                f"OOM safeguard aborted{ctx}: GPU VRAM critically low "
+                f"({snap.vram_free_gb:.2f} GB free < {vram_floor:.2f} GB reserve; used={snap.vram_used_gb:.2f} GB)."
+            )
+        if snap.gtt_used_gb is not None and snap.gtt_used_gb >= gtt_cap:
+            # GTT spillover >= cap means AMD ROCm is spilling VRAM into System RAM
+            if snap.vram_free_gb is None or snap.vram_free_gb < (p.min_vram_free_gb + 0.5):
+                emergency_release_memory()
+                raise MemorySafetyError(
+                    f"OOM safeguard aborted{ctx}: Heavy AMD GTT GPU→RAM spillover "
+                    f"({snap.gtt_used_gb:.2f} GB >= {gtt_cap:.1f} GB cap, VRAM free={snap.vram_free_gb or 0.0:.2f} GB)."
+                )
+    return snap
+
+
+def assert_ram_for_file(
+    path: str | Path,
+    context: str = "load_model",
+    *,
+    multiplier: float = 1.6,
+    min_ram_avail_gb: float = 6.0,
+) -> ResourceSnapshot:
+    """Verify enough free System RAM exists BEFORE reading a multi-GB checkpoint file."""
+    protect_host_from_oom()
+    snap = assert_memory_safe(context, min_ram_avail_gb=min_ram_avail_gb, check_gpu=False)
+    try:
+        p = Path(path)
+        if p.is_file() and snap.ram_total_gb > 0:
+            file_gb = p.stat().st_size / (1024.0**3)
+            needed_gb = file_gb * max(1.0, float(multiplier))
+            if (snap.ram_avail_gb - needed_gb) < min_ram_avail_gb:
+                raise MemorySafetyError(
+                    f"OOM safeguard blocked [{context}] ({p.name}, {file_gb:.1f} GB): "
+                    f"needs ~{needed_gb:.1f} GB RAM + {min_ram_avail_gb:.1f} GB reserve, "
+                    f"but only {snap.ram_avail_gb:.1f} GB RAM is available."
+                )
+    except MemorySafetyError:
+        raise
+    except Exception:
+        pass
+    return snap
+
+
+class MemoryWatchdogContext:
+    """
+    Lightweight per-job RAM/VRAM/GTT watchdog context manager for both GUI and CLI/script runs.
+    Polls /proc/meminfo & sysfs every `interval_s` and triggers `cancel_event` immediately
+    if memory crosses critical thresholds mid-run.
+    """
+
+    def __init__(
+        self,
+        cancel_event: Any | None = None,
+        *,
+        context: str = "gpu_job",
+        interval_s: float = 0.5,
+        check_gpu: bool = True,
+        vram_fraction: float = 0.75,
+        vram_reserve_gb: float = 2.5,
+    ) -> None:
+        self.cancel_event = cancel_event
+        self.context = context
+        self.interval_s = max(0.2, float(interval_s))
+        self.check_gpu = bool(check_gpu)
+        self.vram_fraction = float(vram_fraction)
+        self.vram_reserve_gb = float(vram_reserve_gb)
+        self.abort_reason: str = ""
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def check_or_raise(self, step_tag: str = "") -> ResourceSnapshot:
+        if self.abort_reason:
+            raise MemorySafetyError(self.abort_reason)
+        lbl = f"{self.context}:{step_tag}" if step_tag else self.context
+        return assert_memory_safe(lbl, check_gpu=self.check_gpu)
+
+    def __enter__(self) -> "MemoryWatchdogContext":
+        protect_host_from_oom()
+        if self.check_gpu:
+            apply_safe_vram_ceiling(self.vram_fraction, reserve_gb=self.vram_reserve_gb)
+        assert_memory_safe(f"{self.context}:start", check_gpu=self.check_gpu)
+        self._stop_ev.clear()
+
+        def _watch() -> None:
+            strikes = 0
+            while not self._stop_ev.is_set():
+                try:
+                    assert_memory_safe(self.context, check_gpu=self.check_gpu)
+                    strikes = 0
+                except MemorySafetyError as exc:
+                    strikes += 1
+                    if strikes >= 2:
+                        self.abort_reason = str(exc)
+                        if self.cancel_event is not None and hasattr(self.cancel_event, "set"):
+                            try:
+                                self.cancel_event.set()
+                            except Exception:
+                                pass
+                        return
+                except Exception:
+                    pass
+                self._stop_ev.wait(self.interval_s)
+
+        self._thread = threading.Thread(target=_watch, name=f"OOMWatch-{self.context}", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self._stop_ev.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if exc_type is not None:
+            emergency_release_memory()
+        return False

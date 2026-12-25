@@ -12,3 +12,4 @@ model_roots.json
 *.mp4
 *.gif
 .DS_Store
+.cache

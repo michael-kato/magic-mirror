@@ -4,6 +4,8 @@ Adapted from Wan-Video/Wan2.1 (Apache 2.0).
 """
 from __future__ import annotations
 
+import gc
+import time
 from typing import Any
 
 import numpy as np
@@ -12,6 +14,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file as safetensors_load_file
+
+from resource_guard import assert_memory_safe, assert_ram_for_file
 
 CACHE_T = 2
 
@@ -454,6 +458,58 @@ class Decoder3d(nn.Module):
                 x = layer(x)
         return x
 
+    def _run_up(
+        self,
+        layer_idx: int,
+        x_ref: list[torch.Tensor | None],
+        feat_cache: list[Any] | None,
+        feat_idx: list[int] | None,
+        out_chunks: list[torch.Tensor],
+    ) -> None:
+        x = x_ref[0]
+        x_ref[0] = None
+        assert x is not None
+        if layer_idx >= len(self.upsamples):
+            for layer in self.head:
+                if isinstance(layer, CausalConv3d) and feat_cache is not None and feat_idx is not None:
+                    idx = feat_idx[0]
+                    cache_x = _next_causal_cache(feat_cache[idx], x)
+                    x = layer(x, feat_cache[idx])
+                    feat_cache[idx] = cache_x
+                    feat_idx[0] += 1
+                else:
+                    x = layer(x)
+            out_chunks.append(x.cpu())
+            del x
+            return
+
+        layer = self.upsamples[layer_idx]
+        x = layer(x, feat_cache, feat_idx) if feat_cache is not None else layer(x)
+
+        # Match ComfyUI WanVAE: split temporal batches >2 after upsample3d into 2-frame chunks
+        # so full-res 3D Conv3d layers use half the peak VRAM (prevents OOM on 480p-720p decode!).
+        if (
+            feat_cache is not None
+            and feat_idx is not None
+            and isinstance(layer, Resample)
+            and layer.mode == "upsample3d"
+            and x.shape[2] > 2
+        ):
+            for frame_idx in range(0, x.shape[2], 2):
+                self._run_up(
+                    layer_idx + 1,
+                    [x[:, :, frame_idx : frame_idx + 2, :, :]],
+                    feat_cache,
+                    feat_idx.copy(),
+                    out_chunks,
+                )
+            del x
+            return
+
+        next_ref: list[torch.Tensor | None] = [x]
+        del x
+        self._run_up(layer_idx + 1, next_ref, feat_cache, feat_idx, out_chunks)
+
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
         if feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
@@ -465,18 +521,9 @@ class Decoder3d(nn.Module):
             x = self.conv1(x)
         for layer in self.middle:
             x = layer(x, feat_cache, feat_idx) if feat_cache is not None else layer(x)
-        for layer in self.upsamples:
-            x = layer(x, feat_cache, feat_idx) if feat_cache is not None else layer(x)
-        for layer in self.head:
-            if isinstance(layer, CausalConv3d) and feat_cache is not None and feat_idx is not None:
-                idx = feat_idx[0]
-                cache_x = _next_causal_cache(feat_cache[idx], x)
-                x = layer(x, feat_cache[idx])
-                feat_cache[idx] = cache_x
-                feat_idx[0] += 1
-            else:
-                x = layer(x)
-        return x
+        out_chunks: list[torch.Tensor] = []
+        self._run_up(0, [x], feat_cache, feat_idx, out_chunks)
+        return torch.cat(out_chunks, dim=2) if len(out_chunks) > 1 else out_chunks[0]
 
 
 def _count_cache_layers(model: nn.Module) -> int:
@@ -544,15 +591,21 @@ class WanVAE(nn.Module):
         x = self.conv2(z)
         chunks = []
         for i in range(t_lat):
+            if x.device.type == "cuda":
+                assert_memory_safe(f"wan_vae_decode_f{i}")
             idx = [0]
             out_chunk = self.decoder(x[:, :, i : i + 1], feat_cache=feat_map, feat_idx=idx)
             chunks.append(out_chunk.cpu())
             del out_chunk
+            if x.device.type == "cuda":
+                torch.cuda.synchronize()
+                time.sleep(0.002)
         return torch.cat(chunks, dim=2)
 
 
 def load_wan_vae(path: str, dtype: torch.dtype = torch.bfloat16) -> WanVAE:
     """Load qwen_image_vae.safetensors / Wan2.1 VAE purely from safetensors on CPU."""
+    assert_ram_for_file(path, "load_wan_vae")
     sd = safetensors_load_file(path, device="cpu")
     dim = int(sd["decoder.head.0.gamma"].shape[0])
     in_ch = int(sd["encoder.conv1.weight"].shape[1])
@@ -562,4 +615,6 @@ def load_wan_vae(path: str, dtype: torch.dtype = torch.bfloat16) -> WanVAE:
         vae = WanVAE(dim=dim, z_dim=z_dim, image_channels=in_ch, conv_out_channels=out_ch)
     vae.load_state_dict(sd, strict=True, assign=True)
     vae.to(dtype=dtype).eval()
+    del sd
+    gc.collect()
     return vae

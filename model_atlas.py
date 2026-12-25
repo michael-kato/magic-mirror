@@ -817,8 +817,6 @@ class SnippetResolver:
                 model_id=model_key,
                 emit_pil=True,
                 capture_spatial_attn=False,
-                progressive=False,
-                cfg_cutoff=1.0,
                 half_step_cfg=False,
                 teacache=False,
                 crisp_stages=False,

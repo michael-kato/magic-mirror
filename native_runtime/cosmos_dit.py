@@ -4,6 +4,7 @@ Auto-detects 2B and 2.9B Cosmos-Image checkpoints directly from safetensors.
 """
 from __future__ import annotations
 
+import gc
 import math
 from typing import Any
 
@@ -13,6 +14,8 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 
 from gpu_accel import has_active_hooks
+from resource_guard import assert_ram_for_file
+from .liteca import LiteCaState
 
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -36,16 +39,16 @@ def _safe_sdpa(
     k: torch.Tensor,
     v: torch.Tensor,
     attn_mask: torch.Tensor | None = None,
-    q_chunk: int = 2048,
+    q_chunk: int = 1024,
 ) -> torch.Tensor:
     """
     Chunked scaled_dot_product_attention for long 3D video sequences.
-    Mathematically identical to monolithic SDPA, but breaks huge attention launches
-    (S > 4096) into short <50ms GPU kernels so AMD ROCm / amdgpu never hits a
-    ring-timeout GPU hang or spikes VRAM.
+    Mathematically identical to monolithic SDPA, but breaks long attention launches
+    (S > 2048) into short GPU kernels (q_chunk=1024) so AMD ROCm / amdgpu never hits
+    a ring-timeout GPU hang or spikes scratch VRAM.
     """
     q_len = q.shape[-2]
-    if q_len <= 4096 or q_len <= q_chunk:
+    if q_len <= 2048 or q_len <= q_chunk:
         return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
     out = torch.empty_like(q)
     for start in range(0, q_len, q_chunk):
@@ -174,12 +177,9 @@ class DiTAttention(nn.Module):
         context: torch.Tensor | None = None,
         rope_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        if self.is_selfattn and context is None:
-            # Fused 1-GEMM QKV projection for self-attention (reads x once instead of 3x; cross-attn stays untouched for X-Ray/LoRA!)
-            w_qkv = self._qkv_fused
-            if w_qkv is None:
-                w_qkv = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
-            qkv = F.linear(x, w_qkv)
+        if self.is_selfattn and context is None and self._qkv_fused is not None:
+            # Fused 1-GEMM QKV projection for self-attention when pre-materialized
+            qkv = F.linear(x, self._qkv_fused)
             q, k, v = qkv.chunk(3, dim=-1)
         else:
             ctx = x if context is None else context
@@ -379,6 +379,72 @@ class DiTBlock(nn.Module):
 
         h = (self.layer_norm_mlp(x.to(compute_dtype)) * (1 + _b(sc_ml)) + _b(s_ml)).to(compute_dtype)
         x = x + (_b(g_ml) * self.mlp(h)).to(residual_dtype)
+        return x
+
+    def forward_with_liteca(
+        self,
+        x: torch.Tensor,
+        emb: torch.Tensor,
+        context: torch.Tensor,
+        rope_emb: tuple[torch.Tensor, torch.Tensor],
+        adaln_lora: torch.Tensor,
+        liteca_acc: LiteCaState,
+        block_offset: int,
+    ) -> torch.Tensor:
+        """Anchor-step forward that accumulates (g_m, f_m) into LiteCaState in-place."""
+        residual_dtype = x.dtype
+        compute_dtype = emb.dtype
+
+        s_sa, sc_sa, g_sa = (self.adaln_modulation_self_attn(emb) + adaln_lora).chunk(3, dim=-1)
+        s_ca, sc_ca, g_ca = (self.adaln_modulation_cross_attn(emb) + adaln_lora).chunk(3, dim=-1)
+        s_ml, sc_ml, g_ml = (self.adaln_modulation_mlp(emb) + adaln_lora).chunk(3, dim=-1)
+
+        def _b(t: torch.Tensor) -> torch.Tensor:
+            return t.view(t.shape[0], t.shape[1], 1, 1, -1)
+
+        mod_base = 3 * int(block_offset)
+
+        h = (self.layer_norm_self_attn(x.to(compute_dtype)) * (1 + _b(sc_sa)) + _b(s_sa)).to(compute_dtype)
+        g_sa_b = _b(g_sa)
+        out_sa = self.self_attn(h, rope_emb=rope_emb)
+        del h
+        if liteca_acc._defer_c_res:
+            x = x + (g_sa_b * out_sa).to(residual_dtype)
+            liteca_acc.accumulate(mod_base, g_sa_b, out_sa)
+        else:
+            gated_sa = (g_sa_b * out_sa).to(residual_dtype)
+            x = x + gated_sa
+            liteca_acc.accumulate(mod_base, g_sa_b, out_sa, gated_out=gated_sa)
+            del gated_sa
+        del out_sa
+
+        h = (self.layer_norm_cross_attn(x.to(compute_dtype)) * (1 + _b(sc_ca)) + _b(s_ca)).to(compute_dtype)
+        g_ca_b = _b(g_ca)
+        out_ca = self.cross_attn(h, context=context)
+        del h
+        if liteca_acc._defer_c_res:
+            x = x + (g_ca_b * out_ca).to(residual_dtype)
+            liteca_acc.accumulate(mod_base + 1, g_ca_b, out_ca)
+        else:
+            gated_ca = (g_ca_b * out_ca).to(residual_dtype)
+            x = x + gated_ca
+            liteca_acc.accumulate(mod_base + 1, g_ca_b, out_ca, gated_out=gated_ca)
+            del gated_ca
+        del out_ca
+
+        h = (self.layer_norm_mlp(x.to(compute_dtype)) * (1 + _b(sc_ml)) + _b(s_ml)).to(compute_dtype)
+        g_ml_b = _b(g_ml)
+        out_ml = self.mlp(h)
+        del h
+        if liteca_acc._defer_c_res:
+            x = x + (g_ml_b * out_ml).to(residual_dtype)
+            liteca_acc.accumulate(mod_base + 2, g_ml_b, out_ml)
+        else:
+            gated_ml = (g_ml_b * out_ml).to(residual_dtype)
+            x = x + gated_ml
+            liteca_acc.accumulate(mod_base + 2, g_ml_b, out_ml, gated_out=gated_ml)
+            del gated_ml
+        del out_ml
         return x
 
 
@@ -619,9 +685,10 @@ class CosmosImageDiT(nn.Module):
         timesteps: torch.Tensor,
         context: torch.Tensor,
         *,
-        cache_state: dict[str, Any] | None = None,
+        cache_state: LiteCaState | None = None,
         use_cache: bool = False,
-        cache_range: tuple[int, int] = (4, 24),
+        step_idx: int = 0,
+        record_anchor: bool = True,
     ) -> torch.Tensor:
         orig_t, orig_h, orig_w = x.shape[2], x.shape[3], x.shape[4]
         pad_h = (self.patch_spatial - (orig_h % self.patch_spatial)) % self.patch_spatial
@@ -647,26 +714,27 @@ class CosmosImageDiT(nn.Module):
             h = h.float()
 
         n_b = len(self.blocks)
-        c_start = max(1, min(n_b - 2, int(cache_range[0])))
-        c_end = max(c_start + 1, min(n_b - 1, int(cache_range[1])))
         has_skv = any(blk.self_attn._shared_kv is not None for blk in self.blocks)
         use_compiled = self._compile_enabled and (h.device.type == "cuda") and (not has_active_hooks(self.blocks)) and (not has_skv)
 
-        if cache_state is not None:
+        if isinstance(cache_state, LiteCaState):
+            c_start, c_end = cache_state.cache_range
             h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, use_compiled)
-            h_mid_in = h
-            prev_delta = cache_state.get("delta")
-            if use_cache and isinstance(prev_delta, torch.Tensor) and prev_delta.shape == h.shape:
-                h = h_mid_in + prev_delta
+            if use_cache and cache_state.can_predict(h.shape):
+                h = h + cache_state.predict_delta(step_idx, has_i2v_frame0=False)
+            elif record_anchor:
+                h_mid_in = h
+                cache_state.begin_anchor(h_mid_in, step_idx, has_i2v_frame0=False, defer_c_res=True)
+                for bi in range(c_start, c_end):
+                    h = self.blocks[bi].forward_with_liteca(
+                        h, t_emb, context, rope, adaln_lora, cache_state, bi - c_start
+                    )
+                cache_state.finish_anchor(true_delta=(h - h_mid_in).detach())
             else:
                 h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, use_compiled)
-                cache_state["delta"] = (h - h_mid_in).detach()
             h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, use_compiled)
         elif use_compiled:
-            # Reuse the exact same 3 TeaCache segments so no extra graphs need to compile!
-            h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, True)
-            h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, True)
-            h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, True)
+            h = self._run_block_range(0, n_b, h, t_emb, context, rope, adaln_lora, True)
         else:
             for blk in self.blocks:
                 h = blk(h, t_emb, context, rope, adaln_lora)
@@ -677,6 +745,7 @@ class CosmosImageDiT(nn.Module):
 
 def load_cosmos_image_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> CosmosImageDiT:
     """Load any local Cosmos-Image 2B / 2.9B .safetensors checkpoint purely with PyTorch."""
+    assert_ram_for_file(path, "load_cosmos_image_dit")
     sd = safetensors_load_file(path, device="cpu")
     # Support optional "model.diffusion_model." prefix if present
     clean_sd: dict[str, torch.Tensor] = {}
@@ -719,5 +788,12 @@ def load_cosmos_image_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> Cos
     model.llm_adapter.rotary_emb.register_buffer("inv_freq", 1.0 / (10000.0 ** (torch.arange(0, ad_hd, 2, dtype=torch.float32) / ad_hd)), persistent=False)
 
     model.to(dtype=dtype).eval()
-    model.prepare_for_inference()
+    del sd, clean_sd
+    gc.collect()
+    # Only pre-materialize duplicate _qkv_fused buffers (~0.7–1.0 GB) when VRAM > 18 GB
+    try:
+        if torch.cuda.is_available() and (torch.cuda.mem_get_info()[1] / (1024.0**3)) > 18.0:
+            model.prepare_for_inference()
+    except Exception:
+        pass
     return model

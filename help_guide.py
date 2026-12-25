@@ -218,7 +218,7 @@ MODEL_CHEAT_SHEET_HTML = _HTML_CSS + """
 <h3>Video Models (Cosmos-Predict2 Video2World &amp; Wan 2.x)</h3>
 <ul>
   <li><b>Resolution:</b> <code>640×384</code> or <code>704×480</code> (mult. of 16), 17–33 frames at 16 FPS.</li>
-  <li><b>CFG:</b> Cosmos <code>6.0–6.5</code> · Wan 2.x <code>5.0–5.5</code> (keep full CFG across steps; avoid TeaCache if motion/identity drifts).</li>
+  <li><b>CFG &amp; Caching:</b> Cosmos <code>6.0–6.5</code> · Wan 2.x <code>5.0–5.5</code> (full CFG is always preserved across all steps; <b>LiteCa Cache (Exp)</b> is OFF by default for maximum quality and can be enabled optionally to test ~1.4×–1.8× faster inference).</li>
   <li><b>CLIP Skip / SLG:</b> Keep CLIP Skip OFF. Optional SLG on mid-blocks only if you want extra temporal edge contrast.</li>
 </ul>
 """

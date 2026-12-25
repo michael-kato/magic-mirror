@@ -191,20 +191,20 @@ class ImageGenTab(BaseWorkspaceTab):
         # Row 2: Live Sliders
         sl_row = QHBoxLayout()
         sl_row.setSpacing(10)
-        self.lbl_steps_val = QLabel("Steps: 14")
+        self.lbl_steps_val = QLabel("Steps: 24")
         self.lbl_steps_val.setObjectName("MutedText")
         self.lbl_steps_val.setFixedWidth(68)
         self.slider_steps = QSlider(Qt.Orientation.Horizontal)
         self.slider_steps.setRange(1, 60)
-        self.slider_steps.setValue(14)
+        self.slider_steps.setValue(24)
         self.slider_steps.valueChanged.connect(self._on_steps_slider_changed)
 
-        self.lbl_cfg_val = QLabel("CFG: 4.0")
+        self.lbl_cfg_val = QLabel("CFG: 4.5")
         self.lbl_cfg_val.setObjectName("MutedText")
         self.lbl_cfg_val.setFixedWidth(60)
         self.slider_cfg = QSlider(Qt.Orientation.Horizontal)
         self.slider_cfg.setRange(0, 30)
-        self.slider_cfg.setValue(8)
+        self.slider_cfg.setValue(9)
         self.slider_cfg.valueChanged.connect(self._on_cfg_slider_changed)
 
         self.lbl_size_val = QLabel("Size: 768")
@@ -234,25 +234,21 @@ class ImageGenTab(BaseWorkspaceTab):
         sl_row.addWidget(self.combo_fast_dec)
         p_outer.addLayout(sl_row)
 
-        # Row 3: Real-time streaming accelerations + Presets
+        # Row 3: Live streaming controls & optional speed cache (OFF by default — full CFG & native resolution always!)
         rt_row = QHBoxLayout()
         rt_row.setSpacing(10)
-        self.chk_progressive = QCheckBox("Progressive 256→")
-        self.chk_progressive.setChecked(True)
-        lbl_ecfg = QLabel("Early CFG")
-        lbl_ecfg.setObjectName("MutedText")
-        self.combo_cfg_cutoff = QComboBox()
-        self.combo_cfg_cutoff.addItem("Always", 1.0)
-        self.combo_cfg_cutoff.addItem("First 50%", 0.50)
-        self.combo_cfg_cutoff.addItem("First 35%", 0.35)
-        self.combo_cfg_cutoff.addItem("Off (1.0)", 0.0)
-        self.combo_cfg_cutoff.setCurrentIndex(2)
-        self.combo_cfg_cutoff.setFixedWidth(98)
-
-        self.chk_half_step = QCheckBox("½-Step CFG")
+        self.chk_half_step = QCheckBox("½-Step Preview")
         self.chk_half_step.setChecked(True)
-        self.chk_teacache = QCheckBox("Fast Cache")
-        self.chk_teacache.setChecked(True)
+        self.chk_half_step.setToolTip(
+            "Lossless live preview: shows the positive-pass preview halfway through each full CFG step "
+            "(zero impact on final image quality)."
+        )
+        self.chk_teacache = QCheckBox("LiteCa Cache (Exp)")
+        self.chk_teacache.setChecked(False)
+        self.chk_teacache.setToolTip(
+            "Experimental opt-in speed cache (OFF by default for maximum quality & checkpoint fidelity). "
+            "Uses low-rank AdaLN gate caching + online TTC on middle DiT blocks — lock a seed to A/B test."
+        )
         self.chk_crisp_stages = QCheckBox("Live Crisp VAE")
         self.chk_crisp_stages.setChecked(True)
         self.chk_morph = QCheckBox("Sub-steps")
@@ -268,9 +264,6 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_presets.setObjectName("PresetPill")
         self.btn_presets.clicked.connect(self._show_presets_menu)
 
-        rt_row.addWidget(self.chk_progressive)
-        rt_row.addWidget(lbl_ecfg)
-        rt_row.addWidget(self.combo_cfg_cutoff)
         rt_row.addWidget(self.chk_half_step)
         rt_row.addWidget(self.chk_teacache)
         rt_row.addWidget(self.chk_crisp_stages)
@@ -351,11 +344,11 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.spin_steps = QSpinBox()
         self.spin_steps.setRange(1, 80)
-        self.spin_steps.setValue(14)
+        self.spin_steps.setValue(24)
         self.spin_cfg = QDoubleSpinBox()
         self.spin_cfg.setRange(0.0, 16.0)
         self.spin_cfg.setSingleStep(0.5)
-        self.spin_cfg.setValue(4.0)
+        self.spin_cfg.setValue(4.5)
         self.spin_seed = QSpinBox()
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
@@ -380,6 +373,11 @@ class ImageGenTab(BaseWorkspaceTab):
         self.combo_sampler.addItem("ER-SDE · simple", "er_sde")
         self.combo_sampler.addItem("DPM++ 2M · karras", "dpmpp_2m")
         self.combo_sampler.addItem("DDIM", "ddim")
+
+        self.combo_liteca_mode = QComboBox()
+        self.combo_liteca_mode.addItem("Balanced (K=2)", "balanced")
+        self.combo_liteca_mode.addItem("Fast (K=2, 2× skip)", "fast")
+        self.combo_liteca_mode.setToolTip("LiteCa caching aggressiveness when LiteCa Cache is enabled.")
 
         self.combo_te = QComboBox()
         self.combo_te.addItem("Auto (match model)", None)
@@ -427,8 +425,10 @@ class ImageGenTab(BaseWorkspaceTab):
         dl.addWidget(self.combo_vae, 2, 5, 1, 3)
 
         dl.addWidget(QLabel("Avoid"), 3, 0)
-        dl.addWidget(self.edit_neg, 3, 1, 1, 5)
-        dl.addWidget(self.combo_neg_preset, 3, 6, 1, 2)
+        dl.addWidget(self.edit_neg, 3, 1, 1, 3)
+        dl.addWidget(self.combo_neg_preset, 3, 4, 1, 2)
+        dl.addWidget(QLabel("LiteCa"), 3, 6)
+        dl.addWidget(self.combo_liteca_mode, 3, 7)
 
         self.combo_decoder.currentIndexChanged.connect(self._on_drawer_dec_changed)
         self.spin_steps.valueChanged.connect(self._on_steps_spin_changed)
@@ -454,10 +454,6 @@ class ImageGenTab(BaseWorkspaceTab):
         self.combo_model.blockSignals(False)
 
         if self.combo_model.count() > 0:
-            mid = self.selected_model_id()
-            preset = self._preset_by_id.get(mid) or {}
-            initial = self._model_settings.get(mid, preset)
-            self._apply_settings_dict(initial)
             self._on_model_changed()
 
     def selected_model_id(self) -> str:
@@ -574,8 +570,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self.toast_requested.emit(f"Preset: {name}")
 
     def _apply_settings_dict(self, cfg_dict: dict[str, Any]) -> None:
-        steps = int(cfg_dict.get("steps", cfg_dict.get("default_steps", 14)))
-        cfg = float(cfg_dict.get("cfg", cfg_dict.get("default_cfg", 4.0)))
+        steps = int(cfg_dict.get("steps", cfg_dict.get("default_steps", 24)))
+        cfg = float(cfg_dict.get("cfg", cfg_dict.get("default_cfg", 4.5)))
         grid = max(1, min(8, int(cfg_dict.get("grid", 1))))
         w = int(cfg_dict.get("width", cfg_dict.get("default_width", cfg_dict.get("default_size", 768))))
         h = int(cfg_dict.get("height", cfg_dict.get("default_height", cfg_dict.get("default_size", 768))))
@@ -611,23 +607,23 @@ class ImageGenTab(BaseWorkspaceTab):
                 break
         if "negative_prompt" in cfg_dict:
             self.edit_neg.setText(str(cfg_dict["negative_prompt"]))
-        if "progressive" in cfg_dict:
-            self.chk_progressive.setChecked(bool(cfg_dict["progressive"]))
-        if "cfg_cutoff" in cfg_dict:
-            cc = float(cfg_dict["cfg_cutoff"])
-            for i in range(self.combo_cfg_cutoff.count()):
-                if abs(float(self.combo_cfg_cutoff.itemData(i)) - cc) < 0.05:
-                    self.combo_cfg_cutoff.setCurrentIndex(i)
-                    break
         if "half_step_cfg" in cfg_dict:
             self.chk_half_step.setChecked(bool(cfg_dict["half_step_cfg"]))
         if "teacache" in cfg_dict:
             self.chk_teacache.setChecked(bool(cfg_dict["teacache"]))
+        elif "default_teacache" in cfg_dict:
+            self.chk_teacache.setChecked(bool(cfg_dict["default_teacache"]))
+        if "liteca_mode" in cfg_dict:
+            for i in range(self.combo_liteca_mode.count()):
+                if self.combo_liteca_mode.itemData(i) == cfg_dict["liteca_mode"]:
+                    self.combo_liteca_mode.setCurrentIndex(i)
+                    break
         if "crisp_stages" in cfg_dict:
             self.chk_crisp_stages.setChecked(bool(cfg_dict["crisp_stages"]))
-        if "scheduler" in cfg_dict:
+        sched = cfg_dict.get("scheduler", cfg_dict.get("default_scheduler"))
+        if sched:
             for i in range(self.combo_sampler.count()):
-                if self.combo_sampler.itemData(i) == cfg_dict["scheduler"]:
+                if self.combo_sampler.itemData(i) == sched:
                     self.combo_sampler.setCurrentIndex(i)
                     break
 
@@ -647,10 +643,9 @@ class ImageGenTab(BaseWorkspaceTab):
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "negative_prompt": self.edit_neg.text(),
-            "progressive": bool(self.chk_progressive.isChecked()),
-            "cfg_cutoff": float(self.combo_cfg_cutoff.currentData() if self.combo_cfg_cutoff.currentData() is not None else 1.0),
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
             "teacache": bool(self.chk_teacache.isChecked()),
+            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
             "scheduler": str(self.combo_sampler.currentData() or "euler"),
         }
@@ -673,6 +668,10 @@ class ImageGenTab(BaseWorkspaceTab):
         self._refresh_model_cfg_buttons()
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
+        if mid in self._model_settings:
+            self._apply_settings_dict(self._model_settings[mid])
+        elif preset:
+            self._apply_settings_dict(preset)
         fam_presets = get_family_presets(str(preset.get("family", "custom")))
 
         self.combo_neg_preset.blockSignals(True)
@@ -867,10 +866,9 @@ class ImageGenTab(BaseWorkspaceTab):
             "input_image_pil": self._input_pil,
             "emit_pil": True,
             "capture_spatial_attn": True,
-            "progressive": bool(self.chk_progressive.isChecked()),
-            "cfg_cutoff": float(self.combo_cfg_cutoff.currentData() if self.combo_cfg_cutoff.currentData() is not None else 1.0),
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
             "teacache": bool(self.chk_teacache.isChecked()),
+            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
         }
 

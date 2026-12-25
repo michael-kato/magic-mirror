@@ -59,7 +59,7 @@ from model_atlas import (
     build_or_load_embedding_atlas,
     query_embedding_atlas,
 )
-from resource_guard import GuardPolicy, ResourceGuard, ResourceSnapshot, apply_safe_vram_ceiling
+from resource_guard import GuardPolicy, ResourceGuard, ResourceSnapshot, protect_host_from_oom, apply_safe_vram_ceiling
 from reverse_lens import (
     ConceptGalaxyLayout,
     ModelDictionaryResult,
@@ -803,6 +803,7 @@ class MagicMirrorWindow(QMainWindow):
             grid=int(kw.get("grid", 1)),
             num_frames=int(kw.get("num_frames", 1)),
             is_video=(tab_id == "video_gen"),
+            use_liteca=bool(kw.get("teacache", False)),
         ):
             return
         self._set_busy(True)
@@ -1099,6 +1100,7 @@ class MagicMirrorWindow(QMainWindow):
 
 
 def main() -> int:
+    protect_host_from_oom()
     configure_logging()
     install_qt_log_handler()
     app = QApplication(sys.argv)

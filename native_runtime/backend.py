@@ -21,7 +21,7 @@ from PIL import Image
 
 from logging_utils import log_warning
 from prompt_probe import get_family_presets
-from resource_guard import ResourceGuard, apply_safe_vram_ceiling
+from resource_guard import ResourceGuard, apply_safe_vram_ceiling, assert_memory_safe, protect_host_from_oom
 
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .cosmos_video import CosmosPredict2VideoDiT, load_cosmos_video_dit, sample_cosmos_video_streaming
@@ -163,6 +163,10 @@ def classify_local_model(path: Path) -> dict[str, Any]:
     native_ok = native_arch is not None
 
     if native_arch == "cosmos_video" or "cosmos" in name_l:
+        # Cosmos 720p checkpoints degrade severely below ~480p (out-of-distribution spatial patch count).
+        # 832x480 @ 17f (7,800 tokens) keeps crisp native quality while staying strictly <= 9,000 tokens on 16 GB GPUs.
+        is_720p = "720p" in name_l
+        def_w, def_h, def_fr = (832, 480, 17) if is_720p else (640, 384, 25)
         return {
             "id": str(path),
             "name": f"[Native Video] {stem}",
@@ -176,17 +180,19 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["wan_2.1_vae", "wan2.1_vae", "wan", "qwen_image_vae", "qwen_image_hdr_vae"]),
             "default_steps": 24,
             "default_cfg": 6.5,
-            "default_size": 640,
-            "default_width": 640,
-            "default_height": 384,
-            "default_frames": 25,
+            "default_size": def_w,
+            "default_width": def_w,
+            "default_height": def_h,
+            "default_frames": def_fr,
             "default_fps": 16,
-            "default_cfg_cutoff": 1.0,
             "default_teacache": False,
             "default_negative_prompt": get_family_presets("cosmos_video")["default_negative"],
             "default_scheduler": "res_multistep",
             "size_gb": size_gb,
-            "notes": f"Standalone PyTorch Cosmos-Predict2 Video2World ({size_gb:.1f} GB) + OldT5-XXL + WanVAE/TAEW2.1.",
+            "notes": (
+                f"Standalone PyTorch Cosmos-Predict2 Video2World ({size_gb:.1f} GB) + OldT5-XXL + WanVAE/TAEW2.1."
+                + (" Best at >=832×480 (13–17f) or 1024×576 (9f) on 16 GB." if is_720p else "")
+            ),
         }
 
     if native_arch == "cosmos_image":
@@ -201,9 +207,10 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "clip_type": "COSMOS",
             "default_text_encoder": _find_matching_file(LOCAL_TEXT_ENCODER_DIRS, ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"]),
             "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["qwen_image_vae", "qwen_image_hdr_vae", "wan"]),
-            "default_steps": 14,
-            "default_cfg": 4.0,
+            "default_steps": 24,
+            "default_cfg": 4.5,
             "default_size": 768,
+            "default_teacache": False,
             "default_negative_prompt": get_family_presets("cosmos_image")["default_negative"],
             "default_scheduler": "euler",
             "size_gb": size_gb,
@@ -222,9 +229,10 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "clip_type": "QWEN_IMAGE",
             "default_text_encoder": _find_matching_file(LOCAL_TEXT_ENCODER_DIRS, ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"]),
             "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"]),
-            "default_steps": 14,
-            "default_cfg": 3.5,
+            "default_steps": 20,
+            "default_cfg": 1.0,
             "default_size": 768,
+            "default_teacache": False,
             "default_negative_prompt": get_family_presets("krea2")["default_negative"],
             "default_scheduler": "euler",
             "size_gb": size_gb,
@@ -250,7 +258,6 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "default_height": 384,
             "default_frames": 25,
             "default_fps": 16,
-            "default_cfg_cutoff": 1.0,
             "default_teacache": False,
             "default_negative_prompt": get_family_presets("wan")["default_negative"],
             "default_scheduler": "euler",
@@ -270,9 +277,10 @@ def classify_local_model(path: Path) -> dict[str, Any]:
             "clip_type": "STABLE_DIFFUSION",
             "default_text_encoder": None,
             "default_vae": None,
-            "default_steps": 16,
+            "default_steps": 24,
             "default_cfg": 5.5,
-            "default_size": 768,
+            "default_size": 1024,
+            "default_teacache": False,
             "default_negative_prompt": get_family_presets("sdxl")["default_negative"],
             "default_scheduler": "euler",
             "size_gb": size_gb,
@@ -290,9 +298,11 @@ def classify_local_model(path: Path) -> dict[str, Any]:
         "clip_type": "STABLE_DIFFUSION",
         "default_text_encoder": _find_matching_file(LOCAL_TEXT_ENCODER_DIRS, ["qwen", "t5", "clip"]),
         "default_vae": _find_matching_file(LOCAL_VAE_DIRS, ["qwen_image_vae", "flux2-vae"]),
-        "default_steps": 16,
+        "default_steps": 20,
         "default_cfg": 4.5,
         "default_size": 768,
+        "default_cfg_cutoff": 1.0,
+        "default_teacache": False,
         "default_negative_prompt": get_family_presets("custom")["default_negative"],
         "default_scheduler": "euler",
         "size_gb": size_gb,
@@ -416,7 +426,7 @@ class NativeLocalPipelineFacade:
         if target is None or self._module_on_gpu(target):
             return
 
-        headroom_gb = float(os.environ.get("MAGIC_MIRROR_VRAM_HEADROOM_GB", "2.0"))
+        headroom_gb = float(os.environ.get("MAGIC_MIRROR_VRAM_HEADROOM_GB", "2.5"))
         need_gb = {"te": 1.3, "vae": 0.4, "dit": 4.2}.get(active, 4.0)
 
         def _free_gb() -> float:
@@ -525,6 +535,8 @@ def load_native_local_model(
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[NativeLocalPipelineFacade, dict[str, Any]]:
+    protect_host_from_oom()
+    assert_memory_safe("load_native_local_model", min_ram_avail_gb=6.0, check_gpu=False)
     path = Path(model_path)
     if not path.is_file():
         raise FileNotFoundError(f"Local model not found: {model_path}")
@@ -628,9 +640,9 @@ def _vae_video_to_pils(dec: torch.Tensor) -> list[list[Image.Image]]:
 
 
 def _vae_tensor_to_uint8_gpu(dec: torch.Tensor) -> torch.Tensor:
-    """In-place GPU BF16 -> uint8 HWC conversion (avoids full FP32 image copy on GPU!)."""
+    """Full-precision FP32 -> rounded uint8 HWC conversion on GPU (zero BF16 gradient banding)."""
     img = dec[:, :, 0] if dec.ndim == 5 else dec
-    return img.clamp(-1.0, 1.0).add_(1.0).mul_(127.5).to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+    return img.float().clamp_(-1.0, 1.0).add_(1.0).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
 
 
 def _vae_tensor_to_pils(dec: torch.Tensor) -> list[Image.Image]:
@@ -750,10 +762,13 @@ def run_native_stream(
     if sampler_name == "default":
         sampler_name = "euler"
 
-    use_progressive = bool(getattr(req, "progressive", False)) and input_pil is None and mask_pil is None
-    cfg_cutoff = max(0.0, min(1.0, float(getattr(req, "cfg_cutoff", 1.0))))
+    # Quality-first policy: always native target resolution and full CFG on all steps;
+    # LiteCa caching is strictly opt-in (OFF by default).
     use_half_step = bool(getattr(req, "half_step_cfg", True))
-    use_teacache = bool(getattr(req, "teacache", True))
+    use_teacache = bool(getattr(req, "teacache", False))
+    liteca_mode = str(getattr(req, "liteca_mode", "balanced") or "balanced")
+    if liteca_mode == "off":
+        use_teacache = False
     use_crisp_stages = bool(getattr(req, "crisp_stages", True)) and batch_size <= 4
 
     t_start = time.perf_counter()
@@ -878,8 +893,6 @@ def run_native_stream(
             steps=steps,
             cfg=cfg,
             sampler_name=sampler_name,
-            progressive=use_progressive,
-            cfg_cutoff=cfg_cutoff,
             half_step_cfg=use_half_step,
             preview_stage=req.preview_stage,
             step_delay_ms=req.step_delay_ms,
@@ -890,6 +903,7 @@ def run_native_stream(
             emit_crisp_stage=(_emit_crisp_stage if use_crisp_stages else None),
             has_fast_tae=(use_crisp_stages and has_tae),
             use_teacache=use_teacache,
+            liteca_mode=liteca_mode,
             base_latent_in=base_latent_in,
             denoise_strength=denoise_strength,
             shift=3.0,
@@ -940,9 +954,12 @@ def _run_cosmos_video_stream(
     steps = max(1, min(80, int(req.steps)))
     num_frames = max(5, min(41, int(getattr(req, "num_frames", 17))))
 
+    use_teacache_preflight = bool(getattr(req, "teacache", False)) and str(getattr(req, "liteca_mode", "balanced") or "balanced").lower() != "off"
+
     # Enforce hard GPU-hang preflight + VRAM ceiling even for direct CLI/script calls
+    protect_host_from_oom()
     if facade.device.type == "cuda":
-        apply_safe_vram_ceiling(0.85)
+        apply_safe_vram_ceiling(0.75, reserve_gb=2.5)
         dec_guard = ResourceGuard().check_preflight(
             "video_gen",
             model_loaded=True,
@@ -950,14 +967,17 @@ def _run_cosmos_video_stream(
             height=height,
             num_frames=num_frames,
             is_video=True,
+            use_liteca=use_teacache_preflight,
         )
         if not dec_guard.allowed:
             raise RuntimeError(f"{dec_guard.reason} {dec_guard.suggestion}".strip())
     cfg = float(req.guidance_scale)
     batch_size = len(seeds)
-    cfg_cutoff = max(0.0, min(1.0, float(getattr(req, "cfg_cutoff", 1.0))))
     use_half_step = bool(getattr(req, "half_step_cfg", True))
-    use_teacache = bool(getattr(req, "teacache", True))
+    use_teacache = bool(getattr(req, "teacache", False))
+    liteca_mode = str(getattr(req, "liteca_mode", "balanced") or "balanced")
+    if liteca_mode == "off":
+        use_teacache = False
 
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -1032,9 +1052,9 @@ def _run_cosmos_video_stream(
             num_frames=num_frames,
             steps=steps,
             cfg=cfg,
-            cfg_cutoff=cfg_cutoff,
             half_step_cfg=use_half_step,
             use_teacache=use_teacache,
+            liteca_mode=liteca_mode,
             device=facade.device,
             dtype=facade.dtype,
             cancel_event=cancel_event,

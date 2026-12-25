@@ -4,6 +4,7 @@ Standalone pure-PyTorch Qwen3-0.6B text encoder + local Qwen2.5 & T5 tokenizers 
 """
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 from transformers import Qwen2Tokenizer, T5TokenizerFast
+
+from resource_guard import assert_ram_for_file
 
 TOKENIZER_ROOT = Path(__file__).resolve().parent / "tokenizers"
 
@@ -206,6 +209,7 @@ class Qwen3TextEncoder(nn.Module):
 
 
 def load_qwen3_encoder(path: str, dtype: torch.dtype = torch.bfloat16) -> Qwen3TextEncoder:
+    assert_ram_for_file(path, "load_qwen3_encoder")
     sd = safetensors_load_file(path, device="cpu")
     # Strip optional prefix (handles both "model.*" and bare keys)
     clean_sd: dict[str, torch.Tensor] = {}
@@ -235,4 +239,6 @@ def load_qwen3_encoder(path: str, dtype: torch.dtype = torch.bfloat16) -> Qwen3T
         )
     backbone.load_state_dict(clean_sd, strict=False, assign=True)
     backbone.to(dtype=dtype).eval()
+    del sd, clean_sd
+    gc.collect()
     return Qwen3TextEncoder(backbone)

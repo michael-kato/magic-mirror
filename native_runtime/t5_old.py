@@ -6,6 +6,7 @@ or temporary GPU, using our bundled offline T5 tokenizer.
 """
 from __future__ import annotations
 
+import gc
 import math
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 from transformers import T5TokenizerFast
+
+from resource_guard import assert_ram_for_file
 
 TOKENIZER_ROOT = Path(__file__).resolve().parent / "tokenizers"
 
@@ -214,6 +217,7 @@ def find_oldt5_path(te_dirs: list[Path]) -> str | None:
 
 def load_oldt5_xxl(path: str, dtype: torch.dtype = torch.bfloat16) -> OldT5XXLEncoder:
     """Load oldt5_xxl_fp8_e4m3fn_scaled.safetensors (or bf16) directly on CPU RAM."""
+    assert_ram_for_file(path, "load_oldt5_xxl", multiplier=1.5)
     sd = safetensors_load_file(path, device="cpu")
     clean_sd: dict[str, torch.Tensor] = {}
     scales: dict[str, torch.Tensor] = {}
@@ -249,5 +253,7 @@ def load_oldt5_xxl(path: str, dtype: torch.dtype = torch.bfloat16) -> OldT5XXLEn
     for name, p in model.named_parameters():
         if p.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
             p.data = p.data.to(dtype=dtype)
+    del sd, clean_sd, scales
+    gc.collect()
     model.eval()
     return model

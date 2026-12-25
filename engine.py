@@ -331,10 +331,9 @@ class GenerateRequest:
     capture_spatial_attn: bool = False  # Capture DAAM-style spatial token attention maps
     bypass_sculptor: bool = False  # Temporarily disable NegativeLoRASculptor for A/B comparison
     extra_kwargs: dict[str, Any] = field(default_factory=dict)
-    progressive: bool = False
-    cfg_cutoff: float = 1.0
     half_step_cfg: bool = True
-    teacache: bool = True
+    teacache: bool = False
+    liteca_mode: str = "balanced"  # "off" | "balanced" | "fast" (only active when teacache=True)
     crisp_stages: bool = True
 
 

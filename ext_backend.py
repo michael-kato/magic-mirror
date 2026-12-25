@@ -274,6 +274,13 @@ def load_external_local_model(
                 embedding_directory=str(root / "models" / "embeddings"),
             )
         model_patcher, clip, vae = out[0], out[1], out[2]
+        # Match Illustrious / Pony checkpoint training (CLIPSetLastLayer = -2)
+        if clip is not None and meta.get("family") == "sdxl" and any(
+            tok in path.name.lower() for tok in ("illustrious", "pony", "noobai", "wai")
+        ):
+            if hasattr(clip, "clone") and hasattr(clip, "clip_layer"):
+                clip = clip.clone()
+                clip.clip_layer(-2)
         te_used = "(built-in checkpoint CLIP)"
         vae_used = "(built-in checkpoint VAE)"
     else:
@@ -360,60 +367,6 @@ def _map_external_sampler(scheduler_name: str, family: str) -> tuple[str, str]:
     return "euler", "simple"
 
 
-def _build_progressive_stages(width: int, height: int, total_steps: int) -> list[tuple[int, int, int, int]]:
-    max_side = max(width, height)
-    if total_steps < 6 or max_side < 512:
-        return [(width, height, 0, total_steps)]
-
-    def _snap(val: float) -> int:
-        return max(256, (int(round(val)) // 32) * 32)
-
-    aspect = height / max(1.0, float(width))
-    if max_side <= 576:
-        raw_sizes = [(_snap(width * 0.5), _snap(width * 0.5 * aspect)), (width, height)]
-        fracs = [0.42, 0.58]
-    elif max_side <= 832:
-        raw_sizes = [
-            (_snap(256 if width >= height else 256 / aspect), _snap(256 * aspect if width >= height else 256)),
-            (_snap(width * 0.67), _snap(height * 0.67)),
-            (width, height),
-        ]
-        fracs = [0.30, 0.35, 0.35]
-    else:
-        raw_sizes = [
-            (_snap(320 if width >= height else 320 / aspect), _snap(320 * aspect if width >= height else 320)),
-            (_snap(width * 0.62), _snap(height * 0.62)),
-            (width, height),
-        ]
-        fracs = [0.25, 0.35, 0.40]
-
-    unique_sizes: list[tuple[int, int]] = []
-    unique_fracs: list[float] = []
-    for sz, fr in zip(raw_sizes, fracs):
-        if unique_sizes and unique_sizes[-1] == sz:
-            unique_fracs[-1] += fr
-        else:
-            unique_sizes.append(sz)
-            unique_fracs.append(fr)
-
-    if len(unique_sizes) == 1:
-        return [(width, height, 0, total_steps)]
-
-    total_f = sum(unique_fracs)
-    stages: list[tuple[int, int, int, int]] = []
-    cur = 0
-    for i, (sz, fr) in enumerate(zip(unique_sizes, unique_fracs)):
-        if i == len(unique_sizes) - 1:
-            end = total_steps
-        else:
-            n_st = max(2, int(round(total_steps * (fr / total_f))))
-            end = min(total_steps - (len(unique_sizes) - 1 - i) * 2, cur + n_st)
-        if end > cur:
-            stages.append((sz[0], sz[1], cur, end))
-            cur = end
-    return stages if stages else [(width, height, 0, total_steps)]
-
-
 def run_external_stream(
     facade: ExternalPipelineFacade,
     caps: dict[str, Any],
@@ -429,7 +382,7 @@ def run_external_stream(
     emit: Callable[[dict[str, Any]], None],
     encode_data_url_fn: Callable[[Image.Image, str, int], str],
 ) -> tuple[list[Image.Image], int]:
-    """Execute external-backend sampling with progressive coarse-to-fine and live step previews."""
+    """Execute external-backend sampling at native target resolution with full CFG and live step previews."""
     _sd, sample, cs, mm, _utils, _root = _ensure_external_imported()
 
     model_patcher = facade.model_patcher
@@ -441,7 +394,6 @@ def run_external_stream(
     cfg = float(req.guidance_scale)
     latent_ch = int(caps.get("latent_channels", 16))
     latent_fmt = getattr(model_patcher.model, "latent_format", None)
-    model_sampling = getattr(model_patcher.model, "model_sampling", None)
     raw_downscale = getattr(vae, "downscale_ratio", 8) or 8
     if callable(raw_downscale):
         raw_downscale = raw_downscale()
@@ -450,8 +402,6 @@ def run_external_stream(
     width = max(256, (width // 16) * 16)
     height = max(256, (height // 16) * 16)
 
-    use_progressive = bool(getattr(req, "progressive", False)) and input_pil is None and mask_pil is None
-    cfg_cutoff = max(0.0, min(1.0, float(getattr(req, "cfg_cutoff", 1.0))))
     use_half_step = bool(getattr(req, "half_step_cfg", True))
 
     t_start = time.perf_counter()
@@ -554,8 +504,7 @@ def run_external_stream(
         state["cur_x"] = x_in.detach()
         state["cur_sigma"] = sigma
 
-        cutoff_step = int(math.ceil(steps * cfg_cutoff))
-        allow_cfg = cfg > 1.01 and cond_neg is not None and state["global_step"] < cutoff_step
+        allow_cfg = cfg > 1.01 and cond_neg is not None
 
         if not allow_cfg:
             state["in_cond_pass"] = True
@@ -572,8 +521,7 @@ def run_external_stream(
             state["in_cond_pass"] = False
 
         if use_half_step and isinstance(out_pos, torch.Tensor) and state["global_step"] < steps:
-            tag = f"{state['stage_tag']}·½" if state["stage_tag"] else "cfg½"
-            _emit_preview_tensor(out_pos, state["global_step"] + 0.5, tag, dec_override="latent_rgb")
+            _emit_preview_tensor(out_pos, state["global_step"] + 0.5, "cfg½", dec_override="latent_rgb")
 
         if cancel_event.is_set():
             raise mm.InterruptProcessingException()
@@ -598,16 +546,6 @@ def run_external_stream(
         getattr(vae, "latent_dim", 2) == 3 and family in ("cosmos_image", "wan")
     )
 
-    stages = _build_progressive_stages(width, height, steps) if use_progressive else [(width, height, 0, steps)]
-
-    full_sigmas = None
-    if len(stages) > 1 and model_sampling is not None:
-        try:
-            full_sigmas = cs.calculate_sigmas(model_sampling, ext_sched, steps)
-        except Exception:
-            full_sigmas = None
-            stages = [(width, height, 0, steps)]
-
     def _make_noise(shape: tuple[int, ...], dtype: torch.dtype, offset: int = 0) -> torch.Tensor:
         slices = []
         for s in seeds:
@@ -620,7 +558,6 @@ def run_external_stream(
             return torch.zeros([batch_size, latent_ch, 1, sh // downscale, sw // downscale])
         return torch.zeros([batch_size, latent_ch, sh // downscale, sw // downscale])
 
-    samples: torch.Tensor | None = None
     noise_mask = None
 
     if input_pil is not None:
@@ -636,82 +573,43 @@ def run_external_stream(
         base_latent = None
         denoise = 1.0
 
-    st0_w, st0_h, _, _ = stages[0]
-    state["cur_w"], state["cur_h"] = st0_w, st0_h
-    init_noise = _make_noise((base_latent if base_latent is not None else _make_empty_latent(st0_w, st0_h)).shape, torch.float32, offset=0)
+    state["cur_w"], state["cur_h"] = width, height
+    latent_in = base_latent if base_latent is not None else _make_empty_latent(width, height)
+    init_noise = _make_noise(latent_in.shape, torch.float32, offset=0)
     _emit_preview_tensor(init_noise, 0, "noise", dec_override="latent_rgb")
 
-    for si, (sw, sh, s0, s1) in enumerate(stages):
+    def _cb(step: int, x0_denoised: torch.Tensor, x_t: torch.Tensor, _tot: int) -> None:
         if cancel_event.is_set():
             raise mm.InterruptProcessingException()
+        g_step = step + 1
+        state["global_step"] = g_step
+        if g_step >= steps:
+            return
+        use_x0 = req.preview_stage == "x0" and isinstance(x0_denoised, torch.Tensor)
+        target = x0_denoised if use_x0 else x_t
+        _emit_preview_tensor(target, g_step, "x0" if use_x0 else "xt")
+        if req.step_delay_ms > 0:
+            time.sleep(min(2.0, req.step_delay_ms / 1000.0))
 
-        is_last = si == len(stages) - 1
-        state["cur_w"], state["cur_h"] = sw, sh
-        state["stage_tag"] = f"{sw}p" if len(stages) > 1 else ""
-
-        if si == 0:
-            latent_stage = base_latent if base_latent is not None else _make_empty_latent(sw, sh)
-            noise_stage = init_noise.to(dtype=latent_stage.dtype)
-        else:
-            if isinstance(state.get("last_x0"), torch.Tensor):
-                prev_lat = state["last_x0"]
-                if latent_fmt is not None and hasattr(latent_fmt, "process_out"):
-                    prev_lat = latent_fmt.process_out(prev_lat)
-            else:
-                prev_lat = samples
-            assert prev_lat is not None
-            tgt_h, tgt_w = sh // downscale, sw // downscale
-            if prev_lat.ndim == 5:
-                s_2d = prev_lat[:, :, 0]
-                up_2d = torch.nn.functional.interpolate(s_2d.float(), size=(tgt_h, tgt_w), mode="bilinear", align_corners=False)
-                latent_stage = up_2d.unsqueeze(2).to(dtype=prev_lat.dtype)
-            else:
-                latent_stage = torch.nn.functional.interpolate(
-                    prev_lat.float(), size=(tgt_h, tgt_w), mode="bilinear", align_corners=False
-                ).to(dtype=prev_lat.dtype)
-            noise_stage = _make_noise(latent_stage.shape, latent_stage.dtype, offset=1000 * (si + 1))
-
-        stage_steps = max(1, s1 - s0)
-        stage_sigmas = full_sigmas[s0 : s1 + 1] if (full_sigmas is not None and len(stages) > 1) else None
-
-        def _make_cb(step_offset: int, st_tag: str):
-            def _cb(step: int, x0_denoised: torch.Tensor, x_t: torch.Tensor, _tot: int) -> None:
-                if cancel_event.is_set():
-                    raise mm.InterruptProcessingException()
-                if isinstance(x0_denoised, torch.Tensor):
-                    state["last_x0"] = x0_denoised.detach()
-                g_step = step_offset + step + 1
-                state["global_step"] = g_step
-                if is_last and g_step >= steps:
-                    return
-                use_x0 = req.preview_stage == "x0" and isinstance(x0_denoised, torch.Tensor)
-                target = x0_denoised if use_x0 else x_t
-                lbl = f"{st_tag}" if st_tag else ("x0" if use_x0 else "xt")
-                _emit_preview_tensor(target, g_step, lbl)
-                if req.step_delay_ms > 0:
-                    time.sleep(min(2.0, req.step_delay_ms / 1000.0))
-            return _cb
-
-        with suppress_stdio():
-            samples = sample.sample(
-                work_patcher,
-                noise_stage,
-                stage_steps if stage_sigmas is None else steps,
-                cfg,
-                sampler_name,
-                ext_sched,
-                positive,
-                negative,
-                latent_stage,
-                denoise=denoise if si == 0 else 1.0,
-                disable_noise=False,
-                force_full_denoise=is_last,
-                noise_mask=noise_mask if si == 0 else None,
-                sigmas=stage_sigmas,
-                callback=_make_cb(s0, state["stage_tag"]),
-                disable_pbar=True,
-                seed=int(seeds[0]) + si * 1000,
-            )
+    with suppress_stdio():
+        samples = sample.sample(
+            work_patcher,
+            init_noise.to(dtype=latent_in.dtype),
+            steps,
+            cfg,
+            sampler_name,
+            ext_sched,
+            positive,
+            negative,
+            latent_in,
+            denoise=denoise,
+            disable_noise=False,
+            force_full_denoise=True,
+            noise_mask=noise_mask,
+            callback=_cb,
+            disable_pbar=True,
+            seed=int(seeds[0]),
+        )
 
     if cancel_event.is_set():
         raise mm.InterruptProcessingException()
