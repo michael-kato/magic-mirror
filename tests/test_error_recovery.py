@@ -443,8 +443,13 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
     worker.load_lora("/missing/x.safetensors")
     worker.export_video("run1", 0, "/tmp/out.mp4", 16)
 
-    with patch.object(magic_mirror, "run_consistent_cosmos_panels", side_effect=RuntimeError("CUDA out of memory")):
+    with patch.object(
+        magic_mirror, "run_consistent_cosmos_panels", side_effect=RuntimeError("CUDA out of memory")
+    ) as mock_panels:
         worker.generate_comic({"panel_prompts": ["a"], "seeds": [1]})
+        assert mock_panels.call_args.args == (worker.engine.pipe,)
+        assert isinstance(mock_panels.call_args.kwargs.get("config"), magic_mirror.ConsistentPanelConfig)
+        assert tuple(mock_panels.call_args.kwargs["config"].panel_prompts) == ("a",)
 
     with patch.object(magic_mirror, "probe_model_text_activations", side_effect=RuntimeError("probe boom")):
         worker.probe_activations()
@@ -495,7 +500,12 @@ def test_main_window_recovery_banner_retry_copy_and_no_modal(qapp: QApplication)
             dispatched: list[dict[str, Any]] = []
             win.sig_generate.disconnect()
             win.sig_generate.connect(lambda _tab, kw: dispatched.append(kw))
-            win.guard.check_preflight = lambda *_a, **_kw: types.SimpleNamespace(allowed=True, reason="", suggestion="")
+            def _allow_preflight(action: str, *, params: magic_mirror.PreflightParams | None = None) -> Any:
+                assert isinstance(action, str)
+                assert isinstance(params, magic_mirror.PreflightParams)
+                return types.SimpleNamespace(allowed=True, reason="", suggestion="")
+
+            win.guard.check_preflight = _allow_preflight
 
             win.image_tab.edit_prompt.setText("secret neon alley prompt")
             win.image_tab.spin_steps.setValue(24)

@@ -69,6 +69,7 @@ from hosted_backend import (
 )
 from native_runtime import (
     NativeLocalPipelineFacade,
+    StreamDispatchRequest,
     discover_local_models,
     is_native_supported,
     load_native_local_model,
@@ -1758,26 +1759,28 @@ class DiffusionEngine:
                                 from ext_backend import run_external_stream
                                 stream_fn = run_external_stream
 
+                            dispatch = StreamDispatchRequest(
+                                facade=self.pipe,
+                                caps=self.capabilities,
+                                req=req,
+                                prompts=prompts,
+                                labels=labels,
+                                seeds=seeds,
+                                width=width,
+                                height=height,
+                                input_pil=input_pil,
+                                mask_pil=mask_pil,
+                                cancel_event=self._cancel_event,
+                                emit=emit,
+                            )
+
                             with self._spatial_attention_context(
                                 self.pipe,
                                 base_prompt,
                                 enabled=req.capture_spatial_attn,
                                 batch_size=batch_size,
                             ) as spatial_cap:
-                                final_pils, total_actual = stream_fn(
-                                    self.pipe,
-                                    self.capabilities,
-                                    req,
-                                    prompts,
-                                    labels,
-                                    seeds,
-                                    width,
-                                    height,
-                                    input_pil,
-                                    mask_pil,
-                                    self._cancel_event,
-                                    emit,
-                                )
+                                final_pils, total_actual = stream_fn(dispatch)
                                 token_maps = spatial_cap.build_token_maps() if spatial_cap is not None else None
 
                             if self._cancel_event.is_set():

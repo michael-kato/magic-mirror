@@ -67,14 +67,21 @@ from model_atlas import (
     build_or_load_embedding_atlas,
     query_embedding_atlas,
 )
-from resource_guard import GuardPolicy, ResourceGuard, ResourceSnapshot, protect_host_from_oom, apply_safe_vram_ceiling
+from resource_guard import (
+    GuardPolicy,
+    PreflightParams,
+    ResourceGuard,
+    ResourceSnapshot,
+    apply_safe_vram_ceiling,
+    protect_host_from_oom,
+)
 from reverse_lens import (
     ConceptGalaxyLayout,
     ModelDictionaryResult,
     compute_3d_galaxy_layout,
     decode_model_dictionary,
 )
-from native_runtime.consistent_char import run_consistent_cosmos_panels
+from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
 from native_runtime.sampler import CancelledError
 from tabs import (
     MAGIC_MIRROR_STYLE,
@@ -367,21 +374,23 @@ class MirrorWorker(QObject):
                 raise RuntimeError("Load a native Cosmos Image model first.")
             final_pils = run_consistent_cosmos_panels(
                 pipe,
-                panel_prompts=list(kw["panel_prompts"]),
-                character_prompt=str(kw.get("character_prompt", "")),
-                negative_prompt=str(kw.get("negative_prompt", "")),
-                seeds=list(kw["seeds"]),
-                width=int(kw.get("width", 512)),
-                height=int(kw.get("height", 512)),
-                steps=int(kw.get("steps", 16)),
-                cfg=float(kw.get("cfg", 4.5)),
-                consistency=float(kw.get("consistency", 0.65)),
-                style=str(kw.get("style", "concat_rope")),
+                config=ConsistentPanelConfig(
+                    panel_prompts=tuple(kw["panel_prompts"]),
+                    character_prompt=str(kw.get("character_prompt", "")),
+                    negative_prompt=str(kw.get("negative_prompt", "")),
+                    seeds=tuple(kw["seeds"]),
+                    width=int(kw.get("width", 512)),
+                    height=int(kw.get("height", 512)),
+                    steps=int(kw.get("steps", 16)),
+                    cfg=float(kw.get("cfg", 4.5)),
+                    consistency=float(kw.get("consistency", 0.65)),
+                    style=str(kw.get("style", "concat_rope")),
+                    chunk_size=2,
+                    run_id=str(kw.get("run_id", "comic")),
+                ),
                 reference_pil=kw.get("reference_pil"),
-                chunk_size=2,
                 cancel_event=self.engine._cancel_event,
                 emit=lambda ev: self.comic_ev.emit(ev),
-                run_id=str(kw.get("run_id", "comic")),
             )
             if final_pils and not self.engine._cancel_event.is_set():
                 self.comic_ev.emit({
@@ -1002,13 +1011,29 @@ class MagicMirrorWindow(QMainWindow):
         self._set_status_text("🛡 Safety Abort — freed GPU")
         self._show_toast(f"🛡 Safety Guard aborted run to prevent PC freeze: {reason}", duration_ms=5000)
 
-    def _preflight_or_notify(self, action: str, is_background: bool = False, **kwargs: Any) -> bool:
-        dec = self.guard.check_preflight(
-            action,
-            model_loaded=(getattr(self.engine, "pipe", None) is not None),
-            is_background=is_background,
-            **kwargs,
-        )
+    def _preflight_or_notify(
+        self,
+        action: str,
+        is_background: bool = False,
+        *,
+        params: PreflightParams | None = None,
+        **kwargs: Any,
+    ) -> bool:
+        if params is not None:
+            if not isinstance(params, PreflightParams):
+                raise TypeError(f"params must be a PreflightParams instance, got {type(params).__name__}")
+            if kwargs:
+                raise TypeError(
+                    f"Cannot specify both 'params' and legacy preflight argument(s): {', '.join(sorted(kwargs))}"
+                )
+            preflight_params = params
+        else:
+            preflight_params = PreflightParams(
+                model_loaded=(getattr(self.engine, "pipe", None) is not None),
+                is_background=is_background,
+                **kwargs,
+            )
+        dec = self.guard.check_preflight(action, params=preflight_params)
         if dec.allowed:
             return True
         if is_background:

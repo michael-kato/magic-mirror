@@ -90,6 +90,31 @@ class ResourceSnapshot:
         return "  ·  ".join(parts)
 
 
+class _UnsetType:
+    def __repr__(self) -> str:
+        return "<UNSET>"
+
+
+_UNSET: Any = _UnsetType()
+
+
+@dataclass(frozen=True)
+class PreflightParams:
+    """Immutable parameter object for `ResourceGuard.check_preflight`."""
+
+    model_path: str | None = None
+    model_loaded: bool = False
+    width: int = 512
+    height: int = 512
+    grid: int = 1
+    num_frames: int = 1
+    is_video: bool = False
+    is_background: bool = False
+    snippet_count: int = 1
+    use_liteca: bool = False
+    spatial_stride: int = 16
+
+
 @dataclass
 class PreflightDecision:
     allowed: bool
@@ -422,22 +447,59 @@ class ResourceGuard:
         self,
         action: str,
         *,
-        model_path: str | None = None,
-        model_loaded: bool = False,
-        width: int = 512,
-        height: int = 512,
-        grid: int = 1,
-        num_frames: int = 1,
-        is_video: bool = False,
-        is_background: bool = False,
-        snippet_count: int = 1,
-        use_liteca: bool = False,
-        spatial_stride: int = 16,
+        params: PreflightParams | None = None,
+        model_path: str | None = _UNSET,
+        model_loaded: bool = _UNSET,
+        width: int = _UNSET,
+        height: int = _UNSET,
+        grid: int = _UNSET,
+        num_frames: int = _UNSET,
+        is_video: bool = _UNSET,
+        is_background: bool = _UNSET,
+        snippet_count: int = _UNSET,
+        use_liteca: bool = _UNSET,
+        spatial_stride: int = _UNSET,
     ) -> PreflightDecision:
         """
         Estimate VRAM & System RAM needed for `action` and compare against live system headroom.
         actions: "load_model" | "image_gen" | "video_gen" | "scan_3d" | "resolve_snippets" | "rebuild_lora"
         """
+        legacy_args = {
+            "model_path": model_path,
+            "model_loaded": model_loaded,
+            "width": width,
+            "height": height,
+            "grid": grid,
+            "num_frames": num_frames,
+            "is_video": is_video,
+            "is_background": is_background,
+            "snippet_count": snippet_count,
+            "use_liteca": use_liteca,
+            "spatial_stride": spatial_stride,
+        }
+        provided = {k: v for k, v in legacy_args.items() if v is not _UNSET}
+        if params is not None:
+            if not isinstance(params, PreflightParams):
+                raise TypeError(f"params must be a PreflightParams instance, got {type(params).__name__}")
+            if provided:
+                raise TypeError(
+                    f"Cannot specify both 'params' and legacy preflight argument(s): {', '.join(provided)}"
+                )
+            resolved = params
+        else:
+            resolved = PreflightParams(**provided)
+
+        model_path = resolved.model_path
+        model_loaded = resolved.model_loaded
+        width = resolved.width
+        height = resolved.height
+        grid = resolved.grid
+        num_frames = resolved.num_frames
+        is_video = resolved.is_video
+        is_background = resolved.is_background
+        snippet_count = resolved.snippet_count
+        use_liteca = resolved.use_liteca
+        spatial_stride = resolved.spatial_stride
         snap = self.sample_now()
         p = self.policy
         if not p.enabled:

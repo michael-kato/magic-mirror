@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -21,8 +22,28 @@ import torch
 from PIL import Image, ImageDraw
 
 from .cosmos_dit import CosmosImageDiT
-from .sampler import CancelledError, _make_seeded_noise, build_flow_sigmas
+from .sampler import CancelledError, _UNSET, _make_seeded_noise, build_flow_sigmas
 from .wan_vae import latent_to_rgb_pils
+
+
+@dataclass(frozen=True)
+class ConsistentPanelConfig:
+    """Immutable configuration for `run_consistent_cosmos_panels`."""
+
+    panel_prompts: Sequence[str]
+    character_prompt: str
+    negative_prompt: str
+    seeds: Sequence[int]
+    width: int = 512
+    height: int = 512
+    steps: int = 18
+    cfg: float = 4.5
+    consistency: float = 0.65
+    layout_steps: int = 2
+    style: str = "concat_rope"
+    position_free: bool | None = None
+    chunk_size: int = 2
+    run_id: str = "comic"
 
 
 @contextmanager
@@ -130,28 +151,88 @@ def compose_comic_page(
 def run_consistent_cosmos_panels(
     facade: Any,
     *,
-    panel_prompts: list[str],
-    character_prompt: str,
-    negative_prompt: str,
-    seeds: list[int],
-    width: int = 512,
-    height: int = 512,
-    steps: int = 18,
-    cfg: float = 4.5,
-    consistency: float = 0.65,
-    layout_steps: int = 2,
-    style: str = "concat_rope",
-    position_free: bool | None = None,
+    config: ConsistentPanelConfig | None = None,
+    panel_prompts: Sequence[str] = _UNSET,
+    character_prompt: str = _UNSET,
+    negative_prompt: str = _UNSET,
+    seeds: Sequence[int] = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    steps: int = _UNSET,
+    cfg: float = _UNSET,
+    consistency: float = _UNSET,
+    layout_steps: int = _UNSET,
+    style: str = _UNSET,
+    position_free: bool | None = _UNSET,
     reference_pil: Image.Image | None = None,
-    chunk_size: int = 2,
+    chunk_size: int = _UNSET,
     cancel_event: Any = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
-    run_id: str = "comic",
+    run_id: str = _UNSET,
 ) -> list[Image.Image]:
     """
     Generate N consistent comic panels / character sheet views on a loaded CosmosImageDiT facade.
     Streams live step previews via `emit` if provided and returns final crisp WanVAE PIL images.
     """
+    legacy_config_args = {
+        "panel_prompts": panel_prompts,
+        "character_prompt": character_prompt,
+        "negative_prompt": negative_prompt,
+        "seeds": seeds,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": cfg,
+        "consistency": consistency,
+        "layout_steps": layout_steps,
+        "style": style,
+        "position_free": position_free,
+        "chunk_size": chunk_size,
+        "run_id": run_id,
+    }
+    if config is not None:
+        if not isinstance(config, ConsistentPanelConfig):
+            raise TypeError(f"config must be a ConsistentPanelConfig instance, got {type(config).__name__}")
+        provided = [k for k, v in legacy_config_args.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both 'config' and legacy panel argument(s): {', '.join(provided)}"
+            )
+        resolved = config
+    else:
+        required = ("panel_prompts", "character_prompt", "negative_prompt", "seeds")
+        missing = [k for k in required if legacy_config_args[k] is _UNSET]
+        if missing:
+            raise TypeError(
+                f"run_consistent_cosmos_panels() missing required keyword-only argument(s): {', '.join(missing)}"
+            )
+        optional_kwargs = {
+            k: v
+            for k, v in legacy_config_args.items()
+            if k not in required and v is not _UNSET
+        }
+        resolved = ConsistentPanelConfig(
+            panel_prompts=panel_prompts,
+            character_prompt=character_prompt,
+            negative_prompt=negative_prompt,
+            seeds=seeds,
+            **optional_kwargs,
+        )
+
+    panel_prompts = resolved.panel_prompts
+    character_prompt = resolved.character_prompt
+    negative_prompt = resolved.negative_prompt
+    seeds = resolved.seeds
+    width = resolved.width
+    height = resolved.height
+    steps = resolved.steps
+    cfg = resolved.cfg
+    consistency = resolved.consistency
+    layout_steps = resolved.layout_steps
+    style = resolved.style
+    position_free = resolved.position_free
+    chunk_size = resolved.chunk_size
+    run_id = resolved.run_id
     if not isinstance(facade.dit, CosmosImageDiT):
         raise ValueError("Consistent Character workflow requires a native Cosmos Image DiT checkpoint.")
 

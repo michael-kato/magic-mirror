@@ -16,6 +16,7 @@ _TINY_CPU_EXPORTS = frozenset(
 _BACKEND_EXPORTS = frozenset(
     {
         "NativeLocalPipelineFacade",
+        "StreamDispatchRequest",
         "discover_local_models",
         "is_native_supported",
         "load_native_local_model",
@@ -43,6 +44,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "MicroCPUColorDecoder",
     "NativeLocalPipelineFacade",
+    "StreamDispatchRequest",
     "TieredTinyCPUDecoder",
     "TinyCPUTAEDecoder",
     "discover_local_models",

@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -60,37 +61,165 @@ class CancelledError(RuntimeError):
     pass
 
 
+class _UnsetType:
+    def __repr__(self) -> str:
+        return "<UNSET>"
+
+
+_UNSET: Any = _UnsetType()
+
+
+@dataclass(frozen=True)
+class FlowSamplingConfig:
+    """Immutable flow-matching sampling hyperparameters for `sample_flow_streaming`."""
+
+    width: int
+    height: int
+    steps: int
+    cfg: float
+    sampler_name: str = "euler"
+    half_step_cfg: bool = True
+    preview_stage: str = "both"
+    step_delay_ms: int = 0
+    has_fast_tae: bool = False
+    use_teacache: bool = False
+    denoise_strength: float = 1.0
+    shift: float = 3.0
+    multiplier: float = 1.0
+    liteca_mode: str = "balanced"
+    liteca_config: LiteCaConfig | None = None
+
+
+@dataclass(frozen=True)
+class VideoSamplingConfig:
+    """Immutable video sampling hyperparameters shared by Cosmos-Predict2 and Wan 2.2 samplers."""
+
+    width: int
+    height: int
+    num_frames: int
+    steps: int
+    cfg: float
+    half_step_cfg: bool = True
+    use_teacache: bool = False
+    sampler_name: str | None = None
+    liteca_mode: str = "balanced"
+    liteca_config: LiteCaConfig | None = None
+    shift: float = 5.0
+
+
 def sample_flow_streaming(
     dit: Any,
     cond_pos: torch.Tensor,
     cond_neg: torch.Tensor,
     seeds: list[int],
-    width: int,
-    height: int,
-    steps: int,
-    cfg: float,
-    sampler_name: str,
-    half_step_cfg: bool,
-    preview_stage: str,
-    step_delay_ms: int,
-    device: torch.device,
-    dtype: torch.dtype,
-    cancel_event: Any,
-    emit_preview: Callable[[torch.Tensor, float, str, int, int], None],
+    width: int = _UNSET,
+    height: int = _UNSET,
+    steps: int = _UNSET,
+    cfg: float = _UNSET,
+    sampler_name: str = _UNSET,
+    half_step_cfg: bool = _UNSET,
+    preview_stage: str = _UNSET,
+    step_delay_ms: int = _UNSET,
+    device: torch.device = _UNSET,
+    dtype: torch.dtype = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit_preview: Callable[[torch.Tensor, float, str, int, int], None] = _UNSET,
     emit_crisp_stage: Callable[[torch.Tensor, float, str, int, int], None] | None = None,
-    has_fast_tae: bool = False,
-    use_teacache: bool = False,
+    has_fast_tae: bool = _UNSET,
+    use_teacache: bool = _UNSET,
     base_latent_in: torch.Tensor | None = None,
-    denoise_strength: float = 1.0,
-    shift: float = 3.0,
-    multiplier: float = 1.0,
-    liteca_mode: str = "balanced",
-    liteca_config: LiteCaConfig | None = None,
+    denoise_strength: float = _UNSET,
+    shift: float = _UNSET,
+    multiplier: float = _UNSET,
+    liteca_mode: str = _UNSET,
+    liteca_config: LiteCaConfig | None = _UNSET,
+    *,
+    config: FlowSamplingConfig | None = None,
 ) -> torch.Tensor:
     """
     Run pure-PyTorch flow-matching sampling at native target resolution with full CFG
     on every step, returning final denoised latent in process_in space.
     """
+    legacy_config_args = {
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": cfg,
+        "sampler_name": sampler_name,
+        "half_step_cfg": half_step_cfg,
+        "preview_stage": preview_stage,
+        "step_delay_ms": step_delay_ms,
+        "has_fast_tae": has_fast_tae,
+        "use_teacache": use_teacache,
+        "denoise_strength": denoise_strength,
+        "shift": shift,
+        "multiplier": multiplier,
+        "liteca_mode": liteca_mode,
+        "liteca_config": liteca_config,
+    }
+    if config is not None:
+        if not isinstance(config, FlowSamplingConfig):
+            raise TypeError(f"config must be a FlowSamplingConfig instance, got {type(config).__name__}")
+        provided = [k for k, v in legacy_config_args.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both 'config' and legacy sampling argument(s): {', '.join(provided)}"
+            )
+        resolved = config
+    else:
+        required = ("width", "height", "steps", "cfg", "sampler_name", "half_step_cfg", "preview_stage", "step_delay_ms")
+        missing = [k for k in required if legacy_config_args[k] is _UNSET]
+        if missing:
+            raise TypeError(
+                f"sample_flow_streaming() missing required argument(s): {', '.join(missing)}"
+            )
+        optional_kwargs = {
+            k: v
+            for k, v in legacy_config_args.items()
+            if k not in required and v is not _UNSET
+        }
+        resolved = FlowSamplingConfig(
+            width=width,
+            height=height,
+            steps=steps,
+            cfg=cfg,
+            sampler_name=sampler_name,
+            half_step_cfg=half_step_cfg,
+            preview_stage=preview_stage,
+            step_delay_ms=step_delay_ms,
+            **optional_kwargs,
+        )
+
+    missing_runtime = [
+        name
+        for name, val in (
+            ("device", device),
+            ("dtype", dtype),
+            ("cancel_event", cancel_event),
+            ("emit_preview", emit_preview),
+        )
+        if val is _UNSET
+    ]
+    if missing_runtime:
+        raise TypeError(
+            f"sample_flow_streaming() missing required runtime argument(s): {', '.join(missing_runtime)}"
+        )
+
+    width = resolved.width
+    height = resolved.height
+    steps = resolved.steps
+    cfg = resolved.cfg
+    sampler_name = resolved.sampler_name
+    half_step_cfg = resolved.half_step_cfg
+    preview_stage = resolved.preview_stage
+    step_delay_ms = resolved.step_delay_ms
+    has_fast_tae = resolved.has_fast_tae
+    use_teacache = resolved.use_teacache
+    denoise_strength = resolved.denoise_strength
+    shift = resolved.shift
+    multiplier = resolved.multiplier
+    liteca_mode = resolved.liteca_mode
+    liteca_config = resolved.liteca_config
     batch_size = len(seeds)
     downscale = 8
     latent_ch = 16
