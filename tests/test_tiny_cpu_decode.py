@@ -378,3 +378,120 @@ def test_standalone_cli_image_and_video(tmp_path: Path) -> None:
 
     # 3) --info --benchmark
     assert cli_main(["--info", "--benchmark", "--tier", "micro"]) == 0
+
+
+def test_tiled_int8_weight_cache_reuse_bit_exact_and_cleanup() -> None:
+    """Multi-tile decode dequantizes each Int8Conv2d once, stays bit-exact, and cleans up on exit/error."""
+    import contextlib
+
+    torch.manual_seed(77)
+    base_tae = TAEW21Decoder(latent_channels=16).eval()
+    tiled_tae = TinyCPUTAEDecoder(
+        base_tae,
+        quantize_int8=True,
+        tile_latent=12,
+        overlap_latent=4,
+        compute_dtype=torch.float32,
+    )
+    assert tiled_tae.quantized_layers == 31
+    assert len(tiled_tae._int8_layers) == tiled_tae.quantized_layers
+    assert all(layer._cached_weight is None for layer in tiled_tae._int8_layers)
+
+    resident_before = tiled_tae.resident_bytes()
+    state_keys_before = set(tiled_tae.model.state_dict().keys())
+
+    # 24x20 latent with tile=12, overlap=4 -> 3x2 = 6 spatial tiles
+    z_multi = torch.randn(1, 16, 24, 20, dtype=torch.float32)
+
+    int8_cls = type(tiled_tae._int8_layers[0])
+    orig_dequant = int8_cls._dequantize_weight
+    call_counts: dict[int, int] = {}
+
+    def _counting_dequant(self: Any) -> torch.Tensor:
+        call_counts[id(self)] = call_counts.get(id(self), 0) + 1
+        return orig_dequant(self)
+
+    # 1) Cached multi-tile decode: exactly 1 dequantization per Int8Conv2d layer
+    with patch.object(int8_cls, "_dequantize_weight", _counting_dequant):
+        with torch.inference_mode():
+            cached_f32 = tiled_tae._decode_2d_tiled_f32(z_multi)
+        cached_u8 = tiled_tae.decode_image_u8(z_multi, normalized=True)
+
+    # Two multi-tile decodes above -> each layer dequantized once per decode (2 total)
+    assert len(call_counts) == tiled_tae.quantized_layers
+    assert all(count == 2 for count in call_counts.values())
+    assert all(layer._cached_weight is None for layer in tiled_tae._int8_layers)
+    assert tiled_tae.resident_bytes() == resident_before
+    assert set(tiled_tae.model.state_dict().keys()) == state_keys_before
+
+    # 2) Bit-exact match against uncached tiled decode (with caching disabled)
+    @contextlib.contextmanager
+    def _noop_cache() -> Any:
+        yield
+
+    uncached_calls = 0
+
+    def _counting_uncached(self: Any) -> torch.Tensor:
+        nonlocal uncached_calls
+        uncached_calls += 1
+        return orig_dequant(self)
+
+    with (
+        patch.object(tiled_tae, "_cached_dequantized_weights", _noop_cache),
+        patch.object(int8_cls, "_dequantize_weight", _counting_uncached),
+    ):
+        with torch.inference_mode():
+            uncached_f32 = tiled_tae._decode_2d_tiled_f32(z_multi)
+        uncached_u8 = tiled_tae.decode_image_u8(z_multi, normalized=True)
+
+    # 6 tiles * 31 layers * 2 decodes = 372 uncached dequant calls
+    assert uncached_calls == 6 * tiled_tae.quantized_layers * 2
+    assert torch.equal(cached_f32, uncached_f32)
+    np.testing.assert_array_equal(cached_u8, uncached_u8)
+
+    # 3) Single-tile fast path remains uncached during decode_2d
+    z_single = torch.randn(1, 16, 8, 8, dtype=torch.float32)
+    observed_cached_in_single: list[bool] = []
+    orig_decode_2d = tiled_tae.model.decode_2d
+
+    def _spy_single_decode(x: torch.Tensor) -> torch.Tensor:
+        observed_cached_in_single.append(any(layer._cached_weight is not None for layer in tiled_tae._int8_layers))
+        return orig_decode_2d(x)
+
+    with patch.object(tiled_tae.model, "decode_2d", side_effect=_spy_single_decode):
+        _ = tiled_tae.decode_image_u8(z_single, normalized=True)
+    assert observed_cached_in_single == [False]
+    assert all(layer._cached_weight is None for layer in tiled_tae._int8_layers)
+
+    # 4) Exception mid-frame still clears every cached weight via finally
+    tiles_seen = 0
+
+    def _failing_decode(x: torch.Tensor) -> torch.Tensor:
+        nonlocal tiles_seen
+        tiles_seen += 1
+        assert all(layer._cached_weight is not None for layer in tiled_tae._int8_layers)
+        if tiles_seen == 2:
+            raise RuntimeError("simulated mid-frame cancellation")
+        return orig_decode_2d(x)
+
+    with patch.object(tiled_tae.model, "decode_2d", side_effect=_failing_decode):
+        with pytest.raises(RuntimeError, match="simulated mid-frame cancellation"):
+            tiled_tae.decode_image_u8(z_multi, normalized=True)
+
+    assert tiles_seen == 2
+    assert all(layer._cached_weight is None for layer in tiled_tae._int8_layers)
+    assert tiled_tae.resident_bytes() == resident_before
+
+    # 5) quantize_int8=False leaves _int8_layers empty and multi-tile decode acts as no-op
+    fp32_tae = TinyCPUTAEDecoder(
+        TAEW21Decoder(latent_channels=16).eval(),
+        quantize_int8=False,
+        tile_latent=12,
+        overlap_latent=4,
+        compute_dtype=torch.float32,
+    )
+    assert fp32_tae.quantized_layers == 0
+    assert fp32_tae._int8_layers == []
+    fp32_u8 = fp32_tae.decode_image_u8(z_multi, normalized=True)
+    assert fp32_u8.shape == (1, 192, 160, 3)
+
