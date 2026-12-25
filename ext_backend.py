@@ -27,7 +27,9 @@ from native_runtime.backend import (
     _resolve_stream_dispatch_request,
     classify_local_model,
 )
+from native_runtime.latent_tables import LATENT_RGB_SDXL as LATENT_RGB_4CH
 from native_runtime.sampler import _UNSET
+from native_runtime.torch_primitives import tensor_to_pils, tensor_to_uint8_gpu
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
@@ -35,13 +37,6 @@ from native_runtime.wan_vae import (
 )
 
 EXT_BACKEND_ROOT = Path(os.environ.get("MAGIC_MIRROR_EXT_BACKEND", "")).expanduser() if os.environ.get("MAGIC_MIRROR_EXT_BACKEND") else None
-
-LATENT_RGB_4CH = (
-    (0.3448, 0.4168, 0.4395),
-    (-0.1953, -0.0290, 0.0250),
-    (0.1074, 0.0886, -0.0163),
-    (-0.3730, -0.2499, -0.2088),
-)
 
 
 def _resolve_ext_pkg() -> tuple[Path | None, str]:
@@ -85,17 +80,11 @@ def _ensure_external_imported() -> tuple[Any, Any, Any, Any, Any, Path]:
 
 
 def _ext_image_to_uint8_gpu(tensor: torch.Tensor) -> torch.Tensor:
-    t = tensor.detach().float().clamp(0.0, 1.0)
-    if t.ndim == 5:
-        t = t[:, 0]
-    if t.ndim == 3:
-        t = t.unsqueeze(0)
-    return t[..., :3].mul(255.0).round().to(torch.uint8).contiguous()
+    return tensor_to_uint8_gpu(tensor, layout="nhwc", value_range="zero_one", round_values=True)
 
 
 def _ext_image_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
-    arr = _ext_image_to_uint8_gpu(tensor).cpu().numpy()
-    return [Image.fromarray(frame) for frame in arr]
+    return tensor_to_pils(tensor, layout="nhwc", value_range="zero_one", round_values=True)  # type: ignore[return-value]
 
 
 _RGB_MAT_CACHE: dict[tuple[str, str, int], tuple[torch.Tensor, torch.Tensor | None]] = {}

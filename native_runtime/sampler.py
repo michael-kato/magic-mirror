@@ -15,7 +15,13 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from resource_guard import MemoryWatchdogContext, ResourceGuard, emergency_release_memory
+from resource_guard import (
+    _UNSET,
+    MemoryWatchdogContext,
+    ResourceGuard,
+    _UnsetType,
+    emergency_release_memory,
+)
 
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
 
@@ -59,14 +65,6 @@ def _make_seeded_noise(shape: tuple[int, ...], seeds: list[int], offset: int = 0
 
 class CancelledError(RuntimeError):
     pass
-
-
-class _UnsetType:
-    def __repr__(self) -> str:
-        return "<UNSET>"
-
-
-_UNSET: Any = _UnsetType()
 
 
 @dataclass(frozen=True)

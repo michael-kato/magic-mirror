@@ -29,6 +29,9 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from resource_guard import assert_ram_for_file
 
+from .asset_scan import find_matching_asset
+from .torch_primitives import BaseRMSNorm
+
 
 class FP8Linear(nn.Module):
     """Lightweight Linear that stores FP8 (or BF16) weights compactly and dequantizes on-the-fly."""
@@ -47,16 +50,14 @@ class FP8Linear(nn.Module):
         return F.linear(x, w)
 
 
-class T5LayerNorm(nn.Module):
+class T5LayerNorm(BaseRMSNorm):
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        self.variance_epsilon = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        var = x.float().pow(2).mean(-1, keepdim=True)
-        xn = x.float() * torch.rsqrt(var + self.variance_epsilon)
-        return (self.weight.to(device=x.device, dtype=torch.float32) * xn).to(x.dtype)
+        super().__init__(
+            hidden_size,
+            eps=eps,
+            cast_mode="fp32_manual",
+            eps_attr="variance_epsilon",
+        )
 
 
 def _clean_wan_prompt(text: str) -> str:
@@ -301,27 +302,15 @@ class UMT5XXLEncoder(nn.Module):
 
 def find_umt5_path(te_dirs: list[Path], scanned_files: list[Path] | None = None) -> str | None:
     """Locate `umt5_xxl_fp8_e4m3fn_scaled.safetensors` or `umt5_xxl_fp16.safetensors`."""
-    candidates: list[Path] = []
-    if scanned_files is not None:
-        candidates = [f for f in scanned_files if f.suffix.lower() == ".safetensors" and "umt5" in f.name.lower()]
-    else:
-        for d in te_dirs:
-            if not d.is_dir():
-                continue
-            for f in sorted(d.iterdir()):
-                if f.is_file() and f.suffix.lower() == ".safetensors" and "umt5" in f.name.lower():
-                    candidates.append(f)
-
-    # Prefer fp8_e4m3fn_scaled, then fp16/bf16, avoid convrot int8
-    for pref in ("fp8_e4m3fn_scaled", "fp8", "fp16", "bf16"):
-        for f in candidates:
-            nl = f.name.lower()
-            if pref in nl and "convrot" not in nl:
-                return str(f)
-    for f in candidates:
-        if "convrot" not in f.name.lower():
-            return str(f)
-    return None
+    return find_matching_asset(
+        te_dirs,
+        preferred_substrings=("fp8_e4m3fn_scaled", "fp8", "fp16", "bf16"),
+        scanned_files=scanned_files,
+        extensions=(".safetensors",),
+        required_substrings=("umt5",),
+        excluded_substrings=("convrot",),
+        fallback_first=True,
+    )
 
 
 def load_umt5_xxl(path: str | Path, dtype: torch.dtype = torch.bfloat16) -> UMT5XXLEncoder:
