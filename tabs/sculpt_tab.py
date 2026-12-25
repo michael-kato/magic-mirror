@@ -1,6 +1,7 @@
 """Dedicated Negative Sculpt / LoRA workspace tab."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -24,6 +25,7 @@ from error_recovery import map_exception_to_recovery
 from xray import SuppressionRule
 
 from .common import BaseWorkspaceTab
+from .export_service import CATEGORY_LORAS, build_export_path, set_export_dir
 
 
 class SculptTab(BaseWorkspaceTab):
@@ -368,10 +370,21 @@ class SculptTab(BaseWorkspaceTab):
         self.lbl_scale.setText(f"Global Erase Strength: {val}%")
 
     def _on_save_clicked(self) -> None:
+        model_stem = Path(str(getattr(self.engine, "model_id", "") or "")).stem
+        rules = getattr(getattr(self.engine, "sculptor", None), "rules", None) or []
+        rule_slug = str(getattr(rules[0], "erase_text", "") or "").strip() if rules else ""
+        slug_src = rule_slug or model_stem or "magic_mirror_negative"
+        default_path = build_export_path(
+            CATEGORY_LORAS,
+            slug_src,
+            "safetensors",
+            fallback="magic_mirror_negative",
+        )
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Negative LoRA", "magic_mirror_negative.safetensors", "SafeTensors (*.safetensors)"
+            self, "Save Negative LoRA", default_path, "SafeTensors (*.safetensors)"
         )
         if path:
+            set_export_dir(CATEGORY_LORAS, path)
             self.save_lora_requested.emit(path)
 
     def _on_load_clicked(self) -> None:

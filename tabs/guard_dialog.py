@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -294,6 +294,10 @@ class SystemGuardDialog(QDialog):
         self.btn_copy_json.setObjectName("GhostBtn")
         self.btn_copy_json.clicked.connect(self._on_copy_json)
 
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(lambda: self.btn_copy_json.setText("Copy JSON"))
+
         d_hdr.addWidget(self.btn_toggle_json)
         d_hdr.addStretch(1)
         d_hdr.addWidget(self.btn_copy_json)
@@ -559,6 +563,8 @@ class SystemGuardDialog(QDialog):
         raw = json.dumps(st, indent=2, default=str)
         self.txt_diag.setPlainText(raw)
         QApplication.clipboard().setText(raw)
+        self.btn_copy_json.setText("Copied")
+        self._copy_reset_timer.start(1500)
 
     def update_telemetry(self, snap: ResourceSnapshot) -> None:
         gtt = f" · GTT {snap.gtt_used_gb:.2f} GB" if snap.gtt_used_gb is not None else ""

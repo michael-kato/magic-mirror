@@ -398,10 +398,21 @@ def safe_open_image(
         return None, info
 
 
-def safe_save_image(img: Image.Image, path: str | Path) -> RecoveryInfo | None:
+def safe_save_image(
+    img: Image.Image,
+    path: str | Path,
+    metadata: dict[str, Any] | None = None,
+) -> RecoveryInfo | None:
     """Safely save a PIL image to disk, returning None on success or RecoveryInfo on failure."""
     try:
-        img.save(path)
+        save_kwargs: dict[str, Any] = {}
+        if metadata and Path(path).suffix.lower() == ".png":
+            from .export_service import build_png_info
+
+            pnginfo = build_png_info(metadata)
+            if pnginfo is not None:
+                save_kwargs["pnginfo"] = pnginfo
+        img.save(path, **save_kwargs)
         return None
     except Exception as exc:
         record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")

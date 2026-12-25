@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import random
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,13 @@ from .common import (
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+)
+from .export_service import (
+    CATEGORY_IMAGES,
+    build_export_filename,
+    build_export_path,
+    get_export_dir,
+    set_export_dir,
 )
 from .model_insights import ModelInsightsDrawer
 from .widgets import MaskCanvasWidget
@@ -432,6 +440,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self.insights_drawer.probe_model_requested.connect(self.probe_model_requested.emit)
         self.insights_drawer.apply_negative_requested.connect(self._on_apply_insight_negative)
         self.insights_drawer.append_prompt_requested.connect(self._on_append_insight_prompt)
+        self.insights_drawer.toast_requested.connect(self.toast_requested.emit)
+        self.insights_drawer.recovery_requested.connect(self.recovery_requested.emit)
 
         self.workspace_splitter.addWidget(self.tile_scroll)
         self.workspace_splitter.addWidget(self.insights_drawer)
@@ -466,10 +476,16 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_save_img.setAccessibleName("Save selected image as PNG")
         self.btn_save_img.clicked.connect(self.save_png)
 
+        self.btn_save_all = QPushButton("Save All")
+        self.btn_save_all.setObjectName("GhostBtn")
+        self.btn_save_all.setToolTip("Save every tile in the current grid to a folder with per-tile seeds and PNG metadata")
+        self.btn_save_all.clicked.connect(self.save_all_pngs)
+
         wg_row.addWidget(wg_lbl)
         wg_row.addWidget(self.word_scroll, 1)
         wg_row.addWidget(self.btn_to_vid)
         wg_row.addWidget(self.btn_save_img)
+        wg_row.addWidget(self.btn_save_all)
         root.addLayout(wg_row)
 
         # 4) Step Replay Bar
@@ -1687,14 +1703,97 @@ class ImageGenTab(BaseWorkspaceTab):
             return
         self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {self._selected_tile + 1}")
 
+    def _get_current_step_pils(self) -> list[Image.Image]:
+        if not self._history or not (0 <= self._step_idx < len(self._history)):
+            return []
+        return list(self._history[self._step_idx].get("pil_images") or [])
+
+    def _tile_seed(self, tile_idx: int) -> int | None:
+        if 0 <= tile_idx < len(self._active_seeds):
+            return int(self._active_seeds[tile_idx])
+        sv = int(self.spin_seed.value())
+        return sv if sv >= 0 else None
+
+    def _build_export_metadata(self, im: Image.Image, tile_idx: int) -> dict[str, Any]:
+        model_id = self.selected_model_id() or str(getattr(self.engine, "model_id", "") or "")
+        w, h = im.size
+        meta: dict[str, Any] = {
+            "prompt": self.edit_prompt.text().strip(),
+            "negative_prompt": self.edit_neg.text().strip(),
+            "seed": self._tile_seed(tile_idx),
+            "steps": int(self.spin_steps.value()),
+            "guidance_scale": float(self.spin_cfg.value()),
+            "scheduler": str(self.combo_sampler.currentData() or "euler"),
+            "width": int(w),
+            "height": int(h),
+            "model_id": model_id,
+            "tile_index": int(tile_idx),
+        }
+        return meta
+
     def save_png(self) -> None:
-        im = self.get_current_pil()
-        if im is None:
+        imgs = self._get_current_step_pils()
+        if not imgs:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Picture", "magic_mirror.png", "PNG Image (*.png)")
+        tile_idx = min(self._selected_tile, len(imgs) - 1)
+        im = imgs[tile_idx]
+        meta = self._build_export_metadata(im, tile_idx)
+        slug_src = meta["prompt"] or Path(meta["model_id"]).stem or "magic_mirror"
+        default_path = build_export_path(
+            CATEGORY_IMAGES,
+            slug_src,
+            "png",
+            seed=meta.get("seed"),
+            fallback="magic_mirror",
+        )
+        path, _ = QFileDialog.getSaveFileName(self, "Save Picture", default_path, "PNG Image (*.png)")
         if path:
-            err = safe_save_image(im, path)
+            err = safe_save_image(im, path, metadata=meta)
             if err is not None:
                 self.recovery_requested.emit(err, self.save_png)
                 return
+            set_export_dir(CATEGORY_IMAGES, path)
             self.toast_requested.emit(f"Saved {Path(path).name}")
+
+    def save_all_pngs(self) -> None:
+        imgs = self._get_current_step_pils()
+        if not imgs:
+            self.toast_requested.emit("Generate an image first before saving all tiles")
+            return
+        start_dir = str(get_export_dir(CATEGORY_IMAGES))
+        folder = QFileDialog.getExistingDirectory(self, "Save All Grid Tiles", start_dir)
+        if not folder:
+            return
+        dest_dir = Path(folder)
+        set_export_dir(CATEGORY_IMAGES, dest_dir)
+        batch_ts = datetime.now()
+        saved_count = 0
+        failed_count = 0
+        first_err = None
+        for idx, im in enumerate(imgs):
+            meta = self._build_export_metadata(im, idx)
+            slug_src = meta["prompt"] or Path(meta["model_id"]).stem or "magic_mirror"
+            filename = build_export_filename(
+                slug_src,
+                "png",
+                suffix=f"tile{idx + 1}",
+                seed=meta.get("seed"),
+                timestamp=batch_ts,
+                fallback="magic_mirror",
+            )
+            err = safe_save_image(im, dest_dir / filename, metadata=meta)
+            if err is not None:
+                failed_count += 1
+                if first_err is None:
+                    first_err = err
+            else:
+                saved_count += 1
+        if first_err is not None:
+            self.recovery_requested.emit(first_err, self.save_all_pngs)
+            if saved_count > 0:
+                self.toast_requested.emit(
+                    f"Saved {saved_count}/{len(imgs)} tiles to {dest_dir.name} ({failed_count} failed)"
+                )
+            return
+        label = "tile" if saved_count == 1 else "tiles"
+        self.toast_requested.emit(f"Saved {saved_count} {label} to {dest_dir.name}")

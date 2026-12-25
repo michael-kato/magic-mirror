@@ -5,8 +5,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -18,7 +19,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from error_recovery import map_exception_to_recovery
+from logging_utils import record_diagnostic
 from model_forensics import CheckpointForensics, inspect_checkpoint
+
+from .export_service import CATEGORY_REPORTS, build_export_path, set_export_dir
 
 
 def _short_res(forensics: CheckpointForensics | None) -> str:
@@ -57,6 +62,8 @@ class ModelInsightsDrawer(QFrame):
     probe_model_requested = Signal()
     apply_negative_requested = Signal(str)
     append_prompt_requested = Signal(str)
+    toast_requested = Signal(str)
+    recovery_requested = Signal(object, object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -133,12 +140,38 @@ class ModelInsightsDrawer(QFrame):
         self._set_boosters([])
 
         # Detailed Forensics / Probe Report Output
+        report_hdr = QHBoxLayout()
+        report_hdr.setSpacing(6)
+        lbl_report = QLabel("Report")
+        lbl_report.setObjectName("MutedText")
+
+        self.btn_copy_report = QPushButton("Copy Report")
+        self.btn_copy_report.setObjectName("GhostBtn")
+        self.btn_copy_report.setEnabled(False)
+        self.btn_copy_report.clicked.connect(self._on_copy_report)
+
+        self.btn_export_report = QPushButton("Export Report")
+        self.btn_export_report.setObjectName("GhostBtn")
+        self.btn_export_report.setEnabled(False)
+        self.btn_export_report.clicked.connect(self._on_export_report)
+
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(lambda: self.btn_copy_report.setText("Copy Report"))
+
+        report_hdr.addWidget(lbl_report)
+        report_hdr.addStretch(1)
+        report_hdr.addWidget(self.btn_copy_report)
+        report_hdr.addWidget(self.btn_export_report)
+        root.addLayout(report_hdr)
+
         self.txt_report = QPlainTextEdit()
         self.txt_report.setReadOnly(True)
         self.txt_report.setPlaceholderText(
             "Click 'Inspect .safetensors…' for instant zero-VRAM checkpoint forensics, "
             "or load a model and click 'Probe Active Model' to rank live cross-attention boosters and negatives."
         )
+        self.txt_report.textChanged.connect(self._update_report_actions_enabled)
         root.addWidget(self.txt_report, 1)
 
         # Bottom Inline Action Buttons (apply directly to active tab without switching tabs)
@@ -260,6 +293,59 @@ class ModelInsightsDrawer(QFrame):
         self._recommended_combo = str(forensics.positive_template or "")
         self.btn_apply_neg.setEnabled(bool(self._recommended_neg))
         self.btn_apply_combo.setEnabled(bool(self._recommended_combo))
+
+    def _update_report_actions_enabled(self) -> None:
+        has_text = bool(self.txt_report.toPlainText().strip())
+        self.btn_copy_report.setEnabled(has_text)
+        self.btn_export_report.setEnabled(has_text)
+
+    def _on_copy_report(self) -> None:
+        text = self.txt_report.toPlainText()
+        if not text.strip():
+            return
+        QApplication.clipboard().setText(text)
+        self.btn_copy_report.setText("Copied")
+        self._copy_reset_timer.start(1500)
+
+    def _report_slug_source(self) -> str:
+        if self._last_forensics is not None:
+            for attr in ("filename", "path", "model_name"):
+                val = str(getattr(self._last_forensics, attr, "") or "").strip()
+                if val:
+                    return Path(val).stem
+        if self._last_probe_report is not None:
+            val = str(getattr(self._last_probe_report, "model_id", "") or "").strip()
+            if val:
+                return Path(val).stem
+        return "model_insights"
+
+    def _on_export_report(self) -> None:
+        text = self.txt_report.toPlainText()
+        if not text.strip():
+            return
+        default_path = build_export_path(
+            CATEGORY_REPORTS,
+            self._report_slug_source(),
+            "txt",
+            fallback="model_insights",
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Model Insights Report",
+            default_path,
+            "Text Report (*.txt);;Markdown Report (*.md);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(text, encoding="utf-8")
+        except Exception as exc:
+            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+            info = map_exception_to_recovery(exc, operation="save_report", context={"path": str(path)})
+            self.recovery_requested.emit(info, self._on_export_report)
+            return
+        set_export_dir(CATEGORY_REPORTS, path)
+        self.toast_requested.emit(f"Saved report: {Path(path).name}")
 
     def _on_apply_neg(self) -> None:
         if self._recommended_neg:
