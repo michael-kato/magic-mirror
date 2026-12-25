@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,7 @@ from resource_guard import (
     ResourceGuard,
     apply_safe_vram_ceiling,
     assert_memory_safe,
+    get_shared_guard,
     protect_host_from_oom,
 )
 
@@ -1460,6 +1461,7 @@ class StreamDispatchRequest:
     mask_pil: Image.Image | None
     cancel_event: Any
     emit: Callable[[dict[str, Any]], None]
+    guard: ResourceGuard | None = None
 
 
 def _resolve_stream_dispatch_request(
@@ -1479,6 +1481,7 @@ def _resolve_stream_dispatch_request(
     request: StreamDispatchRequest | None,
     *,
     include_mask: bool = True,
+    guard: ResourceGuard | None = None,
 ) -> StreamDispatchRequest:
     legacy_tail: dict[str, Any] = {
         "caps": caps,
@@ -1505,6 +1508,8 @@ def _resolve_stream_dispatch_request(
             raise TypeError(
                 f"Cannot specify both StreamDispatchRequest and legacy stream argument(s): {', '.join(provided)}"
             )
+        if guard is not None and facade.guard is None:
+            return replace(facade, guard=guard)
         return facade
 
     if request is not None:
@@ -1516,6 +1521,8 @@ def _resolve_stream_dispatch_request(
             raise TypeError(
                 f"Cannot specify both 'request' and legacy stream argument(s): {', '.join(provided)}"
             )
+        if guard is not None and request.guard is None:
+            return replace(request, guard=guard)
         return request
 
     all_legacy = {"facade": facade, **legacy_tail}
@@ -1535,6 +1542,7 @@ def _resolve_stream_dispatch_request(
         mask_pil=(mask_pil if include_mask else None),
         cancel_event=cancel_event,
         emit=emit,
+        guard=guard,
     )
 
 
@@ -1553,6 +1561,7 @@ def run_native_stream(
     emit: Callable[[dict[str, Any]], None] = _UNSET,
     *,
     request: StreamDispatchRequest | None = None,
+    guard: ResourceGuard | None = None,
 ) -> tuple[list[Any], int]:
     """Run pure-PyTorch Cosmos Image or Wan 2.2 TI2V-5B with live streaming."""
     dispatch = _resolve_stream_dispatch_request(
@@ -1570,6 +1579,7 @@ def run_native_stream(
         cancel_event,
         emit,
         request,
+        guard=guard,
     )
     facade = dispatch.facade
     caps = dispatch.caps
@@ -1583,6 +1593,7 @@ def run_native_stream(
     mask_pil = dispatch.mask_pil
     cancel_event = dispatch.cancel_event
     emit = dispatch.emit
+    guard = dispatch.guard
 
     if facade.is_wan22_video:
         return _run_wan22_video_stream(dispatch)
@@ -1783,6 +1794,7 @@ def run_native_stream(
                 multiplier=1.0,
                 liteca_mode=liteca_mode,
             ),
+            guard=guard,
         )
     except CancelledError:
         presenter.flush()
@@ -1824,6 +1836,7 @@ def _run_wan22_video_stream(
     emit: Callable[[dict[str, Any]], None] = _UNSET,
     *,
     request: StreamDispatchRequest | None = None,
+    guard: ResourceGuard | None = None,
 ) -> tuple[list[list[Image.Image]], int]:
     """
     Standalone pure-PyTorch Wan 2.2 TI2V-5B streaming loop:
@@ -1848,6 +1861,7 @@ def _run_wan22_video_stream(
         emit,
         request,
         include_mask=False,
+        guard=guard,
     )
     facade = dispatch.facade
     caps = dispatch.caps
@@ -1860,6 +1874,7 @@ def _run_wan22_video_stream(
     input_pil = dispatch.input_pil
     cancel_event = dispatch.cancel_event
     emit = dispatch.emit
+    guard = dispatch.guard
 
     width = max(256, (int(width) // 32) * 32)
     height = max(256, (int(height) // 32) * 32)
@@ -1869,9 +1884,14 @@ def _run_wan22_video_stream(
     num_frames = ((num_frames - 1) // 4) * 4 + 1
 
     protect_host_from_oom()
+    active_guard = guard if guard is not None else get_shared_guard()
     if facade.device.type == "cuda":
-        apply_safe_vram_ceiling(0.78, reserve_gb=2.2)
-        dec_guard = ResourceGuard().check_preflight(
+        if active_guard.policy.enabled:
+            apply_safe_vram_ceiling(
+                active_guard.policy.process_vram_fraction,
+                reserve_gb=active_guard.policy.min_vram_free_gb,
+            )
+        dec_guard = active_guard.check_preflight(
             "video_gen",
             params=PreflightParams(
                 model_loaded=True,
@@ -1987,6 +2007,7 @@ def _run_wan22_video_stream(
                 sampler_name=str(getattr(req, "scheduler", "euler") or "euler"),
                 shift=5.0,
             ),
+            guard=active_guard,
         )
     except CancelledError:
         presenter.flush(drop_pending=True)

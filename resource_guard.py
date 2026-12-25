@@ -725,11 +725,21 @@ _OOM_ADJ_SET = False
 _SHARED_GUARD: ResourceGuard | None = None
 
 
-def _get_shared_guard() -> ResourceGuard:
+def get_shared_guard() -> ResourceGuard:
     global _SHARED_GUARD
     if _SHARED_GUARD is None:
         _SHARED_GUARD = ResourceGuard()
     return _SHARED_GUARD
+
+
+def set_shared_guard(guard: ResourceGuard | None) -> ResourceGuard | None:
+    global _SHARED_GUARD
+    _SHARED_GUARD = guard
+    return _SHARED_GUARD
+
+
+def _get_shared_guard() -> ResourceGuard:
+    return get_shared_guard()
 
 
 def protect_host_from_oom(oom_score_adj: int = 500) -> bool:
@@ -783,7 +793,7 @@ def assert_memory_safe(
     Fast (<0.3 ms) synchronous RAM / VRAM / GTT safety check via /proc/meminfo & sysfs.
     Never initializes ROCm/CUDA. Raises MemorySafetyError immediately before OOM/freeze.
     """
-    g = guard or _get_shared_guard()
+    g = guard if guard is not None else get_shared_guard()
     if not g.policy.enabled:
         return g.sample_now()
 
@@ -866,41 +876,74 @@ class MemoryWatchdogContext:
         context: str = "gpu_job",
         interval_s: float = 0.5,
         check_gpu: bool = True,
-        vram_fraction: float = 0.75,
-        vram_reserve_gb: float = 2.5,
+        vram_fraction: float | None = None,
+        vram_reserve_gb: float | None = None,
+        guard: ResourceGuard | None = None,
     ) -> None:
         self.cancel_event = cancel_event
         self.context = context
         self.interval_s = max(0.2, float(interval_s))
         self.check_gpu = bool(check_gpu)
-        self.vram_fraction = float(vram_fraction)
-        self.vram_reserve_gb = float(vram_reserve_gb)
+        self._vram_fraction_override = float(vram_fraction) if vram_fraction is not None else None
+        self._vram_reserve_gb_override = float(vram_reserve_gb) if vram_reserve_gb is not None else None
+        self._guard = guard
         self.abort_reason: str = ""
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
 
+    def _resolve_guard(self) -> ResourceGuard:
+        return self._guard if self._guard is not None else get_shared_guard()
+
+    @property
+    def guard(self) -> ResourceGuard:
+        return self._resolve_guard()
+
+    @property
+    def vram_fraction(self) -> float:
+        if self._vram_fraction_override is not None:
+            return self._vram_fraction_override
+        return float(self._resolve_guard().policy.process_vram_fraction)
+
+    @property
+    def vram_reserve_gb(self) -> float:
+        if self._vram_reserve_gb_override is not None:
+            return self._vram_reserve_gb_override
+        return float(self._resolve_guard().policy.min_vram_free_gb)
+
     def check_or_raise(self, step_tag: str = "") -> ResourceSnapshot:
+        g = self._resolve_guard()
+        if not g.policy.enabled:
+            return g.sample_now()
         if self.abort_reason:
             raise MemorySafetyError(self.abort_reason)
         lbl = f"{self.context}:{step_tag}" if step_tag else self.context
-        return assert_memory_safe(lbl, check_gpu=self.check_gpu)
+        return assert_memory_safe(lbl, check_gpu=self.check_gpu, guard=g)
 
     def __enter__(self) -> MemoryWatchdogContext:
         protect_host_from_oom()
+        g = self._resolve_guard()
+        if not g.policy.enabled:
+            return self
         if self.check_gpu:
             apply_safe_vram_ceiling(self.vram_fraction, reserve_gb=self.vram_reserve_gb)
-        assert_memory_safe(f"{self.context}:start", check_gpu=self.check_gpu)
+        assert_memory_safe(f"{self.context}:start", check_gpu=self.check_gpu, guard=g)
         self._stop_ev.clear()
 
         def _watch() -> None:
             strikes = 0
             while not self._stop_ev.is_set():
+                g_now = self._resolve_guard()
+                if not g_now.policy.enabled:
+                    strikes = 0
+                    self._stop_ev.wait(self.interval_s)
+                    continue
                 try:
-                    assert_memory_safe(self.context, check_gpu=self.check_gpu)
+                    assert_memory_safe(self.context, check_gpu=self.check_gpu, guard=g_now)
                     strikes = 0
                 except MemorySafetyError as exc:
                     strikes += 1
-                    if strikes >= 2:
+                    needed_strikes = max(1, int(g_now.policy.emergency_strikes))
+                    if strikes >= needed_strikes:
                         self.abort_reason = str(exc)
                         if self.cancel_event is not None and hasattr(self.cancel_event, "set"):
                             try:

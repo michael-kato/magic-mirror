@@ -548,3 +548,59 @@ def test_main_window_recovery_banner_retry_copy_and_no_modal(qapp: QApplication)
             mock_warning.assert_not_called()
         finally:
             win.close()
+
+
+def test_main_window_recovery_banner_retry_preserves_allow_online(qapp: QApplication) -> None:
+    import magic_mirror
+
+    eng = _make_mock_engine(pipe=None)
+    with (
+        patch.object(magic_mirror, "DiffusionEngine", return_value=eng),
+        patch.object(magic_mirror, "apply_safe_vram_ceiling"),
+        patch.object(magic_mirror.ResourceGuard, "start_polling"),
+        patch.object(magic_mirror.ResourceGuard, "stop_polling"),
+    ):
+        win = magic_mirror.MagicMirrorWindow()
+        try:
+            win.show()
+            qapp.processEvents()
+
+            loaded_calls: list[tuple[str, str, Any, Any, bool]] = []
+            win.sig_load.disconnect()
+            win.sig_load.connect(
+                lambda mid, offload, te, vae, allow_online: loaded_calls.append(
+                    (mid, offload, te, vae, bool(allow_online))
+                )
+            )
+            win.guard.check_preflight = lambda *_a, **_kw: types.SimpleNamespace(allowed=True, reason="", suggestion="")
+
+            # 1) Failed online HuggingFace preset load -> Retry preserves allow_online=True
+            win._start_load_model("stabilityai/sdxl-turbo", "auto", None, None, allow_online=True)
+            assert len(loaded_calls) == 1
+            assert loaded_calls[0] == ("stabilityai/sdxl-turbo", "auto", None, None, True)
+
+            win._on_error(map_exception_to_recovery(RuntimeError("Connection reset by peer"), operation="load_model"))
+            win._on_busy_done()
+            assert win.recovery_banner.isVisible()
+
+            win.recovery_banner.btn_retry.click()
+            assert len(loaded_calls) == 2
+            assert loaded_calls[1] == ("stabilityai/sdxl-turbo", "auto", None, None, True)
+
+            # Finish retry cycle before testing local offline load
+            win._on_busy_done()
+
+            # 2) Failed local offline model load -> Retry keeps allow_online=False
+            win._start_load_model("/local/models/cosmos.safetensors", "auto", None, None, allow_online=False)
+            assert len(loaded_calls) == 3
+            assert loaded_calls[2] == ("/local/models/cosmos.safetensors", "auto", None, None, False)
+
+            win._on_error(map_exception_to_recovery(RuntimeError("Failed to read checkpoint"), operation="load_model"))
+            win._on_busy_done()
+            assert win.recovery_banner.isVisible()
+
+            win.recovery_banner.btn_retry.click()
+            assert len(loaded_calls) == 4
+            assert loaded_calls[3] == ("/local/models/cosmos.safetensors", "auto", None, None, False)
+        finally:
+            win.close()
