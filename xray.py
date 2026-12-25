@@ -65,6 +65,77 @@ def _get_module_device_and_dtype(mod: torch.nn.Module) -> tuple[torch.device, to
     return torch.device("cpu"), torch.float32
 
 
+def _svd_lowrank_to_lora(
+    mat: torch.Tensor,
+    max_rank: int,
+    q: int | None = None,
+    niter: int = 4,
+    min_norm: float = 1e-7,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Compute rank-<=max_rank (lora_A, lora_B) via torch.svd_lowrank on mat.device."""
+    if mat.numel() == 0:
+        return None
+    mat_f = mat.float()
+    if float(mat_f.abs().max().item()) < min_norm:
+        return None
+    d_out, d_in = mat_f.shape
+    min_dim = min(d_out, d_in)
+    if min_dim == 0:
+        return None
+    q_eff = min(min_dim, q if q is not None else max(48, int(max_rank) + 16))
+    U, S, V = torch.svd_lowrank(mat_f, q=q_eff, niter=niter)
+    if S.numel() == 0 or not torch.isfinite(S[0]) or float(S[0].item()) < min_norm:
+        return None
+    r = min(max(1, int(max_rank)), int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
+    sqrt_S = torch.sqrt(S[:r])
+    lora_B = (U[:, :r] * sqrt_S.unsqueeze(0)).float().cpu().contiguous()
+    lora_A = (sqrt_S.unsqueeze(1) * V[:, :r].T).float().cpu().contiguous()
+    return lora_A, lora_B
+
+
+def _svd_from_factors(
+    left: torch.Tensor,
+    right: torch.Tensor,
+    max_rank: int,
+    min_norm: float = 1e-7,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """
+    Compute exact truncated SVD factors (lora_A, lora_B) for M = left @ right.T
+    without materializing dense [d_out, d_in] matrices when K < min(d_out, d_in).
+    Falls back to torch.svd_lowrank if K >= min(d_out, d_in).
+    """
+    if left.ndim != 2 or right.ndim != 2:
+        raise ValueError(f"Expected 2D factor tensors, got {left.shape} and {right.shape}.")
+    d_out, k = left.shape
+    d_in, k_r = right.shape
+    if k != k_r:
+        raise ValueError(f"Factor inner dimensions mismatch: {k} vs {k_r}.")
+    if k == 0 or d_out == 0 or d_in == 0:
+        return None
+
+    left_f = left.float()
+    right_f = right.to(device=left_f.device, dtype=torch.float32)
+
+    if k >= min(d_out, d_in):
+        dense = torch.matmul(left_f, right_f.T)
+        return _svd_lowrank_to_lora(dense, max_rank=max_rank, niter=4, min_norm=min_norm)
+
+    Q_l, R_l = torch.linalg.qr(left_f, mode="reduced")
+    Q_r, R_r = torch.linalg.qr(right_f, mode="reduced")
+    core = torch.matmul(R_l, R_r.T)
+    U_c, S, Vh_c = torch.linalg.svd(core, full_matrices=False)
+    if S.numel() == 0 or not torch.isfinite(S[0]) or float(S[0].item()) < min_norm:
+        return None
+
+    r = min(max(1, int(max_rank)), int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
+    sqrt_S = torch.sqrt(S[:r])
+    U = torch.matmul(Q_l, U_c[:, :r])
+    Vh = torch.matmul(Vh_c[:r, :], Q_r.T)
+    lora_B = (U * sqrt_S.unsqueeze(0)).float().cpu().contiguous()
+    lora_A = (sqrt_S.unsqueeze(1) * Vh).float().cpu().contiguous()
+    return lora_A, lora_B
+
+
 def _extract_tokens(pipe: Any, text: str) -> tuple[list[str], list[bool]]:
     tokenizer = getattr(pipe, "tokenizer", None)
     if tokenizer is None:
@@ -624,9 +695,14 @@ class NegativeLoRASculptor:
                 if not matching:
                     continue
 
-                W = proj_mod.weight.detach().float().cpu()  # [d_out, d_in]
+                W = proj_mod.weight.detach()  # [d_out, d_in] on weight device
+                if not W.is_floating_point():
+                    W = W.float()
                 d_out, d_in = W.shape
-                delta_W = torch.zeros_like(W)
+                w_dev = W.device
+                w_dtype = W.dtype
+                left_blocks: list[torch.Tensor] = []
+                right_blocks: list[torch.Tensor] = []
                 max_rank = 4
 
                 for er in matching:
@@ -636,12 +712,17 @@ class NegativeLoRASculptor:
                     if U_bad.shape[0] != d_in:
                         continue
                     alpha = float(rule.strength)
+                    if abs(alpha) < 1e-12:
+                        continue
                     tgt_vec = er["tgt_vec"]
 
                     if tgt_vec is None:
                         # Strictly negative contraction on the orthogonal concept subspace:
                         # (W + ΔW) u = (1 - α) W u, while (W + ΔW) c_pres = W c_pres identically!
-                        delta_W += -alpha * ((W @ U_bad) @ U_bad.T)
+                        u_dev = U_bad.to(device=w_dev, dtype=w_dtype)
+                        wu = torch.matmul(W, u_dev).float()  # [d_out, r_b]
+                        left_blocks.append(-alpha * wu)
+                        right_blocks.append(U_bad.to(device=w_dev, dtype=torch.float32))
                     else:
                         # Smooth neighbor steering: push the unique orthogonal concept direction toward target
                         u0 = U_bad[:, 0:1]  # primary orthogonal direction [d_in, 1]
@@ -649,19 +730,21 @@ class NegativeLoRASculptor:
                         proj_mag = float((c_mean @ u0).item())
                         if abs(proj_mag) < 1e-4:
                             proj_mag = 1.0 if proj_mag >= 0 else -1.0
-                        diff_out = W @ (tgt_vec - c_mean).T  # [d_out, 1]
+                        diff_in = (tgt_vec - c_mean).T.to(device=w_dev, dtype=w_dtype)  # [d_in, 1]
+                        diff_out = torch.matmul(W, diff_in).float()  # [d_out, 1]
                         # Clamp step scale so it stays well-conditioned and smooth
                         denom = math.copysign(max(abs(proj_mag), 1.0), proj_mag)
-                        delta_W += alpha * (diff_out @ (u0.T / denom))
+                        left_blocks.append(alpha * diff_out)
+                        right_blocks.append((u0 / denom).to(device=w_dev, dtype=torch.float32))
 
-                if float(delta_W.abs().max()) < 1e-7:
+                if not left_blocks:
                     continue
-                U, S, Vh = torch.linalg.svd(delta_W, full_matrices=False)
-                r = min(max_rank, int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
-                sqrt_S = torch.sqrt(S[:r])
-                lora_B = (U[:, :r] * sqrt_S.unsqueeze(0)).contiguous()  # [d_out, r]
-                lora_A = (sqrt_S.unsqueeze(1) * Vh[:r, :]).contiguous()  # [r, d_in]
-                self.lora_weights[proj_path] = (lora_A, lora_B)
+                left = torch.cat(left_blocks, dim=1)  # [d_out, K]
+                right = torch.cat(right_blocks, dim=1)  # [d_in, K]
+                factors = _svd_from_factors(left, right, max_rank=max_rank, min_norm=1e-7)
+                if factors is None:
+                    continue
+                self.lora_weights[proj_path] = factors
 
         self.attach(pipe)
         return {
@@ -779,26 +862,77 @@ class NegativeLoRASculptor:
         if bake_head_dampening and self.head_scales:
             if not self._layers_cache and self._attached_pipe is not None:
                 self._layers_cache = discover_cross_attn_layers(self._attached_pipe)
-            for layer in self._layers_cache:
-                scales = [self.head_scales.get((layer.index, h), 1.0) for h in range(layer.num_heads)]
-                if all(s >= 0.999 for s in scales):
-                    continue
-                W_v = layer.to_v.weight.detach().float().cpu()  # [H*d_h, d_in]
-                shrink = torch.zeros_like(W_v)
-                for h, s in enumerate(scales):
-                    if s < 0.999:
-                        r0, r1 = h * layer.head_dim, (h + 1) * layer.head_dim
-                        shrink[r0:r1, :] = -(1.0 - s) * W_v[r0:r1, :]
-                # Combine with existing to_v LoRA if present
-                k_a = f"{layer.to_v_path}.lora_A.weight"
-                k_b = f"{layer.to_v_path}.lora_B.weight"
-                if k_a in tensors and k_b in tensors:
-                    shrink = shrink + (tensors[k_b] @ tensors[k_a])
-                U, S, Vh = torch.linalg.svd(shrink, full_matrices=False)
-                r = min(32, int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
-                sq = torch.sqrt(S[:r])
-                tensors[k_b] = (U[:, :r] * sq.unsqueeze(0)).contiguous()
-                tensors[k_a] = (sq.unsqueeze(1) * Vh[:r, :]).contiguous()
+            with torch.inference_mode():
+                for layer in self._layers_cache:
+                    scales = [self.head_scales.get((layer.index, h), 1.0) for h in range(layer.num_heads)]
+                    dampened_heads = [(h, s) for h, s in enumerate(scales) if s < 0.999]
+                    if not dampened_heads:
+                        continue
+
+                    W_v = layer.to_v.weight.detach()  # [H*d_h, d_in] on weight device
+                    d_out, d_in = W_v.shape
+                    w_dev = W_v.device
+                    k_a = f"{layer.to_v_path}.lora_A.weight"
+                    k_b = f"{layer.to_v_path}.lora_B.weight"
+                    has_existing = k_a in tensors and k_b in tensors
+                    existing_rank = int(tensors[k_a].shape[0]) if has_existing else 0
+                    m_damp = len(dampened_heads) * layer.head_dim
+
+                    factors: tuple[torch.Tensor, torch.Tensor] | None
+                    if m_damp + existing_rank <= 256:
+                        row_slices: list[torch.Tensor] = []
+                        row_indices_list: list[torch.Tensor] = []
+                        for h, s in dampened_heads:
+                            r0, r1 = h * layer.head_dim, (h + 1) * layer.head_dim
+                            row_slices.append(-(1.0 - s) * W_v[r0:r1, :].float())
+                            row_indices_list.append(torch.arange(r0, r1, device=w_dev, dtype=torch.long))
+                        M_damp = torch.cat(row_slices, dim=0)  # [m_damp, d_in]
+                        row_idx = torch.cat(row_indices_list, dim=0)  # [m_damp]
+
+                        if not has_existing:
+                            U_c, S, Vh = torch.linalg.svd(M_damp, full_matrices=False)
+                            if S.numel() == 0 or not torch.isfinite(S[0]) or float(S[0].item()) < 1e-7:
+                                factors = None
+                            else:
+                                r = min(32, int((S > 1e-5 * S[0]).sum().item()) or 1, S.shape[0])
+                                sq = torch.sqrt(S[:r])
+                                lora_B = torch.zeros((d_out, r), dtype=torch.float32, device=w_dev)
+                                lora_B[row_idx, :] = U_c[:, :r] * sq.unsqueeze(0)
+                                lora_A = sq.unsqueeze(1) * Vh[:r, :]
+                                factors = (
+                                    lora_A.float().cpu().contiguous(),
+                                    lora_B.float().cpu().contiguous(),
+                                )
+                        else:
+                            E_damp = torch.zeros((d_out, m_damp), dtype=torch.float32, device=w_dev)
+                            E_damp[row_idx, torch.arange(m_damp, device=w_dev, dtype=torch.long)] = 1.0
+                            a_exist = tensors[k_a].to(device=w_dev, dtype=torch.float32)
+                            b_exist = tensors[k_b].to(device=w_dev, dtype=torch.float32)
+                            left = torch.cat([E_damp, b_exist], dim=1)  # [d_out, m_damp + existing_rank]
+                            right = torch.cat([M_damp.T, a_exist.T], dim=1)  # [d_in, m_damp + existing_rank]
+                            factors = _svd_from_factors(left, right, max_rank=32, min_norm=1e-7)
+                    else:
+                        shrink = torch.zeros((d_out, d_in), dtype=torch.float32, device=w_dev)
+                        for h, s in dampened_heads:
+                            r0, r1 = h * layer.head_dim, (h + 1) * layer.head_dim
+                            shrink[r0:r1, :] = -(1.0 - s) * W_v[r0:r1, :].float()
+                        if has_existing:
+                            a_exist = tensors[k_a].to(device=w_dev, dtype=torch.float32)
+                            b_exist = tensors[k_b].to(device=w_dev, dtype=torch.float32)
+                            shrink.addmm_(b_exist, a_exist)
+                        factors = _svd_lowrank_to_lora(
+                            shrink,
+                            max_rank=32,
+                            q=min(48, min(d_out, d_in)),
+                            niter=4,
+                            min_norm=1e-7,
+                        )
+
+                    if factors is None:
+                        tensors.pop(k_a, None)
+                        tensors.pop(k_b, None)
+                    else:
+                        tensors[k_a], tensors[k_b] = factors
 
         if not tensors:
             raise ValueError("No active Negative LoRA rules or shrunk X-Ray regions to export.")
