@@ -684,9 +684,16 @@ class SnippetResolver:
 
         out_all: list[tuple[str, str, Image.Image]] = []
         lh, lw = side // 8, side // 8
+        use_two_phase_vae = facade.tae is None and tier == "crisp" and facade.vae is not None
+        staged: list[tuple[list[tuple[dict[str, Any], torch.Tensor]], torch.Tensor, float]] = []
+
+        def _should_stop() -> bool:
+            return (cancel_event is not None and cancel_event.is_set()) or (
+                guard is not None and guard.is_emergency()
+            )
 
         for start in range(0, len(conds), batch_max):
-            if (cancel_event is not None and cancel_event.is_set()) or (guard is not None and guard.is_emergency()):
+            if _should_stop():
                 break
             chunk = conds[start : start + batch_max]
             t0 = time.perf_counter()
@@ -719,8 +726,11 @@ class SnippetResolver:
             x = torch.cat(noises, dim=0).to(device=device, dtype=torch.float32)
 
             last_x0 = x
+            aborted = False
+            t_vec = v_pos = v_neg = v = None
             for si in range(steps):
-                if (cancel_event is not None and cancel_event.is_set()) or (guard is not None and guard.is_emergency()):
+                if _should_stop():
+                    aborted = True
                     break
                 sigma = float(sigmas[si])
                 sigma_next = float(sigmas[si + 1])
@@ -738,20 +748,21 @@ class SnippetResolver:
                 last_x0 = x - sigma * v
                 x = x + (sigma_next - sigma) * v
 
-            if cancel_event is not None and cancel_event.is_set():
+            if aborted or _should_stop():
+                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
                 break
 
-            # Decode with fast TAEW2.1 (6-20ms!) or 2D WanVAE / LatentRGB fallback
+            # Two-phase full-VAE crisp path: stage finished CPU latents while DiT stays resident
+            if use_two_phase_vae:
+                denoise_s = time.perf_counter() - t0
+                staged.append((chunk, last_x0.detach().cpu(), denoise_s))
+                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
+                continue
+
+            # Decode with fast TAEW2.1 (6-20ms!) or LatentRGB fallback
             if facade.tae is not None:
                 u8 = facade.tae.decode_to_uint8_gpu(last_x0.to(device=device, dtype=dtype)).cpu().numpy()
                 pils = [Image.fromarray(u8[i]) for i in range(b)]
-            elif tier == "crisp" and facade.vae is not None:
-                facade._move_only("vae")
-                z_out = facade.latent_fmt.process_out(last_x0).to(device=device, dtype=dtype)
-                dec = facade.vae.decode_2d(z_out.squeeze(2))
-                arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-                pils = [Image.fromarray(arr[i]) for i in range(b)]
-                facade._move_only("dit")
             else:
                 pils = latent_to_rgb_pils(last_x0, side, side, max_preview_side=256)
 
@@ -762,6 +773,26 @@ class SnippetResolver:
                 out_all.append((key, tier, im))
                 if on_snippet:
                     on_snippet(key, tier, im, elapsed_ms)
+
+        # Phase 2: switch to VAE once and decode all staged crisp latents in input order
+        if use_two_phase_vae and staged and not _should_stop():
+            facade._move_only("vae")
+            for chunk, x0_cpu, denoise_s in staged:
+                if _should_stop():
+                    break
+                t_dec0 = time.perf_counter()
+                z_out = facade.latent_fmt.process_out(x0_cpu).to(device=device, dtype=dtype)
+                dec = facade.vae.decode_2d(z_out.squeeze(2))
+                arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                pils = [Image.fromarray(arr[i]) for i in range(len(chunk))]
+                del z_out, dec
+                elapsed_ms = int((denoise_s + (time.perf_counter() - t_dec0)) * 1000)
+                for (it, _), im in zip(chunk, pils):
+                    key = str(it["key"]).lower()
+                    self._store(model_key, key, tier, im)
+                    out_all.append((key, tier, im))
+                    if on_snippet:
+                        on_snippet(key, tier, im, elapsed_ms)
 
         return out_all
 
