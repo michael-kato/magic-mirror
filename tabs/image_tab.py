@@ -969,13 +969,27 @@ class ImageGenTab(BaseWorkspaceTab):
             self._rebuild_word_strip()
 
     def handle_ab_event(self, side: str, ev: dict[str, Any]) -> None:
-        if ev.get("type") != "step":
-            return
+        ev_type = ev.get("type")
         idx = 0 if side == "base" else 1
         cap = "Original" if side == "base" else "Sculpted"
-        imgs = ev.get("pil_images") or []
-        if imgs and idx < len(self.tiles):
-            self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
+        if ev_type == "step":
+            imgs = ev.get("pil_images") or []
+            if imgs and idx < len(self.tiles):
+                self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
+        elif ev_type == "error":
+            if idx < len(self.tiles):
+                self.tiles[idx].set_content(None)
+                self.tiles[idx].set_placeholder(f"{cap} — failed")
+            if side == "base" and len(self.tiles) > 1:
+                self.tiles[1].set_content(None)
+                self.tiles[1].set_placeholder("Sculpted — skipped (Original failed)")
+        elif ev_type == "cancelled":
+            if idx < len(self.tiles):
+                self.tiles[idx].set_content(None)
+                self.tiles[idx].set_placeholder(f"{cap} — cancelled")
+            if side == "base" and len(self.tiles) > 1:
+                self.tiles[1].set_content(None)
+                self.tiles[1].set_placeholder("Sculpted — cancelled")
 
     def trigger_generate(self) -> None:
         self._on_generate_clicked()
