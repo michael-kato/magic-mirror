@@ -5,7 +5,7 @@ This document maps all 17 root Python modules and the four supporting directorie
 ## High-Level Data Flow
 
 ```text
-magic-mirror.sh / app.sh
+magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
   └── magic_mirror.py  (PySide6 QMainWindow, worker threads, top-bar guard)
         ├── tabs/      (5 workspace tabs + shared widgets, drawers & Model Hub dialog)
         ├── help_guide.py
@@ -91,26 +91,27 @@ magic-mirror.sh / app.sh
 | `tabs/guard_dialog.py` | System Guard & Diagnostics dialog opened from the global top-bar Guard pill. |
 | `tabs/model_hub_dialog.py` | Model Hub & Downloader dialog providing curated free no-sign-up downloads, hosting site links, and background download progress. |
 
-### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (14 Modules)
+### `native_runtime/` — Standalone Pure-PyTorch & Zero-Dependency Local Runtime (15 Modules)
 
 | Module | Responsibility |
 | --- | --- |
-| `native_runtime/__init__.py` | Public runtime exports (`NativeLocalPipelineFacade`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`). |
+| `native_runtime/__init__.py` | Public runtime exports (`NativeLocalPipelineFacade`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`, `NanoFlowPipeline`, `generate_nano_image`). |
 | `native_runtime/backend.py` | Local checkpoint discovery/classification, `NativeLocalPipelineFacade`, model loading, and streaming execution for Cosmos Image and Wan models. |
 | `native_runtime/consistent_char.py` | Zero-training consistent-character and comic panel sampler for `CosmosImageDiT` via position-free Shared Self-Attention KV Injection. |
 | `native_runtime/cosmos_dit.py` | Standalone pure-PyTorch Cosmos Image DiT (`MiniTrainDIT` + `LLMAdapter`) auto-detecting 2B and 2.9B `.safetensors` checkpoints. |
 | `native_runtime/gguf_loader.py` | Pure-PyTorch GGUF v3 reader and compact quantized Linear layers (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`) with in-place on-the-fly dequantization. |
 | `native_runtime/liteca.py` | LiteCa low-rank AdaLN gate feature caching + online Test-Time Correction (TTC) for Cosmos DiT. |
+| `native_runtime/nano_flow.py` | Zero-dependency (Python 3.12 + Pillow only) end-to-end flow-matching image generation runtime (`NanoFlowPipeline`, `generate_nano_image`) for GPU-less / NumPy-less / PyTorch-less sandboxes. |
 | `native_runtime/qwen3.py` | Offline pure-PyTorch Qwen3-0.6B text encoder and bundled Qwen2.5/T5 tokenizers for Cosmos DiT. |
 | `native_runtime/sampler.py` | Pure-PyTorch Flow-Matching (`CONST`) sampler (`euler`, `euler_a`, `dpmpp_2m`, `er_sde`, `ddim`) with lossless CFG half-step live previews. |
 | `native_runtime/taew21.py` | Pure-PyTorch Tiny AutoEncoder for Wan 2.1 (`taew2_1.safetensors` / TAEHV) with `T=1` single-image fast path and GPU uint8 video decoding. |
-| `native_runtime/tiny_cpu_decode.py` | Self-contained two-tier CPU latent decoder (`MicroCPUColorDecoder` pure-NumPy/Pillow projection + `TinyCPUTAEDecoder` INT8 tiled neural decoder) for GPU-less devices. |
+| `native_runtime/tiny_cpu_decode.py` | Self-contained two-tier CPU latent decoder (`MicroCPUColorDecoder` NumPy-optional pure-Python/Pillow projection + `TinyCPUTAEDecoder` INT8 tiled neural decoder) for GPU-less devices. |
 | `native_runtime/umt5.py` | Offline pure-PyTorch UMT5-XXL text encoder for Wan 2.x with embedded SentencePiece extraction and compact CPU FP8 weights. |
 | `native_runtime/wan22_dit.py` | Pure-PyTorch Wan 2.2 TI2V-5B Diffusion Transformer + flow-matching T2V/I2V video sampler (GGUF and `.safetensors`). |
 | `native_runtime/wan22_vae.py` | Pure-PyTorch Wan 2.2 48-channel 3D Causal VAE (`wan2.2_vae.safetensors`) with 2×2 spatial patchify/unpatchify. |
 | `native_runtime/wan_vae.py` | Pure-PyTorch Wan 2.1 / Qwen-Image 16-channel 3D Causal VAE and latent helper utilities. |
 
-### `tests/` — Automated Test Suite (21 Modules)
+### `tests/` — Automated Test Suite (22 Modules)
 
 | Module | Coverage |
 | --- | --- |
@@ -124,6 +125,7 @@ magic-mirror.sh / app.sh
 | `tests/test_hosted_and_model_hub.py` | Zero-signup hosted backends (`hosted_backend.py`), Model Hub catalog/downloader (`model_hub.py`), and `tabs/model_hub_dialog.py`. |
 | `tests/test_legacy_fallbacks.py` | Compatibility and fallback paths for legacy models and viewer workflows. |
 | `tests/test_local_discovery.py` | Local checkpoint discovery, header caching, and headless Qt model list population. |
+| `tests/test_nano_flow_sandbox.py` | Zero-dependency (Python 3.12 + Pillow only) `tiny_cpu_decode.py` and `nano_flow.py` end-to-end sandbox generation tests. |
 | `tests/test_offline_env.py` | Offline environment handling and removal of deprecated `TRANSFORMERS_OFFLINE` variable. |
 | `tests/test_reverse_lens.py` | Weight-space SVD decoding, concept categorization, and 3D galaxy layout tests. |
 | `tests/test_sculptor_hooks.py` | `NegativeLoRASculptor` hook application, suppression rules, and LoRA save/load. |
