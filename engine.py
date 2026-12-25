@@ -1717,11 +1717,13 @@ class DiffusionEngine:
                 return
 
             if isinstance(self.pipe, NativeLocalPipelineFacade) or type(self.pipe).__name__ == "ExternalPipelineFacade":
+                is_native_video = bool(getattr(self.pipe, "is_video_model", False))
+                native_align = 32 if is_native_video else 16
                 grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
                     req,
                     default_size=768,
-                    align=16,
-                    min_dim=256,
+                    align=native_align,
+                    min_dim=native_align,
                     max_dim=2048,
                 )
 
@@ -1848,11 +1850,12 @@ class DiffusionEngine:
                 pass
 
             is_video = bool("num_frames" in params or self.capabilities.get("is_video", False))
+            diff_align = 32 if is_video else 64
             grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
                 req,
                 default_size=512,
-                align=32 if is_video else 64,
-                min_dim=128,
+                align=diff_align,
+                min_dim=diff_align,
                 max_dim=1280 if is_video else 1024,
             )
 
@@ -1957,7 +1960,8 @@ class DiffusionEngine:
                         call_kwargs["controlnet_conditioning_scale"] = float(req.controlnet_conditioning_scale)
 
                 if "num_frames" in params:
-                    num_frames = max(5, ((int(req.num_frames) - 1) // 4) * 4 + 1)
+                    raw_frames = max(1, int(req.num_frames))
+                    num_frames = ((raw_frames - 1) // 4) * 4 + 1
                     call_kwargs["num_frames"] = num_frames
                 if "num_inference_steps" in params:
                     call_kwargs["num_inference_steps"] = steps

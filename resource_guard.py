@@ -684,7 +684,7 @@ class ResourceGuard:
 
         if action == "image_gen":
             batch = max(1, int(grid) * int(grid))
-            mpix = (max(256, int(width)) * max(256, int(height))) / (1024.0 * 1024.0)
+            mpix = (max(64, int(width)) * max(64, int(height))) / (1024.0 * 1024.0)
             # Activation + attention + VAE decode footprint for batch at (width, height)
             est_vram = 0.55 + batch * (0.42 + 1.15 * mpix)
             if not model_loaded:
@@ -701,7 +701,7 @@ class ResourceGuard:
             return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
 
         if action == "video_gen":
-            frames = max(5, int(num_frames))
+            frames = max(1, int(num_frames))
             tokens = compute_video_token_count(width, height, frames, spatial_stride=spatial_stride)
             max_toks = get_safe_video_token_limit(snap.vram_total_gb, default_16g=p.max_safe_video_tokens_16g)
             if tokens > max_toks:
@@ -713,7 +713,7 @@ class ResourceGuard:
                     estimated_vram_gb=est_vram,
                     snapshot=snap,
                 )
-            mpix = (max(256, int(width)) * max(256, int(height))) / (1024.0 * 1024.0)
+            mpix = (max(64, int(width)) * max(64, int(height))) / (1024.0 * 1024.0)
             # 5D DiT temporal attention (scales super-linearly with 3D tokens) + 3D Causal VAE decode
             tok_scale = (tokens / 6720.0) ** 1.35
             est_vram = 1.2 + 2.8 * tok_scale + 1.5 * mpix
@@ -752,8 +752,9 @@ class ResourceGuard:
 def compute_video_token_count(width: int, height: int, num_frames: int, spatial_stride: int = 16) -> int:
     """Compute 3D video DiT patch token count S = t_lat * (H // stride) * (W // stride)."""
     stride = max(8, int(spatial_stride))
-    w = max(256, (int(width) // stride) * stride)
-    h = max(256, (int(height) // stride) * stride)
+    min_dim = max(stride, (64 // stride) * stride)
+    w = max(min_dim, (int(width) // stride) * stride)
+    h = max(min_dim, (int(height) // stride) * stride)
     t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
     return t_lat * (h // stride) * (w // stride)
 

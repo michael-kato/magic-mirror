@@ -1607,8 +1607,8 @@ def run_native_stream(
 
     if facade.is_wan22_video:
         return _run_wan22_video_stream(dispatch)
-    width = max(256, (width // 16) * 16)
-    height = max(256, (height // 16) * 16)
+    width = max(16, (int(width) // 16) * 16)
+    height = max(16, (int(height) // 16) * 16)
     steps = max(1, min(80, int(req.steps)))
     cfg = float(req.guidance_scale)
     batch_size = len(seeds)
@@ -1886,11 +1886,11 @@ def _run_wan22_video_stream(
     emit = dispatch.emit
     guard = dispatch.guard
 
-    width = max(256, (int(width) // 32) * 32)
-    height = max(256, (int(height) // 32) * 32)
+    width = max(32, (int(width) // 32) * 32)
+    height = max(32, (int(height) // 32) * 32)
     steps = max(1, min(80, int(req.steps)))
-    num_frames = max(5, min(81, int(getattr(req, "num_frames", 25))))
-    # Align num_frames to 4n + 1
+    num_frames = max(1, min(81, int(getattr(req, "num_frames", 25))))
+    # Align num_frames to 4n + 1 (n >= 0)
     num_frames = ((num_frames - 1) // 4) * 4 + 1
 
     protect_host_from_oom()

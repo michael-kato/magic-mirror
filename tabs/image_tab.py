@@ -70,12 +70,14 @@ class ImageGenTab(BaseWorkspaceTab):
     get_models_requested = Signal()
     toast_requested = Signal(str)
 
-    _SIZE_STEPS = (256, 512, 640, 768, 1024)
+    _SIZE_STEPS = (64, 96, 128, 192, 256, 512, 640, 768, 1024)
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
         ("Draft  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 3.5, "width": 512, "height": 512, "grid": 1, "decoder": "latent_rgb"}),
         ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": "latent_rgb"}),
         ("Balanced  (18 steps · 768px · 1×1)", {"steps": 18, "cfg": 4.5, "width": 768, "height": 768, "grid": 1, "decoder": "latent_rgb"}),
         ("Detail  (32 steps · 1024px · 1×1)", {"steps": 32, "cfg": 5.5, "width": 1024, "height": 1024, "grid": 1, "decoder": "latent_rgb"}),
+        ("Tiny CPU 64px  (4 steps · 64px · 1×1)", {"steps": 4, "cfg": 3.0, "width": 64, "height": 64, "grid": 1, "decoder": "tiny_cpu"}),
+        ("Micro CPU 128px  (6 steps · 128px · 1×1)", {"steps": 6, "cfg": 3.5, "width": 128, "height": 128, "grid": 1, "decoder": "tiny_cpu"}),
     )
 
     def __init__(
@@ -97,6 +99,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
+        self._cpu_decode_default: bool = False
 
         self._busy = False
         self._grid = 1
@@ -293,8 +296,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self.lbl_size_val.setFixedWidth(64)
         self.slider_size = QSlider(Qt.Orientation.Horizontal)
         self.slider_size.setAccessibleName("Image resolution preset slider")
-        self.slider_size.setRange(0, 4)
-        self.slider_size.setValue(3)
+        self.slider_size.setRange(0, len(self._SIZE_STEPS) - 1)
+        self.slider_size.setValue(self._SIZE_STEPS.index(768))
         self.slider_size.setFixedWidth(96)
         self.slider_size.valueChanged.connect(self._on_size_slider_changed)
         self.lbl_size_val.setBuddy(self.slider_size)
@@ -510,8 +513,25 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Exact image resolution")
-        for w, h in ((512, 512), (640, 384), (704, 480), (768, 768), (832, 480), (1024, 1024), (256, 256)):
+        for w, h in (
+            (64, 64),
+            (96, 96),
+            (128, 128),
+            (192, 192),
+            (256, 256),
+            (512, 512),
+            (640, 384),
+            (640, 640),
+            (704, 480),
+            (768, 768),
+            (832, 480),
+            (1024, 1024),
+        ):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
+        for i in range(self.combo_res.count()):
+            if self.combo_res.itemData(i) == (768, 768):
+                self.combo_res.setCurrentIndex(i)
+                break
 
         self.combo_stage = QComboBox()
         self.combo_stage.setAccessibleName("Live preview stage")
@@ -962,15 +982,25 @@ class ImageGenTab(BaseWorkspaceTab):
     # Settings & Presets
     # ------------------------------------------------------------------
 
+    def _is_cpu_only_host(self) -> bool:
+        if self._cpu_decode_default:
+            return True
+        caps = getattr(self.engine, "capabilities", None)
+        return bool(isinstance(caps, dict) and caps.get("cpu_decode_default"))
+
     def _show_presets_menu(self) -> None:
         menu = QMenu(self)
         for i, (label, cfg) in enumerate(self._WORKFLOW_PRESETS):
-            act = menu.addAction(f"{label}   Alt+{i + 1}")
-            act.triggered.connect(lambda _c=False, name=label.split()[0], d=cfg: self._apply_preset(name, d))
+            shortcut_hint = f"   Alt+{i + 1}" if i < 4 else ""
+            act = menu.addAction(f"{label}{shortcut_hint}")
+            act.triggered.connect(lambda _c=False, name=label.split("  ")[0], d=cfg: self._apply_preset(name, d))
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
 
     def _apply_preset(self, name: str, cfg: dict[str, Any]) -> None:
-        self._apply_settings_dict(cfg)
+        effective_cfg = dict(cfg)
+        if self._is_cpu_only_host() and effective_cfg.get("decoder") == "latent_rgb":
+            effective_cfg["decoder"] = "tiny_cpu"
+        self._apply_settings_dict(effective_cfg)
         if not self._busy:
             self._rebuild_tiles(self._grid)
         self.toast_requested.emit(f"Preset: {name}")
@@ -1250,18 +1280,44 @@ class ImageGenTab(BaseWorkspaceTab):
                 break
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode on GPU-less devices unless the user saved a model override."""
-        if not status.get("cpu_decode_default"):
+        """Auto-select Tiny CPU decode and tiny defaults on GPU-less devices unless saved overrides exist."""
+        is_cpu_default = bool(status.get("cpu_decode_default"))
+        self._cpu_decode_default = is_cpu_default
+        if not is_cpu_default:
             return
         mid = str(status.get("model_id") or self.selected_model_id() or "")
-        if mid and mid in self._model_settings and "decoder" in self._model_settings[mid]:
-            return
-        for combo in (self.combo_decoder, self.combo_fast_dec):
-            idx = combo.findData("tiny_cpu")
-            if idx >= 0:
-                combo.blockSignals(True)
-                combo.setCurrentIndex(idx)
-                combo.blockSignals(False)
+        saved_raw = self._model_settings.get(mid) if mid else None
+        saved = saved_raw if isinstance(saved_raw, dict) else {}
+
+        if "decoder" not in saved:
+            for combo in (self.combo_decoder, self.combo_fast_dec):
+                idx = combo.findData("tiny_cpu")
+                if idx >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(idx)
+                    combo.blockSignals(False)
+
+        if "width" not in saved and "height" not in saved:
+            for i in range(self.combo_res.count()):
+                if self.combo_res.itemData(i) == (128, 128):
+                    self.combo_res.blockSignals(True)
+                    self.combo_res.setCurrentIndex(i)
+                    self.combo_res.blockSignals(False)
+                    break
+            if 128 in self._SIZE_STEPS:
+                self.slider_size.blockSignals(True)
+                self.slider_size.setValue(self._SIZE_STEPS.index(128))
+                self.slider_size.blockSignals(False)
+                self.lbl_size_val.setText("Size: 128")
+
+        if "steps" not in saved:
+            self.spin_steps.blockSignals(True)
+            self.spin_steps.setValue(6)
+            self.spin_steps.blockSignals(False)
+            self.slider_steps.blockSignals(True)
+            self.slider_steps.setValue(6)
+            self.slider_steps.blockSignals(False)
+            self.lbl_steps_val.setText("Steps: 6")
 
     def _rebuild_tiles(self, grid: int, ab_mode: bool = False) -> None:
         self._clear_step_pixmap_cache()

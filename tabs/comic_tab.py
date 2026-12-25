@@ -249,9 +249,11 @@ class ComicTab(BaseWorkspaceTab):
         lbl_n.setObjectName("MutedText")
         self.combo_count = QComboBox()
         self.combo_count.setAccessibleName("Number of comic panels")
-        for n in (2, 4, 6):
+        for n in (1, 2, 4, 6):
             self.combo_count.addItem(f"{n}", n)
-        self.combo_count.setCurrentIndex(1)  # 4 panels default
+        idx_default_cnt = self.combo_count.findData(4)
+        if idx_default_cnt >= 0:
+            self.combo_count.setCurrentIndex(idx_default_cnt)  # 4 panels default
         self.combo_count.setFixedWidth(52)
         self.combo_count.currentIndexChanged.connect(self._on_panel_count_changed)
         lbl_n.setBuddy(self.combo_count)
@@ -260,8 +262,22 @@ class ComicTab(BaseWorkspaceTab):
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Panel resolution")
-        for w, h in ((512, 512), (640, 640), (640, 448), (448, 640), (768, 512), (512, 768)):
+        for w, h in (
+            (128, 128),
+            (192, 192),
+            (256, 256),
+            (512, 512),
+            (640, 640),
+            (640, 448),
+            (448, 640),
+            (768, 512),
+            (512, 768),
+        ):
             self.combo_res.addItem(f"{w}×{h}", (w, h))
+        for i in range(self.combo_res.count()):
+            if self.combo_res.itemData(i) == (512, 512):
+                self.combo_res.setCurrentIndex(i)
+                break
         self.combo_res.setFixedWidth(96)
         lbl_res.setBuddy(self.combo_res)
 
@@ -269,7 +285,7 @@ class ComicTab(BaseWorkspaceTab):
         lbl_st.setObjectName("MutedText")
         self.spin_steps = QSpinBox()
         self.spin_steps.setAccessibleName("Comic panel inference steps")
-        self.spin_steps.setRange(6, 40)
+        self.spin_steps.setRange(4, 40)
         self.spin_steps.setValue(16)
         self.spin_steps.setFixedWidth(54)
         lbl_st.setBuddy(self.spin_steps)
@@ -428,6 +444,32 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Auto-select tiny CPU comic defaults on GPU-less devices unless saved overrides exist."""
+        if not status.get("cpu_decode_default"):
+            return
+        mid = str(status.get("model_id") or self.selected_model_id() or "")
+        saved_raw = self._model_settings.get(mid) if mid else None
+        saved = saved_raw if isinstance(saved_raw, dict) else {}
+
+        if "width" not in saved and "height" not in saved:
+            for i in range(self.combo_res.count()):
+                if self.combo_res.itemData(i) == (128, 128):
+                    self.combo_res.blockSignals(True)
+                    self.combo_res.setCurrentIndex(i)
+                    self.combo_res.blockSignals(False)
+                    break
+
+        if "steps" not in saved:
+            self.spin_steps.blockSignals(True)
+            self.spin_steps.setValue(4)
+            self.spin_steps.blockSignals(False)
+
+        if "panels" not in saved and "panel_count" not in saved:
+            idx_cnt = self.combo_count.findData(1)
+            if idx_cnt >= 0 and self.combo_count.currentIndex() != idx_cnt:
+                self.combo_count.setCurrentIndex(idx_cnt)
+
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
         prev_mid = self.selected_model_id()
         self._local_assets = local_assets
@@ -489,7 +531,7 @@ class ComicTab(BaseWorkspaceTab):
             if item.widget():
                 item.widget().deleteLater()
         self._tiles.clear()
-        cols = 2 if count <= 4 else 3
+        cols = 1 if count == 1 else (2 if count <= 4 else 3)
         for i in range(count):
             tile = PictureTile(i, placeholder=f"Panel {i + 1}")
             tile.clicked.connect(self._on_tile_clicked)

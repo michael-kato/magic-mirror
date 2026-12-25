@@ -443,8 +443,8 @@ def run_external_stream(
         raw_downscale = raw_downscale()
     downscale = int(raw_downscale[-1]) if isinstance(raw_downscale, (tuple, list)) else int(raw_downscale)
 
-    width = max(256, (width // 16) * 16)
-    height = max(256, (height // 16) * 16)
+    width = max(16, (int(width) // 16) * 16)
+    height = max(16, (int(height) // 16) * 16)
 
     use_half_step = bool(getattr(req, "half_step_cfg", True))
     capture_spatial_attn = bool(getattr(req, "capture_spatial_attn", False))
