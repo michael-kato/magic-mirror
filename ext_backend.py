@@ -26,28 +26,13 @@ from native_runtime.backend import (
     LOCAL_VAE_DIRS,
     classify_local_model,
 )
+from native_runtime.wan_vae import (
+    WAN21_LATENT_RGB_16CH,
+    WAN21_LATENT_RGB_BIAS,
+    latent_to_rgb_pils,
+)
 
 EXT_BACKEND_ROOT = Path(os.environ.get("MAGIC_MIRROR_EXT_BACKEND", "")).expanduser() if os.environ.get("MAGIC_MIRROR_EXT_BACKEND") else None
-
-WAN21_LATENT_RGB_16CH = (
-    (-0.1299, -0.1692, 0.2932),
-    (0.0671, 0.0406, 0.0442),
-    (0.3568, 0.2548, 0.1747),
-    (0.0372, 0.2344, 0.1420),
-    (0.0313, 0.0189, -0.0328),
-    (0.0296, -0.0956, -0.0665),
-    (-0.3477, -0.4059, -0.2925),
-    (0.0166, 0.1902, 0.1975),
-    (-0.0412, 0.0267, -0.1364),
-    (-0.1293, 0.0740, 0.1636),
-    (0.0680, 0.3019, 0.1128),
-    (0.0032, 0.0581, 0.0639),
-    (-0.1251, 0.0927, 0.1699),
-    (0.0060, -0.0633, 0.0005),
-    (0.3477, 0.2275, 0.2950),
-    (0.1984, 0.0913, 0.1861),
-)
-WAN21_LATENT_RGB_BIAS = (-0.1835, -0.0868, -0.3360)
 
 LATENT_RGB_4CH = (
     (0.3448, 0.4168, 0.4395),
@@ -158,7 +143,13 @@ def _latent_rgb_preview(
     if x.ndim == 5:
         x = x[:, :, 0]
     if x.ndim != 4:
-        return [Image.new("RGB", (max_preview_side, max_preview_side), (20, 20, 28)) for _ in range(max(1, x.shape[0]))]
+        count = max(1, x.shape[0]) if x.ndim > 0 else 1
+        return [Image.new("RGB", (max_preview_side, max_preview_side), (20, 20, 28)) for _ in range(count)]
+
+    factors = getattr(latent_fmt, "latent_rgb_factors", None) if latent_fmt is not None else None
+    has_custom_factors = factors is not None and len(factors) == x.shape[1]
+    if x.shape[1] == 16 and not has_custom_factors:
+        return latent_to_rgb_pils(x, width, height, max_preview_side=max_preview_side)
 
     x_f = x.float()
     mat, b_vec = _get_rgb_proj(x_f.shape[1], x_f.device, latent_fmt=latent_fmt)
