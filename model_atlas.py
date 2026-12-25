@@ -130,6 +130,7 @@ class EmbeddingAtlas:
     pca_scales: np.ndarray          # [3]
     word_to_idx: dict[str, int] = field(default_factory=dict)
     custom_cache: dict[str, torch.Tensor] = field(default_factory=dict)
+    energy_bounds: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         self.words = list(self.words)
@@ -251,12 +252,39 @@ class EmbeddingAtlas:
 
 
 @torch.inference_mode()
-def _compute_weight_energies(pipe: Any, raw_mat: torch.Tensor) -> np.ndarray:
+def _compute_weight_energies(
+    pipe: Any,
+    raw_mat: torch.Tensor,
+    *,
+    mean_vec: torch.Tensor | None = None,
+    norm_bounds: tuple[float, float] | None = None,
+    return_bounds: bool = False,
+) -> np.ndarray | tuple[np.ndarray, tuple[float, float] | None]:
     """Measure how strongly the denoiser's cross-attention W_K/W_V react to each concept vector."""
     n, d = raw_mat.shape
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float32)
+        return (empty, None) if return_bounds else empty
+
+    # Single-row call without a reference mean has an identically zero self-centered delta;
+    # return neutral fallback immediately without reading denoiser weights.
+    if n == 1 and mean_vec is None:
+        neutral = np.full((n,), 0.5, dtype=np.float32)
+        return (neutral, None) if return_bounds else neutral
+
+    raw_cpu = raw_mat.detach().float().cpu()
+    if mean_vec is not None:
+        ref_mean = mean_vec.detach().float().cpu().reshape(1, -1)
+        if ref_mean.shape[1] != d:
+            neutral = np.full((n,), 0.5, dtype=np.float32)
+            return (neutral, None) if return_bounds else neutral
+    else:
+        ref_mean = raw_cpu.mean(dim=0, keepdim=True)
+
     layers = discover_cross_attn_layers(pipe, text_dim=d)
     if not layers:
-        return np.full((n,), 0.5, dtype=np.float32)
+        neutral = np.full((n,), 0.5, dtype=np.float32)
+        return (neutral, None) if return_bounds else neutral
 
     # Sample up to 8 evenly spaced layers across early/mid/late blocks for fast (<50 ms) scoring
     if len(layers) > 8:
@@ -265,27 +293,74 @@ def _compute_weight_energies(pipe: Any, raw_mat: torch.Tensor) -> np.ndarray:
     else:
         chosen = layers
 
-    mean_vec = raw_mat.mean(dim=0, keepdim=True)
-    delta = (raw_mat - mean_vec).float().cpu()  # [N, D]
+    delta_cpu = (raw_cpu - ref_mean).float()  # [N, D] on CPU float32
     acc = torch.zeros(n, dtype=torch.float32)
     used = 0
+    delta_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+    def _get_delta(dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        if dev.type == "cpu" and dtype == torch.float32:
+            return delta_cpu
+        key = (dev, dtype)
+        cached = delta_cache.get(key)
+        if cached is None:
+            cached = delta_cpu.to(device=dev, dtype=dtype)
+            delta_cache[key] = cached
+        return cached
+
     for layer in chosen:
         if layer.in_features != d:
             continue
-        wk = layer.to_k.weight.detach().float().cpu()
-        wv = layer.to_v.weight.detach().float().cpu()
-        ek = (delta @ wk.T).norm(dim=-1)
-        ev = (delta @ wv.T).norm(dim=-1)
-        acc += ek + ev
+        wk = layer.to_k.weight.detach()
+        wv = layer.to_v.weight.detach()
+
+        if wk.device.type == "cpu":
+            wk_f = wk if wk.dtype == torch.float32 else wk.float()
+            ek = (delta_cpu @ wk_f.T).norm(dim=-1)
+        else:
+            dk = _get_delta(wk.device, wk.dtype)
+            ek = (dk @ wk.T).float().norm(dim=-1)
+
+        if wv.device.type == "cpu":
+            wv_f = wv if wv.dtype == torch.float32 else wv.float()
+            ev = (delta_cpu @ wv_f.T).norm(dim=-1)
+        else:
+            dv = _get_delta(wv.device, wv.dtype)
+            ev = (dv @ wv.T).float().norm(dim=-1)
+
+        if ek.device == ev.device:
+            layer_e = ek + ev
+            acc += layer_e if layer_e.device.type == "cpu" else layer_e.cpu()
+        else:
+            ek_cpu = ek if ek.device.type == "cpu" else ek.cpu()
+            ev_cpu = ev if ev.device.type == "cpu" else ev.cpu()
+            acc += ek_cpu + ev_cpu
         used += 1
 
+    delta_cache.clear()
+
     if used == 0:
-        return np.full((n,), 0.5, dtype=np.float32)
+        neutral = np.full((n,), 0.5, dtype=np.float32)
+        return (neutral, None) if return_bounds else neutral
 
     raw_e = (acc / float(used)).numpy().astype(np.float32)
-    lo = float(np.percentile(raw_e, 5))
-    hi = float(np.percentile(raw_e, 98))
-    return np.clip((raw_e - lo) / max(hi - lo, 1e-6), 0.0, 1.0).astype(np.float32)
+    bounds: tuple[float, float] | None
+    if norm_bounds is not None:
+        lo, hi = float(norm_bounds[0]), float(norm_bounds[1])
+        bounds = (lo, hi)
+        norm_e = np.clip((raw_e - lo) / max(hi - lo, 1e-6), 0.0, 1.0).astype(np.float32)
+    elif n > 1:
+        lo = float(np.percentile(raw_e, 5))
+        hi = float(np.percentile(raw_e, 98))
+        bounds = (lo, hi)
+        norm_e = np.clip((raw_e - lo) / max(hi - lo, 1e-6), 0.0, 1.0).astype(np.float32)
+    else:
+        # Single-row centered query without stored atlas bounds (e.g., legacy cache file):
+        # map positive raw energy smoothly into (0, 1) instead of collapsing to 0.0.
+        bounds = None
+        norm_e = np.where(raw_e > 0.0, raw_e / (raw_e + 1.0), 0.0).astype(np.float32)
+
+    return (norm_e, bounds) if return_bounds else norm_e
 
 
 @torch.inference_mode()
@@ -385,6 +460,10 @@ def build_or_load_embedding_atlas(
             centered = raw_mat - raw_mean
             emb = centered / centered.norm(dim=-1, keepdim=True).clamp(min=1e-6)
             weight_energy = blob["weight_energy"]
+            raw_bounds = blob.get("energy_bounds")
+            energy_bounds: tuple[float, float] | None = None
+            if raw_bounds is not None and len(raw_bounds) == 2:
+                energy_bounds = (float(raw_bounds[0]), float(raw_bounds[1]))
             _, _, vh = torch.linalg.svd(emb - emb.mean(dim=0, keepdim=True), full_matrices=False)
             pca_basis = vh[:3, :].T.contiguous()
             raw_coords = ((emb - emb.mean(dim=0, keepdim=True)) @ pca_basis).numpy().astype(np.float32)
@@ -401,6 +480,7 @@ def build_or_load_embedding_atlas(
                 global_coords=global_coords,
                 pca_basis=pca_basis,
                 pca_scales=scales,
+                energy_bounds=energy_bounds,
             )
         except Exception:
             pass
@@ -408,7 +488,7 @@ def build_or_load_embedding_atlas(
     words, raw_mat = _encode_concept_bank_raw(pipe, words_full, device=device, status_cb=status_cb)
     if status_cb:
         status_cb("Measuring denoiser weight sensitivity across layers…")
-    weight_energy = _compute_weight_energies(pipe, raw_mat)
+    weight_energy, energy_bounds = _compute_weight_energies(pipe, raw_mat, return_bounds=True)
 
     raw_mean = raw_mat.mean(dim=0, keepdim=True)
     centered = raw_mat - raw_mean
@@ -426,15 +506,15 @@ def build_or_load_embedding_atlas(
     global_coords = np.clip(raw_coords / scales, -1.35, 1.35).astype(np.float32)
 
     try:
-        torch.save(
-            {
-                "model_key": model_key,
-                "words": words,
-                "raw_mat": raw_mat.half(),
-                "weight_energy": weight_energy,
-            },
-            str(cpath),
-        )
+        cache_blob: dict[str, Any] = {
+            "model_key": model_key,
+            "words": words,
+            "raw_mat": raw_mat.half(),
+            "weight_energy": weight_energy,
+        }
+        if energy_bounds is not None:
+            cache_blob["energy_bounds"] = (float(energy_bounds[0]), float(energy_bounds[1]))
+        torch.save(cache_blob, str(cpath))
     except Exception:
         pass
 
@@ -448,6 +528,7 @@ def build_or_load_embedding_atlas(
         global_coords=global_coords,
         pca_basis=pca_basis,
         pca_scales=scales,
+        energy_bounds=energy_bounds,
     )
 
 
@@ -482,7 +563,12 @@ def query_embedding_atlas(
         q_vec = atlas.embeddings[q_idx]
     else:
         raw_v = _encode_single_word_raw(pipe, q_clean, device=device)
-        e_arr = _compute_weight_energies(pipe, raw_v.unsqueeze(0))
+        e_arr = _compute_weight_energies(
+            pipe,
+            raw_v.unsqueeze(0),
+            mean_vec=atlas.raw_mean,
+            norm_bounds=atlas.energy_bounds,
+        )
         q_idx = atlas.add_live_word(q_clean, raw_v, energy=float(e_arr[0]) if e_arr.size else 0.7)
         q_vec = atlas.embeddings[q_idx]
 
