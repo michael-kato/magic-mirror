@@ -134,11 +134,46 @@ def test_gguf_q8_0_roundtrip_and_linear(tmp_path: Path) -> None:
 
     lin = GGUFLinear(64, 16, bias=True)
     lin.set_gguf_weight(qw, qs, qt, torch.float32)
+    assert lin.qscale is not None
+    assert lin.qscale.dtype == torch.float32
     lin.set_bias(dequantize_gguf_tensor(bd, bs, bt, dtype=torch.float32), torch.float32)
     x = torch.randn(2, 5, 64, dtype=torch.float32)
     y = lin(x)
     y_ref = torch.nn.functional.linear(x, w_rec, torch.from_numpy(b.astype(np.float32)))
     assert torch.allclose(y, y_ref, atol=1e-4)
+
+    # Verify target_dtype=bfloat16 stores qscale in bfloat16 and preserves exact parity
+    lin_bf16 = GGUFLinear(64, 16, bias=True)
+    lin_bf16.set_gguf_weight(qw, qs, qt, torch.bfloat16)
+    assert lin_bf16.qscale is not None
+    assert lin_bf16.qscale.dtype == torch.bfloat16
+    lin_bf16.set_bias(dequantize_gguf_tensor(bd, bs, bt, dtype=torch.bfloat16), torch.bfloat16)
+    w_bf16_ref = (
+        qw.reshape(16, 2, 32).to(dtype=torch.bfloat16)
+        * qs.to(dtype=torch.bfloat16).unsqueeze(-1)
+    ).reshape(16, 64)
+    w_bf16 = dequantize_gguf_tensor(lin_bf16.qweight, lin_bf16.qscale, qt, dtype=torch.bfloat16)
+    assert torch.equal(w_bf16, w_bf16_ref)
+
+    # Fallback casting when activation x.dtype differs from stored qscale.dtype
+    y_fallback = lin_bf16(x)  # x is float32 while qscale is bfloat16
+    w_fallback_ref = (
+        qw.reshape(16, 2, 32).to(dtype=torch.float32)
+        * lin_bf16.qscale.to(dtype=torch.float32).unsqueeze(-1)
+    ).reshape(16, 64)
+    y_fallback_ref = torch.nn.functional.linear(x, w_fallback_ref, lin_bf16.bias.to(dtype=torch.float32))
+    assert y_fallback.dtype == torch.float32
+    assert torch.allclose(y_fallback, y_fallback_ref, atol=1e-4)
+
+    # Edge cases: caller buffer is not mutated when data.dtype == dtype, and autograd works with scale.requires_grad
+    data_f32 = qw.to(torch.float32)
+    data_f32_orig = data_f32.clone()
+    scale_grad = qs.to(torch.float32).requires_grad_(True)
+    w_edge = dequantize_gguf_tensor(data_f32, scale_grad, GGML_TYPE_Q8_0, dtype=torch.float32)
+    assert torch.equal(data_f32, data_f32_orig)
+    assert w_edge.requires_grad
+    w_edge.sum().backward()
+    assert scale_grad.grad is not None
 
 
 def test_gguf_q4_0_dequantize() -> None:
@@ -148,6 +183,40 @@ def test_gguf_q4_0_dequantize() -> None:
     out = dequantize_gguf_tensor(packed, scale, GGML_TYPE_Q4_0, dtype=torch.float32)
     expected = torch.tensor([((i - 8) * 0.5) for i in range(16)] + [((15 - i - 8) * 0.5) for i in range(16)])
     assert torch.allclose(out[0], expected, atol=1e-3)
+
+    # Exact bit-for-bit parity against reference unpack across dtypes + GGUFLinear qscale dtype & fallback
+    torch.manual_seed(7)
+    packed_rand = torch.randint(0, 256, (8, 32), dtype=torch.uint8)
+    scale_rand = torch.randn(8, 2, dtype=torch.float16) * 0.25
+    p = packed_rand.reshape(8, 2, 16)
+    lo = (p & 0x0F).to(torch.int8) - 8
+    hi = ((p >> 4) & 0x0F).to(torch.int8) - 8
+    q_int8 = torch.cat([lo, hi], dim=-1)
+
+    for target_dtype in (torch.bfloat16, torch.float32):
+        lin = GGUFLinear(64, 8, bias=False)
+        lin.set_gguf_weight(packed_rand, scale_rand, GGML_TYPE_Q4_0, target_dtype)
+        assert lin.qscale is not None
+        assert lin.qscale.dtype == target_dtype
+
+        w_got = dequantize_gguf_tensor(lin.qweight, lin.qscale, GGML_TYPE_Q4_0, dtype=target_dtype)
+        w_ref = (q_int8.to(dtype=target_dtype) * scale_rand.to(dtype=target_dtype).unsqueeze(-1)).reshape(8, 64)
+        assert torch.equal(w_got, w_ref)
+
+        # Fallback casting when x.dtype differs from qscale.dtype
+        other_dtype = torch.float32 if target_dtype == torch.bfloat16 else torch.bfloat16
+        x_other = torch.randn(2, 64, dtype=other_dtype)
+        y_other = lin(x_other)
+        w_other_ref = (q_int8.to(dtype=other_dtype) * lin.qscale.to(dtype=other_dtype).unsqueeze(-1)).reshape(8, 64)
+        assert y_other.dtype == other_dtype
+        assert torch.allclose(y_other, torch.nn.functional.linear(x_other, w_other_ref), atol=1e-3)
+
+    # Autograd safety when scale.requires_grad is True
+    scale_grad = scale_rand.to(torch.float32).requires_grad_(True)
+    w_grad = dequantize_gguf_tensor(packed_rand, scale_grad, GGML_TYPE_Q4_0, dtype=torch.float32)
+    assert w_grad.requires_grad
+    w_grad.sum().backward()
+    assert scale_grad.grad is not None
 
 
 def test_wan22_ti2v_dit_forward_t2v_and_i2v() -> None:
