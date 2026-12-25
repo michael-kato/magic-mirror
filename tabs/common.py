@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QFrame, QMenu, QSizePolicy, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QWidget
 
 
 MAGIC_MIRROR_STYLE = """
@@ -30,6 +30,18 @@ QMainWindow {
     background-color: #101420;
     border: 1px solid #1e2538;
     border-radius: 12px;
+}
+#TopBar QPushButton {
+    padding: 5px 9px;
+    font-size: 12px;
+}
+#TopBar #TealBtn {
+    padding: 5px 10px;
+    font-size: 12px;
+}
+#TopBar #StatusPill {
+    padding: 4px 8px;
+    font-size: 11px;
 }
 #Canvas3DFrame {
     background-color: #070912;
@@ -78,6 +90,51 @@ QMainWindow {
 #MutedText {
     color: #8492b0;
     font-size: 11px;
+    background: transparent;
+}
+#MonoValue {
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 12px;
+    font-weight: 600;
+    color: #eef2fc;
+    background: transparent;
+}
+#InspectorHeader {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.0px;
+    color: #93a0bd;
+    background: transparent;
+}
+#InspectorBadge {
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 11px;
+    color: #46e0cd;
+    background: transparent;
+}
+#AccordionBtn {
+    background-color: #131829;
+    border: 1px solid #222b44;
+    border-radius: 9px;
+    padding: 6px 10px;
+    color: #c5d1ef;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: left;
+}
+#AccordionBtn:hover {
+    border-color: #46e0cd;
+    color: #ffffff;
+}
+#ModalityNotice {
+    background-color: #211c12;
+    border: 1px solid #8a6428;
+    border-radius: 10px;
+}
+#ModalityNoticeLabel {
+    color: #ffe2a8;
+    font-size: 12px;
+    font-weight: 500;
     background: transparent;
 }
 QTabWidget#MainTabs::pane {
@@ -526,6 +583,70 @@ class PictureTile(QFrame):
             self.context_action.emit(self.index, "compare")
 
 
+class ModalityNoticeBar(QFrame):
+    """Lightweight inline warning shown when the loaded model does not match the active tab modality."""
+
+    switch_requested = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ModalityNotice")
+        self._active_model_id: str = ""
+        self._target_model_id: str = ""
+        self._dismissed_for_model: str | None = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 5, 10, 5)
+        lay.setSpacing(10)
+
+        self.lbl_msg = QLabel("")
+        self.lbl_msg.setObjectName("ModalityNoticeLabel")
+        self.lbl_msg.setWordWrap(False)
+
+        self.btn_switch = QPushButton("Switch Model")
+        self.btn_switch.setObjectName("TealBtn")
+        self.btn_switch.clicked.connect(self._on_switch_clicked)
+
+        self.btn_dismiss = QPushButton("✕")
+        self.btn_dismiss.setObjectName("GhostBtn")
+        self.btn_dismiss.setFixedWidth(28)
+        self.btn_dismiss.setToolTip("Dismiss notice")
+        self.btn_dismiss.clicked.connect(self._on_dismiss)
+
+        lay.addWidget(self.lbl_msg, 1)
+        lay.addWidget(self.btn_switch)
+        lay.addWidget(self.btn_dismiss)
+        self.hide()
+
+    def show_mismatch(self, active_model_id: str, message: str, switch_model_id: str = "", switch_label: str = "") -> None:
+        if self._dismissed_for_model == active_model_id:
+            return
+        self._active_model_id = active_model_id
+        self._dismissed_for_model = None
+        self._target_model_id = switch_model_id
+        self.lbl_msg.setText(message)
+        if switch_model_id:
+            self.btn_switch.setText(switch_label or "Switch Model")
+            self.btn_switch.setVisible(True)
+        else:
+            self.btn_switch.setVisible(False)
+        self.show()
+
+    def clear_mismatch(self) -> None:
+        self._active_model_id = ""
+        self._target_model_id = ""
+        self._dismissed_for_model = None
+        self.hide()
+
+    def _on_switch_clicked(self) -> None:
+        if self._target_model_id:
+            self.switch_requested.emit(self._target_model_id)
+
+    def _on_dismiss(self) -> None:
+        self._dismissed_for_model = self._active_model_id or "__dismissed__"
+        self.hide()
+
+
 class BaseWorkspaceTab(QWidget):
     """Base interface for all Magic Mirror top-level workspace tabs (including future extensions)."""
 
@@ -538,5 +659,19 @@ class BaseWorkspaceTab(QWidget):
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Called when any model finishes loading into the shared engine."""
 
+    def on_model_selection_changed(self, model_id: str, meta: dict[str, Any]) -> None:
+        """Called when the user selects a model in the global TopBar picker."""
+
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
+
+    def export_model_settings(self) -> dict[str, Any] | None:
+        """Return a serializable settings dict for Save for Model, or None if unsupported."""
+        return None
+
+    def apply_model_settings(self, cfg: dict[str, Any]) -> None:
+        """Apply a previously saved per-model settings dict."""
+
+    def get_loader_overrides(self) -> tuple[Any, Any]:
+        """Return optional (text_encoder_path, vae_path) overrides for model loading."""
+        return (None, None)

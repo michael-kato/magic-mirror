@@ -11,25 +11,23 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .common import BaseWorkspaceTab, ModalityNoticeBar, PictureTile, is_video_model_meta
 
 
 class VideoGenTab(BaseWorkspaceTab):
@@ -59,6 +57,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._global_model_id: str = ""
         self._last_auto_neg: str = ""
 
         self._busy = False
@@ -77,62 +76,35 @@ class VideoGenTab(BaseWorkspaceTab):
         self._replay_timer.setInterval(200)
         self._replay_timer.timeout.connect(self._on_replay_tick)
 
+        for m in list(self._local_assets.get("models") or []):
+            self._preset_by_id[m["id"]] = m
+
         self._build_ui()
-        self._populate_models()
+        self._refresh_negative_presets(self._active_model_meta())
+        self._refresh_modality_notice()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(8)
 
-        # 1) Model + Prompt Bar
+        # 1) Compact Two-Row PromptBar
         pbar = QFrame()
         pbar.setObjectName("PromptBar")
         p_outer = QVBoxLayout(pbar)
         p_outer.setContentsMargins(10, 7, 10, 7)
-        p_outer.setSpacing(7)
+        p_outer.setSpacing(6)
 
-        # Model row (video models prioritized!)
-        mrow = QHBoxLayout()
-        mrow.setSpacing(8)
-        mlbl = QLabel("Video Model")
-        mlbl.setObjectName("MutedText")
-        self.combo_model = QComboBox()
-        self.combo_model.setMinimumWidth(280)
-        self.combo_model.currentIndexChanged.connect(self._on_model_changed)
-        self.btn_load = QPushButton("Load Video Model")
-        self.btn_load.setObjectName("TealBtn")
-        self.btn_load.clicked.connect(self._on_load_clicked)
-        self.btn_browse = QPushButton("Browse…")
-        self.btn_browse.setObjectName("GhostBtn")
-        self.btn_browse.clicked.connect(self._on_browse_model)
-        self.btn_motion_presets = QPushButton("Motion Presets ▾")
-        self.btn_motion_presets.setObjectName("PresetPill")
-        self.btn_motion_presets.setToolTip("Apply realistic character motion prompt + optimal video sampling defaults")
-        self.btn_motion_presets.clicked.connect(self._show_motion_presets_menu)
-        self.btn_more = QPushButton("Video Settings ▾")
-        self.btn_more.setObjectName("GhostBtn")
-        self.btn_more.setCheckable(True)
-        self.btn_more.toggled.connect(self._toggle_drawer)
-
-        mrow.addWidget(mlbl)
-        mrow.addWidget(self.combo_model, 1)
-        mrow.addWidget(self.btn_load)
-        mrow.addWidget(self.btn_browse)
-        mrow.addWidget(self.btn_motion_presets)
-        mrow.addWidget(self.btn_more)
-        p_outer.addLayout(mrow)
-
-        # Prompt row
-        pl = QHBoxLayout()
-        pl.setSpacing(8)
+        # Row 1: Motion Prompt + Generate + Seed + New Random + Inspector Toggle
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
         self.edit_prompt = QLineEdit()
         self.edit_prompt.setPlaceholderText("Describe the motion & scene (e.g. camera pans across a bioluminescent reef, gentle waves)…")
         self.edit_prompt.returnPressed.connect(self._on_generate_clicked)
 
         self.btn_gen = QPushButton("Generate Video")
         self.btn_gen.setObjectName("PrimaryBtn")
-        self.btn_gen.setMinimumWidth(124)
+        self.btn_gen.setMinimumWidth(118)
         self.btn_gen.clicked.connect(self._on_generate_clicked)
 
         self.btn_lock_seed = QPushButton("🔓 Seed")
@@ -143,120 +115,81 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_next = QPushButton("New Random ↻")
         self.btn_next.clicked.connect(self._on_next_seed)
 
-        pl.addWidget(self.edit_prompt, 1)
-        pl.addWidget(self.btn_gen)
-        pl.addWidget(self.btn_lock_seed)
-        pl.addWidget(self.btn_next)
-        p_outer.addLayout(pl)
+        self.btn_inspector = QPushButton("⚙ Inspector")
+        self.btn_inspector.setObjectName("SegBtn")
+        self.btn_inspector.setCheckable(True)
+        self.btn_inspector.setChecked(True)
+        self.btn_inspector.setToolTip("Show or hide the right video inspector")
+        self.btn_inspector.toggled.connect(self._toggle_inspector)
 
-        # Video Parameters Row (Frames, FPS, Resolution, Steps, CFG, Accelerations)
-        vrow = QHBoxLayout()
-        vrow.setSpacing(10)
+        row1.addWidget(self.edit_prompt, 1)
+        row1.addWidget(self.btn_gen)
+        row1.addWidget(self.btn_lock_seed)
+        row1.addWidget(self.btn_next)
+        row1.addWidget(self.btn_inspector)
+        p_outer.addLayout(row1)
 
-        lbl_fr = QLabel("Frames")
-        lbl_fr.setObjectName("MutedText")
-        self.spin_frames = QSpinBox()
-        self.spin_frames.setRange(5, 37)
-        self.spin_frames.setSingleStep(4)
-        self.spin_frames.setValue(25)
-        self.spin_frames.setFixedWidth(64)
+        # Row 2: Negative Prompt (Avoid) + Negative Preset + Start Frame (I2V) + Presets
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        neg_lbl = QLabel("Avoid")
+        neg_lbl.setObjectName("MutedText")
+        self.edit_neg = QLineEdit()
+        self.edit_neg.setPlaceholderText("Negative prompt (auto-seeded per video model family)")
 
-        lbl_fps = QLabel("FPS")
-        lbl_fps.setObjectName("MutedText")
-        self.spin_fps = QSpinBox()
-        self.spin_fps.setRange(6, 30)
-        self.spin_fps.setValue(16)
-        self.spin_fps.setFixedWidth(58)
+        self.combo_neg_preset = QComboBox()
+        self.combo_neg_preset.setFixedWidth(168)
+        self.combo_neg_preset.currentIndexChanged.connect(self._on_neg_preset_selected)
 
-        lbl_res = QLabel("Resolution")
-        lbl_res.setObjectName("MutedText")
-        self.combo_res = QComboBox()
-        for w, h in ((640, 384), (512, 512), (704, 416), (480, 640), (384, 640)):
-            self.combo_res.addItem(f"{w} × {h}", (w, h))
-        self.combo_res.setFixedWidth(116)
-
-        lbl_st = QLabel("Steps")
-        lbl_st.setObjectName("MutedText")
-        self.spin_steps = QSpinBox()
-        self.spin_steps.setRange(1, 60)
-        self.spin_steps.setValue(24)
-        self.spin_steps.setFixedWidth(60)
-
-        lbl_cfg = QLabel("CFG")
-        lbl_cfg.setObjectName("MutedText")
-        self.spin_cfg = QDoubleSpinBox()
-        self.spin_cfg.setRange(0.0, 15.0)
-        self.spin_cfg.setSingleStep(0.5)
-        self.spin_cfg.setValue(6.5)
-        self.spin_cfg.setFixedWidth(66)
-
-        self.combo_cfg_cutoff = QComboBox()
-        self.combo_cfg_cutoff.addItem("CFG: Always", 1.0)
-        self.combo_cfg_cutoff.addItem("CFG: First 50%", 0.50)
-        self.combo_cfg_cutoff.addItem("CFG: First 35%", 0.35)
-        self.combo_cfg_cutoff.setCurrentIndex(0)
-        self.combo_cfg_cutoff.setFixedWidth(122)
-
-        self.chk_half_step = QCheckBox("½-Step")
-        self.chk_half_step.setChecked(True)
-        self.chk_teacache = QCheckBox("Fast Cache")
-        self.chk_teacache.setChecked(False)
-        self.chk_teacache.setToolTip("Off by default for realistic motion (skips middle DiT blocks on alternating steps when enabled)")
-
-        vrow.addWidget(lbl_fr)
-        vrow.addWidget(self.spin_frames)
-        vrow.addWidget(lbl_fps)
-        vrow.addWidget(self.spin_fps)
-        vrow.addWidget(lbl_res)
-        vrow.addWidget(self.combo_res)
-        vrow.addWidget(lbl_st)
-        vrow.addWidget(self.spin_steps)
-        vrow.addWidget(lbl_cfg)
-        vrow.addWidget(self.spin_cfg)
-        vrow.addWidget(self.combo_cfg_cutoff)
-        vrow.addWidget(self.chk_half_step)
-        vrow.addWidget(self.chk_teacache)
-        vrow.addStretch(1)
-        p_outer.addLayout(vrow)
-
-        # I2V Start Frame Strip
-        i2v = QHBoxLayout()
-        i2v.setSpacing(8)
-        self.lbl_i2v_thumb = QLabel("T2V")
-        self.lbl_i2v_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_i2v_thumb.setFixedSize(46, 30)
-        self.lbl_i2v_thumb.setStyleSheet("background:#0b0e18; border:1px solid #242e48; border-radius:6px; color:#7786a8; font-size:10px;")
-
-        self.lbl_i2v_info = QLabel("Start Frame (I2V): None — pure Text-to-Video")
-        self.lbl_i2v_info.setObjectName("MutedText")
-
-        self.btn_pick_i2v = QPushButton("Pick Start Frame…")
+        self.btn_pick_i2v = QPushButton("Start Frame: None")
         self.btn_pick_i2v.setObjectName("GhostBtn")
+        self.btn_pick_i2v.setToolTip("Pick an Image-to-Video (I2V) start frame")
         self.btn_pick_i2v.clicked.connect(self._on_pick_start_frame)
 
-        self.btn_grab_img = QPushButton("Grab from Image Tab")
+        self.btn_grab_img = QPushButton("Grab Image")
         self.btn_grab_img.setObjectName("GhostBtn")
+        self.btn_grab_img.setToolTip("Grab the latest image from Image Generation tab as I2V start frame")
         self.btn_grab_img.clicked.connect(self.grab_from_image_requested.emit)
 
-        self.btn_clear_i2v = QPushButton("Clear")
+        self.btn_clear_i2v = QPushButton("✕")
         self.btn_clear_i2v.setObjectName("GhostBtn")
+        self.btn_clear_i2v.setFixedWidth(28)
+        self.btn_clear_i2v.setToolTip("Clear start frame (return to pure Text-to-Video)")
         self.btn_clear_i2v.setVisible(False)
         self.btn_clear_i2v.clicked.connect(self._on_clear_start_frame)
 
-        i2v.addWidget(self.lbl_i2v_thumb)
-        i2v.addWidget(self.lbl_i2v_info, 1)
-        i2v.addWidget(self.btn_pick_i2v)
-        i2v.addWidget(self.btn_grab_img)
-        i2v.addWidget(self.btn_clear_i2v)
-        p_outer.addLayout(i2v)
+        self.btn_motion_presets = QPushButton("Presets ▾")
+        self.btn_motion_presets.setObjectName("PresetPill")
+        self.btn_motion_presets.setToolTip("Apply realistic character motion prompt + optimal video sampling defaults")
+        self.btn_motion_presets.clicked.connect(self._show_motion_presets_menu)
+
+        row2.addWidget(neg_lbl)
+        row2.addWidget(self.edit_neg, 1)
+        row2.addWidget(self.combo_neg_preset)
+        row2.addWidget(self.btn_pick_i2v)
+        row2.addWidget(self.btn_grab_img)
+        row2.addWidget(self.btn_clear_i2v)
+        row2.addWidget(self.btn_motion_presets)
+        p_outer.addLayout(row2)
 
         root.addWidget(pbar)
 
-        # 2) Full-Canvas Video Preview Tile
-        self.tile = PictureTile(0, placeholder="Your live video frames will stream & loop here")
-        root.addWidget(self.tile, 1)
+        # Inline modality notice (hidden unless loaded model is not a Video model)
+        self.modality_notice = ModalityNoticeBar()
+        self.modality_notice.switch_requested.connect(self._on_switch_modality_model)
+        root.addWidget(self.modality_notice)
 
-        # 3) Dedicated Video Transport & Export Bar
+        # 2) Main Studio Split: Left = Video Preview + Transport; Right = Collapsible Side Inspector
+        body = QHBoxLayout()
+        body.setSpacing(8)
+
+        canvas_col = QVBoxLayout()
+        canvas_col.setSpacing(6)
+
+        self.tile = PictureTile(0, placeholder="Your live video frames will stream & loop here")
+        canvas_col.addWidget(self.tile, 1)
+
+        # Dedicated Video Transport & Export Bar
         tbar = QFrame()
         tbar.setObjectName("BottomBar")
         tl = QHBoxLayout(tbar)
@@ -288,9 +221,9 @@ class VideoGenTab(BaseWorkspaceTab):
         tl.addWidget(self.lbl_vid)
         tl.addWidget(self.btn_mp4)
         tl.addWidget(self.btn_gif)
-        root.addWidget(tbar)
+        canvas_col.addWidget(tbar)
 
-        # 4) Step Replay Scrubber
+        # Step Replay Scrubber
         sr = QHBoxLayout()
         sr.setSpacing(8)
         self.btn_replay = QPushButton("▶ Replay Steps")
@@ -301,74 +234,317 @@ class VideoGenTab(BaseWorkspaceTab):
         self.slider_step.valueChanged.connect(self._on_step_scrub)
         self.lbl_step = QLabel("Step 0/0")
         self.lbl_step.setObjectName("MutedText")
-        self.lbl_step.setMinimumWidth(160)
+        self.lbl_step.setMinimumWidth(140)
         self.lbl_step.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         sr.addWidget(self.btn_replay)
         sr.addWidget(self.slider_step, 1)
         sr.addWidget(self.lbl_step)
-        root.addLayout(sr)
+        canvas_col.addLayout(sr)
 
-        # 5) Collapsible Extra Video Engine Settings Drawer
-        self.drawer = QFrame()
-        self.drawer.setObjectName("SettingsDrawer")
-        self.drawer.setVisible(False)
-        dl = QGridLayout(self.drawer)
-        dl.setContentsMargins(12, 10, 12, 10)
-        dl.setSpacing(8)
+        body.addLayout(canvas_col, 1)
 
+        # 3) Collapsible Right Side Inspector (#SidePanel)
+        self.side_panel = QFrame()
+        self.side_panel.setObjectName("SidePanel")
+        self.side_panel.setFixedWidth(308)
+        sp_outer = QVBoxLayout(self.side_panel)
+        sp_outer.setContentsMargins(12, 10, 12, 10)
+        sp_outer.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        lbl_insp = QLabel("INSPECTOR")
+        lbl_insp.setObjectName("InspectorHeader")
+        lbl_badge = QLabel("Video")
+        lbl_badge.setObjectName("InspectorBadge")
+        hdr.addWidget(lbl_insp)
+        hdr.addStretch(1)
+        hdr.addWidget(lbl_badge)
+        sp_outer.addLayout(hdr)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        insp_body = QWidget()
+        il = QVBoxLayout(insp_body)
+        il.setContentsMargins(0, 2, 4, 2)
+        il.setSpacing(10)
+
+        # Frames & FPS
+        ff_row = QHBoxLayout()
+        ff_row.setSpacing(8)
+        lbl_fr = QLabel("Frames")
+        lbl_fr.setObjectName("MutedText")
+        self.spin_frames = QSpinBox()
+        self.spin_frames.setRange(5, 37)
+        self.spin_frames.setSingleStep(4)
+        self.spin_frames.setValue(25)
+
+        lbl_fps = QLabel("FPS")
+        lbl_fps.setObjectName("MutedText")
+        self.spin_fps = QSpinBox()
+        self.spin_fps.setRange(6, 30)
+        self.spin_fps.setValue(16)
+
+        ff_row.addWidget(lbl_fr)
+        ff_row.addWidget(self.spin_frames, 1)
+        ff_row.addWidget(lbl_fps)
+        ff_row.addWidget(self.spin_fps, 1)
+        il.addLayout(ff_row)
+
+        # Resolution
+        lbl_res = QLabel("Resolution")
+        lbl_res.setObjectName("MutedText")
+        self.combo_res = QComboBox()
+        for w, h in ((640, 384), (512, 512), (704, 416), (480, 640), (384, 640)):
+            self.combo_res.addItem(f"{w} × {h}", (w, h))
+        il.addWidget(lbl_res)
+        il.addWidget(self.combo_res)
+
+        # Steps (canonical 1..60)
+        steps_hdr = QHBoxLayout()
+        lbl_st = QLabel("Steps")
+        lbl_st.setObjectName("MutedText")
+        self.lbl_steps_val = QLabel("24")
+        self.lbl_steps_val.setObjectName("MonoValue")
+        steps_hdr.addWidget(lbl_st)
+        steps_hdr.addStretch(1)
+        steps_hdr.addWidget(self.lbl_steps_val)
+        self.slider_steps = QSlider(Qt.Orientation.Horizontal)
+        self.slider_steps.setRange(1, 60)
+        self.slider_steps.setValue(24)
+        self.slider_steps.valueChanged.connect(lambda v: self.lbl_steps_val.setText(str(v)))
+        il.addLayout(steps_hdr)
+        il.addWidget(self.slider_steps)
+
+        # CFG (canonical 0.0..15.0 in 0.5 increments)
+        cfg_hdr = QHBoxLayout()
+        lbl_cfg = QLabel("CFG")
+        lbl_cfg.setObjectName("MutedText")
+        self.lbl_cfg_val = QLabel("6.5")
+        self.lbl_cfg_val.setObjectName("MonoValue")
+        cfg_hdr.addWidget(lbl_cfg)
+        cfg_hdr.addStretch(1)
+        cfg_hdr.addWidget(self.lbl_cfg_val)
+        self.slider_cfg = QSlider(Qt.Orientation.Horizontal)
+        self.slider_cfg.setRange(0, 30)
+        self.slider_cfg.setValue(13)
+        self.slider_cfg.valueChanged.connect(lambda v: self.lbl_cfg_val.setText(f"{v * 0.5:.1f}"))
+        il.addLayout(cfg_hdr)
+        il.addWidget(self.slider_cfg)
+
+        # Seed
+        seed_row = QHBoxLayout()
+        lbl_seed = QLabel("Seed")
+        lbl_seed.setObjectName("MutedText")
         self.spin_seed = QSpinBox()
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        seed_row.addWidget(lbl_seed)
+        seed_row.addWidget(self.spin_seed, 1)
+        il.addLayout(seed_row)
 
-        self.edit_neg = QLineEdit()
-        self.edit_neg.setPlaceholderText("Negative prompt (auto-seeded per model family)")
-
-        self.combo_neg_preset = QComboBox()
-        self.combo_neg_preset.setFixedWidth(210)
-        self.combo_neg_preset.currentIndexChanged.connect(self._on_neg_preset_selected)
-
+        # Text Encoder & VAE
+        lbl_te = QLabel("Text Encoder")
+        lbl_te.setObjectName("MutedText")
         self.combo_te = QComboBox()
         self.combo_te.addItem("Auto (match video model)", None)
         for enc in self._local_assets.get("text_encoders") or []:
             self.combo_te.addItem(enc["name"], enc["path"])
+        il.addWidget(lbl_te)
+        il.addWidget(self.combo_te)
 
+        lbl_vae = QLabel("VAE")
+        lbl_vae.setObjectName("MutedText")
         self.combo_vae = QComboBox()
         self.combo_vae.addItem("Auto (match video model)", None)
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
+        il.addWidget(lbl_vae)
+        il.addWidget(self.combo_vae)
 
-        dl.addWidget(QLabel("Seed"), 0, 0)
-        dl.addWidget(self.spin_seed, 0, 1)
-        dl.addWidget(QLabel("Avoid"), 0, 2)
-        dl.addWidget(self.edit_neg, 0, 3, 1, 2)
-        dl.addWidget(self.combo_neg_preset, 0, 5)
-        dl.addWidget(QLabel("Text Encoder"), 1, 0)
-        dl.addWidget(self.combo_te, 1, 1, 1, 2)
-        dl.addWidget(QLabel("VAE"), 1, 3)
-        dl.addWidget(self.combo_vae, 1, 4, 1, 2)
-        root.addWidget(self.drawer)
+        for cb in (self.combo_res, self.combo_te, self.combo_vae):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(10)
+
+        il.addStretch(1)
+
+        # Collapsed Speed & Streaming Accordion
+        self.btn_speed_section = QPushButton("Speed && Streaming (Full Quality) ▾")
+        self.btn_speed_section.setObjectName("AccordionBtn")
+        self.btn_speed_section.setCheckable(True)
+        self.btn_speed_section.setChecked(False)
+        self.btn_speed_section.toggled.connect(self._toggle_speed_section)
+        il.addWidget(self.btn_speed_section)
+
+        self.speed_section_body = QWidget()
+        self.speed_section_body.setVisible(False)
+        sbl = QVBoxLayout(self.speed_section_body)
+        sbl.setContentsMargins(4, 4, 4, 4)
+        sbl.setSpacing(6)
+
+        ecfg_row = QHBoxLayout()
+        lbl_ecfg = QLabel("Early CFG")
+        lbl_ecfg.setObjectName("MutedText")
+        self.combo_cfg_cutoff = QComboBox()
+        self.combo_cfg_cutoff.addItem("Always", 1.0)
+        self.combo_cfg_cutoff.addItem("First 50%", 0.50)
+        self.combo_cfg_cutoff.addItem("First 35%", 0.35)
+        self.combo_cfg_cutoff.setCurrentIndex(0)
+        ecfg_row.addWidget(lbl_ecfg)
+        ecfg_row.addWidget(self.combo_cfg_cutoff, 1)
+
+        self.chk_half_step = QCheckBox("½-Step CFG")
+        self.chk_half_step.setChecked(False)
+        self.chk_teacache = QCheckBox("Fast Cache")
+        self.chk_teacache.setChecked(False)
+        self.chk_teacache.setToolTip("Off by default for realistic motion (skips middle DiT blocks on alternating steps when enabled)")
+
+        sbl.addLayout(ecfg_row)
+        sbl.addWidget(self.chk_half_step)
+        sbl.addWidget(self.chk_teacache)
+        il.addWidget(self.speed_section_body)
+
+        scroll.setWidget(insp_body)
+        sp_outer.addWidget(scroll, 1)
+        body.addWidget(self.side_panel)
+
+        root.addLayout(body, 1)
 
     # ------------------------------------------------------------------
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
-        self.combo_model.blockSignals(True)
-        self.combo_model.clear()
-        self._preset_by_id.clear()
-        all_m = list(self._local_assets.get("models") or [])
-        vid_models = [m for m in all_m if is_video_model_meta(m)]
-        other_models = [m for m in all_m if not is_video_model_meta(m)]
-        for m in vid_models + other_models:
-            prefix = "" if is_video_model_meta(m) else "[Other] "
-            self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
-            self._preset_by_id[m["id"]] = m
-        self.combo_model.blockSignals(False)
-        self._on_model_changed()
+    def _effective_model_id(self) -> str:
+        """Return the loaded engine model_id to avoid unintended VRAM reloads; fallback to TopBar selection."""
+        if getattr(self.engine, "pipe", None) is not None and getattr(self.engine, "model_id", None):
+            return str(self.engine.model_id)
+        return self._global_model_id
 
     def selected_model_id(self) -> str:
-        return str(self.combo_model.currentData() or "")
+        return self._effective_model_id()
+
+    def _active_model_meta(self) -> dict[str, Any]:
+        mid = self._effective_model_id()
+        if mid and mid in self._preset_by_id:
+            return self._preset_by_id[mid]
+        if mid:
+            return {"id": mid, "name": Path(mid).name, "family": str(getattr(self.engine, "family", "cosmos_video") or "cosmos_video")}
+        return {}
+
+    def _best_video_model(self) -> dict[str, Any] | None:
+        for m in self._preset_by_id.values():
+            if is_video_model_meta(m):
+                return m
+        return None
+
+    def _refresh_modality_notice(self) -> None:
+        loaded_mid = str(getattr(self.engine, "model_id", "") or "")
+        if not loaded_mid:
+            self.modality_notice.clear_mismatch()
+            return
+        meta = self._preset_by_id.get(loaded_mid) or {
+            "id": loaded_mid,
+            "name": Path(loaded_mid).name,
+            "family": str(getattr(self.engine, "family", "") or ""),
+        }
+        if not is_video_model_meta(meta):
+            target = self._best_video_model()
+            sw_id = str(target["id"]) if target else ""
+            sw_lbl = f"Switch to {Path(str(target['name'])).stem[:24]}" if target else ""
+            self.modality_notice.show_mismatch(
+                loaded_mid,
+                f"Active model “{meta.get('name', Path(loaded_mid).name)}” is an Image model. Switch to a Video model for temporal generation.",
+                switch_model_id=sw_id,
+                switch_label=sw_lbl,
+            )
+        else:
+            self.modality_notice.clear_mismatch()
+
+    def _on_switch_modality_model(self, target_mid: str) -> None:
+        if not self._busy and target_mid:
+            self.load_model_requested.emit(target_mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
+
+    def on_activated(self) -> None:
+        self._refresh_modality_notice()
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        mid = str((status or {}).get("model_id") or getattr(self.engine, "model_id", "") or "")
+        if mid:
+            self._global_model_id = mid
+            if mid not in self._preset_by_id:
+                self._preset_by_id[mid] = {
+                    "id": mid,
+                    "name": Path(mid).name,
+                    "family": str((status or {}).get("family") or getattr(self.engine, "family", "cosmos_video") or "cosmos_video"),
+                }
+        meta = self._active_model_meta()
+        if is_video_model_meta(meta):
+            self._apply_video_preset_defaults(meta)
+        self._refresh_negative_presets(meta)
+        self._refresh_modality_notice()
+
+    def on_model_selection_changed(self, model_id: str, meta: dict[str, Any]) -> None:
+        self._global_model_id = model_id
+        if model_id and meta:
+            self._preset_by_id[model_id] = meta
+        if getattr(self.engine, "pipe", None) is None:
+            if is_video_model_meta(meta):
+                self._apply_video_preset_defaults(meta)
+            self._refresh_negative_presets(meta)
+        self._refresh_modality_notice()
+
+    def get_loader_overrides(self) -> tuple[Any, Any]:
+        return (self.combo_te.currentData(), self.combo_vae.currentData())
+
+    def export_model_settings(self) -> dict[str, Any]:
+        w, h = self.combo_res.currentData() or (640, 384)
+        return {
+            "frames": int(self.spin_frames.value()),
+            "fps": int(self.spin_fps.value()),
+            "steps": int(self.slider_steps.value()),
+            "cfg": float(self.slider_cfg.value() * 0.5),
+            "width": int(w),
+            "height": int(h),
+            "negative_prompt": self.edit_neg.text(),
+            "cfg_cutoff": float(self.combo_cfg_cutoff.currentData() if self.combo_cfg_cutoff.currentData() is not None else 1.0),
+            "half_step_cfg": bool(self.chk_half_step.isChecked()),
+            "teacache": bool(self.chk_teacache.isChecked()),
+            "text_encoder_path": self.combo_te.currentData(),
+            "vae_path": self.combo_vae.currentData(),
+        }
+
+    def apply_model_settings(self, cfg: dict[str, Any]) -> None:
+        if "frames" in cfg:
+            self.spin_frames.setValue(int(cfg["frames"]))
+        if "fps" in cfg:
+            self.spin_fps.setValue(int(cfg["fps"]))
+        if "steps" in cfg:
+            st = max(1, min(60, int(cfg["steps"])))
+            self.slider_steps.setValue(st)
+            self.lbl_steps_val.setText(str(st))
+        if "cfg" in cfg:
+            cv = max(0.0, min(15.0, float(cfg["cfg"])))
+            self.slider_cfg.setValue(int(round(cv * 2)))
+            self.lbl_cfg_val.setText(f"{cv:.1f}")
+        if "width" in cfg and "height" in cfg:
+            w, h = int(cfg["width"]), int(cfg["height"])
+            for i in range(self.combo_res.count()):
+                if self.combo_res.itemData(i) == (w, h):
+                    self.combo_res.setCurrentIndex(i)
+                    break
+        if "negative_prompt" in cfg:
+            self.edit_neg.setText(str(cfg["negative_prompt"]))
+        if "cfg_cutoff" in cfg:
+            cc = float(cfg["cfg_cutoff"])
+            for i in range(self.combo_cfg_cutoff.count()):
+                if abs(float(self.combo_cfg_cutoff.itemData(i)) - cc) < 0.05:
+                    self.combo_cfg_cutoff.setCurrentIndex(i)
+                    break
+        if "half_step_cfg" in cfg:
+            self.chk_half_step.setChecked(bool(cfg["half_step_cfg"]))
+        if "teacache" in cfg:
+            self.chk_teacache.setChecked(bool(cfg["teacache"]))
 
     def set_prompt(self, text: str) -> None:
         self.edit_prompt.setText(text)
@@ -384,12 +560,8 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def set_start_frame(self, pil_img: Image.Image, label: str = "Image Tab frame") -> None:
         self._input_pil = pil_img.copy().convert("RGB")
-        pix = pil_to_qpixmap(self._input_pil).scaled(
-            44, 28, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-        )
-        self.lbl_i2v_thumb.setText("")
-        self.lbl_i2v_thumb.setPixmap(pix)
-        self.lbl_i2v_info.setText(f"Start Frame (I2V): {label}")
+        short = label if len(label) <= 18 else (label[:15] + "…")
+        self.btn_pick_i2v.setText(f"Start Frame: {short}")
         self.btn_clear_i2v.setVisible(True)
 
     def on_busy_changed(self, busy: bool) -> None:
@@ -402,7 +574,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
+        for b in (self.btn_next, self.btn_mp4, self.btn_gif):
             b.setEnabled(not busy)
 
     def handle_stream_event(self, ev: dict[str, Any]) -> None:
@@ -437,32 +609,46 @@ class VideoGenTab(BaseWorkspaceTab):
     # Actions
     # ------------------------------------------------------------------
 
-    def _on_model_changed(self) -> None:
-        mid = self.selected_model_id()
-        preset = self._preset_by_id.get(mid) or {}
-        family = str(preset.get("family", "cosmos_video"))
-        fam_presets = get_family_presets(family)
-        if preset:
-            self.spin_frames.setValue(int(preset.get("default_frames", 25)))
-            self.spin_fps.setValue(int(preset.get("default_fps", 16)))
-            self.spin_steps.setValue(int(preset.get("default_steps", 24)))
-            self.spin_cfg.setValue(float(preset.get("default_cfg", 6.5)))
-            if "default_cfg_cutoff" in preset:
-                cc = float(preset["default_cfg_cutoff"])
-                for i in range(self.combo_cfg_cutoff.count()):
-                    if abs(float(self.combo_cfg_cutoff.itemData(i)) - cc) < 0.05:
-                        self.combo_cfg_cutoff.setCurrentIndex(i)
-                        break
-            if "default_teacache" in preset:
-                self.chk_teacache.setChecked(bool(preset["default_teacache"]))
-            dw = int(preset.get("default_width", 640))
-            dh = int(preset.get("default_height", 384))
-            for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (dw, dh):
-                    self.combo_res.setCurrentIndex(i)
-                    break
+    def _toggle_inspector(self, checked: bool) -> None:
+        self.side_panel.setVisible(checked)
 
-        # Refresh negative preset dropdown for this model family
+    def _toggle_speed_section(self, checked: bool) -> None:
+        self.speed_section_body.setVisible(checked)
+        arrow = "▴" if checked else "▾"
+        self.btn_speed_section.setText(f"Speed && Streaming (Full Quality) {arrow}")
+
+    def _apply_video_preset_defaults(self, preset: dict[str, Any]) -> None:
+        if not preset:
+            return
+        self.spin_frames.setValue(int(preset.get("default_frames", 25)))
+        self.spin_fps.setValue(int(preset.get("default_fps", 16)))
+        st = max(1, min(60, int(preset.get("default_steps", 24))))
+        self.slider_steps.setValue(st)
+        self.lbl_steps_val.setText(str(st))
+        cv = max(0.0, min(15.0, float(preset.get("default_cfg", 6.5))))
+        self.slider_cfg.setValue(int(round(cv * 2)))
+        self.lbl_cfg_val.setText(f"{cv:.1f}")
+        if "default_cfg_cutoff" in preset:
+            cc = float(preset["default_cfg_cutoff"])
+            for i in range(self.combo_cfg_cutoff.count()):
+                if abs(float(self.combo_cfg_cutoff.itemData(i)) - cc) < 0.05:
+                    self.combo_cfg_cutoff.setCurrentIndex(i)
+                    break
+        if "default_teacache" in preset:
+            self.chk_teacache.setChecked(bool(preset["default_teacache"]))
+        dw = int(preset.get("default_width", 640))
+        dh = int(preset.get("default_height", 384))
+        for i in range(self.combo_res.count()):
+            if self.combo_res.itemData(i) == (dw, dh):
+                self.combo_res.setCurrentIndex(i)
+                break
+
+    def _refresh_negative_presets(self, preset: dict[str, Any]) -> None:
+        family = str((preset or {}).get("family", "cosmos_video"))
+        if not is_video_model_meta(preset or {}):
+            family = "cosmos_video"
+        fam_presets = get_family_presets(family)
+
         self.combo_neg_preset.blockSignals(True)
         self.combo_neg_preset.clear()
         self.combo_neg_preset.addItem("Negative Presets…", None)
@@ -470,9 +656,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self.combo_neg_preset.addItem(label, neg_txt)
         self.combo_neg_preset.blockSignals(False)
 
-        # Auto-seed recommended negative prompt if blank or previously auto-populated
         cur_neg = self.edit_neg.text().strip()
-        rec_neg = str(preset.get("default_negative_prompt") or fam_presets.get("default_negative") or "")
+        rec_neg = str((preset or {}).get("default_negative_prompt") or fam_presets.get("default_negative") or "")
         if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
             self.edit_neg.setText(rec_neg)
             self._last_auto_neg = rec_neg
@@ -485,8 +670,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self.toast_requested.emit(f"Applied negative preset: {self.combo_neg_preset.currentText()}")
 
     def _show_motion_presets_menu(self) -> None:
-        mid = self.selected_model_id()
-        family = str((self._preset_by_id.get(mid) or {}).get("family", "cosmos_video"))
+        meta = self._active_model_meta()
+        family = str(meta.get("family", "cosmos_video")) if is_video_model_meta(meta) else "cosmos_video"
         fam_presets = get_family_presets(family)
         m_list = fam_presets.get("motion_presets") or get_family_presets("cosmos_video")["motion_presets"]
         menu = QMenu(self)
@@ -506,9 +691,13 @@ class VideoGenTab(BaseWorkspaceTab):
         if "fps" in cfg:
             self.spin_fps.setValue(int(cfg["fps"]))
         if "steps" in cfg:
-            self.spin_steps.setValue(int(cfg["steps"]))
+            st = max(1, min(60, int(cfg["steps"])))
+            self.slider_steps.setValue(st)
+            self.lbl_steps_val.setText(str(st))
         if "cfg" in cfg:
-            self.spin_cfg.setValue(float(cfg["cfg"]))
+            cv = max(0.0, min(15.0, float(cfg["cfg"])))
+            self.slider_cfg.setValue(int(round(cv * 2)))
+            self.lbl_cfg_val.setText(f"{cv:.1f}")
         if "cfg_cutoff" in cfg:
             cc = float(cfg["cfg_cutoff"])
             for i in range(self.combo_cfg_cutoff.count()):
@@ -518,22 +707,6 @@ class VideoGenTab(BaseWorkspaceTab):
         if "teacache" in cfg:
             self.chk_teacache.setChecked(bool(cfg["teacache"]))
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
-
-    def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
-        if not path:
-            return
-        meta = classify_local_model(Path(path))
-        self._preset_by_id[meta["id"]] = meta
-        self.combo_model.insertItem(0, meta["name"], meta["id"])
-        self.combo_model.setCurrentIndex(0)
-
-    def _on_load_clicked(self) -> None:
-        if self._busy:
-            return
-        mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
@@ -548,8 +721,8 @@ class VideoGenTab(BaseWorkspaceTab):
             "prompt": self.edit_prompt.text().strip(),
             "negative_prompt": self.edit_neg.text().strip(),
             "grid": 1,
-            "steps": int(self.spin_steps.value()),
-            "guidance_scale": float(self.spin_cfg.value()),
+            "steps": int(self.slider_steps.value()),
+            "guidance_scale": float(self.slider_cfg.value() * 0.5),
             "width": int(w),
             "height": int(h),
             "num_frames": int(self.spin_frames.value()),
@@ -558,14 +731,14 @@ class VideoGenTab(BaseWorkspaceTab):
             "preview_decoder": "latent_rgb",
             "preview_stage": "x0",
             "scheduler": "res_multistep",
-            "model_id": self.selected_model_id(),
+            "model_id": self._effective_model_id(),
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self._input_pil,
             "emit_pil": True,
             "capture_spatial_attn": False,
             "progressive": False,
-            "cfg_cutoff": float(self.combo_cfg_cutoff.currentData() or 1.0),
+            "cfg_cutoff": float(self.combo_cfg_cutoff.currentData() if self.combo_cfg_cutoff.currentData() is not None else 1.0),
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
             "teacache": bool(self.chk_teacache.isChecked()),
             "crisp_stages": True,
@@ -598,14 +771,8 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _on_clear_start_frame(self) -> None:
         self._input_pil = None
-        self.lbl_i2v_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
-        self.lbl_i2v_thumb.setText("T2V")
-        self.lbl_i2v_info.setText("Start Frame (I2V): None — pure Text-to-Video")
+        self.btn_pick_i2v.setText("Start Frame: None")
         self.btn_clear_i2v.setVisible(False)
-
-    def _toggle_drawer(self, checked: bool) -> None:
-        self.drawer.setVisible(checked)
-        self.btn_more.setText("Video Settings ▴" if checked else "Video Settings ▾")
 
     def _render_step(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._history):

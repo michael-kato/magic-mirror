@@ -35,7 +35,9 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -45,6 +47,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QDoubleSpinBox,
     QTabWidget,
@@ -66,6 +69,7 @@ from reverse_lens import (
     compute_3d_galaxy_layout,
     decode_model_dictionary,
 )
+from native_runtime.backend import classify_local_model
 from native_runtime.consistent_char import run_consistent_cosmos_panels
 from native_runtime.sampler import CancelledError
 from tabs import (
@@ -78,6 +82,7 @@ from tabs import (
     SculptTab,
     TabSpec,
     VideoGenTab,
+    is_video_model_meta,
 )
 from xray import ConceptXRayResult, SuppressionRule, scan_concept_xray
 from prompt_probe import probe_model_text_activations
@@ -420,6 +425,7 @@ class MagicMirrorWindow(QMainWindow):
         self.engine = DiffusionEngine()
         self._local_assets = self.engine.list_local_assets()
         self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
+        self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._busy = False
         self._pending_auto_scan = False
         self._tab_specs: list[TabSpec] = []
@@ -505,26 +511,47 @@ class MagicMirrorWindow(QMainWindow):
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(8)
 
-        # 1) Minimal Global Header Bar
+        # 1) Global TopBar with Shared Model Bar & Status
         top = QFrame()
         top.setObjectName("TopBar")
         tl = QHBoxLayout(top)
-        tl.setContentsMargins(14, 7, 14, 7)
-        tl.setSpacing(10)
+        tl.setContentsMargins(12, 6, 12, 6)
+        tl.setSpacing(6)
 
         brand = QLabel("◈ MAGIC <span style='color:#46e0cd'>MIRROR</span>")
         brand.setObjectName("BrandLabel")
         brand.setTextFormat(Qt.TextFormat.RichText)
 
-        self.lbl_active_model = QLabel("No model loaded yet")
-        self.lbl_active_model.setObjectName("CardSub")
+        self.combo_model = QComboBox()
+        self.combo_model.setMinimumWidth(140)
+        self.combo_model.setMinimumContentsLength(14)
+        self.combo_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_model.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.combo_model.currentIndexChanged.connect(self._on_top_model_changed)
+
+        self.btn_load_model = QPushButton("Load Model")
+        self.btn_load_model.setObjectName("TealBtn")
+        self.btn_load_model.clicked.connect(self._on_top_load_clicked)
+
+        self.btn_browse_model = QPushButton("Browse…")
+        self.btn_browse_model.setObjectName("GhostBtn")
+        self.btn_browse_model.clicked.connect(self._on_top_browse_clicked)
+
+        self.btn_save_model_cfg = QPushButton("Save for Model")
+        self.btn_save_model_cfg.setObjectName("GhostBtn")
+        self.btn_save_model_cfg.clicked.connect(self._on_save_for_model_clicked)
+
+        self.btn_load_model_cfg = QPushButton("Load Saved")
+        self.btn_load_model_cfg.setObjectName("GhostBtn")
+        self.btn_load_model_cfg.clicked.connect(self._on_load_saved_model_cfg_clicked)
 
         self.pill_health = QLabel("🛡 Guard Active")
         self.pill_health.setObjectName("StatusPill")
         self.pill_health.setToolTip("Live system-wide VRAM, GTT spillover, RAM, GPU %, and temperature (polled every 750 ms)")
 
-        self.pill_status = QLabel("Local-only · Ready")
+        self.pill_status = QLabel("Ready")
         self.pill_status.setObjectName("StatusPill")
+        self.pill_status.setMaximumWidth(148)
 
         self.btn_help = QPushButton("? Help")
         self.btn_help.setObjectName("GhostBtn")
@@ -545,8 +572,13 @@ class MagicMirrorWindow(QMainWindow):
         self.btn_help.setMenu(help_menu)
 
         tl.addWidget(brand)
-        tl.addSpacing(12)
-        tl.addWidget(self.lbl_active_model, 1)
+        tl.addSpacing(4)
+        tl.addWidget(self.combo_model, 1)
+        tl.addWidget(self.btn_load_model)
+        tl.addWidget(self.btn_browse_model)
+        tl.addWidget(self.btn_save_model_cfg)
+        tl.addWidget(self.btn_load_model_cfg)
+        tl.addSpacing(4)
         tl.addWidget(self.pill_health)
         tl.addWidget(self.pill_status)
         tl.addWidget(self.btn_help)
@@ -573,6 +605,7 @@ class MagicMirrorWindow(QMainWindow):
 
         self._wire_tab_signals()
         root.addWidget(self.tabs, 1)
+        self._populate_global_models()
 
     def register_tab(self, spec: TabSpec) -> None:
         """Register any BaseWorkspaceTab cleanly (supports future tabs & feature plugins)."""
@@ -712,6 +745,8 @@ class MagicMirrorWindow(QMainWindow):
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         self.guard.set_job_active(busy)
+        for w in (self.combo_model, self.btn_load_model, self.btn_browse_model):
+            w.setEnabled(not busy)
         for spec in self._tab_specs:
             spec.widget.on_busy_changed(busy)
 
@@ -758,19 +793,142 @@ class MagicMirrorWindow(QMainWindow):
         if text:
             self.pill_status.setText(text[:54])
 
+    # ------------------------------------------------------------------
+    # Global Model Bar Coordination
+    # ------------------------------------------------------------------
+
+    def _populate_global_models(self) -> None:
+        self.combo_model.blockSignals(True)
+        self.combo_model.clear()
+        self._preset_by_id.clear()
+        all_m = list(self._local_assets.get("models") or [])
+        img_models = [m for m in all_m if not is_video_model_meta(m)]
+        vid_models = [m for m in all_m if is_video_model_meta(m)]
+        for m in img_models + vid_models:
+            idx = self.combo_model.count()
+            self.combo_model.addItem(m["name"], m["id"])
+            self.combo_model.setItemData(idx, m["id"], Qt.ItemDataRole.ToolTipRole)
+            self._preset_by_id[m["id"]] = m
+        self.combo_model.blockSignals(False)
+
+        loaded_mid = str(getattr(self.engine, "model_id", "") or "")
+        if loaded_mid:
+            self._sync_top_model_selector(loaded_mid)
+        elif self.combo_model.count() > 0:
+            self._on_top_model_changed()
+        else:
+            self._refresh_model_cfg_buttons()
+
+    def selected_model_id(self) -> str:
+        return str(self.combo_model.currentData() or "")
+
+    def _sync_top_model_selector(self, loaded_mid: str) -> None:
+        if not loaded_mid:
+            return
+        self.combo_model.blockSignals(True)
+        found = self.combo_model.findData(loaded_mid)
+        if found < 0:
+            meta = self._preset_by_id.get(loaded_mid)
+            if meta is None:
+                p = Path(loaded_mid)
+                meta = classify_local_model(p) if p.exists() else {"id": loaded_mid, "name": p.name or loaded_mid, "family": str(getattr(self.engine, "family", "custom") or "custom")}
+                self._preset_by_id[loaded_mid] = meta
+            self.combo_model.insertItem(0, meta["name"], loaded_mid)
+            self.combo_model.setItemData(0, loaded_mid, Qt.ItemDataRole.ToolTipRole)
+            found = 0
+        for i in range(self.combo_model.count()):
+            mid = str(self.combo_model.itemData(i) or "")
+            base_name = (self._preset_by_id.get(mid) or {}).get("name") or Path(mid).name or mid
+            label = f"{base_name} (Loaded)" if mid == loaded_mid else base_name
+            self.combo_model.setItemText(i, label)
+            self.combo_model.setItemData(i, mid, Qt.ItemDataRole.ToolTipRole)
+        self.combo_model.setCurrentIndex(found)
+        self.combo_model.setToolTip(loaded_mid)
+        self.combo_model.blockSignals(False)
+        self._refresh_model_cfg_buttons()
+
+    def _on_top_model_changed(self) -> None:
+        mid = self.selected_model_id()
+        self.combo_model.setToolTip(mid or "No local model selected")
+        self._refresh_model_cfg_buttons()
+        meta = self._preset_by_id.get(mid) or {}
+        for spec in self._tab_specs:
+            spec.widget.on_model_selection_changed(mid, meta)
+
+    def _on_top_load_clicked(self) -> None:
+        if self._busy:
+            return
+        mid = self.selected_model_id()
+        if not mid:
+            self._show_toast("Select or browse for a model first")
+            return
+        cur = self.tabs.currentWidget()
+        te, vae = cur.get_loader_overrides() if isinstance(cur, BaseWorkspaceTab) else (None, None)
+        self._start_load_model(mid, "auto", te, vae)
+
+    def _on_top_browse_clicked(self) -> None:
+        if self._busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Model Checkpoint", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)"
+        )
+        if not path:
+            return
+        meta = classify_local_model(Path(path))
+        mid = meta["id"]
+        self._preset_by_id[mid] = meta
+        existing = self.combo_model.findData(mid)
+        if existing >= 0:
+            self.combo_model.setCurrentIndex(existing)
+        else:
+            self.combo_model.insertItem(0, meta["name"], mid)
+            self.combo_model.setItemData(0, mid, Qt.ItemDataRole.ToolTipRole)
+            self.combo_model.setCurrentIndex(0)
+
+    def _active_settings_tab(self) -> BaseWorkspaceTab:
+        cur = self.tabs.currentWidget()
+        if isinstance(cur, (ImageGenTab, VideoGenTab, ComicTab)):
+            return cur
+        return self.image_tab
+
+    def _on_save_for_model_clicked(self) -> None:
+        mid = str(getattr(self.engine, "model_id", "") or self.selected_model_id())
+        if not mid:
+            return
+        tab = self._active_settings_tab()
+        cfg = tab.export_model_settings()
+        if cfg is None:
+            return
+        self._model_settings[mid] = cfg
+        self._save_settings_file()
+        self._refresh_model_cfg_buttons()
+        self._show_toast(f"Saved settings for {Path(mid).name}")
+
+    def _on_load_saved_model_cfg_clicked(self) -> None:
+        mid = str(getattr(self.engine, "model_id", "") or self.selected_model_id())
+        if mid in self._model_settings:
+            tab = self._active_settings_tab()
+            tab.apply_model_settings(self._model_settings[mid])
+            self._show_toast(f"Loaded saved settings for {Path(mid).name}")
+
+    def _refresh_model_cfg_buttons(self) -> None:
+        mid = str(getattr(self.engine, "model_id", "") or self.selected_model_id())
+        has_saved = bool(mid and mid in self._model_settings)
+        self.btn_save_model_cfg.setEnabled(bool(mid))
+        self.btn_load_model_cfg.setEnabled(has_saved)
+        self.btn_load_model_cfg.setText("Load Saved" if has_saved else "No Saved")
+
     def _refresh_hw_pill(self) -> None:
         st = self.engine.get_status()
         mid = st.get("model_id")
         if mid:
-            arch = (st.get("capabilities") or {}).get("arch", st.get("family", ""))
-            self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
-        else:
-            self.lbl_active_model.setText("No model loaded yet — load a model from Image or Video tab")
+            self._sync_top_model_selector(str(mid))
         if st.get("vram_used_gb") is not None and st.get("vram_total_gb") is not None:
-            short = Path(str(mid)).stem[:18] if mid else "Idle"
-            self.pill_status.setText(f"● {short}  ·  {st['vram_used_gb']:.1f}/{st['vram_total_gb']:.0f} GB")
+            short = Path(str(mid)).stem[:14] if mid else "Idle"
+            self.pill_status.setText(f"● {short} · {st['vram_used_gb']:.1f}/{st['vram_total_gb']:.0f} GB")
 
     def _on_tab_changed(self, idx: int) -> None:
+        self._refresh_model_cfg_buttons()
         if 0 <= idx < len(self._tab_specs):
             self._tab_specs[idx].widget.on_activated()
 
@@ -825,7 +983,7 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             return
         if getattr(self.engine, "pipe", None) is None:
-            mid = self.image_tab.selected_model_id() or self.video_tab.selected_model_id()
+            mid = self.selected_model_id()
             if not mid:
                 self._show_toast("No local model found — browse for a model first")
                 return
@@ -939,6 +1097,9 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(object)
     def _on_model_loaded(self, status: dict[str, Any]) -> None:
+        loaded_mid = str((status or {}).get("model_id") or getattr(self.engine, "model_id", "") or "")
+        if loaded_mid:
+            self._sync_top_model_selector(loaded_mid)
         self._refresh_hw_pill()
         for spec in self._tab_specs:
             spec.widget.on_model_loaded(status)

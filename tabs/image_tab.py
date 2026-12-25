@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -29,10 +28,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, blend_attention, is_video_model_meta, pil_to_qpixmap
+from .common import (
+    BaseWorkspaceTab,
+    ModalityNoticeBar,
+    PictureTile,
+    blend_attention,
+    is_video_model_meta,
+    pil_to_qpixmap,
+)
 
 
 class ImageGenTab(BaseWorkspaceTab):
@@ -48,7 +53,6 @@ class ImageGenTab(BaseWorkspaceTab):
     send_frame_to_video_requested = Signal(object, str)  # (PIL, label)
     toast_requested = Signal(str)
 
-    _SIZE_STEPS = (256, 512, 640, 768, 1024)
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
         ("Draft  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 3.5, "width": 512, "height": 512, "grid": 1, "decoder": "latent_rgb"}),
         ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": "latent_rgb"}),
@@ -70,6 +74,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
+        self._global_model_id: str = ""
         self._last_auto_neg: str = ""
 
         self._busy = False
@@ -95,50 +100,28 @@ class ImageGenTab(BaseWorkspaceTab):
         self._live_timer.setInterval(450)
         self._live_timer.timeout.connect(self._trigger_live_regen)
 
+        for m in list(self._local_assets.get("models") or []):
+            self._preset_by_id[m["id"]] = m
+
         self._build_ui()
-        self._populate_models()
+        self._refresh_negative_presets(self._active_model_meta())
+        self._refresh_modality_notice()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(8)
 
-        # 1) Prompt + Model + Live Sliders Bar
+        # 1) Compact Two-Row PromptBar
         pbar = QFrame()
         pbar.setObjectName("PromptBar")
         p_outer = QVBoxLayout(pbar)
         p_outer.setContentsMargins(10, 7, 10, 7)
         p_outer.setSpacing(6)
 
-        # Row 0: Image Model Picker
-        mrow = QHBoxLayout()
-        mrow.setSpacing(8)
-        mlbl = QLabel("Image Model")
-        mlbl.setObjectName("MutedText")
-        self.combo_model = QComboBox()
-        self.combo_model.setMinimumWidth(260)
-        self.combo_model.currentIndexChanged.connect(self._on_model_changed)
-        self.btn_load = QPushButton("Load Model")
-        self.btn_load.setObjectName("TealBtn")
-        self.btn_load.clicked.connect(self._on_load_clicked)
-        self.btn_browse = QPushButton("Browse…")
-        self.btn_browse.setObjectName("GhostBtn")
-        self.btn_browse.clicked.connect(self._on_browse_model)
-        self.btn_more = QPushButton("More Settings ▾")
-        self.btn_more.setObjectName("GhostBtn")
-        self.btn_more.setCheckable(True)
-        self.btn_more.toggled.connect(self._toggle_drawer)
-
-        mrow.addWidget(mlbl)
-        mrow.addWidget(self.combo_model, 1)
-        mrow.addWidget(self.btn_load)
-        mrow.addWidget(self.btn_browse)
-        mrow.addWidget(self.btn_more)
-        p_outer.addLayout(mrow)
-
-        # Row 1: Prompt + Grid + Generate + Live + Seed + Compare
-        pl = QHBoxLayout()
-        pl.setSpacing(8)
+        # Row 1: Prompt + Grid + Generate + Live + Seed + New Random + Compare + Inspector Toggle
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
         self.edit_prompt = QLineEdit()
         self.edit_prompt.setPlaceholderText("What do you want to see? (e.g. bioluminescent jellyfish, volcano, neon alley)")
         self.edit_prompt.returnPressed.connect(self._on_generate_clicked)
@@ -149,15 +132,15 @@ class ImageGenTab(BaseWorkspaceTab):
         self.spin_grid = QSpinBox()
         self.spin_grid.setRange(1, 8)
         self.spin_grid.setValue(1)
-        self.spin_grid.setFixedWidth(54)
+        self.spin_grid.setFixedWidth(52)
         self.spin_grid.valueChanged.connect(self._on_grid_changed)
-        self.lbl_grid_count = QLabel("1×1 = 1")
+        self.lbl_grid_count = QLabel("1×1")
         self.lbl_grid_count.setObjectName("MutedText")
-        self.lbl_grid_count.setFixedWidth(54)
+        self.lbl_grid_count.setFixedWidth(28)
 
         self.btn_gen = QPushButton("Generate")
         self.btn_gen.setObjectName("PrimaryBtn")
-        self.btn_gen.setMinimumWidth(98)
+        self.btn_gen.setMinimumWidth(92)
         self.btn_gen.clicked.connect(self._on_generate_clicked)
 
         self.btn_live_mode = QPushButton("⚡ Live")
@@ -177,122 +160,84 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_compare.setToolTip("Side-by-side: Original vs Sculpted, same random seed (Ctrl+D)")
         self.btn_compare.clicked.connect(self._on_compare_clicked)
 
-        pl.addWidget(self.edit_prompt, 1)
-        pl.addWidget(grid_lbl)
-        pl.addWidget(self.spin_grid)
-        pl.addWidget(self.lbl_grid_count)
-        pl.addWidget(self.btn_gen)
-        pl.addWidget(self.btn_live_mode)
-        pl.addWidget(self.btn_lock_seed)
-        pl.addWidget(self.btn_next_seeds)
-        pl.addWidget(self.btn_compare)
-        p_outer.addLayout(pl)
+        self.btn_inspector = QPushButton("⚙ Inspector")
+        self.btn_inspector.setObjectName("SegBtn")
+        self.btn_inspector.setCheckable(True)
+        self.btn_inspector.setChecked(True)
+        self.btn_inspector.setToolTip("Show or hide the right settings inspector")
+        self.btn_inspector.toggled.connect(self._toggle_inspector)
 
-        # Row 2: Live Sliders
-        sl_row = QHBoxLayout()
-        sl_row.setSpacing(10)
-        self.lbl_steps_val = QLabel("Steps: 14")
-        self.lbl_steps_val.setObjectName("MutedText")
-        self.lbl_steps_val.setFixedWidth(68)
-        self.slider_steps = QSlider(Qt.Orientation.Horizontal)
-        self.slider_steps.setRange(1, 60)
-        self.slider_steps.setValue(14)
-        self.slider_steps.valueChanged.connect(self._on_steps_slider_changed)
+        row1.addWidget(self.edit_prompt, 1)
+        row1.addWidget(grid_lbl)
+        row1.addWidget(self.spin_grid)
+        row1.addWidget(self.lbl_grid_count)
+        row1.addWidget(self.btn_gen)
+        row1.addWidget(self.btn_live_mode)
+        row1.addWidget(self.btn_lock_seed)
+        row1.addWidget(self.btn_next_seeds)
+        row1.addWidget(self.btn_compare)
+        row1.addWidget(self.btn_inspector)
+        p_outer.addLayout(row1)
 
-        self.lbl_cfg_val = QLabel("CFG: 4.0")
-        self.lbl_cfg_val.setObjectName("MutedText")
-        self.lbl_cfg_val.setFixedWidth(60)
-        self.slider_cfg = QSlider(Qt.Orientation.Horizontal)
-        self.slider_cfg.setRange(0, 30)
-        self.slider_cfg.setValue(8)
-        self.slider_cfg.valueChanged.connect(self._on_cfg_slider_changed)
+        # Row 2: Negative Prompt (Avoid) + Negative Preset + Input Image + Presets
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        neg_lbl = QLabel("Avoid")
+        neg_lbl.setObjectName("MutedText")
+        self.edit_neg = QLineEdit()
+        self.edit_neg.setPlaceholderText("Negative prompt (auto-seeded per model family)")
 
-        self.lbl_size_val = QLabel("Size: 768")
-        self.lbl_size_val.setObjectName("MutedText")
-        self.lbl_size_val.setFixedWidth(64)
-        self.slider_size = QSlider(Qt.Orientation.Horizontal)
-        self.slider_size.setRange(0, 4)
-        self.slider_size.setValue(3)
-        self.slider_size.setFixedWidth(96)
-        self.slider_size.valueChanged.connect(self._on_size_slider_changed)
+        self.combo_neg_preset = QComboBox()
+        self.combo_neg_preset.setFixedWidth(168)
+        self.combo_neg_preset.currentIndexChanged.connect(self._on_neg_preset_selected)
 
-        self.combo_fast_dec = QComboBox()
-        self.combo_fast_dec.addItem("Fast RGB Stream", "latent_rgb")
-        self.combo_fast_dec.addItem("Full VAE (Slower)", "vae")
-        self.combo_fast_dec.setFixedWidth(142)
-        self.combo_fast_dec.currentIndexChanged.connect(self._on_fast_dec_changed)
+        self.btn_pick_img = QPushButton("Input Image: None")
+        self.btn_pick_img.setObjectName("GhostBtn")
+        self.btn_pick_img.setToolTip("Choose an input image for img2img")
+        self.btn_pick_img.clicked.connect(self._on_pick_input_image)
 
-        sl_row.addWidget(self.lbl_steps_val)
-        sl_row.addWidget(self.slider_steps, 1)
-        sl_row.addSpacing(8)
-        sl_row.addWidget(self.lbl_cfg_val)
-        sl_row.addWidget(self.slider_cfg, 1)
-        sl_row.addSpacing(8)
-        sl_row.addWidget(self.lbl_size_val)
-        sl_row.addWidget(self.slider_size)
-        sl_row.addSpacing(6)
-        sl_row.addWidget(self.combo_fast_dec)
-        p_outer.addLayout(sl_row)
+        self.btn_clear_img = QPushButton("✕")
+        self.btn_clear_img.setObjectName("GhostBtn")
+        self.btn_clear_img.setFixedWidth(28)
+        self.btn_clear_img.setToolTip("Clear input image")
+        self.btn_clear_img.setVisible(False)
+        self.btn_clear_img.clicked.connect(self._on_clear_input_image)
 
-        # Row 3: Real-time streaming accelerations + Presets
-        rt_row = QHBoxLayout()
-        rt_row.setSpacing(10)
-        self.chk_progressive = QCheckBox("Progressive 256→")
-        self.chk_progressive.setChecked(True)
-        lbl_ecfg = QLabel("Early CFG")
-        lbl_ecfg.setObjectName("MutedText")
-        self.combo_cfg_cutoff = QComboBox()
-        self.combo_cfg_cutoff.addItem("Always", 1.0)
-        self.combo_cfg_cutoff.addItem("First 50%", 0.50)
-        self.combo_cfg_cutoff.addItem("First 35%", 0.35)
-        self.combo_cfg_cutoff.addItem("Off (1.0)", 0.0)
-        self.combo_cfg_cutoff.setCurrentIndex(2)
-        self.combo_cfg_cutoff.setFixedWidth(98)
-
-        self.chk_half_step = QCheckBox("½-Step CFG")
-        self.chk_half_step.setChecked(True)
-        self.chk_teacache = QCheckBox("Fast Cache")
-        self.chk_teacache.setChecked(True)
-        self.chk_crisp_stages = QCheckBox("Live Crisp VAE")
-        self.chk_crisp_stages.setChecked(True)
-        self.chk_morph = QCheckBox("Sub-steps")
-        self.chk_morph.setChecked(True)
-
-        self.btn_save_model_cfg = QPushButton("Save for Model")
-        self.btn_save_model_cfg.setObjectName("GhostBtn")
-        self.btn_save_model_cfg.clicked.connect(self._on_save_for_model_clicked)
-        self.btn_load_model_cfg = QPushButton("Load Saved")
-        self.btn_load_model_cfg.setObjectName("GhostBtn")
-        self.btn_load_model_cfg.clicked.connect(self._on_load_saved_model_cfg_clicked)
         self.btn_presets = QPushButton("Presets ▾")
         self.btn_presets.setObjectName("PresetPill")
         self.btn_presets.clicked.connect(self._show_presets_menu)
 
-        rt_row.addWidget(self.chk_progressive)
-        rt_row.addWidget(lbl_ecfg)
-        rt_row.addWidget(self.combo_cfg_cutoff)
-        rt_row.addWidget(self.chk_half_step)
-        rt_row.addWidget(self.chk_teacache)
-        rt_row.addWidget(self.chk_crisp_stages)
-        rt_row.addWidget(self.chk_morph)
-        rt_row.addStretch(1)
-        rt_row.addWidget(self.btn_save_model_cfg)
-        rt_row.addWidget(self.btn_load_model_cfg)
-        rt_row.addWidget(self.btn_presets)
-        p_outer.addLayout(rt_row)
+        row2.addWidget(neg_lbl)
+        row2.addWidget(self.edit_neg, 1)
+        row2.addWidget(self.combo_neg_preset)
+        row2.addWidget(self.btn_pick_img)
+        row2.addWidget(self.btn_clear_img)
+        row2.addWidget(self.btn_presets)
+        p_outer.addLayout(row2)
 
         root.addWidget(pbar)
 
-        # 2) Full-Width Hero Image Grid Canvas
+        # Inline modality notice (hidden unless loaded model does not match Image tab)
+        self.modality_notice = ModalityNoticeBar()
+        self.modality_notice.switch_requested.connect(self._on_switch_modality_model)
+        root.addWidget(self.modality_notice)
+
+        # 2) Main Studio Split: Left = Hero Canvas + Footer; Right = Collapsible Side Inspector
+        body = QHBoxLayout()
+        body.setSpacing(8)
+
+        canvas_col = QVBoxLayout()
+        canvas_col.setSpacing(6)
+
         self.tile_area = QWidget()
         self.tile_grid = QGridLayout(self.tile_area)
         self.tile_grid.setContentsMargins(0, 0, 0, 0)
         self.tile_grid.setSpacing(8)
         self.tiles: list[PictureTile] = []
         self._rebuild_tiles(1)
-        root.addWidget(self.tile_area, 1)
+        canvas_col.addWidget(self.tile_area, 1)
 
-        # 3) Word Cross-Attention Glow Strip + Save / Send-to-Video
+        # Word Cross-Attention Glow Strip + Save / Send-to-Video
         wg_row = QHBoxLayout()
         wg_row.setSpacing(6)
         wg_lbl = QLabel("Glow word:")
@@ -321,9 +266,9 @@ class ImageGenTab(BaseWorkspaceTab):
         wg_row.addWidget(self.word_scroll, 1)
         wg_row.addWidget(self.btn_to_vid)
         wg_row.addWidget(self.btn_save_img)
-        root.addLayout(wg_row)
+        canvas_col.addLayout(wg_row)
 
-        # 4) Step Replay Bar
+        # Step Replay Bar
         tl_row = QHBoxLayout()
         tl_row.setSpacing(8)
         self.btn_replay = QPushButton("▶ Replay")
@@ -334,134 +279,286 @@ class ImageGenTab(BaseWorkspaceTab):
         self.slider_step.valueChanged.connect(self._on_step_scrub)
         self.lbl_step = QLabel("Step 0/0")
         self.lbl_step.setObjectName("MutedText")
-        self.lbl_step.setMinimumWidth(180)
+        self.lbl_step.setMinimumWidth(140)
         self.lbl_step.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         tl_row.addWidget(self.btn_replay)
         tl_row.addWidget(self.slider_step, 1)
         tl_row.addWidget(self.lbl_step)
-        root.addLayout(tl_row)
+        canvas_col.addLayout(tl_row)
 
-        # 5) Collapsible Settings Drawer
-        self.drawer = QFrame()
-        self.drawer.setObjectName("SettingsDrawer")
-        self.drawer.setVisible(False)
-        dl = QGridLayout(self.drawer)
-        dl.setContentsMargins(12, 10, 12, 10)
-        dl.setSpacing(8)
+        body.addLayout(canvas_col, 1)
 
-        self.spin_steps = QSpinBox()
-        self.spin_steps.setRange(1, 80)
-        self.spin_steps.setValue(14)
-        self.spin_cfg = QDoubleSpinBox()
-        self.spin_cfg.setRange(0.0, 16.0)
-        self.spin_cfg.setSingleStep(0.5)
-        self.spin_cfg.setValue(4.0)
-        self.spin_seed = QSpinBox()
-        self.spin_seed.setRange(-1, 2147483647)
-        self.spin_seed.setValue(-1)
-        self.spin_seed.setSpecialValueText("Random")
+        # 3) Collapsible Right Side Inspector (#SidePanel)
+        self.side_panel = QFrame()
+        self.side_panel.setObjectName("SidePanel")
+        self.side_panel.setFixedWidth(308)
+        sp_outer = QVBoxLayout(self.side_panel)
+        sp_outer.setContentsMargins(12, 10, 12, 10)
+        sp_outer.setSpacing(8)
 
+        # Inspector Header
+        hdr = QHBoxLayout()
+        lbl_insp = QLabel("INSPECTOR")
+        lbl_insp.setObjectName("InspectorHeader")
+        lbl_badge = QLabel("Single-Source")
+        lbl_badge.setObjectName("InspectorBadge")
+        hdr.addWidget(lbl_insp)
+        hdr.addStretch(1)
+        hdr.addWidget(lbl_badge)
+        sp_outer.addLayout(hdr)
+
+        # Scrollable Controls Container
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        insp_body = QWidget()
+        il = QVBoxLayout(insp_body)
+        il.setContentsMargins(0, 2, 4, 2)
+        il.setSpacing(10)
+
+        # Steps (canonical 1..80)
+        steps_hdr = QHBoxLayout()
+        lbl_st = QLabel("Steps")
+        lbl_st.setObjectName("MutedText")
+        self.lbl_steps_val = QLabel("18")
+        self.lbl_steps_val.setObjectName("MonoValue")
+        steps_hdr.addWidget(lbl_st)
+        steps_hdr.addStretch(1)
+        steps_hdr.addWidget(self.lbl_steps_val)
+        self.slider_steps = QSlider(Qt.Orientation.Horizontal)
+        self.slider_steps.setRange(1, 80)
+        self.slider_steps.setValue(18)
+        self.slider_steps.valueChanged.connect(lambda v: self.lbl_steps_val.setText(str(v)))
+        il.addLayout(steps_hdr)
+        il.addWidget(self.slider_steps)
+
+        # CFG (canonical 0.0..16.0 in 0.5 increments)
+        cfg_hdr = QHBoxLayout()
+        lbl_cfg = QLabel("CFG")
+        lbl_cfg.setObjectName("MutedText")
+        self.lbl_cfg_val = QLabel("4.5")
+        self.lbl_cfg_val.setObjectName("MonoValue")
+        cfg_hdr.addWidget(lbl_cfg)
+        cfg_hdr.addStretch(1)
+        cfg_hdr.addWidget(self.lbl_cfg_val)
+        self.slider_cfg = QSlider(Qt.Orientation.Horizontal)
+        self.slider_cfg.setRange(0, 32)
+        self.slider_cfg.setValue(9)
+        self.slider_cfg.valueChanged.connect(lambda v: self.lbl_cfg_val.setText(f"{v * 0.5:.1f}"))
+        il.addLayout(cfg_hdr)
+        il.addWidget(self.slider_cfg)
+
+        # Exact Size (all square & non-square resolutions)
+        lbl_res = QLabel("Exact Size")
+        lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
         for w, h in ((512, 512), (640, 384), (704, 480), (768, 768), (832, 480), (1024, 1024), (256, 256)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
+        self.combo_res.setCurrentIndex(3)  # 768 x 768 default
+        il.addWidget(lbl_res)
+        il.addWidget(self.combo_res)
 
-        self.combo_stage = QComboBox()
-        self.combo_stage.addItem("Predicted Image (smooth)", "x0")
-        self.combo_stage.addItem("Raw Noise Clearing", "xt")
-
+        # Decoder (all 3 canonical options)
+        lbl_dec = QLabel("Decoder")
+        lbl_dec.setObjectName("MutedText")
         self.combo_decoder = QComboBox()
         self.combo_decoder.addItem("Fast Preview (Latent RGB)", "latent_rgb")
         self.combo_decoder.addItem("Crisp Preview (TAESD)", "taesd")
         self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        il.addWidget(lbl_dec)
+        il.addWidget(self.combo_decoder)
 
+        # Sampler
+        lbl_samp = QLabel("Sampler")
+        lbl_samp.setObjectName("MutedText")
         self.combo_sampler = QComboBox()
         self.combo_sampler.addItem("Euler · simple (Default)", "euler")
         self.combo_sampler.addItem("Euler a", "euler_a")
         self.combo_sampler.addItem("ER-SDE · simple", "er_sde")
         self.combo_sampler.addItem("DPM++ 2M · karras", "dpmpp_2m")
         self.combo_sampler.addItem("DDIM", "ddim")
+        il.addWidget(lbl_samp)
+        il.addWidget(self.combo_sampler)
 
+        # Live View
+        lbl_stage = QLabel("Live View")
+        lbl_stage.setObjectName("MutedText")
+        self.combo_stage = QComboBox()
+        self.combo_stage.addItem("Predicted Image (smooth)", "x0")
+        self.combo_stage.addItem("Raw Noise Clearing", "xt")
+        il.addWidget(lbl_stage)
+        il.addWidget(self.combo_stage)
+
+        # Seed
+        seed_row = QHBoxLayout()
+        lbl_seed = QLabel("Seed")
+        lbl_seed.setObjectName("MutedText")
+        self.spin_seed = QSpinBox()
+        self.spin_seed.setRange(-1, 2147483647)
+        self.spin_seed.setValue(-1)
+        self.spin_seed.setSpecialValueText("Random")
+        seed_row.addWidget(lbl_seed)
+        seed_row.addWidget(self.spin_seed, 1)
+        il.addLayout(seed_row)
+
+        # Text Encoder & VAE overrides
+        lbl_te = QLabel("Text Encoder")
+        lbl_te.setObjectName("MutedText")
         self.combo_te = QComboBox()
         self.combo_te.addItem("Auto (match model)", None)
         for enc in self._local_assets.get("text_encoders") or []:
             self.combo_te.addItem(enc["name"], enc["path"])
+        il.addWidget(lbl_te)
+        il.addWidget(self.combo_te)
 
+        lbl_vae = QLabel("VAE")
+        lbl_vae.setObjectName("MutedText")
         self.combo_vae = QComboBox()
         self.combo_vae.addItem("Auto (match model)", None)
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
+        il.addWidget(lbl_vae)
+        il.addWidget(self.combo_vae)
 
-        self.edit_neg = QLineEdit()
-        self.edit_neg.setPlaceholderText("Negative prompt (auto-seeded per model family)")
-        self.combo_neg_preset = QComboBox()
-        self.combo_neg_preset.setFixedWidth(210)
-        self.combo_neg_preset.currentIndexChanged.connect(self._on_neg_preset_selected)
+        for cb in (self.combo_res, self.combo_decoder, self.combo_sampler, self.combo_stage, self.combo_te, self.combo_vae):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(10)
 
-        self.btn_pick_img = QPushButton("Input Image (img2img)…")
-        self.btn_pick_img.setObjectName("GhostBtn")
-        self.btn_pick_img.clicked.connect(self._on_pick_input_image)
-        self.lbl_input_img = QLabel("None")
-        self.lbl_input_img.setObjectName("MutedText")
+        il.addStretch(1)
 
-        dl.addWidget(QLabel("Steps"), 0, 0)
-        dl.addWidget(self.spin_steps, 0, 1)
-        dl.addWidget(QLabel("CFG"), 0, 2)
-        dl.addWidget(self.spin_cfg, 0, 3)
-        dl.addWidget(QLabel("Seed"), 0, 4)
-        dl.addWidget(self.spin_seed, 0, 5)
-        dl.addWidget(QLabel("Exact Size"), 0, 6)
-        dl.addWidget(self.combo_res, 0, 7)
+        # Collapsed Speed & Streaming Accordion (Default: Full Quality)
+        self.btn_speed_section = QPushButton("Speed && Streaming (Full Quality) ▾")
+        self.btn_speed_section.setObjectName("AccordionBtn")
+        self.btn_speed_section.setCheckable(True)
+        self.btn_speed_section.setChecked(False)
+        self.btn_speed_section.toggled.connect(self._toggle_speed_section)
+        il.addWidget(self.btn_speed_section)
 
-        dl.addWidget(QLabel("Live View"), 1, 0)
-        dl.addWidget(self.combo_stage, 1, 1)
-        dl.addWidget(QLabel("Decoder"), 1, 2)
-        dl.addWidget(self.combo_decoder, 1, 3)
-        dl.addWidget(QLabel("Sampler"), 1, 4)
-        dl.addWidget(self.combo_sampler, 1, 5)
-        dl.addWidget(self.btn_pick_img, 1, 6)
-        dl.addWidget(self.lbl_input_img, 1, 7)
+        self.speed_section_body = QWidget()
+        self.speed_section_body.setVisible(False)
+        sbl = QVBoxLayout(self.speed_section_body)
+        sbl.setContentsMargins(4, 4, 4, 4)
+        sbl.setSpacing(6)
 
-        dl.addWidget(QLabel("Text Encoder"), 2, 0)
-        dl.addWidget(self.combo_te, 2, 1, 1, 3)
-        dl.addWidget(QLabel("VAE"), 2, 4)
-        dl.addWidget(self.combo_vae, 2, 5, 1, 3)
+        self.chk_progressive = QCheckBox("Progressive 256→")
+        self.chk_progressive.setChecked(False)
 
-        dl.addWidget(QLabel("Avoid"), 3, 0)
-        dl.addWidget(self.edit_neg, 3, 1, 1, 5)
-        dl.addWidget(self.combo_neg_preset, 3, 6, 1, 2)
+        ecfg_row = QHBoxLayout()
+        lbl_ecfg = QLabel("Early CFG")
+        lbl_ecfg.setObjectName("MutedText")
+        self.combo_cfg_cutoff = QComboBox()
+        self.combo_cfg_cutoff.addItem("Always", 1.0)
+        self.combo_cfg_cutoff.addItem("First 50%", 0.50)
+        self.combo_cfg_cutoff.addItem("First 35%", 0.35)
+        self.combo_cfg_cutoff.addItem("Off (1.0)", 0.0)
+        self.combo_cfg_cutoff.setCurrentIndex(0)  # Default: Always (1.0)
+        ecfg_row.addWidget(lbl_ecfg)
+        ecfg_row.addWidget(self.combo_cfg_cutoff, 1)
 
-        self.combo_decoder.currentIndexChanged.connect(self._on_drawer_dec_changed)
-        self.spin_steps.valueChanged.connect(self._on_steps_spin_changed)
-        self.spin_cfg.valueChanged.connect(self._on_cfg_spin_changed)
-        root.addWidget(self.drawer)
+        self.chk_half_step = QCheckBox("½-Step CFG")
+        self.chk_half_step.setChecked(False)  # Default: Full Quality (unchecked)
+        self.chk_teacache = QCheckBox("Fast Cache")
+        self.chk_teacache.setChecked(False)
+        self.chk_crisp_stages = QCheckBox("Live Crisp VAE")
+        self.chk_crisp_stages.setChecked(True)
+        self.chk_morph = QCheckBox("Sub-steps")
+        self.chk_morph.setChecked(True)
 
+        sbl.addWidget(self.chk_progressive)
+        sbl.addLayout(ecfg_row)
+        sbl.addWidget(self.chk_half_step)
+        sbl.addWidget(self.chk_teacache)
+        sbl.addWidget(self.chk_crisp_stages)
+        sbl.addWidget(self.chk_morph)
+        il.addWidget(self.speed_section_body)
+
+        scroll.setWidget(insp_body)
+        sp_outer.addWidget(scroll, 1)
+        body.addWidget(self.side_panel)
+
+        root.addLayout(body, 1)
         self._rebuild_word_strip()
 
     # ------------------------------------------------------------------
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
-        self.combo_model.blockSignals(True)
-        self.combo_model.clear()
-        self._preset_by_id.clear()
-        all_m = list(self._local_assets.get("models") or [])
-        img_models = [m for m in all_m if not is_video_model_meta(m)]
-        vid_models = [m for m in all_m if is_video_model_meta(m)]
-        for m in img_models + vid_models:
-            self.combo_model.addItem(m["name"], m["id"])
-            self._preset_by_id[m["id"]] = m
-        self.combo_model.blockSignals(False)
-
-        if self.combo_model.count() > 0:
-            mid = self.selected_model_id()
-            preset = self._preset_by_id.get(mid) or {}
-            initial = self._model_settings.get(mid, preset)
-            self._apply_settings_dict(initial)
-            self._on_model_changed()
+    def _effective_model_id(self) -> str:
+        """Return the loaded engine model_id to avoid unintended VRAM reloads; fallback to TopBar selection."""
+        if getattr(self.engine, "pipe", None) is not None and getattr(self.engine, "model_id", None):
+            return str(self.engine.model_id)
+        return self._global_model_id
 
     def selected_model_id(self) -> str:
-        return str(self.combo_model.currentData() or "")
+        return self._effective_model_id()
+
+    def _active_model_meta(self) -> dict[str, Any]:
+        mid = self._effective_model_id()
+        if mid and mid in self._preset_by_id:
+            return self._preset_by_id[mid]
+        if mid:
+            return {"id": mid, "name": Path(mid).name, "family": str(getattr(self.engine, "family", "custom") or "custom")}
+        return {}
+
+    def _best_image_model(self) -> dict[str, Any] | None:
+        for m in self._preset_by_id.values():
+            if not is_video_model_meta(m):
+                return m
+        return None
+
+    def _refresh_modality_notice(self) -> None:
+        loaded_mid = str(getattr(self.engine, "model_id", "") or "")
+        if not loaded_mid:
+            self.modality_notice.clear_mismatch()
+            return
+        meta = self._preset_by_id.get(loaded_mid) or {
+            "id": loaded_mid,
+            "name": Path(loaded_mid).name,
+            "family": str(getattr(self.engine, "family", "") or ""),
+        }
+        if is_video_model_meta(meta):
+            target = self._best_image_model()
+            sw_id = str(target["id"]) if target else ""
+            sw_lbl = f"Switch to {Path(str(target['name'])).stem[:24]}" if target else ""
+            self.modality_notice.show_mismatch(
+                loaded_mid,
+                f"Active model “{meta.get('name', Path(loaded_mid).name)}” is a Video model. Switch to an Image model to avoid mismatch.",
+                switch_model_id=sw_id,
+                switch_label=sw_lbl,
+            )
+        else:
+            self.modality_notice.clear_mismatch()
+
+    def _on_switch_modality_model(self, target_mid: str) -> None:
+        if not self._busy and target_mid:
+            self.load_model_requested.emit(target_mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
+
+    def on_activated(self) -> None:
+        self._refresh_modality_notice()
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        mid = str((status or {}).get("model_id") or getattr(self.engine, "model_id", "") or "")
+        if mid:
+            self._global_model_id = mid
+            if mid not in self._preset_by_id:
+                self._preset_by_id[mid] = {
+                    "id": mid,
+                    "name": Path(mid).name,
+                    "family": str((status or {}).get("family") or getattr(self.engine, "family", "custom") or "custom"),
+                }
+        self._refresh_negative_presets(self._active_model_meta())
+        self._refresh_modality_notice()
+
+    def on_model_selection_changed(self, model_id: str, meta: dict[str, Any]) -> None:
+        self._global_model_id = model_id
+        if model_id and meta:
+            self._preset_by_id[model_id] = meta
+        if getattr(self.engine, "pipe", None) is None:
+            self._refresh_negative_presets(meta)
+        self._refresh_modality_notice()
+
+    def get_loader_overrides(self) -> tuple[Any, Any]:
+        return (self.combo_te.currentData(), self.combo_vae.currentData())
 
     def set_prompt(self, text: str) -> None:
         self.edit_prompt.setText(text)
@@ -485,7 +582,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_compare):
+        for b in (self.btn_next_seeds, self.btn_compare):
             b.setEnabled(not busy)
         if not busy and self._pending_live_regen and self.btn_live_mode.isChecked():
             self._pending_live_regen = False
@@ -552,8 +649,16 @@ class ImageGenTab(BaseWorkspaceTab):
         self._live_timer.stop()
 
     # ------------------------------------------------------------------
-    # Settings & Presets
+    # Settings, Inspector & Presets
     # ------------------------------------------------------------------
+
+    def _toggle_inspector(self, checked: bool) -> None:
+        self.side_panel.setVisible(checked)
+
+    def _toggle_speed_section(self, checked: bool) -> None:
+        self.speed_section_body.setVisible(checked)
+        arrow = "▴" if checked else "▾"
+        self.btn_speed_section.setText(f"Speed && Streaming (Full Quality) {arrow}")
 
     def _show_presets_menu(self) -> None:
         menu = QMenu(self)
@@ -574,41 +679,37 @@ class ImageGenTab(BaseWorkspaceTab):
         self.toast_requested.emit(f"Preset: {name}")
 
     def _apply_settings_dict(self, cfg_dict: dict[str, Any]) -> None:
-        steps = int(cfg_dict.get("steps", cfg_dict.get("default_steps", 14)))
-        cfg = float(cfg_dict.get("cfg", cfg_dict.get("default_cfg", 4.0)))
+        steps = max(1, min(80, int(cfg_dict.get("steps", cfg_dict.get("default_steps", 18)))))
+        cfg = max(0.0, min(16.0, float(cfg_dict.get("cfg", cfg_dict.get("default_cfg", 4.5)))))
         grid = max(1, min(8, int(cfg_dict.get("grid", 1))))
         w = int(cfg_dict.get("width", cfg_dict.get("default_width", cfg_dict.get("default_size", 768))))
         h = int(cfg_dict.get("height", cfg_dict.get("default_height", cfg_dict.get("default_size", 768))))
         dec = str(cfg_dict.get("decoder", "latent_rgb"))
         stage = str(cfg_dict.get("stage", "x0"))
 
-        self.spin_steps.setValue(steps)
-        self.slider_steps.setValue(max(1, min(60, steps)))
-        self.lbl_steps_val.setText(f"Steps: {steps}")
-        self.spin_cfg.setValue(cfg)
-        self.slider_cfg.setValue(max(0, min(30, int(round(cfg * 2)))))
-        self.lbl_cfg_val.setText(f"CFG: {cfg:.1f}")
+        self.slider_steps.setValue(steps)
+        self.lbl_steps_val.setText(str(steps))
+        self.slider_cfg.setValue(int(round(cfg * 2)))
+        self.lbl_cfg_val.setText(f"{cfg:.1f}")
         self.spin_grid.setValue(grid)
         self._grid = grid
-        self.lbl_grid_count.setText(f"{grid}×{grid} = {grid * grid}")
+        self.lbl_grid_count.setText(f"{grid}×{grid}")
 
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (w, h):
                 self.combo_res.setCurrentIndex(i)
                 break
-        nearest = min(range(len(self._SIZE_STEPS)), key=lambda i: abs(self._SIZE_STEPS[i] - max(w, h)))
-        self.slider_size.setValue(nearest)
-        self.lbl_size_val.setText(f"Size: {max(w, h)}")
 
-        for combo in (self.combo_decoder, self.combo_fast_dec):
-            for i in range(combo.count()):
-                if combo.itemData(i) == dec:
-                    combo.setCurrentIndex(i)
-                    break
+        for i in range(self.combo_decoder.count()):
+            if self.combo_decoder.itemData(i) == dec:
+                self.combo_decoder.setCurrentIndex(i)
+                break
+
         for i in range(self.combo_stage.count()):
             if self.combo_stage.itemData(i) == stage:
                 self.combo_stage.setCurrentIndex(i)
                 break
+
         if "negative_prompt" in cfg_dict:
             self.edit_neg.setText(str(cfg_dict["negative_prompt"]))
         if "progressive" in cfg_dict:
@@ -631,14 +732,11 @@ class ImageGenTab(BaseWorkspaceTab):
                     self.combo_sampler.setCurrentIndex(i)
                     break
 
-    def _on_save_for_model_clicked(self) -> None:
-        mid = self.selected_model_id()
-        if not mid:
-            return
+    def export_model_settings(self) -> dict[str, Any]:
         w, h = self.combo_res.currentData() or (768, 768)
-        self._model_settings[mid] = {
-            "steps": int(self.spin_steps.value()),
-            "cfg": float(self.spin_cfg.value()),
+        return {
+            "steps": int(self.slider_steps.value()),
+            "cfg": float(self.slider_cfg.value() * 0.5),
             "grid": int(self.spin_grid.value()),
             "width": int(w),
             "height": int(h),
@@ -654,26 +752,12 @@ class ImageGenTab(BaseWorkspaceTab):
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
             "scheduler": str(self.combo_sampler.currentData() or "euler"),
         }
-        self._save_settings_cb()
-        self._refresh_model_cfg_buttons()
-        self.toast_requested.emit(f"Saved settings for {Path(mid).name}")
 
-    def _on_load_saved_model_cfg_clicked(self) -> None:
-        mid = self.selected_model_id()
-        if mid in self._model_settings:
-            self._apply_settings_dict(self._model_settings[mid])
-            self.toast_requested.emit(f"Loaded saved settings for {Path(mid).name}")
+    def apply_model_settings(self, cfg: dict[str, Any]) -> None:
+        self._apply_settings_dict(cfg)
 
-    def _refresh_model_cfg_buttons(self) -> None:
-        has_saved = self.selected_model_id() in self._model_settings
-        self.btn_load_model_cfg.setEnabled(has_saved)
-        self.btn_load_model_cfg.setText("Load Saved" if has_saved else "No Saved")
-
-    def _on_model_changed(self) -> None:
-        self._refresh_model_cfg_buttons()
-        mid = self.selected_model_id()
-        preset = self._preset_by_id.get(mid) or {}
-        fam_presets = get_family_presets(str(preset.get("family", "custom")))
+    def _refresh_negative_presets(self, preset: dict[str, Any]) -> None:
+        fam_presets = get_family_presets(str((preset or {}).get("family", "custom")))
 
         self.combo_neg_preset.blockSignals(True)
         self.combo_neg_preset.clear()
@@ -683,7 +767,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.combo_neg_preset.blockSignals(False)
 
         cur_neg = self.edit_neg.text().strip()
-        rec_neg = str(preset.get("default_negative_prompt") or fam_presets.get("default_negative") or "")
+        rec_neg = str((preset or {}).get("default_negative_prompt") or fam_presets.get("default_negative") or "")
         if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
             self.edit_neg.setText(rec_neg)
             self._last_auto_neg = rec_neg
@@ -703,84 +787,28 @@ class ImageGenTab(BaseWorkspaceTab):
         self.edit_neg.setText(text)
         self._last_auto_neg = text
 
-    def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
-        if not path:
-            return
-        meta = classify_local_model(Path(path))
-        self._preset_by_id[meta["id"]] = meta
-        self.combo_model.insertItem(0, meta["name"], meta["id"])
-        self.combo_model.setCurrentIndex(0)
+    def _set_input_image(self, pil_img: Image.Image | None, label: str = "None") -> None:
+        self._input_pil = pil_img
+        if pil_img is None:
+            self.btn_pick_img.setText("Input Image: None")
+            self.btn_clear_img.setVisible(False)
+        else:
+            short = label if len(label) <= 18 else (label[:15] + "…")
+            self.btn_pick_img.setText(f"Input Image: {short}")
+            self.btn_clear_img.setVisible(True)
 
     def _on_pick_input_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
-            self._input_pil = None
-            self.lbl_input_img.setText("None")
             return
-        self._input_pil = Image.open(path).convert("RGB")
-        self.lbl_input_img.setText(Path(path).name)
+        self._set_input_image(Image.open(path).convert("RGB"), Path(path).name)
 
-    def _toggle_drawer(self, checked: bool) -> None:
-        self.drawer.setVisible(checked)
-        self.btn_more.setText("More Settings ▴" if checked else "More Settings ▾")
+    def _on_clear_input_image(self) -> None:
+        self._set_input_image(None)
 
     # ------------------------------------------------------------------
-    # Sliders & Grid
+    # Grid & Tiles
     # ------------------------------------------------------------------
-
-    def _on_steps_slider_changed(self, val: int) -> None:
-        self.lbl_steps_val.setText(f"Steps: {val}")
-        self.spin_steps.blockSignals(True)
-        self.spin_steps.setValue(val)
-        self.spin_steps.blockSignals(False)
-
-    def _on_steps_spin_changed(self, val: int) -> None:
-        self.lbl_steps_val.setText(f"Steps: {val}")
-        self.slider_steps.blockSignals(True)
-        self.slider_steps.setValue(max(1, min(60, val)))
-        self.slider_steps.blockSignals(False)
-
-    def _on_cfg_slider_changed(self, val: int) -> None:
-        cfg = val * 0.5
-        self.lbl_cfg_val.setText(f"CFG: {cfg:.1f}")
-        self.spin_cfg.blockSignals(True)
-        self.spin_cfg.setValue(cfg)
-        self.spin_cfg.blockSignals(False)
-
-    def _on_cfg_spin_changed(self, val: float) -> None:
-        self.lbl_cfg_val.setText(f"CFG: {val:.1f}")
-        self.slider_cfg.blockSignals(True)
-        self.slider_cfg.setValue(max(0, min(30, int(round(val * 2)))))
-        self.slider_cfg.blockSignals(False)
-
-    def _on_size_slider_changed(self, idx: int) -> None:
-        sz = self._SIZE_STEPS[max(0, min(len(self._SIZE_STEPS) - 1, idx))]
-        self.lbl_size_val.setText(f"Size: {sz}")
-        for i in range(self.combo_res.count()):
-            if self.combo_res.itemData(i) == (sz, sz):
-                self.combo_res.blockSignals(True)
-                self.combo_res.setCurrentIndex(i)
-                self.combo_res.blockSignals(False)
-                break
-
-    def _on_fast_dec_changed(self, _idx: int) -> None:
-        val = self.combo_fast_dec.currentData()
-        for i in range(self.combo_decoder.count()):
-            if self.combo_decoder.itemData(i) == val:
-                self.combo_decoder.blockSignals(True)
-                self.combo_decoder.setCurrentIndex(i)
-                self.combo_decoder.blockSignals(False)
-                break
-
-    def _on_drawer_dec_changed(self, _idx: int) -> None:
-        val = self.combo_decoder.currentData()
-        for i in range(self.combo_fast_dec.count()):
-            if self.combo_fast_dec.itemData(i) == val:
-                self.combo_fast_dec.blockSignals(True)
-                self.combo_fast_dec.setCurrentIndex(i)
-                self.combo_fast_dec.blockSignals(False)
-                break
 
     def _rebuild_tiles(self, grid: int, ab_mode: bool = False) -> None:
         while self.tile_grid.count():
@@ -815,7 +843,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _on_grid_changed(self, grid: int) -> None:
         self._grid = max(1, min(8, int(grid)))
-        self.lbl_grid_count.setText(f"{self._grid}×{self._grid} = {self._grid * self._grid}")
+        self.lbl_grid_count.setText(f"{self._grid}×{self._grid}")
         if not self._busy:
             self._rebuild_tiles(self._grid)
 
@@ -828,8 +856,7 @@ class ImageGenTab(BaseWorkspaceTab):
             QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
             self.toast_requested.emit("Copied image to clipboard")
         elif action == "input" and im is not None:
-            self._input_pil = im.copy()
-            self.lbl_input_img.setText(f"Tile {idx + 1}")
+            self._set_input_image(im.copy(), f"Tile {idx + 1}")
             self.toast_requested.emit(f"Using tile {idx + 1} as img2img input")
         elif action == "send_video" and im is not None:
             self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {idx + 1}")
@@ -842,7 +869,8 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _build_req_kwargs(self, grid_override: int | None = None) -> dict[str, Any]:
         w, h = self.combo_res.currentData() or (768, 768)
-        preset = self._preset_by_id.get(self.selected_model_id()) or {}
+        mid = self._effective_model_id()
+        preset = self._preset_by_id.get(mid) or {}
         is_class_only = preset.get("input_kind") == "class_labels"
         raw_txt = self.edit_prompt.text().strip()
         return {
@@ -851,8 +879,8 @@ class ImageGenTab(BaseWorkspaceTab):
             "class_labels": raw_txt if is_class_only else "",
             "negative_prompt": self.edit_neg.text().strip(),
             "grid": grid_override if grid_override is not None else self._grid,
-            "steps": int(self.spin_steps.value()),
-            "guidance_scale": float(self.spin_cfg.value()),
+            "steps": int(self.slider_steps.value()),
+            "guidance_scale": float(self.slider_cfg.value() * 0.5),
             "width": int(w),
             "height": int(h),
             "num_frames": 1,
@@ -861,7 +889,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
             "preview_stage": str(self.combo_stage.currentData() or "x0"),
             "scheduler": str(self.combo_sampler.currentData() or "euler"),
-            "model_id": self.selected_model_id(),
+            "model_id": mid,
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self._input_pil,
@@ -873,13 +901,6 @@ class ImageGenTab(BaseWorkspaceTab):
             "teacache": bool(self.chk_teacache.isChecked()),
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
         }
-
-    def _on_load_clicked(self) -> None:
-        if self._busy:
-            return
-        mid = self.selected_model_id()
-        if mid:
-            self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
