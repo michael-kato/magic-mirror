@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from native_runtime import backend
+from native_runtime import backend, wan22_dit
 from native_runtime.gguf_loader import (
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -32,6 +32,7 @@ from native_runtime.wan22_dit import (
     Wan22TI2VDiT,
     _apply_per_frame_gate_residual,
     _apply_per_frame_shift_scale,
+    _should_drain_gpu_ring,
     build_wan22_sigmas,
     detect_wan22_ti2v_arch,
 )
@@ -779,4 +780,155 @@ def test_wan22_video_stream_full_vae_live_preview_and_dit_restore(
     assert out_steps == 0
     assert cancel_emitted == []
     assert cancel_facade.moves == ["dit", "vae", "dit"]
+
+
+class TestShouldDrainGpuRing:
+    def _configure_env(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        platform: str = "linux",
+        hip_version: str | None = None,
+        display: str | None = None,
+        wayland_display: str | None = None,
+        override: str | None = None,
+    ) -> None:
+        monkeypatch.setattr(wan22_dit.sys, "platform", platform)
+        monkeypatch.setattr(torch.version, "hip", hip_version, raising=False)
+        for key, val in (
+            ("DISPLAY", display),
+            ("WAYLAND_DISPLAY", wayland_display),
+            ("MAGIC_MIRROR_WAN22_RING_DRAIN", override),
+        ):
+            if val is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, val)
+
+    def test_disabled_on_nvidia_cuda(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version=None, display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+    def test_disabled_on_headless_rocm(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display="   ", wayland_display="")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+    def test_disabled_on_non_linux_rocm(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="win32", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+    def test_enabled_on_linux_rocm_desktop_x11_and_wayland(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", wayland_display="wayland-0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+    def test_disabled_on_cpu_even_with_rocm_desktop_or_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cpu"), t_lat=4) is False
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0", override="1")
+        assert _should_drain_gpu_ring(torch.device("cpu"), t_lat=4) is False
+
+    @pytest.mark.parametrize("t_lat", [0, 1])
+    def test_disabled_on_single_frame_even_with_rocm_desktop_or_override(
+        self, monkeypatch: pytest.MonkeyPatch, t_lat: int
+    ) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=t_lat) is False
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0", override="1")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=t_lat) is False
+
+    @pytest.mark.parametrize("val", ["1", "true", "TRUE", "yes", "on", " on "])
+    def test_env_override_enables_on_cuda_and_headless_rocm(
+        self, monkeypatch: pytest.MonkeyPatch, val: str
+    ) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version=None, display=":0", override=val)
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", override=val)
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+    @pytest.mark.parametrize("val", ["0", "false", "FALSE", "no", "off", " off "])
+    def test_env_override_disables_on_rocm_desktop(self, monkeypatch: pytest.MonkeyPatch, val: str) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0", override=val)
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+
+def test_wan22_dit_forward_ring_drain_barriers(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(11)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=6, dtype=torch.float32)
+    x = torch.randn(1, 48, 3, 4, 4, dtype=torch.float32)
+    t = torch.tensor([500.0])
+    ctx = torch.randn(1, 4, 64, dtype=torch.float32)
+
+    sync_calls = 0
+    sleep_calls: list[float] = []
+    mem_calls: list[str] = []
+
+    def _fake_sync() -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+
+    def _fake_sleep(secs: float) -> None:
+        sleep_calls.append(secs)
+
+    def _fake_mem_safe(label: str, *args: Any, **kwargs: Any) -> None:
+        mem_calls.append(label)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _fake_sync)
+    monkeypatch.setattr(wan22_dit.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(wan22_dit, "assert_memory_safe", _fake_mem_safe)
+    monkeypatch.setattr(wan22_dit.sys, "platform", "linux")
+    monkeypatch.delenv("MAGIC_MIRROR_WAN22_RING_DRAIN", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+    # First verify real CPU path triggers zero barriers even on Linux ROCm desktop
+    monkeypatch.setattr(torch.version, "hip", "6.4.0", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 0
+    assert sleep_calls == []
+    assert mem_calls == []
+
+    # Simulate CUDA device while running real _should_drain_gpu_ring logic on CPU tensors
+    real_should_drain = _should_drain_gpu_ring
+    monkeypatch.setattr(
+        wan22_dit,
+        "_should_drain_gpu_ring",
+        lambda _dev, t_lat: real_should_drain(torch.device("cuda", 0), t_lat),
+    )
+
+    # 1. NVIDIA CUDA on Linux desktop -> zero sync, sleep, or assert_memory_safe
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 0
+    assert sleep_calls == []
+    assert mem_calls == []
+
+    # 2. Headless ROCm on Linux -> zero sync, sleep, or assert_memory_safe
+    monkeypatch.setattr(torch.version, "hip", "6.4.0", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 0
+    assert sleep_calls == []
+    assert mem_calls == []
+
+    # 3. Linux ROCm desktop -> sync + 3 ms sleep every 3rd block, zero assert_memory_safe
+    monkeypatch.setenv("DISPLAY", ":0")
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 2  # 6 layers // 3
+    assert sleep_calls == [0.003, 0.003]
+    assert mem_calls == []
+
 
