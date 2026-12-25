@@ -96,9 +96,18 @@
   </tr>
 </table>
 
+<h3>CPU Mode, Tiny Presets &amp; Hosted Cloud</h3>
+<ul>
+  <li><b>Spatial Floor:</b> Images scale down to <code>64×64</code> (<code>64</code>, <code>96</code>, <code>128</code>, <code>192</code>, <code>256</code> px) for fast CPU iteration without clamping up to 256 px.</li>
+  <li><b>Tiny &amp; Micro CPU Presets:</b> Use <b>Tiny CPU 64px</b> (<code>Alt+5</code> — 4 steps, <code>64×64</code>) or <b>Micro CPU 128px</b> (<code>Alt+6</code> — 6 steps, <code>128×128</code>) from the Image tab Presets menu or keyboard.</li>
+  <li><b>Fast CPU Decoding:</b> The lightweight <code>tiny_cpu</code> decoder is auto-selected on CPU-only hosts and preserved across workflow presets to avoid heavy VAE decode stalls.</li>
+  <li><b>Hosted Cloud:</b> Open <b>Get Models</b> (Model Hub) to switch to free, zero-signup Hosted Cloud models when you want full-resolution outputs without a local GPU.</li>
+</ul>
+
 <h3>Video Models (Wan 2.x)</h3>
 <ul>
-  <li><b>Resolution:</b> <code>832×480</code>, <code>704×480</code>, or <code>1280×704</code> (mult. of 32 for Wan 2.2 TI2V-5B), 17–49 frames at 24 FPS.</li>
+  <li><b>GPU Resolution &amp; Length:</b> <code>832×480</code>, <code>704×480</code>, or <code>1280×704</code> (mult. of 32 for Wan 2.2 TI2V-5B), 17–49 frames at 24 FPS.</li>
+  <li><b>CPU &amp; Tiny Video Mode:</b> Supports a <code>1–5</code> frame CPU range (down to a 1-frame floor) at small sizes from <code>128×128</code> to <code>256×256</code> (<code>128×128</code>, <code>128×192</code>, <code>192×128</code>, <code>256×160</code>, <code>256×256</code>) with <code>tiny_cpu</code> decoding; for GPU-less machines, Hosted Cloud options are also available in the Model Hub.</li>
   <li><b>CFG:</b> Wan 2.x <code>5.0–5.5</code> (full CFG is preserved across all steps).</li>
   <li><b>CLIP Skip / SLG:</b> Keep CLIP Skip OFF. Optional SLG on mid-blocks only if you want extra temporal edge contrast.</li>
 </ul>
