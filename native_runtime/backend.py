@@ -729,6 +729,196 @@ class _AsyncFramePresenter:
                     self._release_pinned(payload)
 
 
+class _AsyncVideoFramePresenter:
+    """
+    Zero-blocking background video preview presenter:
+      - Copies 5D (B, T, H, W, 3) uint8 CUDA tensors into a byte-bounded pinned host buffer
+        pool (max 2 buffers/shape, max 2 shapes, max 128 MiB total) with non_blocking=True +
+        torch.cuda.Event sync
+      - Coalesces queued previews to the latest item (synchronizing dropped events before
+        recycling their pinned buffers so ROCm/CUDA D2H transfers never race buffer reuse)
+      - Builds PIL frame lists and emits UI events off the denoising thread
+    """
+
+    _MAX_BUFFERS_PER_SHAPE = 2
+    _MAX_POOL_SHAPES = 2
+    _MAX_POOL_BYTES = 128 * 1024 * 1024
+
+    def __init__(
+        self,
+        emit_fn: Callable[[dict[str, Any]], None],
+        cancel_event: Any = None,
+    ) -> None:
+        self._emit_fn = emit_fn
+        self._cancel_event = cancel_event
+        self._cond = threading.Condition()
+        self._pending: tuple[Any, Any, dict[str, Any], bool] | None = None
+        self._stop = False
+        self._closed = False
+        self._pool_lock = threading.Lock()
+        self._pinned_pool: dict[tuple[int, ...], list[torch.Tensor]] = {}
+        self._pool_bytes = 0
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _buf_bytes(buf: torch.Tensor) -> int:
+        return int(buf.numel() * buf.element_size())
+
+    def _acquire_pinned(self, shape: tuple[int, ...]) -> torch.Tensor:
+        with self._pool_lock:
+            bufs = self._pinned_pool.get(shape)
+            if bufs:
+                buf = bufs.pop()
+                self._pool_bytes = max(0, self._pool_bytes - self._buf_bytes(buf))
+                return buf
+        return torch.empty(shape, dtype=torch.uint8, pin_memory=True)
+
+    def _release_pinned(self, buf: torch.Tensor) -> None:
+        shape = tuple(buf.shape)
+        nbytes = self._buf_bytes(buf)
+        if nbytes > self._MAX_POOL_BYTES:
+            return
+        with self._pool_lock:
+            if self._closed:
+                return
+            if shape not in self._pinned_pool:
+                while len(self._pinned_pool) >= self._MAX_POOL_SHAPES:
+                    oldest = next(iter(self._pinned_pool))
+                    removed = self._pinned_pool.pop(oldest, [])
+                    for r in removed:
+                        self._pool_bytes = max(0, self._pool_bytes - self._buf_bytes(r))
+                self._pinned_pool[shape] = []
+            bufs = self._pinned_pool[shape]
+            if len(bufs) >= self._MAX_BUFFERS_PER_SHAPE:
+                return
+            while self._pool_bytes + nbytes > self._MAX_POOL_BYTES and self._pinned_pool:
+                oldest = next(iter(self._pinned_pool))
+                obufs = self._pinned_pool[oldest]
+                if obufs:
+                    evicted = obufs.pop(0)
+                    self._pool_bytes = max(0, self._pool_bytes - self._buf_bytes(evicted))
+                if not obufs:
+                    self._pinned_pool.pop(oldest, None)
+            self._pinned_pool.setdefault(shape, []).append(buf)
+            self._pool_bytes += nbytes
+
+    def _enqueue(self, item: tuple[Any, Any, dict[str, Any], bool]) -> None:
+        dropped: tuple[Any, Any, dict[str, Any], bool] | None = None
+        with self._cond:
+            if self._stop:
+                dropped = item
+            else:
+                dropped = self._pending
+                self._pending = item
+                self._cond.notify()
+        if dropped is not None:
+            old_payload, old_ready, _old_ev, old_pooled = dropped
+            if old_ready is not None:
+                try:
+                    old_ready.synchronize()
+                except Exception:
+                    pass
+            if old_pooled and isinstance(old_payload, torch.Tensor):
+                self._release_pinned(old_payload)
+
+    def submit_gpu_uint8(self, u8_gpu: torch.Tensor, ev_meta: dict[str, Any]) -> None:
+        if self._stop:
+            return
+        if u8_gpu.device.type == "cuda":
+            cpu_buf = self._acquire_pinned(tuple(u8_gpu.shape))
+            try:
+                cpu_buf.copy_(u8_gpu, non_blocking=True)
+                ready = torch.cuda.Event()
+                ready.record()
+            except Exception:
+                self._release_pinned(cpu_buf)
+                raise
+            self._enqueue((cpu_buf, ready, ev_meta, True))
+        else:
+            self._enqueue((u8_gpu, None, ev_meta, False))
+
+    def submit_pil_videos(self, pil_videos: list[list[Image.Image]], ev_meta: dict[str, Any]) -> None:
+        if self._stop:
+            return
+        self._enqueue((pil_videos, None, ev_meta, False))
+
+    def flush(self, *, drop_pending: bool = False) -> None:
+        dropped: tuple[Any, Any, dict[str, Any], bool] | None = None
+        with self._cond:
+            if self._stop:
+                return
+            should_drop = drop_pending or (self._cancel_event is not None and self._cancel_event.is_set())
+            if should_drop and self._pending is not None:
+                dropped = self._pending
+                self._pending = None
+            self._stop = True
+            self._cond.notify_all()
+        if dropped is not None:
+            old_payload, old_ready, _old_ev, old_pooled = dropped
+            if old_ready is not None:
+                try:
+                    old_ready.synchronize()
+                except Exception:
+                    pass
+            if old_pooled and isinstance(old_payload, torch.Tensor):
+                self._release_pinned(old_payload)
+        self._thread.join(timeout=10.0)
+        if self._thread.is_alive():
+            return
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+        with self._pool_lock:
+            self._closed = True
+            self._pinned_pool.clear()
+            self._pool_bytes = 0
+
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._stop:
+                    self._cond.wait()
+                if self._pending is None and self._stop:
+                    return
+                item = self._pending
+                self._pending = None
+            payload, ready, ev, is_pooled = item
+            try:
+                if self._cancel_event is not None and self._cancel_event.is_set():
+                    if ready is not None:
+                        ready.synchronize()
+                    if is_pooled and isinstance(payload, torch.Tensor):
+                        self._release_pinned(payload)
+                        is_pooled = False
+                    continue
+                if ready is not None:
+                    ready.synchronize()
+                if isinstance(payload, torch.Tensor):
+                    arr = payload.numpy()
+                    # Image.fromarray copies pixel bytes into Pillow's own buffer, so payload can be recycled safely
+                    vids = [
+                        [Image.fromarray(arr[bi, fi], mode="RGB") for fi in range(arr.shape[1])]
+                        for bi in range(arr.shape[0])
+                    ]
+                    if is_pooled:
+                        self._release_pinned(payload)
+                        is_pooled = False
+                else:
+                    vids = payload
+                if self._cancel_event is not None and self._cancel_event.is_set():
+                    continue
+                ev["pil_videos"] = vids
+                if self._cancel_event is not None and self._cancel_event.is_set():
+                    continue
+                self._emit_fn(ev)
+            except Exception:
+                if is_pooled and isinstance(payload, torch.Tensor):
+                    self._release_pinned(payload)
+
+
 def run_native_stream(
     facade: NativeLocalPipelineFacade,
     caps: dict[str, Any],
@@ -998,6 +1188,7 @@ def _run_cosmos_video_stream(
     cond_pos = pos_cpu.to(device=facade.device, dtype=facade.dtype)
     cond_neg = neg_cpu.to(device=facade.device, dtype=facade.dtype)
     has_tae = facade.tae is not None
+    presenter = _AsyncVideoFramePresenter(emit, cancel_event=cancel_event)
 
     def _emit_video_preview(lat_5d: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
         nonlocal last_emit_t
@@ -1005,31 +1196,45 @@ def _run_cosmos_video_stream(
             return
         if has_tae and step_num > 0:
             assert facade.tae is not None
-            vids = facade.tae.decode_video_to_pils(lat_5d.detach().to(device=facade.device, dtype=facade.dtype))
-            dec_used = "taew21"
-        else:
-            # Ultra-fast latent RGB per latent frame for Step 0 noise (or if TAE not present)
-            t_l = lat_5d.shape[2]
-            per_t = [latent_to_rgb_pils(lat_5d[:, :, ti : ti + 1], cw, ch, max_preview_side=256) for ti in range(t_l)]
-            vids = [[per_t[ti][bi] for ti in range(t_l)] for bi in range(batch_size)]
-            dec_used = "latent_rgb"
+            with torch.inference_mode():
+                u8_gpu = facade.tae.decode_video_to_uint8_gpu(lat_5d.detach().to(device=facade.device, dtype=facade.dtype))
+            now = time.perf_counter()
+            step_ms = int((now - last_emit_t) * 1000)
+            last_emit_t = now
+            ev: dict[str, Any] = {
+                "type": "step",
+                "run_id": req.run_id,
+                "step": step_num,
+                "total_steps": steps,
+                "stage": stage_label,
+                "decoder": "taew21",
+                "elapsed_ms": int((now - t_start) * 1000),
+                "step_ms": step_ms,
+                "is_video": True,
+            }
+            presenter.submit_gpu_uint8(u8_gpu, ev)
+            return
 
+        # Ultra-fast latent RGB per latent frame for Step 0 noise (or if TAE not present)
+        t_l = lat_5d.shape[2]
+        per_t = [latent_to_rgb_pils(lat_5d[:, :, ti : ti + 1], cw, ch, max_preview_side=256) for ti in range(t_l)]
+        vids = [[per_t[ti][bi] for ti in range(t_l)] for bi in range(batch_size)]
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
-        ev: dict[str, Any] = {
+        ev = {
             "type": "step",
             "run_id": req.run_id,
             "step": step_num,
             "total_steps": steps,
             "stage": stage_label,
-            "decoder": dec_used,
+            "decoder": "latent_rgb",
             "elapsed_ms": int((now - t_start) * 1000),
             "step_ms": step_ms,
             "is_video": True,
             "pil_videos": vids,
         }
-        emit(ev)
+        presenter.submit_pil_videos(vids, ev)
 
     try:
         assert isinstance(facade.dit, CosmosPredict2VideoDiT)
@@ -1054,19 +1259,29 @@ def _run_cosmos_video_stream(
             sampler_name=str(getattr(req, "scheduler", "res_multistep") or "res_multistep"),
         )
     except CancelledError:
+        presenter.flush(drop_pending=True)
         return [], 0
+    except Exception:
+        presenter.flush(drop_pending=True)
+        raise
 
     if cancel_event.is_set():
+        presenter.flush(drop_pending=True)
         return [], 0
 
     # 4) Final crisp 3D Causal WanVAE decode (offload DiT first so 3D video decode has >10 GB free VRAM!)
-    final_lat_out = facade.latent_fmt.process_out(final_lat_in).detach().cpu()
-    del cond_pos, cond_neg, final_lat_in
-    if facade.device.type == "cuda":
-        facade.dit.to("cpu")
-        torch.cuda.empty_cache()
-    facade._move_only("vae")
-    with torch.inference_mode():
-        dec = facade.vae.decode(final_lat_out.to(device=facade.device, dtype=facade.dtype))
-    final_videos = _vae_video_to_pils(dec)
+    try:
+        final_lat_out = facade.latent_fmt.process_out(final_lat_in).detach().cpu()
+        del cond_pos, cond_neg, final_lat_in
+        if facade.device.type == "cuda":
+            facade.dit.to("cpu")
+            torch.cuda.empty_cache()
+        facade._move_only("vae")
+        with torch.inference_mode():
+            dec = facade.vae.decode(final_lat_out.to(device=facade.device, dtype=facade.dtype))
+        final_videos = _vae_video_to_pils(dec)
+    except Exception:
+        presenter.flush(drop_pending=True)
+        raise
+    presenter.flush()
     return final_videos, steps
