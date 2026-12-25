@@ -323,10 +323,18 @@ class ComicTab(BaseWorkspaceTab):
         ll.addWidget(hdr_p)
 
         self.panel_prompt_box = QWidget()
+        self.panel_prompt_box.setObjectName("PanelPromptBox")
+        self.panel_prompt_box.setStyleSheet("#PanelPromptBox { background: transparent; }")
         self.panel_prompt_lay = QVBoxLayout(self.panel_prompt_box)
         self.panel_prompt_lay.setContentsMargins(0, 0, 0, 0)
         self.panel_prompt_lay.setSpacing(6)
-        ll.addWidget(self.panel_prompt_box, 1)
+
+        self.panel_prompt_scroll = QScrollArea()
+        self.panel_prompt_scroll.setWidgetResizable(True)
+        self.panel_prompt_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.panel_prompt_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.panel_prompt_scroll.setWidget(self.panel_prompt_box)
+        ll.addWidget(self.panel_prompt_scroll, 1)
 
         neg_lbl = QLabel("Avoid (Negative Prompt)")
         neg_lbl.setObjectName("MutedText")
@@ -404,8 +412,11 @@ class ComicTab(BaseWorkspaceTab):
         old_texts = [e.text() for e in self._panel_edits]
         while self.panel_prompt_lay.count():
             item = self.panel_prompt_lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         self._panel_edits.clear()
 
         for i in range(count):

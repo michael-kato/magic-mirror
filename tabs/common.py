@@ -308,6 +308,26 @@ QScrollArea {
     border: none;
     background: transparent;
 }
+QMenu {
+    background-color: #101420;
+    color: #e9eef8;
+    border: 1px solid #2b3654;
+    border-radius: 8px;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 16px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background-color: #1d2742;
+    color: #46e0cd;
+}
+QMenu::separator {
+    height: 1px;
+    background: #222b44;
+    margin: 4px 8px;
+}
 QSplitter::handle {
     background-color: #192033;
     border-radius: 3px;
@@ -653,11 +673,6 @@ class PictureTile(QFrame):
             return
         self.clicked.emit(self.index)
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background:#121728; border:1px solid #2b3556; border-radius:8px; padding:4px; color:#e9eef8; }"
-            "QMenu::item { padding:6px 14px; border-radius:5px; }"
-            "QMenu::item:selected { background:#2b365a; }"
-        )
         act_save = menu.addAction("Save PNG…   (Ctrl+S)")
         act_copy = menu.addAction("Copy Image")
         act_input = menu.addAction("Use as Input Image")
