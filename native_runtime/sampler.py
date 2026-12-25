@@ -86,6 +86,7 @@ def sample_flow_streaming(
     multiplier: float = 1.0,
     liteca_mode: str = "balanced",
     liteca_config: LiteCaConfig | None = None,
+    latent_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Run pure-PyTorch flow-matching sampling at native target resolution with full CFG
@@ -112,8 +113,10 @@ def sample_flow_streaming(
     crisp_reached = False
     rng_sde = torch.Generator(device="cpu").manual_seed(int(seeds[0]) + 7777)
 
+    mask_active = latent_mask is not None and base_latent_in is not None
     use_liteca = (
         bool(use_teacache)
+        and not mask_active
         and str(liteca_mode or "balanced").lower() != "off"
         and hasattr(dit, "t_embedder")
         and hasattr(dit, "blocks")
@@ -153,9 +156,24 @@ def sample_flow_streaming(
             watchdog.check_or_raise("init")
 
             sig0 = float(full_sigmas[start_idx])
+            lat0: torch.Tensor | None = None
+            mask_t: torch.Tensor | None = None
             if base_latent_in is not None:
                 lat0 = base_latent_in.to(device=device, dtype=torch.float32)
                 x = sig0 * init_noise + (1.0 - sig0) * lat0
+                if latent_mask is not None:
+                    mask_t = latent_mask.to(device=device, dtype=torch.float32)
+                    if mask_t.ndim == 2:
+                        mask_t = mask_t.view(1, 1, 1, mask_t.shape[0], mask_t.shape[1])
+                    elif mask_t.ndim == 3:
+                        mask_t = mask_t.view(mask_t.shape[0], 1, 1, mask_t.shape[1], mask_t.shape[2])
+                    elif mask_t.ndim == 4:
+                        mask_t = mask_t.unsqueeze(2)
+                    if mask_t.shape[-2:] != (lh, lw):
+                        mask_t = F.interpolate(
+                            mask_t.squeeze(2), size=(lh, lw), mode="bilinear", align_corners=False
+                        ).unsqueeze(2)
+                    mask_t = mask_t.clamp(0.0, 1.0)
             else:
                 x = init_noise
 
@@ -225,7 +243,12 @@ def sample_flow_streaming(
 
                         if allow_cfg:
                             if want_half_step:
-                                emit_preview(x0_pos, g_step + 0.5, "cfg½", width, height)
+                                x0_pos_prev = (
+                                    mask_t * x0_pos + (1.0 - mask_t) * lat0
+                                    if (mask_t is not None and lat0 is not None)
+                                    else x0_pos
+                                )
+                                emit_preview(x0_pos_prev, g_step + 0.5, "cfg½", width, height)
                             if cancel_event.is_set():
                                 raise CancelledError("Cancelled")
                             v_neg = dit(
@@ -276,15 +299,28 @@ def sample_flow_streaming(
                         if sampler_name == "dpmpp_2m":
                             h_last = (-math.log(max(sigma_next, 1e-6))) - (-math.log(max(sigma, 1e-6)))
 
+                    if mask_t is not None and lat0 is not None:
+                        if sigma_next > 1e-6:
+                            unmasked_x = sigma_next * init_noise + (1.0 - sigma_next) * lat0
+                        else:
+                            unmasked_x = lat0
+                        x = mask_t * x + (1.0 - mask_t) * unmasked_x
+
                     old_denoised = denoised
+
+                    preview_x0 = (
+                        mask_t * denoised + (1.0 - mask_t) * lat0
+                        if (mask_t is not None and lat0 is not None)
+                        else denoised
+                    )
 
                     step_done = g_step + 1
                     if step_done < steps:
                         use_x0 = preview_stage == "x0"
-                        target = denoised if use_x0 else x
+                        target = preview_x0 if use_x0 else x
                         if emit_crisp_stage is not None and max(width, height) >= 512:
                             tag = "tae" if has_fast_tae else "vae"
-                            emit_crisp_stage(denoised, step_done, tag, width, height)
+                            emit_crisp_stage(preview_x0, step_done, tag, width, height)
                             crisp_reached = True
                         elif not crisp_reached:
                             lbl = "x0" if use_x0 else "xt"

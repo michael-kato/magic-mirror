@@ -69,6 +69,8 @@ class ImageGenTab(BaseWorkspaceTab):
     toast_requested = Signal(str)
 
     _SIZE_STEPS = (256, 512, 640, 768, 1024)
+    _MASK_TOOLTIP_ENABLED = "Toggle interactive inpainting mask painter"
+    _MASK_TOOLTIP_DISABLED = "The active model does not support inpainting masks"
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
         ("Draft  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 3.5, "width": 512, "height": 512, "grid": 1, "decoder": "latent_rgb"}),
         ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": "latent_rgb"}),
@@ -108,6 +110,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._token_maps: list[dict[str, Any]] = []
         self._active_attn_token: int | None = None
         self._input_pil: Image.Image | None = None
+        self._supports_mask: bool = True
         self._pending_live_regen = False
         self._no_local_banner_dismissed = False
 
@@ -166,7 +169,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_inpaint_mask = QPushButton("Inpaint Mask")
         self.btn_inpaint_mask.setObjectName("ChipBtn")
         self.btn_inpaint_mask.setCheckable(True)
-        self.btn_inpaint_mask.setToolTip("Toggle interactive inpainting mask painter")
+        self.btn_inpaint_mask.setToolTip(self._MASK_TOOLTIP_ENABLED)
         self.btn_inpaint_mask.toggled.connect(self._toggle_mask_panel)
 
         self.btn_more = QPushButton("More Settings ▾")
@@ -1031,7 +1034,30 @@ class ImageGenTab(BaseWorkspaceTab):
         self.mask_canvas.brush_radius = int(val)
         self.lbl_mask_brush.setText(f"Mask Brush: {val}px")
 
+    def _set_mask_supported(self, supported: bool) -> None:
+        self._supports_mask = bool(supported)
+        tooltip = self._MASK_TOOLTIP_ENABLED if self._supports_mask else self._MASK_TOOLTIP_DISABLED
+        self.btn_inpaint_mask.setEnabled(self._supports_mask)
+        self.btn_inpaint_mask.setToolTip(tooltip)
+        for ctrl in (self.btn_paint_mask, self.btn_clear_mask, self.mask_canvas, self.slider_mask_brush):
+            ctrl.setEnabled(self._supports_mask)
+            ctrl.setToolTip("" if self._supports_mask else self._MASK_TOOLTIP_DISABLED)
+        if not self._supports_mask:
+            if self.btn_paint_mask.isChecked():
+                self.btn_paint_mask.setChecked(False)
+            self.mask_canvas.paint_enabled = False
+            if self.btn_inpaint_mask.isChecked():
+                self.btn_inpaint_mask.setChecked(False)
+            else:
+                self.mask_panel.setVisible(False)
+
     def _toggle_mask_panel(self, checked: bool) -> None:
+        if checked and not self._supports_mask:
+            self.btn_inpaint_mask.blockSignals(True)
+            self.btn_inpaint_mask.setChecked(False)
+            self.btn_inpaint_mask.blockSignals(False)
+            self.mask_panel.setVisible(False)
+            return
         self.mask_panel.setVisible(checked)
         if checked and not self.drawer.isVisible():
             self.btn_more.setChecked(True)
@@ -1056,6 +1082,11 @@ class ImageGenTab(BaseWorkspaceTab):
     def _toggle_drawer(self, checked: bool) -> None:
         self.drawer.setVisible(checked)
         self.btn_more.setText("More Settings ▴" if checked else "More Settings ▾")
+        if not checked and (self.btn_inpaint_mask.isChecked() or not self.mask_panel.isHidden()):
+            self.btn_inpaint_mask.blockSignals(True)
+            self.btn_inpaint_mask.setChecked(False)
+            self.btn_inpaint_mask.blockSignals(False)
+            self.mask_panel.setVisible(False)
 
     # ------------------------------------------------------------------
     # Sliders & Grid
@@ -1115,7 +1146,10 @@ class ImageGenTab(BaseWorkspaceTab):
                 break
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode on GPU-less devices unless the user saved a model override."""
+        """Sync mask capability gating and auto-select Tiny CPU decode on GPU-less devices."""
+        caps = status.get("capabilities") or {}
+        self._set_mask_supported(bool(caps.get("supports_mask", True)))
+
         if not status.get("cpu_decode_default"):
             return
         mid = str(status.get("model_id") or self.selected_model_id() or "")
@@ -1212,7 +1246,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self.mask_canvas.get_image_pil() if self.mask_canvas.base_pil is not None else self._input_pil,
-            "mask_image_pil": self.mask_canvas.get_mask_pil(),
+            "mask_image_pil": self.mask_canvas.get_mask_pil() if self._supports_mask else None,
             "strength": self.slider_strength.value() / 100.0,
             "capture_spatial_attn": True,
             "half_step_cfg": bool(self.chk_half_step.isChecked()),

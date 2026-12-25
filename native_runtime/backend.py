@@ -1094,7 +1094,7 @@ def load_native_local_model(
         "supports_prompt": True,
         "supports_negative_prompt": True,
         "supports_image": True,
-        "supports_mask": False,
+        "supports_mask": not is_wan22_vid,
         "supports_strength": True,
         "supports_guidance_scale": True,
         "supports_size": True,
@@ -1112,7 +1112,11 @@ def load_native_local_model(
         "cpu_decode_summary": cpu_decoder.summary,
         "class_count": 0,
         "class_examples": [],
-        "call_params": ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image"],
+        "call_params": (
+            ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image"]
+            if is_wan22_vid
+            else ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image", "mask"]
+        ),
     }
     return facade, caps
 
@@ -1126,7 +1130,7 @@ def _vae_video_to_pils(dec: torch.Tensor) -> list[list[Image.Image]]:
 def _vae_tensor_to_uint8_gpu(dec: torch.Tensor) -> torch.Tensor:
     """Full-precision FP32 -> rounded uint8 HWC conversion on GPU (zero BF16 gradient banding)."""
     img = dec[:, :, 0] if dec.ndim == 5 else dec
-    return img.float().clamp_(-1.0, 1.0).add_(1.0).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+    return img.float().clamp(-1.0, 1.0).add_(1.0).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
 
 
 def _vae_tensor_to_pils(dec: torch.Tensor) -> list[Image.Image]:
@@ -1487,8 +1491,9 @@ def run_native_stream(
         pos_cpu = torch.cat(pos_list, dim=0)
     neg_cpu = facade.encode_prompt_cached(req.negative_prompt.strip()).repeat(batch_size, 1, 1)
 
-    # 2) Optional img2img VAE encode
+    # 2) Optional img2img VAE encode (+ optional inpaint latent mask)
     base_latent_in: torch.Tensor | None = None
+    latent_mask: torch.Tensor | None = None
     denoise_strength = 1.0
     if input_pil is not None:
         vae_mod = _ensure_facade_vae(facade, emit=emit)
@@ -1499,6 +1504,11 @@ def run_native_stream(
             enc = vae_mod.encode(img_t).float()
             base_latent_in = facade.latent_fmt.process_in(enc).repeat(batch_size, 1, 1, 1, 1).cpu()
         denoise_strength = max(0.05, min(1.0, float(req.strength)))
+        if mask_pil is not None:
+            lw, lh = width // 8, height // 8
+            m_resized = mask_pil.convert("L").resize((lw, lh), Image.Resampling.BILINEAR)
+            m_arr = np.clip(np.asarray(m_resized, dtype=np.float32).copy() / 255.0, 0.0, 1.0)
+            latent_mask = torch.from_numpy(m_arr).view(1, 1, 1, lh, lw)
 
     # 3) Keep DiT (+ tiny 11 MB TAEW2.1 if present, or WanVAE fallback) resident on GPU
     if facade.device.type == "cuda" and facade._module_on_gpu(facade.text_encoder):
@@ -1648,6 +1658,7 @@ def run_native_stream(
             use_teacache=use_teacache,
             liteca_mode=liteca_mode,
             base_latent_in=base_latent_in,
+            latent_mask=latent_mask,
             denoise_strength=denoise_strength,
             shift=3.0,
             multiplier=1.0,
