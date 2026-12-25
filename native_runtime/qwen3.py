@@ -146,18 +146,36 @@ class Qwen3Backbone(nn.Module):
             ]
         )
         self.norm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self._rope_inv_freq: torch.Tensor | None = None
+        self._rope_cos: torch.Tensor | None = None
+        self._rope_sin: torch.Tensor | None = None
+
+    def _get_rope(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._rope_cos is None
+            or self._rope_sin is None
+            or self._rope_cos.device != device
+            or seq_len > self._rope_cos.shape[2]
+        ):
+            if self._rope_inv_freq is None or self._rope_inv_freq.device != device:
+                self._rope_inv_freq = 1.0 / (
+                    self.rope_theta
+                    ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim)
+                )
+            cache_len = max(seq_len, 512)
+            if self._rope_cos is not None and self._rope_cos.device == device:
+                cache_len = max(cache_len, self._rope_cos.shape[2] * 2)
+            pos = torch.arange(cache_len, device=device, dtype=torch.float32)
+            freqs = torch.outer(pos, self._rope_inv_freq)  # (cache_len, D//2)
+            self._rope_cos = freqs.cos().view(1, 1, cache_len, -1)
+            self._rope_sin = freqs.sin().view(1, 1, cache_len, -1)
+        return self._rope_cos[:, :, :seq_len, :], self._rope_sin[:, :, :seq_len, :]
 
     @torch.inference_mode()
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
         b, s = input_ids.shape
         x = self.embed_tokens(input_ids)
-        inv_freq = 1.0 / (
-            self.rope_theta ** (torch.arange(0, self.head_dim, 2, device=x.device, dtype=torch.float32) / self.head_dim)
-        )
-        pos = torch.arange(s, device=x.device, dtype=torch.float32)
-        freqs = torch.outer(pos, inv_freq)  # (S, D//2)
-        cos = freqs.cos().view(1, 1, s, -1)
-        sin = freqs.sin().view(1, 1, s, -1)
+        cos, sin = self._get_rope(s, x.device)
 
         causal_mask: torch.Tensor | None = None
         if attention_mask is not None and not bool(attention_mask.all()):
@@ -192,6 +210,15 @@ class Qwen3TextEncoder(nn.Module):
             t5_ids = [1]  # T5 EOS
         return q_ids, t5_ids
 
+    def tokenize_cosmos_dual_batch(self, texts: list[str]) -> tuple[list[list[int]], list[list[int]]]:
+        if not texts:
+            return [], []
+        q_raw = self.qwen_tokenizer(texts, add_special_tokens=False)["input_ids"]
+        t5_raw = self.t5_tokenizer(texts, add_special_tokens=True)["input_ids"]
+        q_ids_list = [ids if ids else [self.pad_token_id] for ids in q_raw]
+        t5_ids_list = [ids if ids else [1] for ids in t5_raw]
+        return q_ids_list, t5_ids_list
+
     @torch.inference_mode()
     def encode_cosmos_dual(
         self,
@@ -205,6 +232,32 @@ class Qwen3TextEncoder(nn.Module):
         t5_w = torch.ones((1, len(t5_ids), 1), dtype=dtype, device=device)
         hidden = self.model(q_t).to(dtype=dtype)
         return hidden, t5_t, t5_w
+
+    @torch.inference_mode()
+    def encode_cosmos_dual_batch(
+        self,
+        texts: list[str],
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+        max_batch_size: int = 64,
+    ) -> tuple[list[torch.Tensor], list[list[int]]]:
+        if not texts:
+            return [], []
+        q_ids_list, t5_ids_list = self.tokenize_cosmos_dual_batch(texts)
+        buckets: dict[int, list[int]] = {}
+        for idx, q_ids in enumerate(q_ids_list):
+            buckets.setdefault(len(q_ids), []).append(idx)
+
+        hiddens: list[torch.Tensor | None] = [None] * len(texts)
+        for _q_len, idxs in buckets.items():
+            for start in range(0, len(idxs), max_batch_size):
+                chunk_idxs = idxs[start : start + max_batch_size]
+                q_t = torch.tensor([q_ids_list[i] for i in chunk_idxs], dtype=torch.long, device=device)
+                h_chunk = self.model(q_t).to(dtype=dtype)
+                for local_i, orig_i in enumerate(chunk_idxs):
+                    hiddens[orig_i] = h_chunk[local_i]
+
+        return [h for h in hiddens if h is not None], t5_ids_list
 
 
 def load_qwen3_encoder(path: str, dtype: torch.dtype = torch.bfloat16) -> Qwen3TextEncoder:

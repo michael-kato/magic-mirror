@@ -793,30 +793,56 @@ class NativeLocalPipelineFacade:
         out = [t.replace("▁", "").strip() for t in toks]
         return [t for t in out if t]
 
+    _CONCEPT_MAX_BATCH_SIZE = 64
+
     @torch.inference_mode()
     def encode_concept_batch(self, words: list[str], device: torch.device | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode short concept words for xray.py / reverse_lens.py (3D Brain & Negative LoRA)."""
+        if not words:
+            out_proj = getattr(getattr(self.dit, "llm_adapter", None), "out_proj", None)
+            out_dim = out_proj.out_features if out_proj is not None and hasattr(out_proj, "out_features") else 1024
+            mat = torch.empty((0, out_dim), dtype=torch.float32)
+            return mat, mat.unsqueeze(1)
+
+        max_batch_size = self._CONCEPT_MAX_BATCH_SIZE
         self._move_only("te")
-        vecs: list[torch.Tensor] = []
-        raw_hiddens: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        for w in words:
-            h, ids, wt = self.text_encoder.encode_cosmos_dual(w, device=self.device, dtype=self.dtype)
-            raw_hiddens.append((h.detach().cpu(), ids.detach().cpu(), wt.detach().cpu()))
+        hiddens, t5_ids_list = self.text_encoder.encode_cosmos_dual_batch(
+            words,
+            device=self.device,
+            dtype=self.dtype,
+            max_batch_size=max_batch_size,
+        )
         self.text_encoder.to("cpu")
         torch.cuda.empty_cache()
 
         self.dit.llm_adapter.to(self.device)
-        for h_c, ids_c, wt_c in raw_hiddens:
-            ctx = self.dit.llm_adapter(
-                h_c.to(self.device, dtype=self.dtype),
-                ids_c.to(self.device),
-            ).float()
-            # Mean pool over the actual content tokens (exclude trailing EOS if >1)
-            n_tok = ctx.shape[1]
-            v = ctx[0, : max(1, n_tok - 1)].mean(dim=0) if n_tok > 1 else ctx[0, 0]
-            vecs.append(v.detach().cpu())
+        adapter_buckets: dict[tuple[int, int], list[int]] = {}
+        for idx, (h, t5_ids) in enumerate(zip(hiddens, t5_ids_list)):
+            adapter_buckets.setdefault((h.shape[0], len(t5_ids)), []).append(idx)
 
-        mat = torch.stack(vecs, dim=0)  # (N, 1024)
+        out: torch.Tensor | None = None
+        for (_q_len, _t5_len), idxs in adapter_buckets.items():
+            for start in range(0, len(idxs), max_batch_size):
+                chunk_idxs = idxs[start : start + max_batch_size]
+                h_batch = torch.stack([hiddens[i] for i in chunk_idxs], dim=0).to(
+                    device=self.device, dtype=self.dtype
+                )
+                t5_batch = torch.tensor(
+                    [t5_ids_list[i] for i in chunk_idxs],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                ctx = self.dit.llm_adapter(h_batch, t5_batch).float()
+                # Mean pool over the actual content tokens (exclude trailing EOS if >1)
+                n_tok = ctx.shape[1]
+                pooled = ctx[:, : max(1, n_tok - 1)].mean(dim=1) if n_tok > 1 else ctx[:, 0]
+                if out is None:
+                    out = torch.empty((len(words), pooled.shape[-1]), device=self.device, dtype=torch.float32)
+                idx_t = torch.tensor(chunk_idxs, dtype=torch.long, device=self.device)
+                out[idx_t] = pooled
+
+        assert out is not None
+        mat = out.detach().cpu()  # (N, 1024)
         # Return (mean_vecs, full_seq_vecs) compatible with xray.py/reverse_lens.py
         return mat, mat.unsqueeze(1)
 
