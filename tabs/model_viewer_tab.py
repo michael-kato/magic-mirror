@@ -832,6 +832,10 @@ class ModelViewerTab(BaseWorkspaceTab):
     def stop_timers(self) -> None:
         self.canvas.pause_timers()
 
+    def on_shutdown(self) -> None:
+        self.stop_timers()
+        super().on_shutdown()
+
     def _sync_action_button_states(self) -> None:
         busy = self._busy
         has_model = getattr(self.engine, "pipe", None) is not None

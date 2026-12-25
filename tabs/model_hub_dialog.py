@@ -33,7 +33,8 @@ from model_hub import (
     execute_download,
     normalize_download_target,
 )
-from tabs.common import MAGIC_MIRROR_STYLE
+from tabs.common import MAGIC_MIRROR_STYLE, shutdown_qthread
+from tabs.settings_store import AppSettingsStore, get_shared_settings_store
 
 
 class _ModelDownloadThread(QThread):
@@ -99,6 +100,7 @@ class ModelHubDialog(QDialog):
         parent: QWidget | None = None,
         *,
         initial_tab: int = TAB_QUICK_DOWNLOAD,
+        settings_store: AppSettingsStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Get Free Models & Hosting Links — Magic Mirror")
@@ -106,7 +108,11 @@ class ModelHubDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.setStyleSheet(MAGIC_MIRROR_STYLE)
 
-        self._dest_root: Path = default_models_dir()
+        self._settings_store: AppSettingsStore = (
+            settings_store if settings_store is not None else get_shared_settings_store()
+        )
+        saved_dest = self._settings_store.get_model_hub_dest_dir()
+        self._dest_root: Path = Path(saved_dest) if saved_dest else default_models_dir()
         self._dl_thread: _ModelDownloadThread | None = None
         self._dl_buttons: list[QPushButton] = []
         self._catalog_filter: str = "all"
@@ -584,7 +590,11 @@ class ModelHubDialog(QDialog):
         if chosen:
             self._dest_root = Path(chosen)
             self.edit_dest_dir.setText(str(self._dest_root))
-            self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
+            if self._settings_store.set_model_hub_dest_dir(self._dest_root):
+                self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
+            else:
+                err = self._settings_store.last_error or "Could not write settings file"
+                self.lbl_dl_status.setText(f"⚠ Failed to save models folder: {err}")
 
     def _on_open_models_folder(self) -> None:
         self._dest_root.mkdir(parents=True, exist_ok=True)
@@ -608,7 +618,6 @@ class ModelHubDialog(QDialog):
             self.lbl_dl_status.setText(f"Copied link: {url}")
 
     def closeEvent(self, event: Any) -> None:
-        if self._dl_thread is not None and self._dl_thread.isRunning():
-            self._dl_thread.cancel()
-            self._dl_thread.wait(2000)
+        if self._dl_thread is not None:
+            shutdown_qthread(self._dl_thread, 2000, cancel_fn=self._dl_thread.cancel)
         super().closeEvent(event)

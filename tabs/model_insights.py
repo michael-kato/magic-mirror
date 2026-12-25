@@ -356,6 +356,12 @@ class ModelInsightsDrawer(QFrame):
         if self._recommended_combo:
             self.append_prompt_requested.emit(self._recommended_combo)
 
+    def on_shutdown(self) -> None:
+        """Stop drawer timers and invalidate any in-flight UiTaskRunner callbacks."""
+        if hasattr(self, "_copy_reset_timer"):
+            self._copy_reset_timer.stop()
+        get_shared_ui_task_runner().invalidate_owner(self)
+
     def _on_inspect_safetensors(self) -> None:
         default_dir = Path.home() / ".comfy" / "ComfyUI" / "models"
         start_dir = str(default_dir) if default_dir.is_dir() else str(Path.home())

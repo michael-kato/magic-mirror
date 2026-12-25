@@ -20,6 +20,7 @@ from .common import (
     is_video_model_meta,
     safe_open_image,
     safe_save_image,
+    shutdown_qthread,
 )
 from .export_service import (
     CATEGORY_COMICS,
@@ -40,6 +41,12 @@ from .model_hub_dialog import ModelHubDialog
 from .model_insights import ModelInsightsDrawer
 from .model_viewer_tab import ModelViewerTab
 from .sculpt_tab import SculptTab
+from .settings_store import (
+    AppSettingsStore,
+    GuardPolicySettings,
+    get_shared_settings_store,
+    set_shared_settings_store,
+)
 from .video_tab import VideoGenTab
 from .widgets import EmptyStateOverlay, InfernoLegendBar, MaskCanvasWidget, XRayHeatmapWidget
 
@@ -64,6 +71,11 @@ __all__ = [
     "RecoveryBanner",
     "UiTaskRunner",
     "get_shared_ui_task_runner",
+    "shutdown_qthread",
+    "AppSettingsStore",
+    "GuardPolicySettings",
+    "get_shared_settings_store",
+    "set_shared_settings_store",
     "TabSpec",
     "ImageGenTab",
     "VideoGenTab",

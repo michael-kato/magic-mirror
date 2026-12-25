@@ -221,7 +221,7 @@ def test_image_tab_save_png_metadata_and_remembered_dir(
     from tabs.image_tab import ImageGenTab
 
     eng = _make_mock_engine()
-    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     tab.edit_prompt.setText("Glowing forest temple")
     tab.edit_neg.setText("lowres")
     tab.spin_steps.setValue(20)
@@ -267,7 +267,7 @@ def test_image_tab_save_all_batch_and_partial_failure_recovery(
     from tabs.image_tab import ImageGenTab
 
     eng = _make_mock_engine()
-    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     tab.edit_prompt.setText("Cyberpunk skyline")
     tab._active_seeds = [101, 202, 303]
     tab._history = [
@@ -344,7 +344,7 @@ def test_comic_tab_panel_and_page_metadata_and_paths(
     from tabs.comic_tab import ComicTab
 
     eng = _make_mock_engine()
-    tab = ComicTab(eng, {"models": []}, {}, lambda: None)
+    tab = ComicTab(eng, {"models": []})
     tab.edit_char.setText("Silver haired detective")
     tab._panel_edits[0].setText("rainy alley closeup")
     tab._panel_edits[1].setText("rooftop chase")
@@ -402,7 +402,7 @@ def test_video_and_sculpt_tabs_propose_timestamped_paths_in_remembered_dirs(
     vdir = tmp_path / "vid_out"
     vdir.mkdir()
     export_service.set_export_dir(export_service.CATEGORY_VIDEOS, vdir)
-    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     vid_tab._active_run_id = "run123"
     vid_tab._active_seeds = [9001]
     vid_tab.edit_prompt.setText("Ocean waves at sunset")

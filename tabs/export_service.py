@@ -11,6 +11,8 @@ from typing import Any
 from PIL.PngImagePlugin import PngInfo
 from PySide6.QtCore import QSettings
 
+from .settings_store import get_shared_settings_store
+
 CATEGORY_IMAGES = "images"
 CATEGORY_COMICS = "comics"
 CATEGORY_VIDEOS = "videos"
@@ -24,10 +26,17 @@ _UNSAFE_CHARS_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
 
-def _get_settings(settings: QSettings | None = None) -> QSettings:
+def _default_get_settings(settings: QSettings | None = None) -> QSettings:
     if settings is not None:
         return settings
     return QSettings(_SETTINGS_ORG, _SETTINGS_APP)
+
+
+_get_settings = _default_get_settings
+
+
+def _use_settings_store(settings: QSettings | None) -> bool:
+    return settings is None and _get_settings is _default_get_settings
 
 
 def sanitize_slug(text: str, *, max_len: int = 40, fallback: str = "magic_mirror") -> str:
@@ -50,8 +59,11 @@ def sanitize_slug(text: str, *, max_len: int = 40, fallback: str = "magic_mirror
 
 def get_export_dir(category: str, *, settings: QSettings | None = None) -> Path:
     """Return the remembered export directory for *category*, falling back to home or cwd."""
-    qs = _get_settings(settings)
-    saved = qs.value(f"{_SETTINGS_KEY_PREFIX}{category}", "", type=str)
+    if _use_settings_store(settings):
+        saved = get_shared_settings_store().get_export_dir(category)
+    else:
+        qs = _get_settings(settings)
+        saved = qs.value(f"{_SETTINGS_KEY_PREFIX}{category}", "", type=str)
     if saved:
         candidate = Path(saved)
         if candidate.is_dir():
@@ -70,9 +82,12 @@ def set_export_dir(category: str, path_or_dir: str | Path, *, settings: QSetting
     target = p if p.is_dir() else p.parent
     if not target.is_dir():
         return None
-    qs = _get_settings(settings)
-    qs.setValue(f"{_SETTINGS_KEY_PREFIX}{category}", str(target))
-    qs.sync()
+    if _use_settings_store(settings):
+        get_shared_settings_store().set_export_dir(category, target)
+    else:
+        qs = _get_settings(settings)
+        qs.setValue(f"{_SETTINGS_KEY_PREFIX}{category}", str(target))
+        qs.sync()
     return target
 
 

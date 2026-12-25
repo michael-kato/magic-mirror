@@ -50,6 +50,7 @@ from .export_service import (
     build_export_path,
     set_export_dir,
 )
+from .settings_store import AppSettingsStore
 
 
 STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -143,15 +144,15 @@ class ComicTab(BaseWorkspaceTab):
         self,
         engine: Any,
         local_assets: dict[str, Any],
-        model_settings: dict[str, dict[str, Any]],
-        save_settings_cb: Any,
+        settings_store: AppSettingsStore | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
         self._local_assets = local_assets
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
+        self._settings_store: AppSettingsStore = (
+            settings_store if settings_store is not None else AppSettingsStore.in_memory()
+        )
         self._preset_by_id: dict[str, dict[str, Any]] = {}
 
         self._busy = False
@@ -474,8 +475,7 @@ class ComicTab(BaseWorkspaceTab):
             self.combo_decoder.blockSignals(False)
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
-        saved_raw = self._model_settings.get(mid) if mid else None
-        saved = saved_raw if isinstance(saved_raw, dict) else {}
+        saved = self._settings_store.get_model_settings(mid) if mid else {}
 
         if "width" not in saved and "height" not in saved:
             for i in range(self.combo_res.count()):
@@ -490,7 +490,7 @@ class ComicTab(BaseWorkspaceTab):
             self.spin_steps.setValue(4)
             self.spin_steps.blockSignals(False)
 
-        if "panels" not in saved and "panel_count" not in saved:
+        if "panels" not in saved:
             idx_cnt = self.combo_count.findData(1)
             if idx_cnt >= 0 and self.combo_count.currentIndex() != idx_cnt:
                 self.combo_count.setCurrentIndex(idx_cnt)

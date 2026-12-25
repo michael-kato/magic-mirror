@@ -422,17 +422,17 @@ def test_workspace_tabs_have_accessible_names_and_buddies(qapp: QApplication) ->
     tabs: list[tuple[str, QWidget, tuple[str, ...]]] = [
         (
             "ComicTab",
-            ComicTab(engine, local_assets, {}, lambda: None),
+            ComicTab(engine, local_assets),
             ("combo_model", "btn_load", "btn_gen", "edit_char", "edit_neg", "chk_labels", "btn_save_page", "btn_to_vid"),
         ),
         (
             "ImageGenTab",
-            ImageGenTab(engine, local_assets, {}, lambda: None),
+            ImageGenTab(engine, local_assets),
             ("combo_model", "btn_load", "edit_prompt", "spin_grid", "btn_gen", "slider_steps", "slider_cfg", "btn_save_img"),
         ),
         (
             "VideoGenTab",
-            VideoGenTab(engine, local_assets, {}, lambda: None),
+            VideoGenTab(engine, local_assets),
             ("combo_model", "btn_load", "edit_prompt", "btn_gen", "spin_frames", "spin_fps", "btn_vid_play", "btn_mp4"),
         ),
         (

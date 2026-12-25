@@ -374,7 +374,7 @@ def test_image_tab_empty_local_fallback_and_local_first_priority(qapp: QApplicat
 
     from tabs.image_tab import ImageGenTab
 
-    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     try:
         tab.show()
         qapp.processEvents()
@@ -394,7 +394,7 @@ def test_image_tab_empty_local_fallback_and_local_first_priority(qapp: QApplicat
         assert tab.no_local_banner.isVisible() is False
 
         # Fresh tab: when local models ARE discovered, local model takes priority over hosted
-        tab2 = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+        tab2 = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
         try:
             tab2.show()
             tab2.set_local_assets(
