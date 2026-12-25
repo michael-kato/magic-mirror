@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-
 from gpu_accel import configure_gpu_env, configure_torch_backends
 
 configure_gpu_env()

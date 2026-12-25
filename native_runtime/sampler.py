@@ -14,12 +14,9 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from PIL import Image
-
 from resource_guard import MemoryWatchdogContext, emergency_release_memory
 
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
-from .wan_vae import Wan21LatentFormat, latent_to_rgb_pils
 
 
 def build_flow_sigmas(

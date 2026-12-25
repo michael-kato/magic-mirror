@@ -21,12 +21,7 @@ import torch
 from PIL import Image
 
 from logging_utils import configure_logging, log_warning, suppress_stdio
-from native_runtime.backend import (
-    LOCAL_MODEL_DIRS,
-    LOCAL_TEXT_ENCODER_DIRS,
-    LOCAL_VAE_DIRS,
-    classify_local_model,
-)
+from native_runtime.backend import classify_local_model
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
