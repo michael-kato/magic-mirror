@@ -30,7 +30,7 @@ from reverse_lens import (
     VISUAL_CONCEPT_ATLAS,
     categorize_concept_word,
 )
-from xray import discover_cross_attn_layers, encode_text_embeddings
+from xray import discover_cross_attn_layers, encode_text_embeddings, materialize_linear_weight
 
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 ATLAS_CACHE_DIR = CACHE_ROOT / "atlas"
@@ -272,12 +272,13 @@ def _compute_weight_energies(pipe: Any, raw_mat: torch.Tensor) -> np.ndarray:
     for layer in chosen:
         if layer.in_features != d:
             continue
-        wk = layer.to_k.weight.detach().float().cpu()
-        wv = layer.to_v.weight.detach().float().cpu()
+        wk = materialize_linear_weight(layer.to_k, device="cpu", dtype=torch.float32)
+        wv = materialize_linear_weight(layer.to_v, device="cpu", dtype=torch.float32)
         ek = (delta @ wk.T).norm(dim=-1)
         ev = (delta @ wv.T).norm(dim=-1)
         acc += ek + ev
         used += 1
+        del wk, wv
 
     if used == 0:
         return np.full((n,), 0.5, dtype=np.float32)
@@ -635,11 +636,24 @@ class SnippetResolver:
         guard: Any = None,
     ) -> list[tuple[str, str, Image.Image]]:
         from native_runtime.sampler import build_flow_sigmas
+        from native_runtime.wan22_dit import build_wan22_sigmas
+        from native_runtime.wan22_vae import latent_to_rgb_48ch_pils
         from native_runtime.wan_vae import latent_to_rgb_pils
 
         device = facade.device
         dtype = facade.dtype
-        is_video = bool(getattr(facade, "is_video_model", False))
+        is_wan22 = bool(getattr(facade, "is_wan22_video", False))
+        is_video = bool(getattr(facade, "is_video_model", False) or is_wan22)
+        latent_ch = int(
+            getattr(facade, "latent_channels", None)
+            or getattr(getattr(facade, "latent_fmt", None), "latent_channels", None)
+            or (48 if is_wan22 else 16)
+        )
+        vae_patch = int(getattr(getattr(facade, "vae", None), "patch_size", 2 if is_wan22 else 1) or 1)
+        spatial_ratio = int(
+            getattr(facade, "vae_spatial_ratio", None)
+            or (8 * vae_patch if is_wan22 else 8)
+        )
 
         # ROCm-safe micro-denoise parameters (low peak VRAM!)
         if tier == "crisp":
@@ -653,7 +667,7 @@ class SnippetResolver:
             cfg = 1.0 if is_video else 1.8
             batch_max = 2 if not is_video else 1
 
-        sigmas = build_flow_sigmas(steps, shift=3.0, schedule="simple")
+        sigmas = build_wan22_sigmas(steps, shift=5.0) if is_wan22 else build_flow_sigmas(steps, shift=3.0, schedule="simple")
         neg_cpu = facade.encode_prompt_cached("") if cfg > 1.05 else None
 
         # Pre-encode all conditioning tensors while TE is hot (minimizes GPU/CPU swaps!)
@@ -683,7 +697,7 @@ class SnippetResolver:
         facade._move_only("dit")
 
         out_all: list[tuple[str, str, Image.Image]] = []
-        lh, lw = side // 8, side // 8
+        lh, lw = side // spatial_ratio, side // spatial_ratio
 
         for start in range(0, len(conds), batch_max):
             if (cancel_event is not None and cancel_event.is_set()) or (guard is not None and guard.is_emergency()):
@@ -715,7 +729,7 @@ class SnippetResolver:
             for it, _ in chunk:
                 seed = int(hashlib.sha1(str(it["key"]).encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
                 g = torch.Generator(device="cpu").manual_seed(seed)
-                noises.append(torch.randn((1, 16, 1, lh, lw), dtype=torch.float32, generator=g))
+                noises.append(torch.randn((1, latent_ch, 1, lh, lw), dtype=torch.float32, generator=g))
             x = torch.cat(noises, dim=0).to(device=device, dtype=torch.float32)
 
             last_x0 = x
@@ -724,7 +738,9 @@ class SnippetResolver:
                     break
                 sigma = float(sigmas[si])
                 sigma_next = float(sigmas[si + 1])
-                if is_video:
+                if is_wan22:
+                    t_vec = torch.full((b,), sigma * 1000.0, device=device, dtype=torch.float32)
+                elif is_video:
                     t_vec = torch.full((b, 1), sigma, device=device, dtype=torch.float32)
                 else:
                     t_vec = torch.full((b,), sigma, device=device, dtype=torch.float32)
@@ -741,10 +757,18 @@ class SnippetResolver:
             if cancel_event is not None and cancel_event.is_set():
                 break
 
-            # Decode with fast TAEW2.1 (6-20ms!) or 2D WanVAE / LatentRGB fallback
+            # Decode with fast TAEW2.1 (6-20ms!), 5D Wan22VAE.decode, 2D WanVAE, or LatentRGB fallback
             if facade.tae is not None:
                 u8 = facade.tae.decode_to_uint8_gpu(last_x0.to(device=device, dtype=dtype)).cpu().numpy()
                 pils = [Image.fromarray(u8[i], mode="RGB") for i in range(b)]
+            elif (is_wan22 or (facade.vae is not None and not hasattr(facade.vae, "decode_2d"))) and facade.vae is not None:
+                facade._move_only("vae")
+                z_out = facade.latent_fmt.process_out(last_x0).to(device=device, dtype=dtype)
+                dec = facade.vae.decode(z_out)
+                frame0 = dec[:, :, 0] if dec.ndim == 5 else dec
+                arr = ((frame0.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                pils = [Image.fromarray(arr[i], mode="RGB") for i in range(b)]
+                facade._move_only("dit")
             elif tier == "crisp" and facade.vae is not None:
                 facade._move_only("vae")
                 z_out = facade.latent_fmt.process_out(last_x0).to(device=device, dtype=dtype)
@@ -752,6 +776,8 @@ class SnippetResolver:
                 arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
                 pils = [Image.fromarray(arr[i], mode="RGB") for i in range(b)]
                 facade._move_only("dit")
+            elif latent_ch == 48:
+                pils = latent_to_rgb_48ch_pils(last_x0, side, side, max_preview_side=256)
             else:
                 pils = latent_to_rgb_pils(last_x0, side, side, max_preview_side=256)
 

@@ -15,7 +15,14 @@ from typing import Any
 
 import torch
 
-from xray import CrossAttnLayerInfo, discover_cross_attn_layers, encode_text_embeddings
+from xray import (
+    CrossAttnLayerInfo,
+    _get_module_device_and_dtype,
+    discover_cross_attn_layers,
+    encode_text_embeddings,
+    materialize_linear_weight,
+    project_text_embeddings_for_cross_attn,
+)
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
 
@@ -410,8 +417,10 @@ def _fast_encode_phrase(pipe: Any, text: str, device: torch.device) -> torch.Ten
                 ctx = te.encode_prompt(text, max_len=64, device=torch.device("cpu"), dtype=pipe.dtype).float()[0]
                 norms = ctx.norm(dim=-1)
                 valid = norms > 1e-4
-                return ctx[valid] if valid.any() else ctx[:1]
-            return torch.zeros((1, 1024), dtype=torch.float32)
+                ctx = ctx[valid] if valid.any() else ctx[:1]
+                return project_text_embeddings_for_cross_attn(pipe, ctx)
+            dim = 4096 if getattr(pipe, "is_wan22_video", False) else 1024
+            return project_text_embeddings_for_cross_attn(pipe, torch.zeros((1, dim), dtype=torch.float32))
         # Cosmos Image native path (Qwen3 + LLMAdapter on GPU -> very fast!)
         (ctx_b,) = pipe.encode_prompt(text, device=torch.device("cpu"))
         ctx = ctx_b.float()[0]
@@ -468,11 +477,10 @@ def _score_embeddings_against_layers(
     v_sigs: list[torch.Tensor] = []  # collect compact value signatures for orthogonal synergy
 
     for li, info in enumerate(sel_layers):
-        wk = info.to_k.weight.detach()
-        wv = info.to_v.weight.detach()
-        dev = wk.device if wk.device.type == "cuda" else probe_device
-        wk_f = wk.to(device=dev, dtype=torch.float32)
-        wv_f = wv.to(device=dev, dtype=torch.float32)
+        k_dev, _ = _get_module_device_and_dtype(info.to_k)
+        dev = k_dev if k_dev.type == "cuda" else probe_device
+        wk_f = materialize_linear_weight(info.to_k, device=dev, dtype=torch.float32)
+        wv_f = materialize_linear_weight(info.to_v, device=dev, dtype=torch.float32)
         Du = D_unit.to(dev)
         Dr = D.to(dev)
 
@@ -602,7 +610,7 @@ def probe_model_text_activations(
     if use_cache and cache_key in _PROBE_CACHE:
         return _PROBE_CACHE[cache_key]
 
-    is_video = bool(getattr(pipe, "is_video_model", False) or family in ("cosmos_video", "wan"))
+    is_video = bool(getattr(pipe, "is_video_model", False) or family in ("cosmos_video", "wan", "wan22_video"))
     presets = get_family_presets(family)
 
     # Check if text encoder is even present (e.g. Cosmos without OldT5-XXL)

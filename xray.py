@@ -18,9 +18,9 @@ class CrossAttnLayerInfo:
     index: int
     name: str
     module: torch.nn.Module
-    to_q: torch.nn.Linear | None
-    to_k: torch.nn.Linear
-    to_v: torch.nn.Linear
+    to_q: torch.nn.Module | None
+    to_k: torch.nn.Module
+    to_v: torch.nn.Module
     to_k_path: str
     to_v_path: str
     num_heads: int
@@ -59,10 +59,81 @@ def _get_denoiser(pipe: Any) -> torch.nn.Module | None:
     return getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
 
 
+def _is_linear_module(mod: Any) -> bool:
+    """Return True for `torch.nn.Linear` and drop-in quantized linear modules such as `GGUFLinear`."""
+    if isinstance(mod, torch.nn.Linear):
+        return True
+    return (
+        isinstance(mod, torch.nn.Module)
+        and hasattr(mod, "in_features")
+        and hasattr(mod, "out_features")
+        and hasattr(mod, "materialize_weight")
+    )
+
+
+def materialize_linear_weight(
+    mod: torch.nn.Module,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Return a detached dense 2D weight matrix from `torch.nn.Linear` or `GGUFLinear`."""
+    if hasattr(mod, "materialize_weight"):
+        return mod.materialize_weight(device=device, dtype=dtype)
+    weight = getattr(mod, "weight", None)
+    if weight is None:
+        raise RuntimeError(f"{mod.__class__.__name__} has no weight parameter or materialize_weight().")
+    w = weight.detach()
+    if device is not None:
+        return w.to(device=device, dtype=dtype)
+    return w.to(dtype=dtype)
+
+
 def _get_module_device_and_dtype(mod: torch.nn.Module) -> tuple[torch.device, torch.dtype]:
     for p in mod.parameters():
-        return p.device, p.dtype
+        if p.is_floating_point():
+            return p.device, p.dtype
+    qweight = getattr(mod, "qweight", None)
+    if isinstance(qweight, torch.Tensor):
+        dev = qweight.device
+        if dev.type == "cpu":
+            return dev, torch.float32
+        qscale = getattr(mod, "qscale", None)
+        if isinstance(qscale, torch.Tensor) and qscale.is_floating_point():
+            return dev, qscale.dtype
+        return dev, torch.bfloat16
+    for b in mod.buffers():
+        if b is not None:
+            dtype = b.dtype if b.is_floating_point() else (torch.float32 if b.device.type == "cpu" else torch.bfloat16)
+            return b.device, dtype
     return torch.device("cpu"), torch.float32
+
+
+@torch.inference_mode()
+def project_text_embeddings_for_cross_attn(pipe: Any, embeds: torch.Tensor) -> torch.Tensor:
+    """
+    Apply denoiser-side text projection when present (e.g. Wan 2.2 TI2V-5B projects 4096-dim
+    UMT5-XXL embeddings through `text_fc1 -> GELU(tanh) -> text_fc2` to 3072-dim cross-attention width).
+    """
+    denoiser = _get_denoiser(pipe)
+    if denoiser is None:
+        return embeds
+    text_fc1 = getattr(denoiser, "text_fc1", None)
+    text_fc2 = getattr(denoiser, "text_fc2", None)
+    if text_fc1 is None or text_fc2 is None:
+        return embeds
+    in_dim = int(getattr(text_fc1, "in_features", 0) or 0)
+    if in_dim <= 0 or embeds.shape[-1] != in_dim:
+        return embeds
+
+    orig_dev = embeds.device
+    orig_dtype = embeds.dtype
+    fc1_dev, fc1_dtype = _get_module_device_and_dtype(text_fc1)
+    h = embeds.to(device=fc1_dev, dtype=fc1_dtype)
+    h = torch.nn.functional.gelu(text_fc1(h), approximate="tanh")
+    fc2_dev, fc2_dtype = _get_module_device_and_dtype(text_fc2)
+    h = text_fc2(h.to(device=fc2_dev, dtype=fc2_dtype))
+    return h.to(device=orig_dev, dtype=orig_dtype).detach()
 
 
 def _extract_tokens(pipe: Any, text: str) -> tuple[list[str], list[bool]]:
@@ -121,6 +192,7 @@ def encode_text_embeddings(
     embeds = out[0] if isinstance(out, tuple) else out
     if embeds.ndim == 2:
         embeds = embeds.unsqueeze(0)
+    embeds = project_text_embeddings_for_cross_attn(pipe, embeds)
 
     tokens, valid_mask = _extract_tokens(pipe, text)
     seq_len = embeds.shape[1]
@@ -145,6 +217,7 @@ def discover_cross_attn_layers(pipe: Any, text_dim: int | None = None) -> list[C
         # Case B: MMDiT (SD3 / FLUX) joint attention (add_k_proj, add_v_proj)
         # Case C: Cosmos DiT cross_attn (k_proj, v_proj, q_proj, n_heads)
         # Case D: Krea 2 single-stream MMDiT (wk, wv, wq, kvheads/heads)
+        # Case E: Native Wan 2.2 WanCrossAttention (k, v, q GGUFLinear projections, num_heads)
         leaf = name.split(".")[-1]
         is_explicit_cross = leaf in ("attn2", "cross_attn") or ".attn2" in leaf
         to_k = getattr(mod, "to_k", None)
@@ -158,37 +231,51 @@ def discover_cross_attn_layers(pipe: Any, text_dim: int | None = None) -> list[C
         wk = getattr(mod, "wk", None)
         wv = getattr(mod, "wv", None)
         wq = getattr(mod, "wq", None)
+        wan_k = getattr(mod, "k", None)
+        wan_v = getattr(mod, "v", None)
+        wan_q = getattr(mod, "q", None)
 
-        k_mod: torch.nn.Linear | None = None
-        v_mod: torch.nn.Linear | None = None
-        q_mod: torch.nn.Linear | None = to_q if isinstance(to_q, torch.nn.Linear) else None
+        k_mod: torch.nn.Module | None = None
+        v_mod: torch.nn.Module | None = None
+        q_mod: torch.nn.Module | None = to_q if _is_linear_module(to_q) else None
         k_suffix = ""
         v_suffix = ""
 
-        if isinstance(add_k, torch.nn.Linear) and isinstance(add_v, torch.nn.Linear):
-            if text_dim is None or add_k.in_features == text_dim:
+        if _is_linear_module(add_k) and _is_linear_module(add_v):
+            if text_dim is None or int(add_k.in_features) == text_dim:
                 k_mod, v_mod = add_k, add_v
                 k_suffix, v_suffix = "add_k_proj", "add_v_proj"
-        elif isinstance(to_k, torch.nn.Linear) and isinstance(to_v, torch.nn.Linear):
-            if is_explicit_cross or (text_dim is not None and to_k.in_features == text_dim and getattr(mod, "is_cross_attention", False)):
-                if text_dim is None or to_k.in_features == text_dim:
+        elif _is_linear_module(to_k) and _is_linear_module(to_v):
+            if is_explicit_cross or (text_dim is not None and int(to_k.in_features) == text_dim and getattr(mod, "is_cross_attention", False)):
+                if text_dim is None or int(to_k.in_features) == text_dim:
                     k_mod, v_mod = to_k, to_v
                     k_suffix, v_suffix = "to_k", "to_v"
-        elif is_explicit_cross and isinstance(k_proj, torch.nn.Linear) and isinstance(v_proj, torch.nn.Linear):
-            if text_dim is None or k_proj.in_features == text_dim:
+        elif is_explicit_cross and _is_linear_module(k_proj) and _is_linear_module(v_proj):
+            if text_dim is None or int(k_proj.in_features) == text_dim:
                 k_mod, v_mod = k_proj, v_proj
-                q_mod = q_proj if isinstance(q_proj, torch.nn.Linear) else None
+                q_mod = q_proj if _is_linear_module(q_proj) else None
                 k_suffix, v_suffix = "k_proj", "v_proj"
-        elif isinstance(wk, torch.nn.Linear) and isinstance(wv, torch.nn.Linear):
-            if text_dim is None or wk.in_features == text_dim:
+        elif is_explicit_cross and _is_linear_module(wan_k) and _is_linear_module(wan_v):
+            if text_dim is None or int(wan_k.in_features) == text_dim:
+                k_mod, v_mod = wan_k, wan_v
+                q_mod = wan_q if _is_linear_module(wan_q) else None
+                k_suffix, v_suffix = "k", "v"
+        elif _is_linear_module(wk) and _is_linear_module(wv):
+            if text_dim is None or int(wk.in_features) == text_dim:
                 k_mod, v_mod = wk, wv
-                q_mod = wq if isinstance(wq, torch.nn.Linear) else None
+                q_mod = wq if _is_linear_module(wq) else None
                 k_suffix, v_suffix = "wk", "wv"
 
         if k_mod is None or v_mod is None:
             continue
 
-        num_heads = int(getattr(mod, "kvheads", None) or getattr(mod, "n_heads", None) or getattr(mod, "heads", None) or 8)
+        num_heads = int(
+            getattr(mod, "kvheads", None)
+            or getattr(mod, "n_heads", None)
+            or getattr(mod, "num_heads", None)
+            or getattr(mod, "heads", None)
+            or 8
+        )
         out_f = int(k_mod.out_features)
         if out_f % num_heads != 0:
             num_heads = 8 if out_f % 8 == 0 else 4 if out_f % 4 == 0 else 1
@@ -624,7 +711,7 @@ class NegativeLoRASculptor:
                 if not matching:
                     continue
 
-                W = proj_mod.weight.detach().float().cpu()  # [d_out, d_in]
+                W = materialize_linear_weight(proj_mod, device="cpu", dtype=torch.float32)  # [d_out, d_in]
                 d_out, d_in = W.shape
                 delta_W = torch.zeros_like(W)
                 max_rank = 4
@@ -662,6 +749,7 @@ class NegativeLoRASculptor:
                 lora_B = (U[:, :r] * sqrt_S.unsqueeze(0)).contiguous()  # [d_out, r]
                 lora_A = (sqrt_S.unsqueeze(1) * Vh[:r, :]).contiguous()  # [r, d_in]
                 self.lora_weights[proj_path] = (lora_A, lora_B)
+                del W, delta_W, U, S, Vh
 
         self.attach(pipe)
         return {
@@ -783,7 +871,7 @@ class NegativeLoRASculptor:
                 scales = [self.head_scales.get((layer.index, h), 1.0) for h in range(layer.num_heads)]
                 if all(s >= 0.999 for s in scales):
                     continue
-                W_v = layer.to_v.weight.detach().float().cpu()  # [H*d_h, d_in]
+                W_v = materialize_linear_weight(layer.to_v, device="cpu", dtype=torch.float32)  # [H*d_h, d_in]
                 shrink = torch.zeros_like(W_v)
                 for h, s in enumerate(scales):
                     if s < 0.999:

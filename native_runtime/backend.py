@@ -671,6 +671,8 @@ class NativeLocalPipelineFacade:
         self.latent_fmt: Wan21LatentFormat | Wan22LatentFormat = (
             Wan22LatentFormat() if self.is_wan22_video else Wan21LatentFormat()
         )
+        self.latent_channels: int = int(getattr(self.latent_fmt, "latent_channels", 48 if self.is_wan22_video else 16))
+        self.vae_spatial_ratio: int = 16 if self.is_wan22_video else 8
         self.meta = meta
         self.is_video_model = meta.get("family") in ("cosmos_video", "wan22_video")
         self.text_encoder_path = text_encoder_path

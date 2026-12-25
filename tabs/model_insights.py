@@ -43,9 +43,10 @@ def _short_clip_skip(forensics: CheckpointForensics | None) -> str:
     if forensics is None or not forensics.clip_skip_advice:
         return "—"
     txt = forensics.clip_skip_advice
-    m = re.search(r"(-?\d+)", txt)
-    if "off" in txt.lower() or "none" in txt.lower() or "not used" in txt.lower():
+    low = txt.lower()
+    if "off" in low or "none" in low or "not used" in low or "do not use" in low:
         return "Off"
+    m = re.search(r"(-?\d+)", txt)
     if m:
         return m.group(1)
     return txt[:12]
@@ -86,10 +87,10 @@ class ModelInsightsDrawer(QFrame):
         )
         self.btn_probe.clicked.connect(self.probe_model_requested.emit)
 
-        self.btn_inspect_file = QPushButton("Inspect .safetensors…")
+        self.btn_inspect_file = QPushButton("Inspect Checkpoint...")
         self.btn_inspect_file.setObjectName("GhostBtn")
         self.btn_inspect_file.setToolTip(
-            "Zero-VRAM forensic inspection of any local .safetensors file (metadata, trained tags, resolutions, CFG, CLIP Skip)"
+            "Zero-VRAM forensic inspection of any local .safetensors or .gguf checkpoint (architecture, quantization, metadata, resolutions, CFG, CLIP Skip)"
         )
         self.btn_inspect_file.clicked.connect(self._on_inspect_safetensors)
 
@@ -136,7 +137,7 @@ class ModelInsightsDrawer(QFrame):
         self.txt_report = QPlainTextEdit()
         self.txt_report.setReadOnly(True)
         self.txt_report.setPlaceholderText(
-            "Click 'Inspect .safetensors…' for instant zero-VRAM checkpoint forensics, "
+            "Click 'Inspect Checkpoint...' for instant zero-VRAM checkpoint forensics (.safetensors or .gguf), "
             "or load a model and click 'Probe Active Model' to rank live cross-attention boosters and negatives."
         )
         root.addWidget(self.txt_report, 1)
@@ -274,9 +275,9 @@ class ModelInsightsDrawer(QFrame):
         start_dir = str(default_dir) if default_dir.is_dir() else str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Inspect Safetensors Checkpoint (Zero-VRAM Forensics)",
+            "Inspect Model Checkpoint (Zero-VRAM Forensics)",
             start_dir,
-            "Safetensors Models (*.safetensors);;All Files (*)",
+            "Model Checkpoints (*.safetensors *.gguf);;Safetensors (*.safetensors);;GGUF Models (*.gguf);;All Files (*)",
         )
         if not path:
             return

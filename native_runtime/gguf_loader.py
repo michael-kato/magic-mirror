@@ -255,6 +255,29 @@ class GGUFLinear(nn.Module):
         else:
             self.bias = nn.Parameter(bias.to(dtype=target_dtype).contiguous(), requires_grad=False)
 
+    @torch.inference_mode()
+    def materialize_weight(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        """Return a detached dense 2D weight tensor `(out_features, in_features)` in `dtype`."""
+        target_dev = torch.device(device) if device is not None else None
+        if self.qweight is not None and self.qscale is not None:
+            qw = self.qweight
+            qs = self.qscale
+            if target_dev is not None and qw.device != target_dev:
+                qw = qw.to(device=target_dev)
+                qs = qs.to(device=target_dev)
+            return dequantize_gguf_tensor(qw, qs, self.qtype, dtype=dtype).detach()
+        if self.weight is not None:
+            w = self.weight.detach()
+            if target_dev is not None and w.device != target_dev:
+                return w.to(device=target_dev, dtype=dtype)
+            return w.to(dtype=dtype)
+        raise RuntimeError("GGUFLinear has neither quantized buffers nor dense weight initialized.")
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.qweight is not None and self.qscale is not None:
             w = dequantize_gguf_tensor(self.qweight, self.qscale, self.qtype, dtype=x.dtype)

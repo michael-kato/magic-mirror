@@ -8,7 +8,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from xray import discover_cross_attn_layers, encode_text_embeddings
+from xray import (
+    discover_cross_attn_layers,
+    encode_text_embeddings,
+    materialize_linear_weight,
+    project_text_embeddings_for_cross_attn,
+)
 
 # Broad, balanced visual concept atlas (objects, colors, materials, lighting, moods,
 # styles, environments, camera/composition, and common unwanted artifacts) encoded through
@@ -213,7 +218,7 @@ def _build_concept_atlas_embeddings(
                 )
                 input_ids = enc["input_ids"].to(te_dev)
                 out = te(input_ids=input_ids)
-                hidden = out[0].float()  # [B, L, D]
+                hidden = project_text_embeddings_for_cross_attn(pipe, out[0].float())  # [B, L, D]
                 ids_cpu = enc["input_ids"]
                 for bi in range(hidden.shape[0]):
                     valid = [j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids]
@@ -335,10 +340,11 @@ def _decode_layer_batched(
     """
     num_heads = int(layer.num_heads)
     head_dim = int(layer.head_dim)
-    Wk = layer.to_k.weight.detach().to(device=compute_device, dtype=torch.float32).reshape(num_heads, head_dim, target_dim)
-    Wv = layer.to_v.weight.detach().to(device=compute_device, dtype=torch.float32).reshape(num_heads, head_dim, target_dim)
+    Wk = materialize_linear_weight(layer.to_k, device=compute_device, dtype=torch.float32).reshape(num_heads, head_dim, target_dim)
+    Wv = materialize_linear_weight(layer.to_v, device=compute_device, dtype=torch.float32).reshape(num_heads, head_dim, target_dim)
     # Stack K and V weight rows per head -> [H, m, D], where m = 2 * head_dim
     M = torch.cat([Wk, Wv], dim=1)
+    del Wk, Wv
     m = M.shape[1]
 
     # Exact squared Frobenius norm equals sum of squared singular values

@@ -84,6 +84,7 @@ class CheckpointForensics:
         if self.embedded_metadata:
             interesting = [
                 k for k in (
+                    "general.architecture", "general.name", "general.file_type", "general.quantization_version",
                     "modelspec.title", "modelspec.architecture", "modelspec.resolution",
                     "modelspec.prediction_type", "ss_base_model_version", "ss_resolution",
                     "ss_clip_skip", "ss_v_parameterization", "ss_noise_offset",
@@ -150,6 +151,30 @@ class CheckpointForensics:
         return "\n".join(lines)
 
 
+_GGML_TYPE_NAMES: dict[int, str] = {
+    0: "F32",
+    1: "F16",
+    2: "Q4_0",
+    3: "Q4_1",
+    6: "Q5_0",
+    7: "Q5_1",
+    8: "Q8_0",
+    9: "Q8_1",
+    10: "Q2_K",
+    11: "Q3_K",
+    12: "Q4_K",
+    13: "Q5_K",
+    14: "Q6_K",
+    15: "Q8_K",
+    30: "BF16",
+}
+
+_GGML_QUANT_DTYPES = frozenset({
+    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q8_1",
+    "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K",
+})
+
+
 def read_safetensors_header(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Read ONLY the safetensors JSON header (<20 ms, zero weight I/O, zero VRAM)."""
     with open(path, "rb") as f:
@@ -159,6 +184,21 @@ def read_safetensors_header(path: Path) -> tuple[dict[str, dict[str, Any]], dict
         raw = json.loads(f.read(hdr_len))
     meta = raw.pop("__metadata__", {}) or {}
     return raw, meta
+
+
+def read_gguf_forensics_header(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Read ONLY the GGUF header metadata and tensor descriptors (zero weight I/O, zero VRAM)."""
+    from native_runtime.gguf_loader import read_gguf_header
+
+    hdr = read_gguf_header(path)
+    tensors: dict[str, dict[str, Any]] = {}
+    for name, info in hdr.tensors.items():
+        dtype_name = _GGML_TYPE_NAMES.get(int(info.qtype), f"GGML_{info.qtype}")
+        tensors[name] = {
+            "dtype": dtype_name,
+            "shape": list(info.shape),
+        }
+    return tensors, dict(hdr.metadata)
 
 
 def _parse_tag_frequencies(meta: dict[str, Any], top_k: int = 25) -> list[tuple[str, int]]:
@@ -218,10 +258,18 @@ def _detect_architecture(
 
     # Quantization detection
     dtypes = {info.get("dtype", "?") for info in tensors.values()}
+    ggml_q_counts: dict[str, int] = {}
+    for info in tensors.values():
+        dt = str(info.get("dtype", "?"))
+        if dt in _GGML_QUANT_DTYPES or dt.startswith("GGML_"):
+            ggml_q_counts[dt] = ggml_q_counts.get(dt, 0) + 1
     has_convrot = any("convrot" in k or "w4a4" in k or "hadamard" in k for k in keys) or "convrot" in name_l or "w4a4" in name_l or "int4" in name_l
     has_fp8 = any(d in ("F8_E4M3", "F8_E5M2") for d in dtypes) or "fp8" in name_l
     has_int8 = any(d in ("I8", "U8") for d in dtypes) and ("int8" in name_l or any(k.endswith(".weight_scale") for k in keys))
-    if has_convrot:
+    if ggml_q_counts:
+        dominant_ggml = max(ggml_q_counts.items(), key=lambda kv: kv[1])[0]
+        quant = f"GGUF {dominant_ggml}"
+    elif has_convrot:
         quant = "W4A4 / ConvRot INT4"
     elif has_fp8:
         quant = "FP8"
@@ -314,10 +362,43 @@ def _detect_architecture(
         sub = "FLUX.1 Schnell (4-step)" if "schnell" in name_l else "FLUX.1 Dev / Fine-Tune"
         return ("FLUX.1 MMDiT", "flux", sub, "FLOW (Guidance-Embedded)", n_dbl + n_sgl, 3072, quant)
 
-    # 6) Wan 2.x
-    if "wan" in name_l or any("blocks.0.cross_attn.k.weight" in k for k in keys):
-        block_ids = {int(k.split("blocks.")[1].split(".")[0]) for k in keys if "blocks." in k and k.split("blocks.")[1].split(".")[0].isdigit()}
-        return ("Wan 2.x Video DiT", "wan", "Wan 2.1/2.2", "FLOW", (max(block_ids) + 1) if block_ids else 30, 1536, quant)
+    # 6) Wan 2.x (Wan 2.1 & Wan 2.2 TI2V-5B)
+    is_wan_meta = str(meta.get("general.architecture", "")).lower() == "wan"
+    pe_k = _find_key("patch_embedding.weight")
+    if is_wan_meta or "wan" in name_l or any("blocks.0.cross_attn.k.weight" in k for k in keys):
+        block_ids = {
+            int(k.split("blocks.")[1].split(".")[0])
+            for k in keys
+            if "blocks." in k and k.split("blocks.")[1].split(".")[0].isdigit()
+        }
+        n_blk = (max(block_ids) + 1) if block_ids else 30
+        h_dim = 1536
+        in_ch = 0
+        if pe_k is not None:
+            pe_shp = tensors[pe_k].get("shape", [])
+            if len(pe_shp) >= 2:
+                h_dim = int(pe_shp[0])
+                in_ch = int(pe_shp[1])
+        else:
+            for probe_k in ("blocks.0.cross_attn.k.weight", "blocks.0.self_attn.q.weight"):
+                found_k = _find_key(probe_k)
+                if found_k is not None:
+                    shp = tensors[found_k].get("shape", [])
+                    if len(shp) >= 2:
+                        h_dim = int(shp[0])
+                        break
+        is_wan22 = in_ch == 48 or "2.2" in name_l or "wan22" in name_l or h_dim == 3072
+        if is_wan22:
+            return (
+                "Wan 2.2 TI2V-5B Video DiT",
+                "wan",
+                "Wan 2.2 TI2V-5B (48-ch)" if in_ch == 48 or "ti2v" in name_l else "Wan 2.2",
+                "FLOW (Rectified Flow, shift=5.0)",
+                n_blk,
+                h_dim,
+                quant,
+            )
+        return ("Wan 2.x Video DiT", "wan", "Wan 2.1/2.2", "FLOW", n_blk, h_dim, quant)
 
     # 7) Fallback to caller's family_hint (e.g., live Diffusers repo ID with no local safetensors header)
     if family_hint:
@@ -330,6 +411,8 @@ def _detect_architecture(
             return ("SDXL UNet + Dual CLIP (Loaded Pipeline)", "sdxl", "SDXL 1.0 Fine-Tune", "Epsilon (eps)", 70, 2048, quant)
         if "cosmos" in fh:
             return ("Cosmos-Predict2 Video2World DiT (Loaded Pipeline)", "cosmos_video", "Video2World 2B", "FLOW (Cosmos RFlow)", 28, 2048, quant)
+        if "wan22" in fh:
+            return ("Wan 2.2 TI2V-5B Video DiT (Loaded Pipeline)", "wan", "Wan 2.2 TI2V-5B (48-ch)", "FLOW (Rectified Flow, shift=5.0)", 30, 3072, quant)
         if "wan" in fh:
             return ("Wan 2.x Video DiT (Loaded Pipeline)", "wan", "Wan 2.1/2.2", "FLOW", 30, 1536, quant)
         if "flux" in fh:
@@ -434,7 +517,8 @@ def profile_cross_attn_blocks_from_file(path: Path, family: str, max_blocks: int
 
 def profile_cross_attn_blocks_from_pipe(pipe: Any, max_blocks: int = 32) -> list[BlockWeightStat]:
     """Fast per-block W_k / W_v energy & effective-rank profiling from an already-loaded pipeline."""
-    from xray import discover_cross_attn_layers
+    import torch
+    from xray import discover_cross_attn_layers, materialize_linear_weight
 
     layers = discover_cross_attn_layers(pipe)
     if not layers:
@@ -446,8 +530,8 @@ def profile_cross_attn_blocks_from_pipe(pipe: Any, max_blocks: int = 32) -> list
     stats: list[BlockWeightStat] = []
     for info in layers:
         try:
-            wk = info.to_k.weight.detach().float().cpu().numpy()
-            wv = info.to_v.weight.detach().float().cpu().numpy()
+            wk = materialize_linear_weight(info.to_k, device="cpu", dtype=torch.float32).numpy()
+            wv = materialize_linear_weight(info.to_v, device="cpu", dtype=torch.float32).numpy()
         except Exception:
             continue
         if wk.ndim != 2 or wv.ndim != 2:
@@ -458,6 +542,7 @@ def profile_cross_attn_blocks_from_pipe(pipe: Any, max_blocks: int = 32) -> list
         comb = 0.5 * (k_rms + v_rms) * math.log1p(eff_r)
         short = info.name.replace("model.diffusion_model.", "")[-22:]
         stats.append(BlockWeightStat(info.index, short, k_rms, v_rms, eff_r, comb))
+        del wk, wv
     return stats
 
 
@@ -564,6 +649,42 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
         if "V-Prediction" in rep.prediction_type:
             rep.warnings.append("V-PREDICTION checkpoint detected: add ModelSamplingDiscrete (sampling='v_prediction', zsnr=True) in ComfyUI!")
 
+    elif fam == "wan":
+        is_wan22 = "2.2" in sub_l or rep.hidden_dim >= 3072
+        rep.resolution_multiple = 32 if is_wan22 else 16
+        if is_wan22:
+            rep.recommended_resolutions = [
+                ("720p Landscape", "1280×704 (32px aligned, 48-ch VAE 16× spatial + 2× patch)"),
+                ("480p Fast", "832×480 (32px aligned — fast 16 GB VRAM preview/render)"),
+                ("Square", "704×704 (32px aligned)"),
+            ]
+            rep.recommended_cfg = "4.0–6.0 (5.0 sweet spot for Wan 2.2 TI2V-5B)"
+            rep.recommended_sampler = "euler / unipc + flow shift=5.0 (20–30 steps)"
+            rep.clip_skip_advice = "DO NOT USE CLIP Skip (Wan 2.2 encodes prompts with UMT5-XXL projected through text_fc1/text_fc2)."
+            rep.slg_advice = (
+                "OPTIONAL: Skip-Layer Guidance on mid-blocks can boost motion contrast; keep OFF for baseline TI2V fidelity."
+            )
+            rep.warnings.append("Wan 2.2 TI2V-5B requires 32px-aligned dimensions and the 48-channel wan2.2_vae.safetensors decoder.")
+        else:
+            rep.recommended_resolutions = [
+                ("480p Landscape", "832×480 (16px aligned)"),
+                ("720p Landscape", "1280×720 (16px aligned)"),
+                ("Square", "640×640"),
+            ]
+            rep.recommended_cfg = "4.0–6.0"
+            rep.recommended_sampler = "euler / unipc + flow shift=5.0 (20–30 steps)"
+            rep.clip_skip_advice = "DO NOT USE CLIP Skip (Wan uses UMT5-XXL)."
+            rep.slg_advice = "Keep OFF unless tuning mid-block guidance."
+        rep.prompt_strategy = "Descriptive cinematic motion prose: subject, action, camera movement, lighting, and atmosphere."
+        rep.positive_template = (
+            "Cinematic medium shot of <subject and motion>, <camera movement>, "
+            "<lighting and atmosphere>, smooth natural motion, crisp detail"
+        )
+        rep.negative_template = (
+            "static, frozen frame, morphing, flickering, blurry, low quality, "
+            "deformed anatomy, watermark, text, jpeg artifacts"
+        )
+
     else:
         rep.resolution_multiple = 16
         rep.recommended_resolutions = [
@@ -596,13 +717,16 @@ def inspect_checkpoint(
     pipe: Any = None,
     family_hint: str | None = None,
 ) -> CheckpointForensics:
-    """Inspect any local `.safetensors` checkpoint and return full forensic + tuning recommendations."""
+    """Inspect any local `.safetensors` or `.gguf` checkpoint and return full forensic + tuning recommendations."""
     p = Path(path)
     size_gb = p.stat().st_size / (1024**3) if p.is_file() else 0.0
     tensors: dict[str, dict[str, Any]] = {}
     meta: dict[str, Any] = {}
-    if p.is_file() and p.suffix.lower() == ".safetensors":
+    suf = p.suffix.lower()
+    if p.is_file() and suf == ".safetensors":
         tensors, meta = read_safetensors_header(p)
+    elif p.is_file() and suf == ".gguf":
+        tensors, meta = read_gguf_forensics_header(p)
 
     dtype_summary: dict[str, int] = {}
     total_params = 0
@@ -644,30 +768,31 @@ def inspect_checkpoint(
 
 
 def _cli() -> None:
-    ap = argparse.ArgumentParser(description="Inspect local diffusion .safetensors weights & generate optimal prompting/CFG/resolution sheets.")
-    ap.add_argument("targets", nargs="*", help="One or more .safetensors files or directories to inspect")
+    ap = argparse.ArgumentParser(description="Inspect local diffusion .safetensors/.gguf weights & generate optimal prompting/CFG/resolution sheets.")
+    ap.add_argument("targets", nargs="*", help="One or more .safetensors/.gguf files or directories to inspect")
     ap.add_argument("--all", action="store_true", help="Scan all default ComfyUI + Magic Mirror model folders")
     ap.add_argument("--weights", action="store_true", help="Stream cross-attention W_k/W_v weights on CPU to profile per-block energy & SLG blocks")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead of formatted text")
     args = ap.parse_args()
 
+    valid_exts = {".safetensors", ".gguf"}
     files: list[Path] = []
     if args.all or not args.targets:
         for d in DEFAULT_MODEL_SCAN_DIRS:
             if d.is_dir():
                 for f in sorted(d.iterdir()):
-                    if f.is_file() and f.suffix.lower() == ".safetensors":
+                    if f.is_file() and f.suffix.lower() in valid_exts:
                         if f.name not in {x.name for x in files}:
                             files.append(f)
     for t in args.targets:
         p = Path(t)
         if p.is_dir():
-            files.extend(sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors"))
+            files.extend(sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in valid_exts))
         elif p.is_file():
             files.append(p)
 
     if not files:
-        print("No .safetensors files found. Pass a file path or use --all.")
+        print("No .safetensors or .gguf files found. Pass a file path or use --all.")
         return
 
     reports = [inspect_checkpoint(f, profile_weights=args.weights) for f in files]
