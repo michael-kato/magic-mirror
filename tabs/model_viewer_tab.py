@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -37,7 +38,7 @@ from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictiona
 from xray import ConceptXRayResult
 
 from .common import BaseWorkspaceTab, pil_to_qpixmap
-from .widgets import InfernoLegendBar, XRayHeatmapWidget
+from .widgets import EmptyStateOverlay, InfernoLegendBar, XRayHeatmapWidget
 
 
 class ModelViewerTab(BaseWorkspaceTab):
@@ -236,9 +237,9 @@ class ModelViewerTab(BaseWorkspaceTab):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(7)
 
-        canvas_frame = QFrame()
-        canvas_frame.setObjectName("Canvas3DFrame")
-        cf_lay = QVBoxLayout(canvas_frame)
+        self.canvas_frame = QFrame()
+        self.canvas_frame.setObjectName("Canvas3DFrame")
+        cf_lay = QVBoxLayout(self.canvas_frame)
         cf_lay.setContentsMargins(0, 0, 0, 0)
         cf_lay.setSpacing(0)
 
@@ -247,7 +248,34 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.canvas.hover_changed.connect(self._on_hover_changed)
         self.canvas.probe_dropped.connect(self._on_probe_dropped)
         self.canvas.viewport_settled.connect(self._on_viewport_settled)
+        self.canvas.installEventFilter(self)
         cf_lay.addWidget(self.canvas, 1)
+
+        # Compact floating top-center Demo Preview pill mounted directly over the 3D canvas.
+        # Only its compact rounded rect receives pointer events; outside clicks pass straight to canvas.
+        self.demo_pill = QFrame(self.canvas)
+        self.demo_pill.setObjectName("DemoPreviewPill")
+        dp_lay = QHBoxLayout(self.demo_pill)
+        dp_lay.setContentsMargins(12, 6, 8, 6)
+        dp_lay.setSpacing(10)
+
+        self.lbl_demo_badge = QLabel("DEMO PREVIEW")
+        self.lbl_demo_badge.setObjectName("DemoBadge")
+        self.lbl_demo_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        self.lbl_demo_text = QLabel("Showing sample concepts — scan a model to map real weights")
+        self.lbl_demo_text.setObjectName("DemoPillText")
+        self.lbl_demo_text.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+        self.btn_demo_scan = QPushButton("Scan Model")
+        self.btn_demo_scan.setObjectName("DemoPillActionBtn")
+        self.btn_demo_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_demo_scan.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_demo_scan.clicked.connect(self.scan_requested.emit)
+
+        dp_lay.addWidget(self.lbl_demo_badge)
+        dp_lay.addWidget(self.lbl_demo_text)
+        dp_lay.addWidget(self.btn_demo_scan)
 
         # Subtle bottom hint strip inside 3D frame
         hint_bar = QFrame()
@@ -274,19 +302,22 @@ class ModelViewerTab(BaseWorkspaceTab):
         prev_hdr = QHBoxLayout()
         lbl_p = QLabel("Live Visual Snippet")
         lbl_p.setObjectName("SectionTitle")
-        self.lbl_tier_badge = QLabel("No Preview")
+        self.lbl_tier_badge = QLabel("Demo Preview")
         self.lbl_tier_badge.setObjectName("StatusPill")
         prev_hdr.addWidget(lbl_p)
         prev_hdr.addStretch(1)
         prev_hdr.addWidget(self.lbl_tier_badge)
         sl.addLayout(prev_hdr)
 
-        self.lbl_preview = QLabel("Click any word or glowing node in 3D\nto resolve its image snippet here.")
+        self.lbl_preview = QLabel(
+            "Demo Preview Active — Click Scan Model to map real embeddings and resolve live 3D snippets."
+        )
         self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview.setWordWrap(True)
         self.lbl_preview.setMinimumSize(240, 240)
         self.lbl_preview.setMaximumHeight(270)
         self.lbl_preview.setStyleSheet(
-            "background-color: #070a12; border: 1px solid #222b44; border-radius: 10px; color: #6c7a9c; font-size: 12px;"
+            "background-color: #070a12; border: 1px solid #222b44; border-radius: 10px; color: #6c7a9c; font-size: 12px; padding: 12px;"
         )
         sl.addWidget(self.lbl_preview)
 
@@ -396,7 +427,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.list_matches.itemClicked.connect(self._on_match_clicked)
         sl.addWidget(self.list_matches, 1)
 
-        splitter.addWidget(canvas_frame)
+        splitter.addWidget(self.canvas_frame)
         splitter.addWidget(side)
         splitter.setSizes([1060, 340])
         p3d_lay.addWidget(splitter, 1)
@@ -405,6 +436,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.subview_stack.addWidget(self._build_subview_xray())
         self.subview_stack.addWidget(self._build_subview_model_dictionary())
         root.addWidget(self.subview_stack, 1)
+        self._sync_demo_state()
+        self._sync_empty_overlays()
 
     def _switch_subview(self, idx: int) -> None:
         if 0 <= idx < self.subview_stack.count():
@@ -465,13 +498,28 @@ class ModelViewerTab(BaseWorkspaceTab):
         leg_row.addWidget(l_hint)
         ll.addLayout(leg_row)
 
+        self.xray_view_stack = QStackedWidget()
+        self.xray_empty_overlay = EmptyStateOverlay(
+            badge="READY TO SCAN",
+            title="2D Brain X-Ray",
+            body="Enter a concept word above and scan cross-attention heads to visualize where the concept lives across every layer.",
+            action_text="Scan X-Ray",
+            hint="Left-click/drag shrinks hot heads (strictly negative) · Right-click/drag restores heads to 1.00.",
+            action_object_name="PrimaryBtn",
+        )
+        self.xray_empty_overlay.action_clicked.connect(self._on_scan_xray_clicked)
+
         self.xray_scroll = QScrollArea()
         self.xray_scroll.setWidgetResizable(True)
         self.xray_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.xray_heatmap = XRayHeatmapWidget()
         self.xray_heatmap.cell_sculpted.connect(self._on_heatmap_cell_sculpted)
         self.xray_scroll.setWidget(self.xray_heatmap)
-        ll.addWidget(self.xray_scroll, 1)
+
+        self.xray_view_stack.addWidget(self.xray_empty_overlay)
+        self.xray_view_stack.addWidget(self.xray_scroll)
+        self.xray_view_stack.setCurrentWidget(self.xray_empty_overlay)
+        ll.addWidget(self.xray_view_stack, 1)
 
         # Right: Strictly-Negative Region Sculptor + Top 6 Hottest Regions
         right_panel = QFrame()
@@ -600,9 +648,25 @@ class ModelViewerTab(BaseWorkspaceTab):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(7)
 
+        self.dict_list_stack = QStackedWidget()
+        self.dict_list_stack.setMinimumWidth(340)
+        self.dict_empty_overlay = EmptyStateOverlay(
+            badge="NOT DECODED",
+            title="Model Dictionary",
+            body="Reverse-map cross-attention K/V weights (SVD) into the model's own vocabulary — no prompt required.",
+            action_text="Decode Model",
+            hint="Carve unwanted axes or shrink individual attention heads after decoding.",
+            action_object_name="PrimaryBtn",
+        )
+        self.dict_empty_overlay.action_clicked.connect(self._on_decode_dict_clicked)
+
         self.list_dict_heads = QListWidget()
         self.list_dict_heads.setMinimumWidth(340)
         self.list_dict_heads.currentRowChanged.connect(self._on_dict_head_selected)
+
+        self.dict_list_stack.addWidget(self.dict_empty_overlay)
+        self.dict_list_stack.addWidget(self.list_dict_heads)
+        self.dict_list_stack.setCurrentWidget(self.dict_empty_overlay)
 
         detail_box = QGroupBox("Selected Head — Top 3 Weight Axes")
         d_lay = QVBoxLayout(detail_box)
@@ -650,7 +714,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             )
         d_lay.addStretch(1)
 
-        splitter.addWidget(self.list_dict_heads)
+        splitter.addWidget(self.dict_list_stack)
         splitter.addWidget(detail_box)
         splitter.setSizes([520, 680])
         lay.addWidget(splitter, 1)
@@ -671,13 +735,64 @@ class ModelViewerTab(BaseWorkspaceTab):
     def stop_timers(self) -> None:
         self.canvas.pause_timers()
 
+    def eventFilter(self, watched: Any, event: Any) -> bool:
+        if watched is self.canvas and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self._position_demo_pill()
+        return super().eventFilter(watched, event)
+
+    def _is_active_3d_mode_demo(self) -> bool:
+        mode = getattr(self.canvas, "view_mode", "embedding")
+        if mode == "layers":
+            return self._dict_res is None and self._xray_res is None
+        return self._atlas is None and self._galaxy is None
+
+    def _position_demo_pill(self) -> None:
+        if not hasattr(self, "demo_pill") or not hasattr(self, "canvas"):
+            return
+        avail_w = max(240, self.canvas.width() - 28)
+        self.demo_pill.setMaximumWidth(avail_w)
+        self.demo_pill.adjustSize()
+        pill_w = min(self.demo_pill.sizeHint().width(), avail_w)
+        pill_h = max(self.demo_pill.sizeHint().height(), self.demo_pill.minimumSizeHint().height())
+        self.demo_pill.resize(pill_w, pill_h)
+        x = max(14, (self.canvas.width() - pill_w) // 2)
+        self.demo_pill.move(x, 14)
+
+    def _sync_demo_state(self) -> None:
+        is_demo = self._is_active_3d_mode_demo()
+        mode = getattr(self.canvas, "view_mode", "embedding")
+        if mode == "layers":
+            self.lbl_demo_text.setText("Showing sample layers — scan a model to map real weights")
+        else:
+            self.lbl_demo_text.setText("Showing sample concepts — scan a model to map real weights")
+        self.demo_pill.setVisible(is_demo)
+        if is_demo:
+            self._position_demo_pill()
+            self.demo_pill.raise_()
+
+        if self._selected_info is None or self._selected_info.get("is_demo"):
+            self._show_preview_image(None, "Demo Preview" if is_demo else "No Preview")
+
+    def _sync_empty_overlays(self) -> None:
+        if hasattr(self, "xray_view_stack"):
+            self.xray_view_stack.setCurrentWidget(
+                self.xray_empty_overlay if self._xray_res is None else self.xray_scroll
+            )
+        if hasattr(self, "dict_list_stack"):
+            self.dict_list_stack.setCurrentWidget(
+                self.dict_empty_overlay if self._dict_res is None else self.list_dict_heads
+            )
+
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
         self.canvas.set_generating(busy)
         self.btn_scan.setEnabled(not busy)
+        self.btn_demo_scan.setEnabled(not busy)
         self.btn_search.setEnabled(not busy)
         self.btn_xray_scan.setEnabled(not busy)
         self.btn_dict_decode.setEnabled(not busy)
+        self.xray_empty_overlay.set_action_enabled(not busy)
+        self.dict_empty_overlay.set_action_enabled(not busy)
         self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
 
     def on_model_loaded(self, _status: dict[str, Any]) -> None:
@@ -690,13 +805,15 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._selected_dict_entry = None
         self.canvas.clear_snippets()
         self.canvas.set_atlas(None)
+        self.canvas.set_scene_data(None, None, None, self.engine.sculptor.head_scales, set(), atlas=None)
         self.list_matches.clear()
         self.xray_heatmap.set_data(None, self.engine.sculptor.head_scales)
         self.list_top_regions.clear()
         self.list_dict_heads.clear()
         self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
         self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
-        self._show_preview_image(None, "No Preview")
+        self._sync_empty_overlays()
+        self._sync_demo_state()
 
     def set_scan_results(
         self,
@@ -725,6 +842,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.btn_resolve_visible.setEnabled(not self._busy)
             if self.chk_auto_resolve.isChecked() and not self._busy:
                 self._request_resolve_visible(limit=4, is_background=True)
+        self._sync_demo_state()
 
     def set_heatmap_results(
         self,
@@ -745,12 +863,24 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.canvas.focus_word(q)
             if self.chk_auto_resolve.isChecked() and not self._busy:
                 self._request_resolve_visible(limit=4, is_background=True)
+        self._sync_demo_state()
 
     def set_xray_2d_result(self, res: ConceptXRayResult) -> None:
         self._xray_res = res
         self.xray_heatmap.set_data(res, self.engine.sculptor.head_scales)
+        if self.canvas.xray_res is not res:
+            self.canvas.set_scene_data(
+                self._dict_res,
+                res,
+                self._galaxy,
+                self.engine.sculptor.head_scales,
+                self.canvas.erased_words,
+                atlas=self._atlas,
+            )
         self._refresh_top_regions_list()
         self._update_shrunk_summary()
+        self._sync_empty_overlays()
+        self._sync_demo_state()
 
     def set_dictionary_result(self, res: ModelDictionaryResult) -> None:
         self._dict_res = res
@@ -758,7 +888,18 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_dict_meta.setText(
             f"{mode_lbl} · {res.vocab_size:,} words · {len(res.entries)} heads · dim {res.text_dim}"
         )
+        if self.canvas.dict_res is not res:
+            self.canvas.set_scene_data(
+                res,
+                self._xray_res,
+                self._galaxy,
+                self.engine.sculptor.head_scales,
+                self.canvas.erased_words,
+                atlas=self._atlas,
+            )
         self._refresh_dict_list()
+        self._sync_empty_overlays()
+        self._sync_demo_state()
 
     def sync_sculpt_state(self, head_scales: dict[tuple[int, int], float], erased_words: set[str]) -> None:
         self.canvas.set_scene_data(self._dict_res, self._xray_res, self._galaxy, head_scales, erased_words, atlas=self._atlas)
@@ -797,6 +938,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _switch_mode(self, mode: str) -> None:
         self.canvas.set_view_mode(mode)
+        self._sync_demo_state()
         if mode == "neighborhood" and self._atlas is not None and self.canvas.nbr_indices is None:
             # Build a neighborhood around currently selected word or hottest concept
             q = self.edit_search.text().strip()
@@ -813,9 +955,6 @@ class ModelViewerTab(BaseWorkspaceTab):
     def _on_search_submit(self) -> None:
         q = self.edit_search.text().strip()
         mode = str(self.combo_heat_mode.currentData() or "combined")
-        if self._atlas is None and getattr(self.engine, "pipe", None) is None:
-            self.toast_requested.emit("Load a model first to search its 3D embeddings")
-            return
         self.search_heatmap_requested.emit(q, mode)
 
     def _on_heat_mode_changed(self) -> None:
@@ -909,9 +1048,19 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _show_preview_image(self, pil_img: Image.Image | None, badge: str) -> None:
         self.lbl_tier_badge.setText(badge)
+        is_demo_badge = badge == "Demo Preview"
+        if self.lbl_tier_badge.property("demo") != is_demo_badge:
+            self.lbl_tier_badge.setProperty("demo", is_demo_badge)
+            self.lbl_tier_badge.style().unpolish(self.lbl_tier_badge)
+            self.lbl_tier_badge.style().polish(self.lbl_tier_badge)
         if pil_img is None:
             self.lbl_preview.setPixmap(QPixmap())
-            self.lbl_preview.setText("Click any word or glowing node in 3D\nto resolve its image snippet here.")
+            if is_demo_badge:
+                self.lbl_preview.setText(
+                    "Demo Preview Active — Click Scan Model to map real embeddings and resolve live 3D snippets."
+                )
+            else:
+                self.lbl_preview.setText("Click any word or glowing node in 3D\nto resolve its image snippet here.")
             return
         pix = pil_to_qpixmap(pil_img).scaled(
             246, 246, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -943,7 +1092,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.lbl_weight_m.setText("Weight Energy: —")
             for b in (self.btn_resolve_one, self.btn_refine_crisp, self.btn_send_img, self.btn_send_vid, self.btn_erase):
                 b.setEnabled(False)
-            self._show_preview_image(None, "No Preview")
+            self._show_preview_image(None, "Demo Preview" if self._is_active_3d_mode_demo() else "No Preview")
             return
 
         if info.get("is_demo"):
@@ -951,7 +1100,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.lbl_sel_sub.setText("Load a model and click Scan Model to map real weights & resolve image snippets.")
             for b in (self.btn_resolve_one, self.btn_refine_crisp, self.btn_send_img, self.btn_send_vid, self.btn_erase):
                 b.setEnabled(False)
-            self._show_preview_image(None, "Demo")
+            self._show_preview_image(None, "Demo Preview")
             return
 
         has_model = getattr(self.engine, "pipe", None) is not None
@@ -1109,7 +1258,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         mid = str(getattr(self.engine, "model_id", "") or "")
         n = clear_snippet_cache(mid if mid else None)
         self.canvas.clear_snippets()
-        self._show_preview_image(None, "Cleared")
+        self._show_preview_image(None, "Demo Preview" if self._is_active_3d_mode_demo() else "Cleared")
         self.toast_requested.emit(f"Cleared {n} cached 3D image snippets")
 
     # ------------------------------------------------------------------
@@ -1123,9 +1272,6 @@ class ModelViewerTab(BaseWorkspaceTab):
         if not word:
             self.toast_requested.emit("Enter a concept word to X-Ray scan")
             self.edit_xray_word.setFocus()
-            return
-        if getattr(self.engine, "pipe", None) is None:
-            self.toast_requested.emit("Load a model first before X-Ray scanning")
             return
         self.scan_xray_2d_requested.emit(word, self.edit_xray_base.text().strip())
 
@@ -1201,9 +1347,6 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_decode_dict_clicked(self) -> None:
         if self._busy:
-            return
-        if getattr(self.engine, "pipe", None) is None:
-            self.toast_requested.emit("Load a model first before decoding its dictionary")
             return
         mode = str(self.combo_dict_mode.currentData() or "concept_atlas")
         self.decode_dictionary_requested.emit(mode)

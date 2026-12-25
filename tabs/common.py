@@ -157,6 +157,87 @@ QGroupBox::title {
     color: #ffdad6;
     font-weight: 600;
 }
+#StatusPill[demo="true"] {
+    background-color: rgba(255, 185, 95, 32);
+    border: 1px solid rgba(255, 185, 95, 96);
+    color: #ffb95f;
+    font-weight: 600;
+}
+#DemoPreviewPill {
+    background-color: rgba(16, 20, 32, 232);
+    border: 1px solid rgba(70, 224, 205, 115);
+    border-radius: 18px;
+}
+#DemoBadge {
+    background-color: rgba(255, 185, 95, 32);
+    border: 1px solid rgba(255, 185, 95, 96);
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: #ffb95f;
+}
+#DemoPillText {
+    font-size: 12px;
+    color: #e9eef8;
+    background: transparent;
+}
+#DemoPillActionBtn {
+    background-color: #14b8a6;
+    border: 1px solid #46e0cd;
+    border-radius: 12px;
+    padding: 4px 13px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #042420;
+}
+#DemoPillActionBtn:hover:enabled {
+    background-color: #46e0cd;
+    border-color: #71f8e4;
+    color: #031e1a;
+}
+#DemoPillActionBtn:disabled {
+    background-color: #163033;
+    border-color: #24484d;
+    color: #6b8b89;
+}
+#EmptyStateOverlay {
+    background-color: #0b0e18;
+    border: 1px solid #20283e;
+    border-radius: 9px;
+}
+#EmptyStateCard {
+    background-color: #101420;
+    border: 1px solid #222b44;
+    border-radius: 14px;
+}
+#EmptyStateBadge {
+    background-color: rgba(70, 224, 205, 24);
+    border: 1px solid rgba(70, 224, 205, 90);
+    border-radius: 9px;
+    padding: 2px 10px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    color: #68f0df;
+}
+#EmptyStateTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #f0f4ff;
+    background: transparent;
+}
+#EmptyStateBody {
+    font-size: 12px;
+    color: #9ba8c6;
+    background: transparent;
+}
+#EmptyStateHint {
+    font-size: 11px;
+    color: #7583a3;
+    background: transparent;
+}
 #ErrorBanner {
     background-color: #271018;
     border: 1px solid #b81d48;
