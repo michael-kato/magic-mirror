@@ -904,14 +904,15 @@ class DiffusionEngine:
                         pipe.enable_attention_slicing("auto")
                     except Exception:
                         pass
-                if hasattr(pipe, "enable_vae_slicing"):
+                vae = getattr(pipe, "vae", None)
+                if vae is not None and hasattr(vae, "enable_slicing"):
                     try:
-                        pipe.enable_vae_slicing()
+                        vae.enable_slicing()
                     except Exception:
                         pass
-                if is_dit and hasattr(pipe, "enable_vae_tiling"):
+                if is_dit and vae is not None and hasattr(vae, "enable_tiling"):
                     try:
-                        pipe.enable_vae_tiling()
+                        vae.enable_tiling()
                     except Exception:
                         pass
                 if hasattr(pipe, "set_progress_bar_config"):
