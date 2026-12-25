@@ -27,8 +27,11 @@ from .wan_vae import (
     CACHE_T,
     AttentionBlock as WanAttentionBlock,
     CausalConv3d as WanCausalConv3d,
+    ResidualBlock as WanResidualBlock,
     RMSNormChannel as WanRMSNorm,
-    _next_causal_cache,
+    _WanLatentFormat,
+    _apply_causal_conv,
+    _project_latent_to_rgb_u8,
 )
 
 # Official Wan 2.2 48-channel latent -> RGB projection (true-color live previews)
@@ -101,10 +104,7 @@ WAN22_LATENTS_STD: tuple[float, ...] = (
     0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
 )
 
-_RGB48_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-
-
-class Wan22LatentFormat:
+class Wan22LatentFormat(_WanLatentFormat):
     latent_channels = 48
     latent_dimensions = 3
     spacial_downscale_ratio = 16
@@ -114,22 +114,6 @@ class Wan22LatentFormat:
         self.mean = torch.tensor(WAN22_LATENTS_MEAN, dtype=torch.float32).view(1, 48, 1, 1, 1)
         self.std = torch.tensor(WAN22_LATENTS_STD, dtype=torch.float32).view(1, 48, 1, 1, 1)
 
-    def process_in(self, latent: torch.Tensor) -> torch.Tensor:
-        mean = self.mean.to(device=latent.device, dtype=latent.dtype)
-        std = self.std.to(device=latent.device, dtype=latent.dtype)
-        if latent.ndim == 4:
-            mean = mean.squeeze(2)
-            std = std.squeeze(2)
-        return (latent - mean) / std
-
-    def process_out(self, latent: torch.Tensor) -> torch.Tensor:
-        mean = self.mean.to(device=latent.device, dtype=latent.dtype)
-        std = self.std.to(device=latent.device, dtype=latent.dtype)
-        if latent.ndim == 4:
-            mean = mean.squeeze(2)
-            std = std.squeeze(2)
-        return latent * std + mean
-
 
 def latent_to_rgb_48ch_pils(
     latents: torch.Tensor,
@@ -138,26 +122,10 @@ def latent_to_rgb_48ch_pils(
     max_preview_side: int = 320,
 ) -> list[Image.Image]:
     """Ultra-fast (<0.5 ms) true-color Wan 2.2 48-channel latent preview."""
-    x = latents.detach()
-    if x.ndim == 5:
-        x = x[:, :, 0]
-    xf = x.float()
-    dev_key = str(xf.device)
-    cached = _RGB48_CACHE.get(dev_key)
-    if cached is None:
-        mat = torch.tensor(WAN22_LATENT_RGB_48CH, device=xf.device, dtype=torch.float32)
-        bias = torch.tensor(WAN22_LATENT_RGB_BIAS, device=xf.device, dtype=torch.float32).view(1, 3, 1, 1)
-        cached = (mat, bias)
-        _RGB48_CACHE[dev_key] = cached
-    mat, bias = cached
-    rgb = torch.einsum("bchw,cd->bdhw", xf, mat) + bias
-    rgb = ((rgb + 1.0) * 0.5).clamp_(0.0, 1.0)
-    scale = min(1.0, float(max_preview_side) / max(1.0, float(max(width, height))))
-    pw = max(64, int(round(width * scale)))
-    ph = max(64, int(round(height * scale)))
-    if rgb.shape[-2] != ph or rgb.shape[-1] != pw:
-        rgb = F.interpolate(rgb, size=(ph, pw), mode="bilinear", align_corners=False)
-    arr = rgb.mul_(255.0).round_().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+    z = latents[:, :, 0] if latents.ndim == 5 else latents
+    arr = _project_latent_to_rgb_u8(
+        z, WAN22_LATENT_RGB_48CH, WAN22_LATENT_RGB_BIAS, width, height, max_preview_side
+    ).cpu().numpy()
     return [Image.fromarray(f, mode="RGB") for f in arr]
 
 
@@ -168,25 +136,13 @@ def latent_video_to_rgb_48ch_u8_gpu(
     max_preview_side: int = 320,
 ) -> torch.Tensor:
     """Fast GPU 5D -> `(B, T, ph, pw, 3)` uint8 preview for async video frame presenter."""
-    xf = latents_5d.detach().float()
-    b, c, t, lh, lw = xf.shape
-    dev_key = str(xf.device)
-    cached = _RGB48_CACHE.get(dev_key)
-    if cached is None:
-        mat = torch.tensor(WAN22_LATENT_RGB_48CH, device=xf.device, dtype=torch.float32)
-        bias = torch.tensor(WAN22_LATENT_RGB_BIAS, device=xf.device, dtype=torch.float32).view(1, 3, 1, 1)
-        cached = (mat, bias)
-        _RGB48_CACHE[dev_key] = cached
-    mat, bias = cached
-    flat = xf.permute(0, 2, 1, 3, 4).reshape(b * t, c, lh, lw)
-    rgb = torch.einsum("bchw,cd->bdhw", flat, mat) + bias
-    rgb = ((rgb + 1.0) * 0.5).clamp_(0.0, 1.0)
-    scale = min(1.0, float(max_preview_side) / max(1.0, float(max(width, height))))
-    pw = max(64, int(round(width * scale)))
-    ph = max(64, int(round(height * scale)))
-    if rgb.shape[-2] != ph or rgb.shape[-1] != pw:
-        rgb = F.interpolate(rgb, size=(ph, pw), mode="bilinear", align_corners=False)
-    return rgb.mul_(255.0).round_().to(torch.uint8).permute(0, 2, 3, 1).reshape(b, t, ph, pw, 3).contiguous()
+    b, c, t, lh, lw = latents_5d.shape
+    flat = latents_5d.detach().permute(0, 2, 1, 3, 4).reshape(b * t, c, lh, lw)
+    rgb_u8 = _project_latent_to_rgb_u8(
+        flat, WAN22_LATENT_RGB_48CH, WAN22_LATENT_RGB_BIAS, width, height, max_preview_side
+    )
+    ph, pw = rgb_u8.shape[1], rgb_u8.shape[2]
+    return rgb_u8.reshape(b, t, ph, pw, 3).contiguous()
 
 
 def patchify_5d(x: torch.Tensor, patch_size: int = 2) -> torch.Tensor:
@@ -315,34 +271,6 @@ class Wan22Resample(nn.Module):
         return x
 
 
-class Wan22ResidualBlock(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int) -> None:
-        super().__init__()
-        self.residual = nn.Sequential(
-            WanRMSNorm(in_dim, images=False),
-            nn.SiLU(),
-            WanCausalConv3d(in_dim, out_dim, 3, padding=1),
-            WanRMSNorm(out_dim, images=False),
-            nn.SiLU(),
-            nn.Identity(),  # index 5 matches checkpoint dropout slot
-            WanCausalConv3d(out_dim, out_dim, 3, padding=1),
-        )
-        self.shortcut: nn.Module = WanCausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
-
-    def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
-        h = self.shortcut(x)
-        for layer in self.residual:
-            if isinstance(layer, WanCausalConv3d) and feat_cache is not None and feat_idx is not None:
-                idx = feat_idx[0]
-                cache_x = _next_causal_cache(feat_cache[idx], x).clone()
-                x = layer(x, feat_cache[idx])
-                feat_cache[idx] = cache_x
-                feat_idx[0] += 1
-            else:
-                x = layer(x)
-        return x + h
-
-
 class Wan22DownResidualBlock(nn.Module):
     def __init__(self, in_dim: int, out_dim: int, num_res: int, temporal_down: bool, down_flag: bool) -> None:
         super().__init__()
@@ -350,7 +278,7 @@ class Wan22DownResidualBlock(nn.Module):
         layers: list[nn.Module] = []
         cur = in_dim
         for _ in range(num_res):
-            layers.append(Wan22ResidualBlock(cur, out_dim))
+            layers.append(WanResidualBlock(cur, out_dim))
             cur = out_dim
         if down_flag:
             layers.append(Wan22Resample(out_dim, "downsample3d" if temporal_down else "downsample2d"))
@@ -372,7 +300,7 @@ class Wan22UpResidualBlock(nn.Module):
         layers: list[nn.Module] = []
         cur = in_dim
         for _ in range(num_res):
-            layers.append(Wan22ResidualBlock(cur, out_dim))
+            layers.append(WanResidualBlock(cur, out_dim))
             cur = out_dim
         if up_flag:
             layers.append(Wan22Resample(out_dim, "upsample3d" if temporal_up else "upsample2d"))
@@ -413,9 +341,9 @@ class Wan22Encoder3d(nn.Module):
         self.downsamples = nn.Sequential(*downs)
         out_dim = dims[-1]
         self.middle = nn.Sequential(
-            Wan22ResidualBlock(out_dim, out_dim),
+            WanResidualBlock(out_dim, out_dim),
             WanAttentionBlock(out_dim),
-            Wan22ResidualBlock(out_dim, out_dim),
+            WanResidualBlock(out_dim, out_dim),
         )
         self.head = nn.Sequential(
             WanRMSNorm(out_dim, images=False),
@@ -424,25 +352,14 @@ class Wan22Encoder3d(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
-        if feat_cache is not None and feat_idx is not None:
-            idx = feat_idx[0]
-            cache_x = _next_causal_cache(feat_cache[idx], x).clone()
-            x = self.conv1(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
-            feat_idx[0] += 1
-        else:
-            x = self.conv1(x)
+        x = _apply_causal_conv(self.conv1, x, feat_cache, feat_idx)
         for layer in self.downsamples:
             x = layer(x, feat_cache, feat_idx)
         for layer in self.middle:
-            x = layer(x, feat_cache, feat_idx) if isinstance(layer, Wan22ResidualBlock) else layer(x)
+            x = layer(x, feat_cache, feat_idx) if isinstance(layer, WanResidualBlock) else layer(x)
         for layer in self.head:
-            if isinstance(layer, WanCausalConv3d) and feat_cache is not None and feat_idx is not None:
-                idx = feat_idx[0]
-                cache_x = _next_causal_cache(feat_cache[idx], x).clone()
-                x = layer(x, feat_cache[idx])
-                feat_cache[idx] = cache_x
-                feat_idx[0] += 1
+            if isinstance(layer, WanCausalConv3d):
+                x = _apply_causal_conv(layer, x, feat_cache, feat_idx)
             else:
                 x = layer(x)
         return x
@@ -462,9 +379,9 @@ class Wan22Decoder3d(nn.Module):
         dims = [dim * u for u in (dim_mult[-1], *dim_mult[::-1])]
         self.conv1 = WanCausalConv3d(z_dim, dims[0], 3, padding=1)
         self.middle = nn.Sequential(
-            Wan22ResidualBlock(dims[0], dims[0]),
+            WanResidualBlock(dims[0], dims[0]),
             WanAttentionBlock(dims[0]),
-            Wan22ResidualBlock(dims[0], dims[0]),
+            WanResidualBlock(dims[0], dims[0]),
         )
         ups: list[nn.Module] = []
         for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
@@ -485,25 +402,14 @@ class Wan22Decoder3d(nn.Module):
         feat_idx: list[int] | None = None,
         first_chunk: bool = False,
     ) -> torch.Tensor:
-        if feat_cache is not None and feat_idx is not None:
-            idx = feat_idx[0]
-            cache_x = _next_causal_cache(feat_cache[idx], x).clone()
-            x = self.conv1(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
-            feat_idx[0] += 1
-        else:
-            x = self.conv1(x)
+        x = _apply_causal_conv(self.conv1, x, feat_cache, feat_idx)
         for layer in self.middle:
-            x = layer(x, feat_cache, feat_idx) if isinstance(layer, Wan22ResidualBlock) else layer(x)
+            x = layer(x, feat_cache, feat_idx) if isinstance(layer, WanResidualBlock) else layer(x)
         for layer in self.upsamples:
             x = layer(x, feat_cache, feat_idx, first_chunk=first_chunk)
         for layer in self.head:
-            if isinstance(layer, WanCausalConv3d) and feat_cache is not None and feat_idx is not None:
-                idx = feat_idx[0]
-                cache_x = _next_causal_cache(feat_cache[idx], x).clone()
-                x = layer(x, feat_cache[idx])
-                feat_cache[idx] = cache_x
-                feat_idx[0] += 1
+            if isinstance(layer, WanCausalConv3d):
+                x = _apply_causal_conv(layer, x, feat_cache, feat_idx)
             else:
                 x = layer(x)
         return x

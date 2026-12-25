@@ -31,11 +31,27 @@ from native_runtime.wan22_dit import (
     detect_wan22_ti2v_arch,
 )
 from native_runtime.wan22_vae import (
+    Wan22Decoder3d,
+    Wan22Encoder3d,
     Wan22LatentFormat,
+    Wan22VAE,
     latent_to_rgb_48ch_pils,
     latent_video_to_rgb_48ch_u8_gpu,
     patchify_5d,
     unpatchify_5d,
+)
+from native_runtime.wan_vae import (
+    WAN21_LATENT_RGB_16CH,
+    WAN21_LATENT_RGB_BIAS,
+    Decoder3d,
+    Encoder3d,
+    ResidualBlock,
+    Wan21LatentFormat,
+    WanVAE,
+    _RGB_PROJ_CACHE,
+    _WanLatentFormat,
+    _count_cache_layers,
+    latent_to_rgb_pils,
 )
 from resource_guard import compute_video_token_count
 
@@ -250,3 +266,170 @@ def test_flat_models_root_discovers_wan22_gguf_and_companions(tmp_path: Path, mo
     assert m["default_vae"] == str(flat_root / "wan2.2_vae.safetensors")
     assert [te["name"] for te in assets["text_encoders"]] == ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"]
     assert [v["name"] for v in assets["vaes"]] == ["wan2.2_vae.safetensors"]
+
+
+def test_wan_latent_formats_4d_and_5d_roundtrips() -> None:
+    fmt21 = Wan21LatentFormat()
+    fmt22 = Wan22LatentFormat()
+    assert isinstance(fmt21, _WanLatentFormat)
+    assert isinstance(fmt22, _WanLatentFormat)
+    assert (fmt21.latent_channels, fmt21.spacial_downscale_ratio) == (16, 8)
+    assert (fmt22.latent_channels, fmt22.spacial_downscale_ratio) == (48, 16)
+
+    for fmt, channels in ((fmt21, 16), (fmt22, 48)):
+        z4 = torch.randn(2, channels, 6, 8)
+        z4_in = fmt.process_in(z4)
+        assert z4_in.shape == z4.shape
+        assert torch.allclose(fmt.process_out(z4_in), z4, atol=1e-5)
+
+        z5 = torch.randn(2, channels, 3, 6, 8)
+        z5_in = fmt.process_in(z5)
+        assert z5_in.shape == z5.shape
+        assert torch.allclose(fmt.process_out(z5_in), z5, atol=1e-5)
+
+
+def test_wan_preview_shape_rounding_consistency_and_cache_isolation() -> None:
+    # Verify 16-ch preview uses rounded uint8 (not truncated) and matches float reference exactly.
+    # Zero latent projects to WAN21_LATENT_RGB_BIAS = (-0.1835, -0.0868, -0.3360):
+    # ((bias + 1.0) * 0.5) * 255 = (104.10375, 116.433, 84.66) -> round() gives (104, 116, 85),
+    # whereas truncation would have given (104, 116, 84).
+    z16 = torch.zeros(1, 16, 64, 64)
+    pils16 = latent_to_rgb_pils(z16, 64, 64, max_preview_side=256)
+    assert len(pils16) == 1
+    assert pils16[0].size == (64, 64)
+    arr16 = np.array(pils16[0])
+    expected16 = np.round(np.clip((np.array(WAN21_LATENT_RGB_BIAS) + 1.0) * 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
+    assert np.array_equal(arr16[0, 0], expected16)
+    assert int(arr16[0, 0, 2]) == 85
+
+    # Interleave 48-ch and 16-ch previews on the same device to ensure cache keys never collide.
+    z48_5d = torch.randn(2, 48, 3, 8, 12)
+    pils48 = latent_to_rgb_48ch_pils(z48_5d, 192, 128, max_preview_side=160)
+    u8_48 = latent_video_to_rgb_48ch_u8_gpu(z48_5d, 192, 128, max_preview_side=160)
+    assert len(pils48) == 2
+    assert pils48[0].size == (160, 107)
+    assert u8_48.shape == (2, 3, 107, 160, 3)
+    assert u8_48.dtype == torch.uint8
+    assert np.array_equal(np.array(pils48[0]), u8_48[0, 0].cpu().numpy())
+    assert np.array_equal(np.array(pils48[1]), u8_48[1, 0].cpu().numpy())
+
+    # Re-run 16-ch with 5D input and verify cache entry for 16-ch is intact and distinct from 48-ch.
+    z16_5d = torch.zeros(1, 16, 2, 64, 64)
+    pils16_again = latent_to_rgb_pils(z16_5d, 128, 64, max_preview_side=128)
+    assert pils16_again[0].size == (128, 64)
+    assert np.array_equal(np.array(pils16_again[0])[0, 0], expected16)
+    assert (id(WAN21_LATENT_RGB_16CH), "cpu") in _RGB_PROJ_CACHE
+
+
+def test_residual_block_checkpoint_key_alignment() -> None:
+    block_diff = ResidualBlock(8, 16)
+    assert isinstance(block_diff.residual[5], torch.nn.Identity)
+    assert set(block_diff.state_dict().keys()) == {
+        "residual.0.gamma",
+        "residual.2.weight",
+        "residual.2.bias",
+        "residual.3.gamma",
+        "residual.6.weight",
+        "residual.6.bias",
+        "shortcut.weight",
+        "shortcut.bias",
+    }
+
+    block_same = ResidualBlock(8, 8)
+    assert isinstance(block_same.residual[5], torch.nn.Identity)
+    assert set(block_same.state_dict().keys()) == {
+        "residual.0.gamma",
+        "residual.2.weight",
+        "residual.2.bias",
+        "residual.3.gamma",
+        "residual.6.weight",
+        "residual.6.bias",
+    }
+
+    block_drop = ResidualBlock(8, 8, dropout=0.1)
+    assert isinstance(block_drop.residual[5], torch.nn.Dropout)
+    assert set(block_drop.state_dict().keys()) == set(block_same.state_dict().keys())
+
+    tiny_wan21 = WanVAE(dim=8, z_dim=4)
+    tiny_wan22 = Wan22VAE(dim=8, dec_dim=8, z_dim=4, dim_mult=(1, 1), num_res_blocks=1, temporal_downsample=(False,))
+    assert "encoder.middle.0.residual.6.weight" in tiny_wan21.state_dict()
+    assert "encoder.middle.0.residual.6.weight" in tiny_wan22.state_dict()
+    assert "decoder.middle.0.residual.6.weight" in tiny_wan22.state_dict()
+
+
+def test_multi_chunk_causal_cache_parity() -> None:
+    torch.manual_seed(0)
+
+    # 1. ResidualBlock multi-chunk parity and cloned cache storage check
+    block = ResidualBlock(8, 12).eval()
+    x = torch.randn(1, 8, 5, 4, 4)
+    with torch.inference_mode():
+        y_full = block(x)
+        feat_cache: list[Any] = [None, None]
+        y_c0 = block(x[:, :, :1], feat_cache=feat_cache, feat_idx=[0])
+        y_c1 = block(x[:, :, 1:5], feat_cache=feat_cache, feat_idx=[0])
+        y_chunked = torch.cat([y_c0, y_c1], dim=2)
+    assert torch.allclose(y_full, y_chunked, atol=1e-5)
+    # 4-frame chunk cached only 2 frames; verify cloned tensor does not pin the larger chunk storage.
+    assert feat_cache[0].shape[2] == 2
+    assert feat_cache[0].untyped_storage().nbytes() == feat_cache[0].numel() * feat_cache[0].element_size()
+
+    # 2. Encoder3d (Wan 2.1) multi-chunk causal-cache parity
+    enc21 = Encoder3d(dim=8, z_dim=8, input_channels=3, dim_mult=[1, 1], num_res_blocks=1, temperal_downsample=[False]).eval()
+    x21 = torch.randn(1, 3, 5, 8, 8)
+    with torch.inference_mode():
+        out21_full = enc21(x21)
+        cache21: list[Any] = [None] * _count_cache_layers(enc21)
+        parts21 = [
+            enc21(x21[:, :, :1], feat_cache=cache21, feat_idx=[0]),
+            enc21(x21[:, :, 1:3], feat_cache=cache21, feat_idx=[0]),
+            enc21(x21[:, :, 3:5], feat_cache=cache21, feat_idx=[0], final=True),
+        ]
+        out21_chunked = torch.cat([p for p in parts21 if p is not None], dim=2)
+    assert out21_full is not None
+    assert torch.allclose(out21_full, out21_chunked, atol=1e-5)
+
+    # 3. Wan22Encoder3d multi-chunk causal-cache parity
+    enc22 = Wan22Encoder3d(dim=8, z_dim=8, dim_mult=(1, 1), num_res_blocks=1, temporal_downsample=(False,), in_channels=12).eval()
+    x22 = torch.randn(1, 12, 5, 8, 8)
+    with torch.inference_mode():
+        out22_full = enc22(x22)
+        cache22: list[Any] = [None] * sum(1 for m in enc22.modules() if isinstance(m, torch.nn.Conv3d))
+        parts22 = [
+            enc22(x22[:, :, :1], feat_cache=cache22, feat_idx=[0]),
+            enc22(x22[:, :, 1:5], feat_cache=cache22, feat_idx=[0]),
+        ]
+        out22_chunked = torch.cat(parts22, dim=2)
+    assert torch.allclose(out22_full, out22_chunked, atol=1e-5)
+
+    # 4. Decoder3d (Wan 2.1) multi-chunk causal-cache parity
+    dec21 = Decoder3d(dim=8, z_dim=4, output_channels=3, dim_mult=[1, 1], num_res_blocks=1, temperal_upsample=[False]).eval()
+    z21 = torch.randn(1, 4, 3, 4, 4)
+    with torch.inference_mode():
+        dec21_full = dec21(z21)
+        dcache21: list[Any] = [None] * _count_cache_layers(dec21)
+        dparts21 = [dec21(z21[:, :, i : i + 1], feat_cache=dcache21, feat_idx=[0]) for i in range(z21.shape[2])]
+        dec21_chunked = torch.cat(dparts21, dim=2)
+    assert torch.allclose(dec21_full, dec21_chunked, atol=1e-5)
+
+    # 5. Wan22Decoder3d multi-chunk causal-cache parity
+    dec22 = Wan22Decoder3d(dim=8, z_dim=4, dim_mult=(1, 1), num_res_blocks=1, temporal_upsample=(False,), out_channels=12).eval()
+    z22 = torch.randn(1, 4, 3, 4, 4)
+    with torch.inference_mode():
+        dec22_full = dec22(z22)
+        dcache22: list[Any] = [None] * sum(1 for m in dec22.modules() if isinstance(m, torch.nn.Conv3d))
+        dparts22 = [
+            dec22(z22[:, :, i : i + 1], feat_cache=dcache22, feat_idx=[0], first_chunk=(i == 0))
+            for i in range(z22.shape[2])
+        ]
+        dec22_chunked = torch.cat(dparts22, dim=2)
+    assert torch.allclose(dec22_full, dec22_chunked, atol=1e-5)
+
+    # 6. End-to-end tiny Wan22VAE multi-frame encode & decode
+    vae22 = Wan22VAE(dim=8, dec_dim=8, z_dim=4, dim_mult=(1, 1), num_res_blocks=1, temporal_downsample=(False,)).eval()
+    vid = torch.randn(1, 3, 5, 16, 16)
+    z = vae22.encode(vid)
+    assert z.shape == (1, 4, 5, 4, 4)
+    rec = vae22.decode(z)
+    assert rec.shape == vid.shape
+    assert torch.isfinite(rec).all()
