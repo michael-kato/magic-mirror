@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,12 +28,18 @@ os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
 from logging_utils import log_warning
 from prompt_probe import get_family_presets
-from resource_guard import ResourceGuard, apply_safe_vram_ceiling, assert_memory_safe, protect_host_from_oom
+from resource_guard import (
+    PreflightParams,
+    ResourceGuard,
+    apply_safe_vram_ceiling,
+    assert_memory_safe,
+    protect_host_from_oom,
+)
 
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .cosmos_video import CosmosPredict2VideoDiT, load_cosmos_video_dit, sample_cosmos_video_streaming
 from .qwen3 import Qwen3TextEncoder, load_qwen3_encoder
-from .sampler import CancelledError, sample_flow_streaming
+from .sampler import CancelledError, FlowSamplingConfig, VideoSamplingConfig, _UNSET, sample_flow_streaming
 from .t5_old import OldT5XXLEncoder, find_oldt5_path, load_oldt5_xxl
 from .taew21 import TAEW21Decoder, find_taew21_path, load_taew21
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
@@ -1281,29 +1288,150 @@ class _AsyncVideoFramePresenter:
                     self._release_pinned(payload)
 
 
-def run_native_stream(
-    facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
+@dataclass(frozen=True)
+class StreamDispatchRequest:
+    """Immutable bundle of the 12 shared stream dispatch arguments for native and external backends."""
+
+    facade: Any
+    caps: dict[str, Any]
+    req: Any
+    prompts: list[str]
+    labels: list[str]
+    seeds: list[int]
+    width: int
+    height: int
+    input_pil: Image.Image | None
+    mask_pil: Image.Image | None
+    cancel_event: Any
+    emit: Callable[[dict[str, Any]], None]
+
+
+def _resolve_stream_dispatch_request(
+    fn_name: str,
+    facade: Any,
+    caps: Any,
     req: Any,
-    prompts: list[str],
-    labels: list[str],
-    seeds: list[int],
-    width: int,
-    height: int,
-    input_pil: Image.Image | None,
-    mask_pil: Image.Image | None,
+    prompts: Any,
+    labels: Any,
+    seeds: Any,
+    width: Any,
+    height: Any,
+    input_pil: Any,
+    mask_pil: Any,
     cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    emit: Any,
+    request: StreamDispatchRequest | None,
+    *,
+    include_mask: bool = True,
+) -> StreamDispatchRequest:
+    legacy_tail: dict[str, Any] = {
+        "caps": caps,
+        "req": req,
+        "prompts": prompts,
+        "labels": labels,
+        "seeds": seeds,
+        "width": width,
+        "height": height,
+        "input_pil": input_pil,
+        "cancel_event": cancel_event,
+        "emit": emit,
+    }
+    if include_mask:
+        legacy_tail["mask_pil"] = mask_pil
+
+    if isinstance(facade, StreamDispatchRequest):
+        if request is not None:
+            raise TypeError(
+                f"{fn_name}() received StreamDispatchRequest both positionally and via 'request'"
+            )
+        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both StreamDispatchRequest and legacy stream argument(s): {', '.join(provided)}"
+            )
+        return facade
+
+    if request is not None:
+        if not isinstance(request, StreamDispatchRequest):
+            raise TypeError(f"request must be a StreamDispatchRequest instance, got {type(request).__name__}")
+        all_legacy = {"facade": facade, **legacy_tail}
+        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both 'request' and legacy stream argument(s): {', '.join(provided)}"
+            )
+        return request
+
+    all_legacy = {"facade": facade, **legacy_tail}
+    missing = [k for k, v in all_legacy.items() if v is _UNSET]
+    if missing:
+        raise TypeError(f"{fn_name}() missing required argument(s): {', '.join(missing)}")
+    return StreamDispatchRequest(
+        facade=facade,
+        caps=caps,
+        req=req,
+        prompts=prompts,
+        labels=labels,
+        seeds=seeds,
+        width=width,
+        height=height,
+        input_pil=input_pil,
+        mask_pil=(mask_pil if include_mask else None),
+        cancel_event=cancel_event,
+        emit=emit,
+    )
+
+
+def run_native_stream(
+    facade: NativeLocalPipelineFacade | StreamDispatchRequest = _UNSET,
+    caps: dict[str, Any] = _UNSET,
+    req: Any = _UNSET,
+    prompts: list[str] = _UNSET,
+    labels: list[str] = _UNSET,
+    seeds: list[int] = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    input_pil: Image.Image | None = _UNSET,
+    mask_pil: Image.Image | None = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    *,
+    request: StreamDispatchRequest | None = None,
 ) -> tuple[list[Any], int]:
     """Run pure-PyTorch Cosmos Image, Cosmos-Predict2 Video2World, or Wan 2.2 TI2V-5B with live streaming."""
+    dispatch = _resolve_stream_dispatch_request(
+        "run_native_stream",
+        facade,
+        caps,
+        req,
+        prompts,
+        labels,
+        seeds,
+        width,
+        height,
+        input_pil,
+        mask_pil,
+        cancel_event,
+        emit,
+        request,
+    )
+    facade = dispatch.facade
+    caps = dispatch.caps
+    req = dispatch.req
+    prompts = dispatch.prompts
+    labels = dispatch.labels
+    seeds = dispatch.seeds
+    width = dispatch.width
+    height = dispatch.height
+    input_pil = dispatch.input_pil
+    mask_pil = dispatch.mask_pil
+    cancel_event = dispatch.cancel_event
+    emit = dispatch.emit
+
     if facade.is_wan22_video:
-        return _run_wan22_video_stream(
-            facade, caps, req, prompts, labels, seeds, width, height, input_pil, cancel_event, emit
-        )
+        return _run_wan22_video_stream(dispatch)
     if facade.is_video_model:
-        return _run_cosmos_video_stream(
-            facade, caps, req, prompts, labels, seeds, width, height, input_pil, cancel_event, emit
-        )
+        return _run_cosmos_video_stream(dispatch)
     width = max(256, (width // 16) * 16)
     height = max(256, (height // 16) * 16)
     steps = max(1, min(80, int(req.steps)))
@@ -1439,26 +1567,28 @@ def run_native_stream(
             cond_pos=cond_pos,
             cond_neg=cond_neg,
             seeds=seeds,
-            width=width,
-            height=height,
-            steps=steps,
-            cfg=cfg,
-            sampler_name=sampler_name,
-            half_step_cfg=use_half_step,
-            preview_stage=req.preview_stage,
-            step_delay_ms=req.step_delay_ms,
             device=facade.device,
             dtype=facade.dtype,
             cancel_event=cancel_event,
             emit_preview=_emit_preview,
             emit_crisp_stage=(_emit_crisp_stage if use_crisp_stages else None),
-            has_fast_tae=(use_crisp_stages and has_tae),
-            use_teacache=use_teacache,
-            liteca_mode=liteca_mode,
             base_latent_in=base_latent_in,
-            denoise_strength=denoise_strength,
-            shift=3.0,
-            multiplier=1.0,
+            config=FlowSamplingConfig(
+                width=width,
+                height=height,
+                steps=steps,
+                cfg=cfg,
+                sampler_name=sampler_name,
+                half_step_cfg=use_half_step,
+                preview_stage=req.preview_stage,
+                step_delay_ms=req.step_delay_ms,
+                has_fast_tae=(use_crisp_stages and has_tae),
+                use_teacache=use_teacache,
+                denoise_strength=denoise_strength,
+                shift=3.0,
+                multiplier=1.0,
+                liteca_mode=liteca_mode,
+            ),
         )
     except CancelledError:
         presenter.flush()
@@ -1480,17 +1610,19 @@ def run_native_stream(
 
 
 def _run_cosmos_video_stream(
-    facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
-    req: Any,
-    prompts: list[str],
-    labels: list[str],
-    seeds: list[int],
-    width: int,
-    height: int,
-    input_pil: Image.Image | None,
-    cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    facade: NativeLocalPipelineFacade | StreamDispatchRequest = _UNSET,
+    caps: dict[str, Any] = _UNSET,
+    req: Any = _UNSET,
+    prompts: list[str] = _UNSET,
+    labels: list[str] = _UNSET,
+    seeds: list[int] = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    input_pil: Image.Image | None = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    *,
+    request: StreamDispatchRequest | None = None,
 ) -> tuple[list[list[Image.Image]], int]:
     """
     Standalone pure-PyTorch Cosmos-Predict2 2B Video2World streaming loop:
@@ -1499,6 +1631,35 @@ def _run_cosmos_video_stream(
       - Streams ALL frames live via TAEW2.1 multi-frame video decoder (~40-90 ms!)
       - Decodes final crisp 5D clip through 3D Causal WanVAE
     """
+    dispatch = _resolve_stream_dispatch_request(
+        "_run_cosmos_video_stream",
+        facade,
+        caps,
+        req,
+        prompts,
+        labels,
+        seeds,
+        width,
+        height,
+        input_pil,
+        None,
+        cancel_event,
+        emit,
+        request,
+        include_mask=False,
+    )
+    facade = dispatch.facade
+    caps = dispatch.caps
+    req = dispatch.req
+    prompts = dispatch.prompts
+    labels = dispatch.labels
+    seeds = dispatch.seeds
+    width = dispatch.width
+    height = dispatch.height
+    input_pil = dispatch.input_pil
+    cancel_event = dispatch.cancel_event
+    emit = dispatch.emit
+
     width = max(256, (width // 16) * 16)
     height = max(256, (height // 16) * 16)
     steps = max(1, min(80, int(req.steps)))
@@ -1512,12 +1673,14 @@ def _run_cosmos_video_stream(
         apply_safe_vram_ceiling(0.75, reserve_gb=2.5)
         dec_guard = ResourceGuard().check_preflight(
             "video_gen",
-            model_loaded=True,
-            width=width,
-            height=height,
-            num_frames=num_frames,
-            is_video=True,
-            use_liteca=use_teacache_preflight,
+            params=PreflightParams(
+                model_loaded=True,
+                width=width,
+                height=height,
+                num_frames=num_frames,
+                is_video=True,
+                use_liteca=use_teacache_preflight,
+            ),
         )
         if not dec_guard.allowed:
             raise RuntimeError(f"{dec_guard.reason} {dec_guard.suggestion}".strip())
@@ -1609,20 +1772,22 @@ def _run_cosmos_video_stream(
             cond_pos=cond_pos,
             cond_neg=cond_neg,
             seeds=seeds,
-            width=width,
-            height=height,
-            num_frames=num_frames,
-            steps=steps,
-            cfg=cfg,
-            half_step_cfg=use_half_step,
-            use_teacache=use_teacache,
-            liteca_mode=liteca_mode,
             device=facade.device,
             dtype=facade.dtype,
             cancel_event=cancel_event,
             emit_video_preview=_emit_video_preview,
             cond_frame0_lat_in=cond_frame0_lat_in,
-            sampler_name=str(getattr(req, "scheduler", "res_multistep") or "res_multistep"),
+            config=VideoSamplingConfig(
+                width=width,
+                height=height,
+                num_frames=num_frames,
+                steps=steps,
+                cfg=cfg,
+                half_step_cfg=use_half_step,
+                use_teacache=use_teacache,
+                sampler_name=str(getattr(req, "scheduler", "res_multistep") or "res_multistep"),
+                liteca_mode=liteca_mode,
+            ),
         )
     except CancelledError:
         presenter.flush(drop_pending=True)
@@ -1659,17 +1824,19 @@ def _run_cosmos_video_stream(
 
 
 def _run_wan22_video_stream(
-    facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
-    req: Any,
-    prompts: list[str],
-    labels: list[str],
-    seeds: list[int],
-    width: int,
-    height: int,
-    input_pil: Image.Image | None,
-    cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    facade: NativeLocalPipelineFacade | StreamDispatchRequest = _UNSET,
+    caps: dict[str, Any] = _UNSET,
+    req: Any = _UNSET,
+    prompts: list[str] = _UNSET,
+    labels: list[str] = _UNSET,
+    seeds: list[int] = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    input_pil: Image.Image | None = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    *,
+    request: StreamDispatchRequest | None = None,
 ) -> tuple[list[list[Image.Image]], int]:
     """
     Standalone pure-PyTorch Wan 2.2 TI2V-5B streaming loop:
@@ -1678,6 +1845,35 @@ def _run_wan22_video_stream(
       - Streams ALL latent frames live via true-color 48-channel Wan 2.2 RGB projection
       - Offloads DiT before final 3D Causal 48-channel Wan 2.2 VAE decode
     """
+    dispatch = _resolve_stream_dispatch_request(
+        "_run_wan22_video_stream",
+        facade,
+        caps,
+        req,
+        prompts,
+        labels,
+        seeds,
+        width,
+        height,
+        input_pil,
+        None,
+        cancel_event,
+        emit,
+        request,
+        include_mask=False,
+    )
+    facade = dispatch.facade
+    caps = dispatch.caps
+    req = dispatch.req
+    prompts = dispatch.prompts
+    labels = dispatch.labels
+    seeds = dispatch.seeds
+    width = dispatch.width
+    height = dispatch.height
+    input_pil = dispatch.input_pil
+    cancel_event = dispatch.cancel_event
+    emit = dispatch.emit
+
     width = max(256, (int(width) // 32) * 32)
     height = max(256, (int(height) // 32) * 32)
     steps = max(1, min(80, int(req.steps)))
@@ -1690,12 +1886,14 @@ def _run_wan22_video_stream(
         apply_safe_vram_ceiling(0.78, reserve_gb=2.2)
         dec_guard = ResourceGuard().check_preflight(
             "video_gen",
-            model_loaded=True,
-            width=width,
-            height=height,
-            num_frames=num_frames,
-            is_video=True,
-            spatial_stride=32,
+            params=PreflightParams(
+                model_loaded=True,
+                width=width,
+                height=height,
+                num_frames=num_frames,
+                is_video=True,
+                spatial_stride=32,
+            ),
         )
         if not dec_guard.allowed:
             raise RuntimeError(f"{dec_guard.reason} {dec_guard.suggestion}".strip())
@@ -1766,19 +1964,21 @@ def _run_wan22_video_stream(
             cond_pos=cond_pos,
             cond_neg=cond_neg,
             seeds=seeds,
-            width=width,
-            height=height,
-            num_frames=num_frames,
-            steps=steps,
-            cfg=cfg,
-            half_step_cfg=use_half_step,
             device=facade.device,
             dtype=facade.dtype,
             cancel_event=cancel_event,
             emit_video_preview=_emit_video_preview,
             cond_frame0_lat_in=cond_frame0_lat_in,
-            sampler_name=str(getattr(req, "scheduler", "euler") or "euler"),
-            shift=5.0,
+            config=VideoSamplingConfig(
+                width=width,
+                height=height,
+                num_frames=num_frames,
+                steps=steps,
+                cfg=cfg,
+                half_step_cfg=use_half_step,
+                sampler_name=str(getattr(req, "scheduler", "euler") or "euler"),
+                shift=5.0,
+            ),
         )
     except CancelledError:
         presenter.flush(drop_pending=True)

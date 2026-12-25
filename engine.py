@@ -59,6 +59,7 @@ except Exception:
 
 from native_runtime import (
     NativeLocalPipelineFacade,
+    StreamDispatchRequest,
     discover_local_models,
     is_native_supported,
     load_native_local_model,
@@ -1390,40 +1391,29 @@ class DiffusionEngine:
                         from ext_backend import run_external_stream
                         stream_fn = run_external_stream
 
+                    dispatch = StreamDispatchRequest(
+                        facade=self.pipe,
+                        caps=self.capabilities,
+                        req=req,
+                        prompts=prompts,
+                        labels=labels,
+                        seeds=seeds,
+                        width=width,
+                        height=height,
+                        input_pil=input_pil,
+                        mask_pil=mask_pil,
+                        cancel_event=self._cancel_event,
+                        emit=emit,
+                    )
+
                     if req.capture_spatial_attn and base_prompt:
                         with SpatialAttentionCapture(
                             self.pipe, base_prompt, batch_size=batch_size
                         ) as spatial_cap:
-                            final_pils, total_actual = stream_fn(
-                                self.pipe,
-                                self.capabilities,
-                                req,
-                                prompts,
-                                labels,
-                                seeds,
-                                width,
-                                height,
-                                input_pil,
-                                mask_pil,
-                                self._cancel_event,
-                                emit,
-                            )
+                            final_pils, total_actual = stream_fn(dispatch)
                             token_maps = spatial_cap.build_token_maps()
                     else:
-                        final_pils, total_actual = stream_fn(
-                            self.pipe,
-                            self.capabilities,
-                            req,
-                            prompts,
-                            labels,
-                            seeds,
-                            width,
-                            height,
-                            input_pil,
-                            mask_pil,
-                            self._cancel_event,
-                            emit,
-                        )
+                        final_pils, total_actual = stream_fn(dispatch)
 
                     if self._cancel_event.is_set():
                         emit(

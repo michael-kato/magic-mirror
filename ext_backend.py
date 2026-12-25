@@ -21,7 +21,12 @@ import torch
 from PIL import Image
 
 from logging_utils import configure_logging, log_warning, suppress_stdio
-from native_runtime.backend import classify_local_model
+from native_runtime.backend import (
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
+    classify_local_model,
+)
+from native_runtime.sampler import _UNSET
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
@@ -355,20 +360,51 @@ def _map_external_sampler(scheduler_name: str, family: str) -> tuple[str, str]:
 
 
 def run_external_stream(
-    facade: ExternalPipelineFacade,
-    caps: dict[str, Any],
-    req: Any,
-    prompts: list[str],
-    labels: list[str],
-    seeds: list[int],
-    width: int,
-    height: int,
-    input_pil: Image.Image | None,
-    mask_pil: Image.Image | None,
-    cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    facade: ExternalPipelineFacade | StreamDispatchRequest = _UNSET,
+    caps: dict[str, Any] = _UNSET,
+    req: Any = _UNSET,
+    prompts: list[str] = _UNSET,
+    labels: list[str] = _UNSET,
+    seeds: list[int] = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    input_pil: Image.Image | None = _UNSET,
+    mask_pil: Image.Image | None = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    *,
+    request: StreamDispatchRequest | None = None,
 ) -> tuple[list[Image.Image], int]:
     """Execute external-backend sampling at native target resolution with full CFG and live step previews."""
+    dispatch = _resolve_stream_dispatch_request(
+        "run_external_stream",
+        facade,
+        caps,
+        req,
+        prompts,
+        labels,
+        seeds,
+        width,
+        height,
+        input_pil,
+        mask_pil,
+        cancel_event,
+        emit,
+        request,
+    )
+    facade = dispatch.facade
+    caps = dispatch.caps
+    req = dispatch.req
+    prompts = dispatch.prompts
+    labels = dispatch.labels
+    seeds = dispatch.seeds
+    width = dispatch.width
+    height = dispatch.height
+    input_pil = dispatch.input_pil
+    mask_pil = dispatch.mask_pil
+    cancel_event = dispatch.cancel_event
+    emit = dispatch.emit
+
     _sd, sample, cs, mm, _utils, _root = _ensure_external_imported()
 
     model_patcher = facade.model_patcher

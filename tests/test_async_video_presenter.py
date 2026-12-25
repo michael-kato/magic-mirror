@@ -17,9 +17,10 @@ from PIL import Image
 
 from native_runtime import backend as backend_mod
 from native_runtime.backend import _AsyncVideoFramePresenter, _run_cosmos_video_stream
-from native_runtime.cosmos_video import CosmosPredict2VideoDiT
+from native_runtime.cosmos_video import CosmosPredict2VideoDiT, VideoSamplingConfig
 from native_runtime.sampler import CancelledError
 from native_runtime.taew21 import TAEW21Decoder
+from resource_guard import PreflightParams
 
 
 # ---------------------------------------------------------------------------
@@ -397,12 +398,26 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
     facade.encode_prompt_cached = lambda p: torch.zeros((1, 4, 8), dtype=torch.float32).as_subclass(_FakeCudaTensorInput)  # type: ignore[assignment]
     facade.dit.to = lambda *a, **kw: facade.dit  # type: ignore[assignment]
 
-    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
-        emit_cb = kwargs["emit_video_preview"]
+    def _fake_sampler(
+        *,
+        dit: Any,
+        cond_pos: torch.Tensor,
+        cond_neg: torch.Tensor,
+        seeds: list[int],
+        device: Any,
+        dtype: Any,
+        cancel_event: Any,
+        emit_video_preview: Any,
+        cond_frame0_lat_in: Any,
+        config: VideoSamplingConfig,
+    ) -> torch.Tensor:
+        assert isinstance(config, VideoSamplingConfig)
+        assert config.width == 256 and config.height == 256
+        assert config.steps == 2 and config.num_frames == 9
         lat = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32).as_subclass(_FakeCudaTensorInput)
-        emit_cb(lat, 0, "noise", 32, 32)
-        emit_cb(lat, 0.5, "vid·½", 32, 32)
-        emit_cb(lat, 1, "vid·tae", 32, 32)
+        emit_video_preview(lat, 0, "noise", 32, 32)
+        emit_video_preview(lat, 0.5, "vid·½", 32, 32)
+        emit_video_preview(lat, 1, "vid·tae", 32, 32)
         return torch.full((1, 16, 2, 4, 4), 0.5, dtype=torch.float32).as_subclass(_FakeCudaTensorInput)
 
     def _fake_empty(shape: tuple[int, ...], *, dtype: Any = None, pin_memory: bool = False) -> _FakePinnedBuffer:
@@ -434,6 +449,11 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
             cancel_event=cancel_event,
             emit=emitted.append,
         )
+        preflight_call = mock_guard.return_value.check_preflight.call_args
+        assert preflight_call.args == ("video_gen",)
+        assert isinstance(preflight_call.kwargs.get("params"), PreflightParams)
+        assert preflight_call.kwargs["params"].is_video is True
+        assert preflight_call.kwargs["params"].num_frames == 9
 
     assert done_steps == 2
     assert len(final_videos) == 1
@@ -464,12 +484,24 @@ def test_run_cosmos_video_stream_cancellation_flushes_cleanly_and_emits_no_stale
     dec = TAEW21Decoder(latent_channels=16).eval()
     facade = _DummyFacade(tae=dec, device=torch.device("cpu"))
 
-    def _cancelling_sampler(**kwargs: Any) -> torch.Tensor:
-        emit_cb = kwargs["emit_video_preview"]
+    def _cancelling_sampler(
+        *,
+        dit: Any,
+        cond_pos: torch.Tensor,
+        cond_neg: torch.Tensor,
+        seeds: list[int],
+        device: Any,
+        dtype: Any,
+        cancel_event: Any,
+        emit_video_preview: Any,
+        cond_frame0_lat_in: Any,
+        config: VideoSamplingConfig,
+    ) -> torch.Tensor:
+        assert isinstance(config, VideoSamplingConfig)
         lat = torch.randn((1, 16, 2, 4, 4), dtype=torch.float32)
-        emit_cb(lat, 0, "noise", 32, 32)
+        emit_video_preview(lat, 0, "noise", 32, 32)
         assert step0_entered.wait(timeout=2.0)
-        emit_cb(lat, 0.5, "vid·½", 32, 32)
+        emit_video_preview(lat, 0.5, "vid·½", 32, 32)
         cancel_event.set()
         gate.set()
         raise CancelledError("Cancelled")
@@ -517,10 +549,22 @@ def test_run_cosmos_video_stream_final_wanvae_output_bit_exact() -> None:
     baseline_dec = facade.vae.decode(facade.latent_fmt.process_out(final_latent))
     baseline_videos = backend_mod._vae_video_to_pils(baseline_dec)
 
-    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
-        emit_cb = kwargs["emit_video_preview"]
-        emit_cb(final_latent, 0, "noise", 32, 32)
-        emit_cb(final_latent, 1, "vid·tae", 32, 32)
+    def _fake_sampler(
+        *,
+        dit: Any,
+        cond_pos: torch.Tensor,
+        cond_neg: torch.Tensor,
+        seeds: list[int],
+        device: Any,
+        dtype: Any,
+        cancel_event: Any,
+        emit_video_preview: Any,
+        cond_frame0_lat_in: Any,
+        config: VideoSamplingConfig,
+    ) -> torch.Tensor:
+        assert isinstance(config, VideoSamplingConfig)
+        emit_video_preview(final_latent, 0, "noise", 32, 32)
+        emit_video_preview(final_latent, 1, "vid·tae", 32, 32)
         return final_latent.clone()
 
     emitted: list[dict[str, Any]] = []

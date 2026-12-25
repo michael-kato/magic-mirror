@@ -11,7 +11,7 @@ from safetensors.torch import load_file as load_safetensors
 
 from engine import DiffusionEngine, GenerateRequest
 from gpu_accel import has_active_hooks
-from native_runtime.backend import NativeLocalPipelineFacade
+from native_runtime.backend import NativeLocalPipelineFacade, StreamDispatchRequest
 from native_runtime.cosmos_dit import CosmosImageDiT
 from native_runtime.cosmos_video import CosmosPredict2VideoDiT
 from xray import NegativeLoRASculptor, discover_cross_attn_layers
@@ -193,7 +193,11 @@ def test_engine_native_bypass_sculptor_detaches_and_restores() -> None:
     observed_hooks: list[bool] = []
     observed_handles: list[int] = []
 
-    def fake_run_native_stream(*_args, **_kwargs):
+    def fake_run_native_stream(dispatch: StreamDispatchRequest):
+        assert isinstance(dispatch, StreamDispatchRequest)
+        assert dispatch.facade is facade
+        assert dispatch.req is req
+        assert callable(dispatch.emit)
         observed_hooks.append(has_active_hooks(dit.blocks))
         observed_handles.append(len(engine.sculptor._handles))
         return [Image.new("RGB", (16, 16))], 1

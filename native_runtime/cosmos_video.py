@@ -37,7 +37,7 @@ from .cosmos_dit import (
     _BlockSegment,
 )
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
-from .sampler import CancelledError, _make_seeded_noise
+from .sampler import CancelledError, VideoSamplingConfig, _UNSET, _make_seeded_noise
 
 
 class CosmosPredict2VideoDiT(nn.Module):
@@ -305,26 +305,97 @@ def sample_cosmos_video_streaming(
     cond_pos: torch.Tensor,
     cond_neg: torch.Tensor,
     seeds: list[int],
-    width: int,
-    height: int,
-    num_frames: int,
-    steps: int,
-    cfg: float,
-    half_step_cfg: bool,
-    use_teacache: bool,
-    device: torch.device,
-    dtype: torch.dtype,
-    cancel_event: Any,
-    emit_video_preview: Callable[[torch.Tensor, float, str, int, int], None],
+    width: int = _UNSET,
+    height: int = _UNSET,
+    num_frames: int = _UNSET,
+    steps: int = _UNSET,
+    cfg: float = _UNSET,
+    half_step_cfg: bool = _UNSET,
+    use_teacache: bool = _UNSET,
+    device: torch.device = _UNSET,
+    dtype: torch.dtype = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit_video_preview: Callable[[torch.Tensor, float, str, int, int], None] = _UNSET,
     cond_frame0_lat_in: torch.Tensor | None = None,
-    sampler_name: str = "res_multistep",
-    liteca_mode: str = "balanced",
-    liteca_config: LiteCaConfig | None = None,
+    sampler_name: str = _UNSET,
+    liteca_mode: str = _UNSET,
+    liteca_config: LiteCaConfig | None = _UNSET,
+    *,
+    config: VideoSamplingConfig | None = None,
 ) -> torch.Tensor:
     """
     Pure-PyTorch FLOW_COSMOS sampler for Cosmos-Predict2 2B Video2World (T2V & I2V).
     Returns final denoised 5D latent (B, 16, T_lat, H//8, W//8) in Wan21 process_in space.
     """
+    legacy_config_args = {
+        "width": width,
+        "height": height,
+        "num_frames": num_frames,
+        "steps": steps,
+        "cfg": cfg,
+        "half_step_cfg": half_step_cfg,
+        "use_teacache": use_teacache,
+        "sampler_name": sampler_name,
+        "liteca_mode": liteca_mode,
+        "liteca_config": liteca_config,
+    }
+    if config is not None:
+        if not isinstance(config, VideoSamplingConfig):
+            raise TypeError(f"config must be a VideoSamplingConfig instance, got {type(config).__name__}")
+        provided = [k for k, v in legacy_config_args.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both 'config' and legacy sampling argument(s): {', '.join(provided)}"
+            )
+        resolved = config
+    else:
+        required = ("width", "height", "num_frames", "steps", "cfg", "half_step_cfg", "use_teacache")
+        missing = [k for k in required if legacy_config_args[k] is _UNSET]
+        if missing:
+            raise TypeError(
+                f"sample_cosmos_video_streaming() missing required argument(s): {', '.join(missing)}"
+            )
+        optional_kwargs = {
+            k: v
+            for k, v in legacy_config_args.items()
+            if k not in required and v is not _UNSET
+        }
+        resolved = VideoSamplingConfig(
+            width=width,
+            height=height,
+            num_frames=num_frames,
+            steps=steps,
+            cfg=cfg,
+            half_step_cfg=half_step_cfg,
+            use_teacache=use_teacache,
+            **optional_kwargs,
+        )
+
+    missing_runtime = [
+        name
+        for name, val in (
+            ("device", device),
+            ("dtype", dtype),
+            ("cancel_event", cancel_event),
+            ("emit_video_preview", emit_video_preview),
+        )
+        if val is _UNSET
+    ]
+    if missing_runtime:
+        raise TypeError(
+            f"sample_cosmos_video_streaming() missing required runtime argument(s): {', '.join(missing_runtime)}"
+        )
+
+    width = resolved.width
+    height = resolved.height
+    num_frames = resolved.num_frames
+    steps = resolved.steps
+    cfg = resolved.cfg
+    half_step_cfg = resolved.half_step_cfg
+    use_teacache = resolved.use_teacache
+    sampler_name = resolved.sampler_name or "res_multistep"
+    liteca_mode = resolved.liteca_mode
+    liteca_config = resolved.liteca_config
     batch_size = len(seeds)
     t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
     lh, lw = height // 8, width // 8

@@ -53,7 +53,10 @@ def _import_magic_mirror() -> types.ModuleType:
             "decode_model_dictionary": lambda *a, **k: None,
         },
         "native_runtime": {},
-        "native_runtime.consistent_char": {"run_consistent_cosmos_panels": lambda *a, **k: None},
+        "native_runtime.consistent_char": {
+            "ConsistentPanelConfig": object,
+            "run_consistent_cosmos_panels": lambda facade, *, config=None, reference_pil=None, cancel_event=None, emit=None: None,
+        },
         "native_runtime.sampler": {"CancelledError": RuntimeError},
         "tabs": {
             "MAGIC_MIRROR_STYLE": "",

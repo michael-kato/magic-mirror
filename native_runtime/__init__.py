@@ -7,6 +7,7 @@ configure_torch_backends()
 
 from .backend import (
     NativeLocalPipelineFacade,
+    StreamDispatchRequest,
     discover_local_models,
     is_native_supported,
     load_native_local_model,
@@ -15,6 +16,7 @@ from .backend import (
 
 __all__ = [
     "NativeLocalPipelineFacade",
+    "StreamDispatchRequest",
     "discover_local_models",
     "is_native_supported",
     "load_native_local_model",
