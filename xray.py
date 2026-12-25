@@ -330,7 +330,7 @@ class SpatialAttentionCapture:
         self.tokens, self.valid_mask = _extract_tokens(pipe, prompt)
         self._handles: list[Any] = []
         self._q_cache: dict[int, torch.Tensor] = {}
-        self._accum: np.ndarray | None = None  # [batch, seq_k, map_size, map_size]
+        self._accum: torch.Tensor | None = None  # [batch, seq_k, map_size, map_size]
         self._count: int = 0
 
     def __enter__(self) -> "SpatialAttentionCapture":
@@ -364,41 +364,45 @@ class SpatialAttentionCapture:
                     if q_cond is None or not isinstance(out, torch.Tensor) or out.ndim != 3:
                         return
                     try:
-                        b = out.shape[0]
-                        k_cond = out[b - self.batch_size :] if b >= self.batch_size else out
-                        if q_cond.shape[0] != k_cond.shape[0]:
-                            return
-                        bs, seq_q, dim = q_cond.shape
-                        seq_k = k_cond.shape[1]
-                        if dim != n_h * d_h or seq_q < 4:
-                            return
-                        # Skip huge video sequences (>16k tokens) to keep GPU memory tiny
-                        if seq_q * seq_k > 16384 * 128:
-                            return
+                        with torch.no_grad():
+                            b = out.shape[0]
+                            k_cond = out[b - self.batch_size :] if b >= self.batch_size else out
+                            if q_cond.shape[0] != k_cond.shape[0]:
+                                return
+                            bs, seq_q, dim = q_cond.shape
+                            seq_k = k_cond.shape[1]
+                            if dim != n_h * d_h or seq_q < 4:
+                                return
+                            # Skip huge video sequences (>16k tokens) to keep GPU memory tiny
+                            if seq_q * seq_k > 16384 * 128:
+                                return
 
-                        qh = q_cond.float().view(bs, seq_q, n_h, d_h).transpose(1, 2)
-                        kh = k_cond.float().view(bs, seq_k, n_h, d_h).transpose(1, 2)
-                        scale = 1.0 / math.sqrt(d_h)
-                        logits = torch.matmul(qh, kh.transpose(-1, -2)) * scale
-                        probs = torch.softmax(logits, dim=-1).mean(dim=1)  # [bs, seq_q, seq_k]
+                            qh = q_cond.float().view(bs, seq_q, n_h, d_h).transpose(1, 2)
+                            kh = k_cond.float().view(bs, seq_k, n_h, d_h).transpose(1, 2)
+                            scale = 1.0 / math.sqrt(d_h)
+                            logits = torch.matmul(qh, kh.transpose(-1, -2)) * scale
+                            probs = torch.softmax(logits, dim=-1).mean(dim=1)  # [bs, seq_q, seq_k]
 
-                        side = int(round(math.sqrt(seq_q)))
-                        if side * side != seq_q:
-                            return
-                        # [bs, seq_k, side, side] -> interpolate to [bs, seq_k, map_size, map_size]
-                        maps = probs.transpose(1, 2).reshape(bs, seq_k, side, side)
-                        maps = torch.nn.functional.interpolate(
-                            maps,
-                            size=(self.map_size, self.map_size),
-                            mode="bilinear",
-                            align_corners=False,
-                        )
-                        arr = maps.cpu().numpy()
-                        if self._accum is None:
-                            self._accum = arr
-                        elif self._accum.shape == arr.shape:
-                            self._accum += arr
-                        self._count += 1
+                            side = int(round(math.sqrt(seq_q)))
+                            if side * side != seq_q:
+                                return
+                            # [bs, seq_k, side, side] -> interpolate to [bs, seq_k, map_size, map_size]
+                            maps = probs.transpose(1, 2).reshape(bs, seq_k, side, side)
+                            maps = torch.nn.functional.interpolate(
+                                maps,
+                                size=(self.map_size, self.map_size),
+                                mode="bilinear",
+                                align_corners=False,
+                            )
+                            maps = maps.detach()
+                            if self._accum is None:
+                                self._accum = maps
+                                self._count += 1
+                            elif self._accum.shape == maps.shape:
+                                if maps.device != self._accum.device:
+                                    maps = maps.to(self._accum.device)
+                                self._accum.add_(maps)
+                                self._count += 1
                     except Exception:
                         pass
                 return _k_hook
@@ -412,12 +416,15 @@ class SpatialAttentionCapture:
             h.remove()
         self._handles.clear()
         self._q_cache.clear()
+        if exc and exc[0] is not None:
+            self._accum = None
+            self._count = 0
 
     def build_token_maps(self) -> list[dict[str, Any]]:
         """Return list of {token, token_idx, maps: [batch, H, W] normalized 0..1}."""
         if self._accum is None or self._count == 0:
             return []
-        avg = self._accum / float(self._count)  # [B, seq_k, H, W]
+        avg = (self._accum / float(self._count)).detach().cpu().numpy()  # [B, seq_k, H, W]
         seq_k = avg.shape[1]
         out: list[dict[str, Any]] = []
         for ti in range(min(seq_k, len(self.tokens))):
