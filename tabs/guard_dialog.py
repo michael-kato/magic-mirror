@@ -40,7 +40,7 @@ from resource_guard import (
     list_vram_processes,
 )
 
-from .common import MAGIC_MIRROR_STYLE
+from .common import MAGIC_MIRROR_STYLE, get_shared_ui_task_runner
 
 
 def _fmt_vram_bytes(nbytes: int) -> str:
@@ -75,12 +75,20 @@ class SystemGuardDialog(QDialog):
         self._vram_evictor = vram_evictor or evict_vram_processes
         self._confirm_evict = bool(confirm_evict)
         self._vram_procs: list[VramProcess] = []
+        self._vram_scan_busy: bool = False
+        self._cache_stats_busy: bool = False
+        self._evict_busy: bool = False
+        self._task_runner = get_shared_ui_task_runner()
         self.setWindowTitle("VRAM Manager & System Guard")
         self.setMinimumSize(720, 560)
         self.resize(820, 680)
         self.setStyleSheet(MAGIC_MIRROR_STYLE)
         self._build_ui()
         self.refresh_diagnostics()
+
+    def closeEvent(self, event: Any) -> None:
+        self._task_runner.invalidate_owner(self)
+        super().closeEvent(event)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -326,8 +334,37 @@ class SystemGuardDialog(QDialog):
     # VRAM Process Table & Eviction Actions
     # ------------------------------------------------------------------
 
+    def _update_evict_buttons(self) -> None:
+        has_evictable = any(p.can_signal for p in self._vram_procs)
+        enabled = has_evictable and not self._evict_busy
+        self.btn_evict_selected.setEnabled(enabled)
+        self.btn_evict_all.setEnabled(enabled)
+        for row in range(self.tbl_vram_procs.rowCount()):
+            w = self.tbl_vram_procs.cellWidget(row, 5)
+            if isinstance(w, QPushButton) and w.text() == "Evict":
+                w.setEnabled(not self._evict_busy)
+
     def refresh_vram_processes(self) -> None:
-        procs = self._vram_scanner()
+        self._vram_scan_busy = True
+        self.btn_refresh_vram.setEnabled(False)
+        self.lbl_vram_summary.setText("Scanning GPU processes…")
+        self._task_runner.submit(
+            self._vram_scanner,
+            owner=self,
+            key="vram_scan",
+            on_success=self._apply_vram_processes,
+            on_error=self._on_vram_scan_error,
+            on_finally=self._on_vram_scan_done,
+        )
+
+    def _on_vram_scan_error(self, exc: Exception) -> None:
+        self.lbl_vram_summary.setText(f"VRAM scan failed: {exc}")
+
+    def _on_vram_scan_done(self) -> None:
+        self._vram_scan_busy = False
+        self.btn_refresh_vram.setEnabled(True)
+
+    def _apply_vram_processes(self, procs: Sequence[VramProcess]) -> None:
         self._vram_procs = list(procs)
         self.tbl_vram_procs.setRowCount(0)
 
@@ -421,8 +458,7 @@ class SystemGuardDialog(QDialog):
                 lbl.setStyleSheet("color:#6f7f9f; font-size:11px;")
                 self.tbl_vram_procs.setCellWidget(row_idx, 5, lbl)
 
-        self.btn_evict_selected.setEnabled(bool(evictable))
-        self.btn_evict_all.setEnabled(bool(evictable))
+        self._update_evict_buttons()
         has_model = getattr(self.engine, "pipe", None) is not None or bool(getattr(self.engine, "model_id", None))
         self.btn_unload_mirror.setEnabled(has_model or self._unload_model_cb is not None)
 
@@ -504,31 +540,51 @@ class SystemGuardDialog(QDialog):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
+        pids = [p.pid for p in evictable]
         before = self.guard.sample_now()
-        results = self._vram_evictor([p.pid for p in evictable], force=force, wait_s=2.0)
-        after = self.guard.sample_now()
+        self._evict_busy = True
+        self._update_evict_buttons()
+        self._set_evict_feedback(f"Evicting {len(evictable)} program(s)…")
 
-        freed_ok = [r for r in results if r.status in ("exited", "killed", "not_found")]
-        stuck = [r for r in results if r.status == "still_running"]
-        denied = [r for r in results if r.status in ("permission_denied", "error")]
+        def _on_evict_success(results: list[EvictResult]) -> None:
+            after = self.guard.sample_now()
+            freed_ok = [r for r in results if r.status in ("exited", "killed", "not_found")]
+            stuck = [r for r in results if r.status == "still_running"]
+            denied = [r for r in results if r.status in ("permission_denied", "error")]
 
-        parts: list[str] = []
-        if freed_ok:
-            parts.append(f"Evicted {len(freed_ok)} program(s)")
-        if stuck:
-            parts.append(f"{len(stuck)} still running (try Force Kill)")
-        if denied:
-            parts.append(f"{len(denied)} denied/failed")
-        if before.vram_free_gb is not None and after.vram_free_gb is not None:
-            delta = after.vram_free_gb - before.vram_free_gb
-            sign = "+" if delta >= 0 else ""
-            parts.append(f"Free VRAM: {before.vram_free_gb:.1f} → {after.vram_free_gb:.1f} GB ({sign}{delta:.2f} GB)")
+            parts: list[str] = []
+            if freed_ok:
+                parts.append(f"Evicted {len(freed_ok)} program(s)")
+            if stuck:
+                parts.append(f"{len(stuck)} still running (try Force Kill)")
+            if denied:
+                parts.append(f"{len(denied)} denied/failed")
+            if before.vram_free_gb is not None and after.vram_free_gb is not None:
+                delta = after.vram_free_gb - before.vram_free_gb
+                sign = "+" if delta >= 0 else ""
+                parts.append(f"Free VRAM: {before.vram_free_gb:.1f} → {after.vram_free_gb:.1f} GB ({sign}{delta:.2f} GB)")
 
-        summary = " · ".join(parts) if parts else "No changes."
-        self._set_evict_feedback(summary)
-        self.refresh_diagnostics()
-        if freed_ok:
-            self.vram_changed.emit(summary)
+            summary = " · ".join(parts) if parts else "No changes."
+            self._set_evict_feedback(summary)
+            self.refresh_diagnostics()
+            if freed_ok:
+                self.vram_changed.emit(summary)
+
+        def _on_evict_error(exc: Exception) -> None:
+            self._set_evict_feedback(f"Eviction failed: {exc}")
+
+        def _on_evict_done() -> None:
+            self._evict_busy = False
+            self._update_evict_buttons()
+
+        self._task_runner.submit(
+            lambda: self._vram_evictor(pids, force=force, wait_s=2.0),
+            owner=self,
+            key="vram_evict",
+            on_success=_on_evict_success,
+            on_error=_on_evict_error,
+            on_finally=_on_evict_done,
+        )
 
     # ------------------------------------------------------------------
     # Policy & Diagnostics
@@ -546,8 +602,12 @@ class SystemGuardDialog(QDialog):
         self.txt_diag.setVisible(checked)
         self.btn_toggle_json.setText("▾ Raw Engine Status JSON" if checked else "▸ Raw Engine Status JSON")
         if checked:
-            self.refresh_diagnostics()
+            self._refresh_json_view()
             self.resize(self.width(), max(self.height(), 720))
+
+    def _refresh_json_view(self, snap: ResourceSnapshot | None = None) -> None:
+        st = self._build_diagnostics_status(snap)
+        self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))
 
     def _build_diagnostics_status(self, snap: ResourceSnapshot | None = None) -> dict[str, Any]:
         st = dict(self.engine.get_status())
@@ -579,15 +639,36 @@ class SystemGuardDialog(QDialog):
             f"[{snap.health.upper()}] {vram}{gtt} · RAM {snap.ram_avail_gb:.1f}/{snap.ram_total_gb:.0f} GB free{gpu}{temp}"
         )
 
-    def refresh_diagnostics(self) -> None:
-        self.refresh_vram_processes()
-        stats = get_cache_stats()
+    def refresh_cache_stats(self) -> None:
+        self._cache_stats_busy = True
+        self.btn_refresh_stats.setEnabled(False)
+        self.lbl_cache_stats.setText("Checking cache…")
+        self._task_runner.submit(
+            get_cache_stats,
+            owner=self,
+            key="cache_stats",
+            on_success=self._apply_cache_stats,
+            on_error=self._on_cache_stats_error,
+            on_finally=self._on_cache_stats_done,
+        )
+
+    def _apply_cache_stats(self, stats: dict[str, Any]) -> None:
         self.lbl_cache_stats.setText(
             f"Cached embedding atlases: {stats['atlas_count']}  ·  "
             f"Cached 3D image snippets: {stats['snippet_count']}  ·  "
             f"Disk usage: {stats['total_mb']:.2f} MB"
         )
+
+    def _on_cache_stats_error(self, exc: Exception) -> None:
+        self.lbl_cache_stats.setText(f"Cache check failed: {exc}")
+
+    def _on_cache_stats_done(self) -> None:
+        self._cache_stats_busy = False
+        self.btn_refresh_stats.setEnabled(True)
+
+    def refresh_diagnostics(self) -> None:
+        self.refresh_vram_processes()
+        self.refresh_cache_stats()
         snap = self.guard.latest()
         self.update_telemetry(snap)
-        st = self._build_diagnostics_status(snap)
-        self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))
+        self._refresh_json_view(snap)

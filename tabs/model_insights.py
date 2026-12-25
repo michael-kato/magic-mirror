@@ -23,6 +23,7 @@ from error_recovery import map_exception_to_recovery
 from logging_utils import record_diagnostic
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
+from .common import get_shared_ui_task_runner
 from .export_service import CATEGORY_REPORTS, build_export_path, set_export_dir
 
 
@@ -366,8 +367,13 @@ class ModelInsightsDrawer(QFrame):
         )
         if not path:
             return
-        try:
-            rep = inspect_checkpoint(path, profile_weights=False)
-            self.set_forensics_report(rep)
-        except Exception as exc:
-            self.txt_report.setPlainText(f"Failed to inspect {path}:\n{exc}")
+        self.btn_inspect_file.setEnabled(False)
+        self.txt_report.setPlainText(f"Inspecting {Path(path).name}…")
+        get_shared_ui_task_runner().submit(
+            lambda p=path: inspect_checkpoint(p, profile_weights=False),
+            owner=self,
+            key="inspect_safetensors",
+            on_success=self.set_forensics_report,
+            on_error=lambda exc, p=path: self.txt_report.setPlainText(f"Failed to inspect {p}:\n{exc}"),
+            on_finally=lambda: self.btn_inspect_file.setEnabled(True),
+        )

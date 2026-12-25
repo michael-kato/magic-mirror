@@ -37,7 +37,7 @@ from model_atlas import EmbeddingAtlas, clear_snippet_cache
 from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictionaryResult
 from xray import ConceptXRayResult
 
-from .common import BaseWorkspaceTab, pil_to_qpixmap
+from .common import BaseWorkspaceTab, get_shared_ui_task_runner, pil_to_qpixmap
 from .widgets import EmptyStateOverlay, InfernoLegendBar, XRayHeatmapWidget
 
 
@@ -1439,10 +1439,25 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_clear_model_snippets(self) -> None:
         mid = str(getattr(self.engine, "model_id", "") or "")
-        n = clear_snippet_cache(mid if mid else None)
+        self.btn_clear_snips.setEnabled(False)
         self.canvas.clear_snippets()
-        self._show_preview_image(None, "Demo Preview" if self._is_active_3d_mode_demo() else "Cleared")
-        self.toast_requested.emit(f"Cleared {n} cached 3D image snippets")
+        self._show_preview_image(None, "Clearing…")
+
+        def _on_cleared(n: int) -> None:
+            self._show_preview_image(None, "Demo Preview" if self._is_active_3d_mode_demo() else "Cleared")
+            self.toast_requested.emit(f"Cleared {n} cached 3D image snippets")
+
+        def _on_error(exc: Exception) -> None:
+            self.toast_requested.emit(f"Failed to clear cached 3D image snippets: {exc}")
+
+        get_shared_ui_task_runner().submit(
+            lambda: clear_snippet_cache(mid if mid else None),
+            owner=self,
+            key="clear_snippets",
+            on_success=_on_cleared,
+            on_error=_on_error,
+            on_finally=lambda: self.btn_clear_snips.setEnabled(True),
+        )
 
     # ------------------------------------------------------------------
     # 2D Brain X-Ray Handlers
