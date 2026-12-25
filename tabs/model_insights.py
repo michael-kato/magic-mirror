@@ -24,7 +24,7 @@ from logging_utils import record_diagnostic
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
 from .common import get_shared_ui_task_runner
-from .export_service import CATEGORY_REPORTS, build_export_path, set_export_dir
+from .export_service import CATEGORY_REPORTS, ExportNameSpec, build_export_path, set_export_dir
 
 
 def _short_res(forensics: CheckpointForensics | None) -> str:
@@ -326,9 +326,11 @@ class ModelInsightsDrawer(QFrame):
             return
         default_path = build_export_path(
             CATEGORY_REPORTS,
-            self._report_slug_source(),
-            "txt",
-            fallback="model_insights",
+            ExportNameSpec(
+                slug_source=self._report_slug_source(),
+                ext="txt",
+                fallback="model_insights",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(
             self,

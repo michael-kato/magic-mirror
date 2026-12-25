@@ -47,7 +47,7 @@ from .common import (
     safe_open_image,
     safe_save_image,
 )
-from .export_service import CATEGORY_VIDEOS, build_export_path, set_export_dir
+from .export_service import CATEGORY_VIDEOS, ExportNameSpec, build_export_path, set_export_dir
 from .model_insights import ModelInsightsDrawer
 
 
@@ -1168,10 +1168,12 @@ class VideoGenTab(BaseWorkspaceTab):
         )
         default_path = build_export_path(
             CATEGORY_VIDEOS,
-            slug_src,
-            fmt,
-            seed=seed,
-            fallback="magic_mirror",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext=fmt,
+                seed=seed,
+                fallback="magic_mirror",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(
             self, f"Save {fmt.upper()}", default_path, f"{fmt.upper()} (*.{fmt})"

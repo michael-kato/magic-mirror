@@ -54,6 +54,7 @@ from .common import (
 )
 from .export_service import (
     CATEGORY_IMAGES,
+    ExportNameSpec,
     build_export_filename,
     build_export_path,
     get_export_dir,
@@ -1741,10 +1742,12 @@ class ImageGenTab(BaseWorkspaceTab):
         slug_src = meta["prompt"] or Path(meta["model_id"]).stem or "magic_mirror"
         default_path = build_export_path(
             CATEGORY_IMAGES,
-            slug_src,
-            "png",
-            seed=meta.get("seed"),
-            fallback="magic_mirror",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext="png",
+                seed=meta.get("seed"),
+                fallback="magic_mirror",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(self, "Save Picture", default_path, "PNG Image (*.png)")
         if path:
@@ -1774,12 +1777,14 @@ class ImageGenTab(BaseWorkspaceTab):
             meta = self._build_export_metadata(im, idx)
             slug_src = meta["prompt"] or Path(meta["model_id"]).stem or "magic_mirror"
             filename = build_export_filename(
-                slug_src,
-                "png",
-                suffix=f"tile{idx + 1}",
-                seed=meta.get("seed"),
-                timestamp=batch_ts,
-                fallback="magic_mirror",
+                ExportNameSpec(
+                    slug_source=slug_src,
+                    ext="png",
+                    suffix=f"tile{idx + 1}",
+                    seed=meta.get("seed"),
+                    timestamp=batch_ts,
+                    fallback="magic_mirror",
+                )
             )
             err = safe_save_image(im, dest_dir / filename, metadata=meta)
             if err is not None:

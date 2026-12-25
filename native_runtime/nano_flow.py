@@ -34,6 +34,8 @@ from typing import Any
 
 from PIL import Image, ImageEnhance, ImageFilter
 
+from stream_contracts import _UNSET
+
 from .tiny_cpu_decode import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
@@ -867,6 +869,97 @@ def _refine_pil_fidelity(
     return refined
 
 
+@dataclass(frozen=True)
+class NanoGenerationConfig:
+    """Immutable generation configuration for `NanoFlowPipeline.generate` and `generate_nano_image`."""
+
+    prompt: str
+    negative_prompt: str = ""
+    width: int = 512
+    height: int = 512
+    steps: int = 8
+    cfg: float = 4.0
+    seed: int = 42
+    sampler: str = "heun"
+    shift: float = 3.0
+    strict_latent_decode: bool = False
+
+
+def _resolve_nano_generation_config(
+    fn_name: str,
+    prompt: str | NanoGenerationConfig,
+    *,
+    config: NanoGenerationConfig | None,
+    request: NanoGenerationConfig | None,
+    negative_prompt: Any,
+    width: Any,
+    height: Any,
+    steps: Any,
+    cfg: Any,
+    seed: Any,
+    sampler: Any,
+    shift: Any,
+    strict_latent_decode: Any,
+) -> NanoGenerationConfig:
+    legacy_tail: dict[str, Any] = {
+        "negative_prompt": negative_prompt,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": cfg,
+        "seed": seed,
+        "sampler": sampler,
+        "shift": shift,
+        "strict_latent_decode": strict_latent_decode,
+    }
+    if config is not None and request is not None:
+        raise TypeError(f"{fn_name}() received NanoGenerationConfig via both 'config' and 'request'")
+
+    kw_name = "request" if request is not None else ("config" if config is not None else None)
+    kw_obj = request if request is not None else config
+
+    if isinstance(prompt, NanoGenerationConfig):
+        if kw_obj is not None:
+            raise TypeError(
+                f"{fn_name}() received NanoGenerationConfig both positionally and via '{kw_name}'"
+            )
+        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both NanoGenerationConfig and legacy generation argument(s): {', '.join(provided)}"
+            )
+        return prompt
+
+    if kw_obj is not None:
+        if not isinstance(kw_obj, NanoGenerationConfig):
+            raise TypeError(
+                f"{kw_name} must be a NanoGenerationConfig instance, got {type(kw_obj).__name__}"
+            )
+        all_legacy = {"prompt": prompt, **legacy_tail}
+        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both '{kw_name}' and legacy generation argument(s): {', '.join(provided)}"
+            )
+        return kw_obj
+
+    if prompt is _UNSET:
+        raise TypeError(f"{fn_name}() missing required argument: 'prompt'")
+
+    return NanoGenerationConfig(
+        prompt=prompt,
+        negative_prompt=("" if negative_prompt is _UNSET else negative_prompt),
+        width=(512 if width is _UNSET else width),
+        height=(512 if height is _UNSET else height),
+        steps=(8 if steps is _UNSET else steps),
+        cfg=(4.0 if cfg is _UNSET else cfg),
+        seed=(42 if seed is _UNSET else seed),
+        sampler=("heun" if sampler is _UNSET else sampler),
+        shift=(3.0 if shift is _UNSET else shift),
+        strict_latent_decode=(False if strict_latent_decode is _UNSET else strict_latent_decode),
+    )
+
+
 class NanoFlowPipeline:
     """
     Complete pure-Python + Pillow end-to-end flow-matching image generation pipeline.
@@ -884,24 +977,28 @@ class NanoFlowPipeline:
 
     def generate(
         self,
-        prompt: str,
+        prompt: str | NanoGenerationConfig = _UNSET,
         *,
-        negative_prompt: str = "",
-        width: int = 512,
-        height: int = 512,
-        steps: int = 8,
-        cfg: float = 4.0,
-        seed: int = 42,
-        sampler: str = "heun",
-        shift: float = 3.0,
-        strict_latent_decode: bool = False,
+        config: NanoGenerationConfig | None = None,
+        request: NanoGenerationConfig | None = None,
+        negative_prompt: str = _UNSET,
+        width: int = _UNSET,
+        height: int = _UNSET,
+        steps: int = _UNSET,
+        cfg: float = _UNSET,
+        seed: int = _UNSET,
+        sampler: str = _UNSET,
+        shift: float = _UNSET,
+        strict_latent_decode: bool = _UNSET,
         on_step: Callable[[int, int, float, NanoTensor, Image.Image | None], None] | None = None,
     ) -> NanoGenerationResult:
         """
         Run end-to-end flow-matching image generation on CPU using Python 3.12 + Pillow.
 
         Args:
-            prompt: Positive text prompt describing the scene.
+            prompt: Positive text prompt describing the scene, or a `NanoGenerationConfig` instance.
+            config: Optional `NanoGenerationConfig` instance (keyword alias).
+            request: Optional `NanoGenerationConfig` instance (keyword alias).
             negative_prompt: Negative prompt for Classifier-Free Guidance.
             width: Output image width in pixels (snapped to multiple of 8).
             height: Output image height in pixels (snapped to multiple of 8).
@@ -913,6 +1010,32 @@ class NanoFlowPipeline:
             strict_latent_decode: If True, skip post-decode Pillow contrast/color polish.
             on_step: Optional streaming callback invoked after each denoising step.
         """
+        resolved = _resolve_nano_generation_config(
+            "NanoFlowPipeline.generate",
+            prompt,
+            config=config,
+            request=request,
+            negative_prompt=negative_prompt,
+            width=width,
+            height=height,
+            steps=steps,
+            cfg=cfg,
+            seed=seed,
+            sampler=sampler,
+            shift=shift,
+            strict_latent_decode=strict_latent_decode,
+        )
+        prompt_str = resolved.prompt
+        negative_prompt = resolved.negative_prompt
+        width = resolved.width
+        height = resolved.height
+        steps = resolved.steps
+        cfg = resolved.cfg
+        seed = resolved.seed
+        sampler = resolved.sampler
+        shift = resolved.shift
+        strict_latent_decode = resolved.strict_latent_decode
+
         t_total_start = time.perf_counter()
 
         out_w = max(64, (int(width) // 8) * 8)
@@ -925,7 +1048,7 @@ class NanoFlowPipeline:
 
         # 1) Prompt encoding + latent prior conditioning
         t_enc_start = time.perf_counter()
-        cond_pos = self.encoder.encode(prompt, is_negative=False)
+        cond_pos = self.encoder.encode(prompt_str, is_negative=False)
         cond_neg = self.encoder.encode(negative_prompt, is_negative=True)
         prior_pos = _synthesize_prior_latent(cond_pos, lat_h, lat_w, seed=seed)
         prior_neg = _synthesize_prior_latent(cond_neg, lat_h, lat_w, seed=seed + 1337)
@@ -1003,7 +1126,7 @@ class NanoFlowPipeline:
             image=final_img,
             latent=x_lat,
             decoder_tag=decoder_tag,
-            prompt=prompt,
+            prompt=prompt_str,
             negative_prompt=negative_prompt,
             seed=seed,
             steps=num_steps,
@@ -1020,21 +1143,26 @@ class NanoFlowPipeline:
 
 
 def generate_nano_image(
-    prompt: str,
+    prompt: str | NanoGenerationConfig = _UNSET,
     *,
-    negative_prompt: str = "",
-    width: int = 512,
-    height: int = 512,
-    steps: int = 8,
-    cfg: float = 4.0,
-    seed: int = 42,
-    sampler: str = "heun",
-    strict_latent_decode: bool = False,
+    config: NanoGenerationConfig | None = None,
+    request: NanoGenerationConfig | None = None,
+    negative_prompt: str = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    steps: int = _UNSET,
+    cfg: float = _UNSET,
+    seed: int = _UNSET,
+    sampler: str = _UNSET,
+    shift: float = _UNSET,
+    strict_latent_decode: bool = _UNSET,
 ) -> NanoGenerationResult:
     """Convenience one-shot entry point for pure-Python + Pillow image generation."""
-    pipe = NanoFlowPipeline()
-    return pipe.generate(
+    resolved = _resolve_nano_generation_config(
+        "generate_nano_image",
         prompt,
+        config=config,
+        request=request,
         negative_prompt=negative_prompt,
         width=width,
         height=height,
@@ -1042,8 +1170,11 @@ def generate_nano_image(
         cfg=cfg,
         seed=seed,
         sampler=sampler,
+        shift=shift,
         strict_latent_decode=strict_latent_decode,
     )
+    pipe = NanoFlowPipeline()
+    return pipe.generate(resolved)
 
 
 def run_sandbox_benchmark() -> dict[str, Any]:

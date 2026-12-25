@@ -25,7 +25,7 @@ from error_recovery import map_exception_to_recovery
 from xray import SuppressionRule
 
 from .common import BaseWorkspaceTab
-from .export_service import CATEGORY_LORAS, build_export_path, set_export_dir
+from .export_service import CATEGORY_LORAS, ExportNameSpec, build_export_path, set_export_dir
 
 
 class SculptTab(BaseWorkspaceTab):
@@ -376,9 +376,11 @@ class SculptTab(BaseWorkspaceTab):
         slug_src = rule_slug or model_stem or "magic_mirror_negative"
         default_path = build_export_path(
             CATEGORY_LORAS,
-            slug_src,
-            "safetensors",
-            fallback="magic_mirror_negative",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext="safetensors",
+                fallback="magic_mirror_negative",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Negative LoRA", default_path, "SafeTensors (*.safetensors)"

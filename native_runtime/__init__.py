@@ -16,6 +16,7 @@ _TINY_CPU_EXPORTS = frozenset(
 _NANO_FLOW_EXPORTS = frozenset(
     {
         "NanoFlowPipeline",
+        "NanoGenerationConfig",
         "NanoGenerationResult",
         "NanoTensor",
         "generate_nano_image",
@@ -58,6 +59,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "MicroCPUColorDecoder",
     "NanoFlowPipeline",
+    "NanoGenerationConfig",
     "NanoGenerationResult",
     "NanoTensor",
     "NativeLocalPipelineFacade",

@@ -22,12 +22,14 @@ from PIL import Image
 
 from logging_utils import configure_logging, log_warning, suppress_stdio
 from native_runtime.backend import (
-    StreamDispatchRequest,
     _AsyncFramePresenter,
-    _resolve_stream_dispatch_request,
     classify_local_model,
 )
-from native_runtime.sampler import _UNSET
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
+)
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,

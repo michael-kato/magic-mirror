@@ -47,6 +47,7 @@ from .common import (
 )
 from .export_service import (
     CATEGORY_COMICS,
+    ExportNameSpec,
     build_export_path,
     set_export_dir,
 )
@@ -836,11 +837,13 @@ class ComicTab(BaseWorkspaceTab):
         slug_src = meta.get("panel_prompt") or meta.get("character_prompt") or "comic"
         default_path = build_export_path(
             CATEGORY_COMICS,
-            slug_src,
-            "png",
-            suffix=f"panel{idx + 1}",
-            seed=meta.get("seed"),
-            fallback=f"panel_{idx + 1}",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext="png",
+                suffix=f"panel{idx + 1}",
+                seed=meta.get("seed"),
+                fallback=f"panel_{idx + 1}",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", default_path, "PNG (*.png)")
         if not path:
@@ -892,11 +895,13 @@ class ComicTab(BaseWorkspaceTab):
         slug_src = self.edit_char.text().strip() or "comic_page"
         default_path = build_export_path(
             CATEGORY_COMICS,
-            slug_src,
-            "png",
-            suffix="page",
-            seed=self._panel_seed(0),
-            fallback="comic_page",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext="png",
+                suffix="page",
+                seed=self._panel_seed(0),
+                fallback="comic_page",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(self, "Save Composed Comic Page", default_path, "PNG (*.png)")
         if not path:

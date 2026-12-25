@@ -15,7 +15,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,10 +36,15 @@ from resource_guard import (
     get_shared_guard,
     protect_host_from_oom,
 )
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
+)
 
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .qwen3 import Qwen3TextEncoder, load_qwen3_encoder
-from .sampler import CancelledError, FlowSamplingConfig, VideoSamplingConfig, _UNSET, sample_flow_streaming
+from .sampler import CancelledError, FlowSamplingConfig, VideoSamplingConfig, sample_flow_streaming
 from .taew21 import TAEW21Decoder, find_taew21_path, load_taew21
 from .tiny_cpu_decode import (
     TieredTinyCPUDecoder,
@@ -1467,107 +1471,6 @@ def _ensure_facade_vae(facade: Any, emit: Callable[[dict[str, Any]], None] | Non
     if callable(ensure_fn):
         return ensure_fn(emit=emit)
     return facade.vae
-
-
-@dataclass(frozen=True)
-class StreamDispatchRequest:
-    """Immutable bundle of the 12 shared stream dispatch arguments for native and external backends."""
-
-    facade: Any
-    caps: dict[str, Any]
-    req: Any
-    prompts: list[str]
-    labels: list[str]
-    seeds: list[int]
-    width: int
-    height: int
-    input_pil: Image.Image | None
-    mask_pil: Image.Image | None
-    cancel_event: Any
-    emit: Callable[[dict[str, Any]], None]
-    guard: ResourceGuard | None = None
-
-
-def _resolve_stream_dispatch_request(
-    fn_name: str,
-    facade: Any,
-    caps: Any,
-    req: Any,
-    prompts: Any,
-    labels: Any,
-    seeds: Any,
-    width: Any,
-    height: Any,
-    input_pil: Any,
-    mask_pil: Any,
-    cancel_event: Any,
-    emit: Any,
-    request: StreamDispatchRequest | None,
-    *,
-    include_mask: bool = True,
-    guard: ResourceGuard | None = None,
-) -> StreamDispatchRequest:
-    legacy_tail: dict[str, Any] = {
-        "caps": caps,
-        "req": req,
-        "prompts": prompts,
-        "labels": labels,
-        "seeds": seeds,
-        "width": width,
-        "height": height,
-        "input_pil": input_pil,
-        "cancel_event": cancel_event,
-        "emit": emit,
-    }
-    if include_mask:
-        legacy_tail["mask_pil"] = mask_pil
-
-    if isinstance(facade, StreamDispatchRequest):
-        if request is not None:
-            raise TypeError(
-                f"{fn_name}() received StreamDispatchRequest both positionally and via 'request'"
-            )
-        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both StreamDispatchRequest and legacy stream argument(s): {', '.join(provided)}"
-            )
-        if guard is not None and facade.guard is None:
-            return replace(facade, guard=guard)
-        return facade
-
-    if request is not None:
-        if not isinstance(request, StreamDispatchRequest):
-            raise TypeError(f"request must be a StreamDispatchRequest instance, got {type(request).__name__}")
-        all_legacy = {"facade": facade, **legacy_tail}
-        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both 'request' and legacy stream argument(s): {', '.join(provided)}"
-            )
-        if guard is not None and request.guard is None:
-            return replace(request, guard=guard)
-        return request
-
-    all_legacy = {"facade": facade, **legacy_tail}
-    missing = [k for k, v in all_legacy.items() if v is _UNSET]
-    if missing:
-        raise TypeError(f"{fn_name}() missing required argument(s): {', '.join(missing)}")
-    return StreamDispatchRequest(
-        facade=facade,
-        caps=caps,
-        req=req,
-        prompts=prompts,
-        labels=labels,
-        seeds=seeds,
-        width=width,
-        height=height,
-        input_pil=input_pil,
-        mask_pil=(mask_pil if include_mask else None),
-        cancel_event=cancel_event,
-        emit=emit,
-        guard=guard,
-    )
 
 
 def run_native_stream(
