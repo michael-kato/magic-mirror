@@ -5,6 +5,7 @@ Auto-detects 2B and 2.9B Cosmos-Image checkpoints directly from safetensors.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -503,22 +504,25 @@ class _BlockSegment(nn.Module):
         return h
 
 
-class CosmosImageDiT(nn.Module):
-    """Standalone Cosmos Image DiT (Cosmos-Predict2 MiniTrainDIT + LLMAdapter)."""
+class _BaseCosmosDiT(nn.Module):
+    """Shared Cosmos-Predict2 DiT backbone, compile lifecycle, RoPE cache, and block dispatch."""
 
     def __init__(
         self,
-        in_channels: int = 16,
-        out_channels: int = 16,
-        model_channels: int = 2048,
-        num_blocks: int = 28,
-        num_heads: int = 16,
-        crossattn_emb_channels: int = 1024,
-        patch_spatial: int = 2,
-        patch_temporal: int = 1,
-        concat_padding_mask: bool = True,
-        adaln_lora_dim: int = 256,
-        adapter_layers: int = 6,
+        *,
+        in_channels: int,
+        out_channels: int,
+        model_channels: int,
+        num_blocks: int,
+        num_heads: int,
+        crossattn_emb_channels: int,
+        patch_spatial: int,
+        patch_temporal: int,
+        concat_padding_mask: bool,
+        adaln_lora_dim: int,
+        h_extrapolation_ratio: float,
+        w_extrapolation_ratio: float,
+        t_extrapolation_ratio: float,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -531,10 +535,14 @@ class CosmosImageDiT(nn.Module):
         self.x_embedder = PatchEmbed(patch_spatial, patch_temporal, in_channels + int(concat_padding_mask), model_channels)
         self.t_embedder = nn.Sequential(Timesteps(model_channels), TimestepEmbedding(model_channels, model_channels, use_adaln_lora=True))
         self.t_embedding_norm = SimpleRMSNorm(model_channels, eps=1e-6)
-        self.pos_embedder = VideoRopePosition3DEmb(head_dim=model_channels // num_heads, h_extrapolation_ratio=4.0, w_extrapolation_ratio=4.0, t_extrapolation_ratio=1.0)
+        self.pos_embedder = VideoRopePosition3DEmb(
+            head_dim=model_channels // num_heads,
+            h_extrapolation_ratio=h_extrapolation_ratio,
+            w_extrapolation_ratio=w_extrapolation_ratio,
+            t_extrapolation_ratio=t_extrapolation_ratio,
+        )
         self.blocks = nn.ModuleList([DiTBlock(model_channels, crossattn_emb_channels, num_heads, 4.0, adaln_lora_dim) for _ in range(num_blocks)])
         self.final_layer = FinalLayer(model_channels, patch_spatial, patch_temporal, out_channels, adaln_lora_dim)
-        self.llm_adapter = LLMAdapter(source_dim=crossattn_emb_channels, target_dim=crossattn_emb_channels, model_dim=crossattn_emb_channels, num_layers=adapter_layers, num_heads=16)
         self._rope_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
         self._compiled_segments: dict[tuple[int, int], Any] = {}
         self._compile_enabled: bool = False
@@ -581,14 +589,6 @@ class CosmosImageDiT(nn.Module):
             h = self.blocks[bi](h, t_emb, context, rope, adaln_lora)
         return h
 
-    def preprocess_text_embeds(self, text_embeds: torch.Tensor, text_ids: torch.Tensor, t5_weights: torch.Tensor | None = None, pad_to: int = 512) -> torch.Tensor:
-        out = self.llm_adapter(text_embeds, text_ids)
-        if t5_weights is not None:
-            out = out * t5_weights.to(out)
-        if pad_to > 0 and out.shape[1] < pad_to:
-            out = F.pad(out, (0, 0, 0, pad_to - out.shape[1]))
-        return out
-
     def unpatchify(self, x: torch.Tensor) -> torch.Tensor:
         b, t, h, w, _ = x.shape
         p1, p2, pt = self.patch_spatial, self.patch_spatial, self.patch_temporal
@@ -613,29 +613,19 @@ class CosmosImageDiT(nn.Module):
         self._rope_cache[key] = pair
         return pair
 
-    def forward(
+    def _forward_backbone(
         self,
-        x: torch.Tensor,
+        x_in: torch.Tensor,
         timesteps: torch.Tensor,
         context: torch.Tensor,
+        orig_t: int,
+        orig_h: int,
+        orig_w: int,
         *,
         cache_state: dict[str, Any] | None = None,
         use_cache: bool = False,
         cache_range: tuple[int, int] = (4, 24),
     ) -> torch.Tensor:
-        orig_t, orig_h, orig_w = x.shape[2], x.shape[3], x.shape[4]
-        pad_h = (self.patch_spatial - (orig_h % self.patch_spatial)) % self.patch_spatial
-        pad_w = (self.patch_spatial - (orig_w % self.patch_spatial)) % self.patch_spatial
-        pad_t = (self.patch_temporal - (orig_t % self.patch_temporal)) % self.patch_temporal
-        if pad_h or pad_w or pad_t:
-            x = F.pad(x, (0, pad_w, 0, pad_h, 0, pad_t))
-
-        if self.concat_padding_mask:
-            pm = torch.zeros((x.shape[0], 1, x.shape[2], x.shape[3], x.shape[4]), dtype=x.dtype, device=x.device)
-            x_in = torch.cat([x, pm], dim=1)
-        else:
-            x_in = x
-
         h = self.x_embedder(x_in)
         rope = self._get_rope(h)
 
@@ -675,49 +665,133 @@ class CosmosImageDiT(nn.Module):
         return self.unpatchify(out)[:, :, :orig_t, :orig_h, :orig_w]
 
 
-def load_cosmos_image_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> CosmosImageDiT:
-    """Load any local Cosmos-Image 2B / 2.9B .safetensors checkpoint purely with PyTorch."""
+class CosmosImageDiT(_BaseCosmosDiT):
+    """Standalone Cosmos Image DiT (Cosmos-Predict2 MiniTrainDIT + LLMAdapter)."""
+
+    def __init__(
+        self,
+        in_channels: int = 16,
+        out_channels: int = 16,
+        model_channels: int = 2048,
+        num_blocks: int = 28,
+        num_heads: int = 16,
+        crossattn_emb_channels: int = 1024,
+        patch_spatial: int = 2,
+        patch_temporal: int = 1,
+        concat_padding_mask: bool = True,
+        adaln_lora_dim: int = 256,
+        adapter_layers: int = 6,
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels, out_channels=out_channels, model_channels=model_channels,
+            num_blocks=num_blocks, num_heads=num_heads, crossattn_emb_channels=crossattn_emb_channels,
+            patch_spatial=patch_spatial, patch_temporal=patch_temporal,
+            concat_padding_mask=concat_padding_mask, adaln_lora_dim=adaln_lora_dim,
+            h_extrapolation_ratio=4.0, w_extrapolation_ratio=4.0, t_extrapolation_ratio=1.0,
+        )
+        self.llm_adapter = LLMAdapter(source_dim=crossattn_emb_channels, target_dim=crossattn_emb_channels, model_dim=crossattn_emb_channels, num_layers=adapter_layers, num_heads=16)
+
+    def preprocess_text_embeds(self, text_embeds: torch.Tensor, text_ids: torch.Tensor, t5_weights: torch.Tensor | None = None, pad_to: int = 512) -> torch.Tensor:
+        out = self.llm_adapter(text_embeds, text_ids)
+        if t5_weights is not None:
+            out = out * t5_weights.to(out)
+        if pad_to > 0 and out.shape[1] < pad_to:
+            out = F.pad(out, (0, 0, 0, pad_to - out.shape[1]))
+        return out
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        timesteps: torch.Tensor,
+        context: torch.Tensor,
+        *,
+        cache_state: dict[str, Any] | None = None,
+        use_cache: bool = False,
+        cache_range: tuple[int, int] = (4, 24),
+    ) -> torch.Tensor:
+        orig_t, orig_h, orig_w = x.shape[2], x.shape[3], x.shape[4]
+        pad_h = (self.patch_spatial - (orig_h % self.patch_spatial)) % self.patch_spatial
+        pad_w = (self.patch_spatial - (orig_w % self.patch_spatial)) % self.patch_spatial
+        pad_t = (self.patch_temporal - (orig_t % self.patch_temporal)) % self.patch_temporal
+        if pad_h or pad_w or pad_t:
+            x = F.pad(x, (0, pad_w, 0, pad_h, 0, pad_t))
+
+        if self.concat_padding_mask:
+            pm = torch.zeros((x.shape[0], 1, x.shape[2], x.shape[3], x.shape[4]), dtype=x.dtype, device=x.device)
+            x_in = torch.cat([x, pm], dim=1)
+        else:
+            x_in = x
+
+        return self._forward_backbone(
+            x_in, timesteps, context, orig_t, orig_h, orig_w,
+            cache_state=cache_state, use_cache=use_cache, cache_range=cache_range,
+        )
+
+
+def _load_cosmos_dit_weights[TCosmosDiT: _BaseCosmosDiT](
+    path: str,
+    *,
+    dtype: torch.dtype,
+    build_model: Callable[[int, int, int, int, dict[str, torch.Tensor]], TCosmosDiT],
+    skip_key_suffixes: tuple[str, ...] = (),
+    ignore_missing_suffixes: tuple[str, ...] = ("dim_spatial_range", "dim_temporal_range"),
+    post_load: Callable[[TCosmosDiT], None] | None = None,
+) -> TCosmosDiT:
+    """Load a Cosmos DiT .safetensors checkpoint on CPU, validate keys, and materialize RoPE buffers."""
     sd = safetensors_load_file(path, device="cpu")
-    # Support optional "model.diffusion_model." prefix if present
     clean_sd: dict[str, torch.Tensor] = {}
     for k, v in sd.items():
-        if k.startswith("model.diffusion_model."):
-            clean_sd[k[len("model.diffusion_model.") :]] = v
-        elif k.startswith("net."):
-            clean_sd[k[len("net.") :]] = v
-        else:
-            clean_sd[k] = v
+        if skip_key_suffixes and k.endswith(skip_key_suffixes):
+            continue
+        nk = k
+        for pref in ("model.diffusion_model.", "net."):
+            nk = nk.removeprefix(pref)
+        clean_sd[nk] = v
 
     model_channels = int(clean_sd["x_embedder.proj.1.weight"].shape[0])
     in_ch = int(clean_sd["x_embedder.proj.1.weight"].shape[1]) // 4 - 1
     num_heads = 40 if model_channels == 5120 else (model_channels // 128)
     block_ids = {int(k.split(".")[1]) for k in clean_sd if k.startswith("blocks.")}
     num_blocks = max(block_ids) + 1 if block_ids else 28
-    ad_ids = {int(k.split(".")[2]) for k in clean_sd if k.startswith("llm_adapter.blocks.")}
-    adapter_layers = max(ad_ids) + 1 if ad_ids else 6
 
     with torch.device("meta"):
-        model = CosmosImageDiT(
-            in_channels=in_ch,
-            out_channels=16,
-            model_channels=model_channels,
-            num_blocks=num_blocks,
-            num_heads=num_heads,
-            adapter_layers=adapter_layers,
-        )
+        model = build_model(in_ch, model_channels, num_blocks, num_heads, clean_sd)
     missing, _unexpected = model.load_state_dict(clean_sd, strict=False, assign=True)
-    real_missing = [m for m in missing if not m.endswith(("dim_spatial_range", "dim_temporal_range", "inv_freq"))]
+    real_missing = [m for m in missing if not m.endswith(ignore_missing_suffixes)]
     if real_missing:
-        raise RuntimeError(f"CosmosImageDiT missing weights ({len(real_missing)}): {real_missing[:5]}")
+        raise RuntimeError(f"{type(model).__name__} missing weights ({len(real_missing)}): {real_missing[:5]}")
+
     # Always materialize non-persistent RoPE buffers on CPU (meta context leaves them on meta device)
     hd = model_channels // num_heads
     dim_h = hd // 6 * 2
     dim_t = hd - 2 * dim_h
     model.pos_embedder.register_buffer("dim_spatial_range", torch.arange(0, dim_h, 2)[: (dim_h // 2)].float() / dim_h, persistent=False)
     model.pos_embedder.register_buffer("dim_temporal_range", torch.arange(0, dim_t, 2)[: (dim_t // 2)].float() / dim_t, persistent=False)
-    ad_hd = 1024 // 16
-    model.llm_adapter.rotary_emb.register_buffer("inv_freq", 1.0 / (10000.0 ** (torch.arange(0, ad_hd, 2, dtype=torch.float32) / ad_hd)), persistent=False)
+    if post_load is not None:
+        post_load(model)
 
     model.to(dtype=dtype).eval()
     model.prepare_for_inference()
     return model
+
+
+def load_cosmos_image_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> CosmosImageDiT:
+    """Load any local Cosmos-Image 2B / 2.9B .safetensors checkpoint purely with PyTorch."""
+    def _build(in_ch: int, mc: int, nb: int, nh: int, clean_sd: dict[str, torch.Tensor]) -> CosmosImageDiT:
+        ad_ids = {int(k.split(".")[2]) for k in clean_sd if k.startswith("llm_adapter.blocks.")}
+        return CosmosImageDiT(
+            in_channels=in_ch, out_channels=16, model_channels=mc,
+            num_blocks=nb, num_heads=nh, adapter_layers=max(ad_ids) + 1 if ad_ids else 6,
+        )
+
+    def _init_adapter_rotary(model: CosmosImageDiT) -> None:
+        ad_hd = 1024 // 16
+        model.llm_adapter.rotary_emb.register_buffer(
+            "inv_freq", 1.0 / (10000.0 ** (torch.arange(0, ad_hd, 2, dtype=torch.float32) / ad_hd)), persistent=False
+        )
+
+    return _load_cosmos_dit_weights(
+        path, dtype=dtype, build_model=_build,
+        ignore_missing_suffixes=("dim_spatial_range", "dim_temporal_range", "inv_freq"),
+        post_load=_init_adapter_rotary,
+    )

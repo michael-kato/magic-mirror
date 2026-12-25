@@ -9,27 +9,15 @@ import time
 from typing import Any, Callable
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import load_file as safetensors_load_file
 
-from gpu_accel import has_active_hooks
 from resource_guard import apply_safe_vram_ceiling, compute_video_token_count, get_safe_video_token_limit
 
-from .cosmos_dit import (
-    DiTBlock,
-    FinalLayer,
-    PatchEmbed,
-    SimpleRMSNorm,
-    TimestepEmbedding,
-    Timesteps,
-    VideoRopePosition3DEmb,
-    _BlockSegment,
-)
+from .cosmos_dit import _BaseCosmosDiT, _load_cosmos_dit_weights
 from .sampler import CancelledError, _make_seeded_noise
 
 
-class CosmosPredict2VideoDiT(nn.Module):
+class CosmosPredict2VideoDiT(_BaseCosmosDiT):
     """
     Standalone Cosmos-Predict2 2B Video2World DiT (17 input channels = 16 Wan21 latent + 1 I2V mask,
     plus 1 padding mask = 18 channels -> x_embedder 72).
@@ -48,95 +36,15 @@ class CosmosPredict2VideoDiT(nn.Module):
         concat_padding_mask: bool = True,
         adaln_lora_dim: int = 256,
     ) -> None:
-        super().__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.model_channels = model_channels
-        self.patch_spatial = patch_spatial
-        self.patch_temporal = patch_temporal
-        self.concat_padding_mask = concat_padding_mask
-
         rope_hw = 3.0 if model_channels == 2048 else 2.0
         rope_t = 1.0 if model_channels == 2048 else (10.0 / 12.0)
-
-        self.x_embedder = PatchEmbed(patch_spatial, patch_temporal, in_channels + int(concat_padding_mask), model_channels)
-        self.t_embedder = nn.Sequential(Timesteps(model_channels), TimestepEmbedding(model_channels, model_channels, use_adaln_lora=True))
-        self.t_embedding_norm = SimpleRMSNorm(model_channels, eps=1e-6)
-        self.pos_embedder = VideoRopePosition3DEmb(
-            head_dim=model_channels // num_heads,
-            h_extrapolation_ratio=rope_hw,
-            w_extrapolation_ratio=rope_hw,
-            t_extrapolation_ratio=rope_t,
+        super().__init__(
+            in_channels=in_channels, out_channels=out_channels, model_channels=model_channels,
+            num_blocks=num_blocks, num_heads=num_heads, crossattn_emb_channels=crossattn_emb_channels,
+            patch_spatial=patch_spatial, patch_temporal=patch_temporal,
+            concat_padding_mask=concat_padding_mask, adaln_lora_dim=adaln_lora_dim,
+            h_extrapolation_ratio=rope_hw, w_extrapolation_ratio=rope_hw, t_extrapolation_ratio=rope_t,
         )
-        self.blocks = nn.ModuleList([DiTBlock(model_channels, crossattn_emb_channels, num_heads, 4.0, adaln_lora_dim) for _ in range(num_blocks)])
-        self.final_layer = FinalLayer(model_channels, patch_spatial, patch_temporal, out_channels, adaln_lora_dim)
-        self._rope_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
-        self._compiled_segments: dict[tuple[int, int], Any] = {}
-        self._compile_enabled: bool = False
-        self._compile_mode: str = "default"
-        self._compile_dynamic: bool = True
-
-    def prepare_for_inference(self) -> None:
-        for blk in self.blocks:
-            blk.self_attn.prepare_fused_qkv()
-
-    def enable_compile(self, mode: str = "default", dynamic: bool = True) -> None:
-        self.prepare_for_inference()
-        self._compile_mode = mode
-        self._compile_dynamic = dynamic
-        self._compile_enabled = True
-        self._compiled_segments.clear()
-
-    def disable_compile(self) -> None:
-        self._compile_enabled = False
-        self._compiled_segments.clear()
-
-    def _run_block_range(
-        self,
-        start: int,
-        end: int,
-        h: torch.Tensor,
-        t_emb: torch.Tensor,
-        context: torch.Tensor,
-        rope: tuple[torch.Tensor, torch.Tensor],
-        adaln_lora: torch.Tensor,
-        use_compiled: bool,
-    ) -> torch.Tensor:
-        if use_compiled:
-            key = (start, end)
-            runner = self._compiled_segments.get(key)
-            if runner is None:
-                seg = _BlockSegment(list(self.blocks[start:end]))
-                runner = torch.compile(seg, mode=self._compile_mode, dynamic=self._compile_dynamic)
-                self._compiled_segments[key] = runner
-            return runner(h, t_emb, context, rope[0], rope[1], adaln_lora)
-        for bi in range(start, end):
-            h = self.blocks[bi](h, t_emb, context, rope, adaln_lora)
-        return h
-
-    def unpatchify(self, x: torch.Tensor) -> torch.Tensor:
-        b, t, h, w, _ = x.shape
-        p1, p2, pt = self.patch_spatial, self.patch_spatial, self.patch_temporal
-        c = x.shape[-1] // (p1 * p2 * pt)
-        return (
-            x.reshape(b, t, h, w, p1, p2, pt, c)
-            .permute(0, 7, 1, 6, 2, 4, 3, 5)
-            .reshape(b, c, t * pt, h * p1, w * p2)
-        )
-
-    def _get_rope(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (h.shape[1], h.shape[2], h.shape[3], str(h.device), str(h.dtype))
-        cached = self._rope_cache.get(key)
-        if cached is not None:
-            return cached
-        rope = self.pos_embedder(h).unsqueeze(1).unsqueeze(0)
-        cos = rope[..., 0, 0].to(dtype=h.dtype).contiguous()
-        sin = rope[..., 1, 0].to(dtype=h.dtype).contiguous()
-        pair = (cos, sin)
-        if len(self._rope_cache) > 16:
-            self._rope_cache.clear()
-        self._rope_cache[key] = pair
-        return pair
 
     def forward(
         self,
@@ -175,84 +83,23 @@ class CosmosPredict2VideoDiT(nn.Module):
             parts.append(torch.zeros((b, 1, t_p, h_p, w_p), dtype=x_lat.dtype, device=x_lat.device))
         x_in = torch.cat(parts, dim=1)
 
-        h = self.x_embedder(x_in)
-        rope = self._get_rope(h)
-
-        t_in = timesteps.unsqueeze(1) if timesteps.ndim == 1 else timesteps  # (B, T)
-        t_emb, adaln_lora = self.t_embedder[1](self.t_embedder[0](t_in).to(h.dtype))
-        t_emb = self.t_embedding_norm(t_emb)
-
-        if h.dtype == torch.float16:
-            h = h.float()
-
-        n_b = len(self.blocks)
-        c_start = max(1, min(n_b - 2, int(cache_range[0])))
-        c_end = max(c_start + 1, min(n_b - 1, int(cache_range[1])))
-        use_compiled = self._compile_enabled and (h.device.type == "cuda") and (not has_active_hooks(self.blocks))
-
-        if cache_state is not None:
-            h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, use_compiled)
-            h_mid_in = h
-            prev_delta = cache_state.get("delta")
-            if use_cache and isinstance(prev_delta, torch.Tensor) and prev_delta.shape == h.shape:
-                h = h_mid_in + prev_delta
-            else:
-                h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, use_compiled)
-                cache_state["delta"] = (h - h_mid_in).detach()
-            h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, use_compiled)
-        elif use_compiled:
-            h = self._run_block_range(0, c_start, h, t_emb, context, rope, adaln_lora, True)
-            h = self._run_block_range(c_start, c_end, h, t_emb, context, rope, adaln_lora, True)
-            h = self._run_block_range(c_end, n_b, h, t_emb, context, rope, adaln_lora, True)
-        else:
-            for blk in self.blocks:
-                h = blk(h, t_emb, context, rope, adaln_lora)
-
-        out = self.final_layer(h.to(context.dtype), t_emb, adaln_lora)
-        return self.unpatchify(out)[:, :, :orig_t, :orig_h, :orig_w]
+        return self._forward_backbone(
+            x_in, timesteps, context, orig_t, orig_h, orig_w,
+            cache_state=cache_state, use_cache=use_cache, cache_range=cache_range,
+        )
 
 
 def load_cosmos_video_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> CosmosPredict2VideoDiT:
     """Load cosmos_predict2_2B_video2world_*.safetensors purely with PyTorch."""
-    sd = safetensors_load_file(path, device="cpu")
-    clean_sd: dict[str, torch.Tensor] = {}
-    for k, v in sd.items():
-        if k.endswith("_extra_state"):
-            continue
-        nk = k
-        for pref in ("model.diffusion_model.", "net."):
-            if nk.startswith(pref):
-                nk = nk[len(pref) :]
-        clean_sd[nk] = v
-
-    model_channels = int(clean_sd["x_embedder.proj.1.weight"].shape[0])
-    in_ch = int(clean_sd["x_embedder.proj.1.weight"].shape[1]) // 4 - 1
-    num_heads = 40 if model_channels == 5120 else (model_channels // 128)
-    blk_ids = {int(k.split(".")[1]) for k in clean_sd if k.startswith("blocks.")}
-    num_blocks = max(blk_ids) + 1 if blk_ids else 28
-
-    with torch.device("meta"):
-        model = CosmosPredict2VideoDiT(
-            in_channels=in_ch,
-            out_channels=16,
-            model_channels=model_channels,
-            num_blocks=num_blocks,
-            num_heads=num_heads,
-        )
-    missing, _ = model.load_state_dict(clean_sd, strict=False, assign=True)
-    real_missing = [m for m in missing if not m.endswith(("dim_spatial_range", "dim_temporal_range", "seq"))]
-    if real_missing:
-        raise RuntimeError(f"CosmosPredict2VideoDiT missing weights ({len(real_missing)}): {real_missing[:5]}")
-
-    # Materialize non-persistent RoPE buffers on CPU
-    hd = model_channels // num_heads
-    dim_h = hd // 6 * 2
-    dim_t = hd - 2 * dim_h
-    model.pos_embedder.register_buffer("dim_spatial_range", torch.arange(0, dim_h, 2)[: (dim_h // 2)].float() / dim_h, persistent=False)
-    model.pos_embedder.register_buffer("dim_temporal_range", torch.arange(0, dim_t, 2)[: (dim_t // 2)].float() / dim_t, persistent=False)
-    model.to(dtype=dtype).eval()
-    model.prepare_for_inference()
-    return model
+    return _load_cosmos_dit_weights(
+        path,
+        dtype=dtype,
+        build_model=lambda in_ch, mc, nb, nh, _sd: CosmosPredict2VideoDiT(
+            in_channels=in_ch, out_channels=16, model_channels=mc, num_blocks=nb, num_heads=nh
+        ),
+        skip_key_suffixes=("_extra_state",),
+        ignore_missing_suffixes=("dim_spatial_range", "dim_temporal_range", "seq"),
+    )
 
 
 def build_cosmos_sigmas(steps: int, sigma_max: float = 80.0, sigma_min: float = 0.002, rho: float = 7.0) -> torch.Tensor:
