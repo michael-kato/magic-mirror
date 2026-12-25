@@ -5,16 +5,19 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
     QFontMetrics,
+    QImage,
     QLinearGradient,
     QMouseEvent,
     QPainter,
     QPen,
+    QPixmap,
+    QResizeEvent,
 )
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
@@ -267,6 +270,7 @@ class MaskCanvasWidget(QWidget):
     """Displays a loaded reference image and supports painting a white inpaint mask (L-click paint, R-click erase)."""
 
     mask_changed = Signal()
+    _MASK_TINT_COLOR = QColor(152, 128, 255, 140)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -279,20 +283,85 @@ class MaskCanvasWidget(QWidget):
         self._draw_value: int = 255
         self._last_img_pt: tuple[float, float] | None = None
         self._display_rect = QRectF()
+        self._base_pix: QPixmap | None = None
+        self._scaled_base_pix: QPixmap | None = None
+        self._mask_overlay: QImage | None = None
+        self._cached_inner_size = QSize()
 
         self.setMinimumHeight(110)
         self.setMaximumHeight(150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
+    def _inner_rect(self) -> QRect:
+        return self.rect().adjusted(5, 5, -5, -5)
+
+    def _invalidate_display_caches(self) -> None:
+        self._scaled_base_pix = None
+        self._mask_overlay = None
+        self._cached_inner_size = QSize()
+
+    def _rebuild_mask_overlay(self, w: int, h: int) -> None:
+        if w <= 0 or h <= 0:
+            self._mask_overlay = None
+            return
+        if not self._mask_dirty or self.mask_pil is None:
+            overlay = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+            overlay.fill(Qt.GlobalColor.transparent)
+            self._mask_overlay = overlay
+            return
+        small_mask = self.mask_pil.resize((w, h), Image.Resampling.BILINEAR)
+        m = np.asarray(small_mask, dtype=np.float32) / 255.0
+        alpha = np.clip(np.round(m * self._MASK_TINT_COLOR.alpha()), 0, 255).astype(np.uint8)
+        rgba = np.empty((h, w, 4), dtype=np.uint8)
+        rgba[..., 0] = self._MASK_TINT_COLOR.red()
+        rgba[..., 1] = self._MASK_TINT_COLOR.green()
+        rgba[..., 2] = self._MASK_TINT_COLOR.blue()
+        rgba[..., 3] = alpha
+        self._mask_overlay = QImage(
+            rgba.data, w, h, w * 4, QImage.Format.Format_RGBA8888
+        ).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+
+    def _ensure_display_caches(self) -> None:
+        if self.base_pil is None or self._base_pix is None or self._base_pix.isNull():
+            self._invalidate_display_caches()
+            self._display_rect = QRectF()
+            return
+        inner = self._inner_rect()
+        if inner.width() <= 0 or inner.height() <= 0:
+            self._invalidate_display_caches()
+            self._display_rect = QRectF()
+            return
+        if (
+            self._scaled_base_pix is not None
+            and self._mask_overlay is not None
+            and self._cached_inner_size == inner.size()
+        ):
+            return
+        scaled = self._base_pix.scaled(
+            inner.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        x = inner.left() + (inner.width() - scaled.width()) // 2
+        y = inner.top() + (inner.height() - scaled.height()) // 2
+        self._scaled_base_pix = scaled
+        self._cached_inner_size = QSize(inner.size())
+        self._display_rect = QRectF(x, y, scaled.width(), scaled.height())
+        self._rebuild_mask_overlay(scaled.width(), scaled.height())
+
     def set_image(self, img: Image.Image | None) -> None:
         if img is None:
             self.base_pil = None
             self.mask_pil = None
+            self._base_pix = None
             self._mask_dirty = False
+            self._display_rect = QRectF()
         else:
             self.base_pil = img.convert("RGB")
             self.mask_pil = Image.new("L", self.base_pil.size, 0)
+            self._base_pix = pil_to_qpixmap(self.base_pil)
             self._mask_dirty = False
+        self._invalidate_display_caches()
         self.update()
         self.mask_changed.emit()
 
@@ -302,6 +371,8 @@ class MaskCanvasWidget(QWidget):
         else:
             self.mask_pil = None
         self._mask_dirty = False
+        if self._mask_overlay is not None:
+            self._mask_overlay.fill(Qt.GlobalColor.transparent)
         self.update()
         self.mask_changed.emit()
 
@@ -333,14 +404,55 @@ class MaskCanvasWidget(QWidget):
     def _stamp_stroke(self, pt0: tuple[float, float], pt1: tuple[float, float], val: int) -> None:
         if self.mask_pil is None or self.base_pil is None:
             return
+        if self._mask_overlay is None:
+            self._ensure_display_caches()
         draw = ImageDraw.Draw(self.mask_pil)
         scale = self.base_pil.width / max(1.0, self._display_rect.width())
         rad = max(2.0, self.brush_radius * scale * 0.5)
         draw.line([pt0, pt1], fill=val, width=int(round(rad * 2)))
         x1, y1 = pt1
         draw.ellipse([x1 - rad, y1 - rad, x1 + rad, y1 + rad], fill=val)
+
+        if self._mask_overlay is not None and not self._mask_overlay.isNull():
+            bw, bh = self.base_pil.size
+            sx = self._mask_overlay.width() / max(1.0, float(bw))
+            sy = self._mask_overlay.height() / max(1.0, float(bh))
+            p0 = QPointF(pt0[0] * sx, pt0[1] * sy)
+            p1 = QPointF(pt1[0] * sx, pt1[1] * sy)
+            disp_rad = max(1.0, rad * sx)
+
+            op = QPainter(self._mask_overlay)
+            op.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if val > 0:
+                op.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                color = self._MASK_TINT_COLOR
+            else:
+                op.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                color = QColor(0, 0, 0, 0)
+
+            if p0 == p1:
+                op.setPen(Qt.PenStyle.NoPen)
+                op.setBrush(color)
+                op.drawEllipse(p1, disp_rad, disp_rad)
+            else:
+                pen = QPen(
+                    color,
+                    disp_rad * 2.0,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+                op.setPen(pen)
+                op.drawLine(p0, p1)
+            op.end()
+
         self._mask_dirty = True
         self.update()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        if self._cached_inner_size != self._inner_rect().size():
+            self._invalidate_display_caches()
+        super().resizeEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self.paint_enabled and self.base_pil is not None:
@@ -388,25 +500,15 @@ class MaskCanvasWidget(QWidget):
             )
             return
 
-        vis = self.base_pil.copy()
-        if self.mask_pil is not None and self.has_mask_strokes():
-            base_arr = np.asarray(vis, dtype=np.float32)
-            m_arr = (np.asarray(self.mask_pil, dtype=np.float32) / 255.0)[..., None]
-            tint = np.array([152.0, 128.0, 255.0], dtype=np.float32)
-            comp = np.clip(base_arr * (1.0 - 0.55 * m_arr) + tint * (0.55 * m_arr), 0, 255).astype(np.uint8)
-            vis = Image.fromarray(comp)
+        self._ensure_display_caches()
+        if self._scaled_base_pix is None:
+            return
 
-        pix = pil_to_qpixmap(vis)
-        inner = rect.adjusted(4, 4, -4, -4)
-        scaled = pix.scaled(
-            inner.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        x = inner.left() + (inner.width() - scaled.width()) // 2
-        y = inner.top() + (inner.height() - scaled.height()) // 2
-        self._display_rect = QRectF(x, y, scaled.width(), scaled.height())
-        p.drawPixmap(int(x), int(y), scaled)
+        x = int(self._display_rect.left())
+        y = int(self._display_rect.top())
+        p.drawPixmap(x, y, self._scaled_base_pix)
+        if self._mask_dirty and self._mask_overlay is not None:
+            p.drawImage(x, y, self._mask_overlay)
 
         if self.paint_enabled:
             p.setPen(QPen(QColor("#7c6cff"), 1.5, Qt.PenStyle.DashLine))
