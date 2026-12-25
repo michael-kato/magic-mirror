@@ -11,7 +11,7 @@ import logging
 import os
 import sys
 import warnings
-from typing import Iterator
+from collections.abc import Iterator
 
 
 _QUIET_LOG_ENV: dict[str, str] = {
