@@ -1,6 +1,8 @@
 """Shared dark-studio theme, PictureTile widget, and base class for Magic Mirror workspace tabs."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 import weakref
 
@@ -8,8 +10,33 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QFrame, QMenu, QSizePolicy, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QSizePolicy,
+    QWidget,
+)
 from shiboken6 import isValid
+
+from error_recovery import RecoveryInfo, map_exception_to_recovery
+from logging_utils import record_diagnostic
+
+
+TILE_ACTION_SAVE = "save"
+TILE_ACTION_COPY = "copy"
+TILE_ACTION_INPUT = "input"
+TILE_ACTION_SEND_VIDEO = "send_video"
+TILE_ACTION_COMPARE = "compare"
+TILE_ACTIONS: tuple[str, ...] = (
+    TILE_ACTION_SAVE,
+    TILE_ACTION_COPY,
+    TILE_ACTION_INPUT,
+    TILE_ACTION_SEND_VIDEO,
+    TILE_ACTION_COMPARE,
+)
 
 
 MAGIC_MIRROR_STYLE = """
@@ -123,6 +150,74 @@ QGroupBox::title {
     padding: 4px 11px;
     font-size: 11px;
     color: #9debe0;
+}
+#StatusPill[error="true"] {
+    background-color: #36131c;
+    border: 1px solid #ce023c;
+    color: #ffdad6;
+    font-weight: 600;
+}
+#ErrorBanner {
+    background-color: #271018;
+    border: 1px solid #b81d48;
+    border-radius: 10px;
+}
+#ErrorBannerIcon {
+    color: #ffb3b6;
+    font-size: 15px;
+    font-weight: 700;
+    background: transparent;
+}
+#ErrorBannerTitle {
+    color: #ffdad6;
+    font-size: 13px;
+    font-weight: 700;
+    background: transparent;
+}
+#ErrorBannerBody {
+    color: #ccc3d8;
+    font-size: 12px;
+    background: transparent;
+}
+#ErrorRetryBtn {
+    background-color: #7c3aed;
+    border: 1px solid #9162ff;
+    border-radius: 8px;
+    padding: 4px 12px;
+    color: #ede0ff;
+    font-size: 12px;
+    font-weight: 600;
+}
+#ErrorRetryBtn:hover:enabled {
+    background-color: #6d28d9;
+    border-color: #a78bfa;
+}
+#ErrorCopyBtn {
+    background-color: #171b26;
+    border: 1px solid #4a4455;
+    border-radius: 8px;
+    padding: 4px 10px;
+    color: #ccc3d8;
+    font-size: 12px;
+    font-weight: 500;
+}
+#ErrorCopyBtn:hover:enabled {
+    background-color: #232838;
+    color: #dfe2f2;
+    border-color: #6f6680;
+}
+#ErrorHelpBtn, #ErrorDismissBtn {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 4px 8px;
+    color: #ccc3d8;
+    font-size: 12px;
+    font-weight: 500;
+}
+#ErrorHelpBtn:hover:enabled, #ErrorDismissBtn:hover:enabled {
+    background-color: #1b1f2b;
+    color: #dfe2f2;
 }
 #MutedText {
     color: #8492b0;
@@ -502,6 +597,177 @@ def get_shared_morph_clock() -> _SharedMorphClock:
     return _SHARED_MORPH_CLOCK
 
 
+def safe_open_image(
+    path: str | Path,
+    *,
+    convert_rgb: bool = True,
+) -> tuple[Image.Image | None, RecoveryInfo | None]:
+    """Safely open and decode an image file, returning (PIL.Image, None) or (None, RecoveryInfo)."""
+    try:
+        with Image.open(path) as img:
+            img.load()
+            result = img.convert("RGB") if convert_rgb else img.copy()
+        return result, None
+    except Exception as exc:
+        record_diagnostic("file_open", type(exc).__name__, str(exc), level="error")
+        info = map_exception_to_recovery(exc, operation="open_image", context={"path": str(path)})
+        return None, info
+
+
+def safe_save_image(img: Image.Image, path: str | Path) -> RecoveryInfo | None:
+    """Safely save a PIL image to disk, returning None on success or RecoveryInfo on failure."""
+    try:
+        img.save(path)
+        return None
+    except Exception as exc:
+        record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+        return map_exception_to_recovery(exc, operation="save_image", context={"path": str(path)})
+
+
+class RecoveryBanner(QFrame):
+    """Compact single-row non-blocking inline error recovery banner."""
+
+    retry_clicked = Signal()
+    copy_clicked = Signal()
+    help_clicked = Signal(int)
+    dismissed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ErrorBanner")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMaximumHeight(44)
+
+        self._info: RecoveryInfo | None = None
+        self._retry_cb: Callable[[], None] | None = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 6, 10, 6)
+        lay.setSpacing(10)
+
+        self.lbl_icon = QLabel("⚠")
+        self.lbl_icon.setObjectName("ErrorBannerIcon")
+        self.lbl_icon.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        self.lbl_title = QLabel("")
+        self.lbl_title.setObjectName("ErrorBannerTitle")
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+        self.lbl_guidance = QLabel("")
+        self.lbl_guidance.setObjectName("ErrorBannerBody")
+        self.lbl_guidance.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.lbl_guidance.setMinimumWidth(80)
+
+        self.btn_retry = QPushButton("↻ Retry")
+        self.btn_retry.setObjectName("ErrorRetryBtn")
+        self.btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_retry.clicked.connect(self._on_retry_clicked)
+
+        self.btn_copy = QPushButton("Copy Details")
+        self.btn_copy.setObjectName("ErrorCopyBtn")
+        self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy.clicked.connect(self._on_copy_clicked)
+
+        self.btn_help = QPushButton("Help")
+        self.btn_help.setObjectName("ErrorHelpBtn")
+        self.btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_help.clicked.connect(self._on_help_clicked)
+
+        self.btn_dismiss = QPushButton("✕")
+        self.btn_dismiss.setObjectName("ErrorDismissBtn")
+        self.btn_dismiss.setToolTip("Dismiss error banner")
+        self.btn_dismiss.setFixedWidth(28)
+        self.btn_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dismiss.clicked.connect(self.dismiss)
+
+        lay.addWidget(self.lbl_icon)
+        lay.addWidget(self.lbl_title)
+        lay.addWidget(self.lbl_guidance, 1)
+        lay.addWidget(self.btn_retry)
+        lay.addWidget(self.btn_copy)
+        lay.addWidget(self.btn_help)
+        lay.addWidget(self.btn_dismiss)
+
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(lambda: self.btn_copy.setText("Copy Details"))
+
+        self._full_guidance = ""
+        self.hide()
+
+    @property
+    def current_info(self) -> RecoveryInfo | None:
+        return self._info
+
+    def show_recovery(
+        self,
+        info: RecoveryInfo,
+        *,
+        retry_cb: Callable[[], None] | None = None,
+    ) -> None:
+        """Display or replace the active recovery banner."""
+        self._info = info
+        self._retry_cb = retry_cb
+        self._full_guidance = info.guidance
+        self.lbl_title.setText(info.title)
+        self.lbl_title.setToolTip(info.title)
+        self.lbl_guidance.setToolTip(info.guidance)
+        self._update_elided_guidance()
+
+        if retry_cb is not None:
+            label = info.retry_label or "Retry"
+            self.btn_retry.setText(f"↻ {label}" if label == "Retry" else label)
+            self.btn_retry.setVisible(True)
+        else:
+            self.btn_retry.setVisible(False)
+
+        self.btn_copy.setText("Copy Details")
+        self.show()
+
+    def dismiss(self) -> None:
+        """Hide the banner and emit dismissed if it was visible."""
+        was_visible = self.isVisible()
+        self._info = None
+        self._retry_cb = None
+        self._full_guidance = ""
+        self.hide()
+        if was_visible:
+            self.dismissed.emit()
+
+    def mark_copied(self) -> None:
+        self.btn_copy.setText("Copied")
+        self._copy_reset_timer.start(1500)
+
+    def _update_elided_guidance(self) -> None:
+        if not self._full_guidance:
+            self.lbl_guidance.setText("")
+            return
+        avail = max(120, self.lbl_guidance.width())
+        elided = self.lbl_guidance.fontMetrics().elidedText(
+            self._full_guidance, Qt.TextElideMode.ElideRight, avail
+        )
+        self.lbl_guidance.setText(elided)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._update_elided_guidance()
+
+    def _on_retry_clicked(self) -> None:
+        cb = self._retry_cb
+        self.dismiss()
+        self.retry_clicked.emit()
+        if cb is not None:
+            cb()
+
+    def _on_copy_clicked(self) -> None:
+        self.copy_clicked.emit()
+
+    def _on_help_clicked(self) -> None:
+        tab_idx = self._info.help_tab if self._info is not None else 0
+        self.help_clicked.emit(tab_idx)
+>>>>>>> origin/stitch/add-recovery-banner-guards-diagnostics-jm1-b4094302-9256-466d-96f4-2e728eb2eea3
+
+
 class PictureTile(QFrame):
     """Clean aspect-preserving live streaming picture / video tile with smooth morphing."""
 
@@ -728,15 +994,15 @@ class PictureTile(QFrame):
         act_cmp = menu.addAction("Compare vs Original   (Ctrl+D)")
         chosen = menu.exec(event.globalPos())
         if chosen == act_save:
-            self.context_action.emit(self.index, "save")
+            self.context_action.emit(self.index, TILE_ACTION_SAVE)
         elif chosen == act_copy:
-            self.context_action.emit(self.index, "copy")
+            self.context_action.emit(self.index, TILE_ACTION_COPY)
         elif chosen == act_input:
-            self.context_action.emit(self.index, "input")
+            self.context_action.emit(self.index, TILE_ACTION_INPUT)
         elif chosen == act_to_vid:
-            self.context_action.emit(self.index, "send_video")
+            self.context_action.emit(self.index, TILE_ACTION_SEND_VIDEO)
         elif chosen == act_cmp:
-            self.context_action.emit(self.index, "compare")
+            self.context_action.emit(self.index, TILE_ACTION_COMPARE)
 
 
 class BaseWorkspaceTab(QWidget):
@@ -744,6 +1010,7 @@ class BaseWorkspaceTab(QWidget):
 
     tab_id: str = "base"
     tab_title: str = "Workspace"
+    recovery_requested = Signal(object, object)  # (RecoveryInfo, retry_cb_or_None)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)

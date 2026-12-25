@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from error_recovery import map_exception_to_recovery
 from xray import SuppressionRule
 
 from .common import BaseWorkspaceTab
@@ -164,7 +165,7 @@ class SculptTab(BaseWorkspaceTab):
 
         self.btn_rebuild = QPushButton("Rebuild LoRA")
         self.btn_rebuild.setObjectName("TealBtn")
-        self.btn_rebuild.clicked.connect(self.rebuild_requested.emit)
+        self.btn_rebuild.clicked.connect(self._on_rebuild_clicked)
 
         self.btn_save = QPushButton("Export .safetensors…")
         self.btn_save.setObjectName("PrimaryBtn")
@@ -186,12 +187,31 @@ class SculptTab(BaseWorkspaceTab):
         bl.addWidget(self.btn_compare)
         root.addWidget(bar)
 
+    def _has_loaded_model(self) -> bool:
+        return getattr(self.engine, "pipe", None) is not None
+
+    def _update_model_guard_state(self) -> None:
+        loaded = self._has_loaded_model()
+        if loaded:
+            self.btn_add.setToolTip("Add a suppression rule and rebuild the Negative LoRA")
+            self.btn_rebuild.setToolTip("Rebuild the closed-form Negative LoRA for the active model")
+            self.btn_load.setToolTip("Load a saved .safetensors Negative LoRA into the active model")
+        else:
+            tip = "Load a model from the Image or Video tab first before building or applying a Negative LoRA."
+            self.btn_add.setToolTip(tip)
+            self.btn_rebuild.setToolTip(tip)
+            self.btn_load.setToolTip(tip)
+
+    def on_model_loaded(self, _status: dict[str, Any]) -> None:
+        self._update_model_guard_state()
+
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
         for b in (self.btn_add, self.btn_remove_rule, self.btn_clear_rules, self.btn_rebuild, self.btn_save, self.btn_load):
             b.setEnabled(not busy)
 
     def refresh_view(self) -> None:
+        self._update_model_guard_state()
         sc = self.engine.sculptor
         self.list_rules.clear()
         if not sc.rules:
@@ -222,7 +242,20 @@ class SculptTab(BaseWorkspaceTab):
         self.slider_scale.blockSignals(False)
         self.lbl_scale.setText(f"Global Erase Strength: {pct}%")
 
+    def _emit_model_required(self, operation: str = "rebuild_lora") -> None:
+        info = map_exception_to_recovery("Load a model first.", operation=operation)
+        self.recovery_requested.emit(info, None)
+
+    def _on_rebuild_clicked(self) -> None:
+        if not self._has_loaded_model():
+            self._emit_model_required("rebuild_lora")
+            return
+        self.rebuild_requested.emit()
+
     def _on_add_rule(self) -> None:
+        if not self._has_loaded_model():
+            self._emit_model_required("rebuild_lora")
+            return
         erase = self.edit_erase.text().strip()
         if not erase:
             self.edit_erase.setFocus()
@@ -282,6 +315,9 @@ class SculptTab(BaseWorkspaceTab):
             self.save_lora_requested.emit(path)
 
     def _on_load_clicked(self) -> None:
+        if not self._has_loaded_model():
+            self._emit_model_required("load_lora")
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Load Negative LoRA", "", "SafeTensors (*.safetensors)"
         )

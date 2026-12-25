@@ -3498,8 +3498,11 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_error(self, msg: str) -> None:
-        self.statusBar().showMessage(f"Error: {msg}")
-        QMessageBox.warning(self, "Magic Mirror", msg)
+        from error_recovery import map_exception_to_recovery
+
+        info = map_exception_to_recovery(msg)
+        self.statusBar().showMessage(f"Error: {info.title}")
+        QMessageBox.warning(self, info.title, f"{info.guidance}\n\n{info.details}" if info.details else info.guidance)
 
     @Slot(object)
     def _on_dict_finished(self, res: ModelDictionaryResult) -> None:

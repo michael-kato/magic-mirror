@@ -34,7 +34,20 @@ from engine import MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, blend_attention, is_video_model_meta, pil_to_qpixmap
+from .common import (
+    TILE_ACTION_COMPARE,
+    TILE_ACTION_COPY,
+    TILE_ACTION_INPUT,
+    TILE_ACTION_SAVE,
+    TILE_ACTION_SEND_VIDEO,
+    BaseWorkspaceTab,
+    PictureTile,
+    blend_attention,
+    is_video_model_meta,
+    pil_to_qpixmap,
+    safe_open_image,
+    safe_save_image,
+)
 from .model_insights import ModelInsightsDrawer
 from .widgets import MaskCanvasWidget
 
@@ -917,7 +930,12 @@ class ImageGenTab(BaseWorkspaceTab):
         if not path:
             self._on_clear_input_image()
             return
-        self._input_pil = Image.open(path).convert("RGB")
+        img, err = safe_open_image(path, convert_rgb=True)
+        if err is not None or img is None:
+            if err is not None:
+                self.recovery_requested.emit(err, self._on_pick_input_image)
+            return
+        self._input_pil = img
         self.mask_canvas.set_image(self._input_pil)
         self.lbl_input_img.setText(Path(path).name)
 
@@ -1060,19 +1078,19 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_tile_context_action(self, idx: int, action: str) -> None:
         self._on_tile_clicked(idx)
         im = self.get_current_pil()
-        if action == "save":
+        if action == TILE_ACTION_SAVE:
             self.save_png()
-        elif action == "copy" and im is not None:
+        elif action == TILE_ACTION_COPY and im is not None:
             QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
             self.toast_requested.emit("Copied image to clipboard")
-        elif action == "input" and im is not None:
+        elif action == TILE_ACTION_INPUT and im is not None:
             self._input_pil = im.copy()
             self.mask_canvas.set_image(self._input_pil)
             self.lbl_input_img.setText(f"Tile {idx + 1}")
             self.toast_requested.emit(f"Using tile {idx + 1} as img2img input")
-        elif action == "send_video" and im is not None:
+        elif action == TILE_ACTION_SEND_VIDEO and im is not None:
             self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {idx + 1}")
-        elif action == "compare":
+        elif action == TILE_ACTION_COMPARE:
             self._on_compare_clicked()
 
     # ------------------------------------------------------------------
@@ -1304,5 +1322,8 @@ class ImageGenTab(BaseWorkspaceTab):
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save Picture", "magic_mirror.png", "PNG Image (*.png)")
         if path:
-            im.save(path)
+            err = safe_save_image(im, path)
+            if err is not None:
+                self.recovery_requested.emit(err, self.save_png)
+                return
             self.toast_requested.emit(f"Saved {Path(path).name}")
