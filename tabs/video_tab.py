@@ -650,7 +650,9 @@ class VideoGenTab(BaseWorkspaceTab):
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
 
     def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
+        models_dir = Path.home() / "models"
+        start_dir = str(models_dir) if models_dir.is_dir() else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", start_dir, "Models (*.safetensors *.ckpt)")
         if not path:
             return
         te_files = (

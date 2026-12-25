@@ -270,8 +270,8 @@ class ModelInsightsDrawer(QFrame):
             self.append_prompt_requested.emit(self._recommended_combo)
 
     def _on_inspect_safetensors(self) -> None:
-        default_dir = "/home/rawmeat/.comfy/ComfyUI/models"
-        start_dir = default_dir if Path(default_dir).is_dir() else str(Path.home())
+        default_dir = Path.home() / ".comfy" / "ComfyUI" / "models"
+        start_dir = str(default_dir) if default_dir.is_dir() else str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Inspect Safetensors Checkpoint (Zero-VRAM Forensics)",

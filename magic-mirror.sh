@@ -26,7 +26,7 @@ for arg in "$@"; do
     fi
 done
 
-if [[ -x "/home/rawmeat/.venv/bin/python" ]]; then
-    exec /home/rawmeat/.venv/bin/python "$ENTRY" "${ARGS[@]}"
+if [[ -x ".venv/bin/python" ]]; then
+    exec .venv/bin/python "$ENTRY" "${ARGS[@]}"
 fi
 exec uv run python "$ENTRY" "${ARGS[@]}"

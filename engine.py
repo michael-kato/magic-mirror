@@ -1300,12 +1300,8 @@ class DiffusionEngine:
                 vae_path=req.vae_path,
             )
         elif self.pipe is None:
-            self.load_model(
-                MODEL_PRESETS[0]["id"],
-                emit=emit,
-                offload_mode=req.offload_mode,
-                text_encoder_path=req.text_encoder_path,
-                vae_path=req.vae_path,
+            raise ValueError(
+                "No model loaded yet. Select a local .safetensors/.ckpt model and click Load Model."
             )
 
         with self._lock:

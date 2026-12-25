@@ -902,7 +902,9 @@ class ImageGenTab(BaseWorkspaceTab):
         self._last_auto_neg = text
 
     def _on_browse_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
+        models_dir = Path.home() / "models"
+        start_dir = str(models_dir) if models_dir.is_dir() else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", start_dir, "Models (*.safetensors *.ckpt)")
         if not path:
             return
         te_files = (

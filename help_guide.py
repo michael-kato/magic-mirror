@@ -273,12 +273,12 @@ INSPECTION_TOOLS_HTML = _HTML_CSS + """
 
 <h3>4. CLI Batch Scanner (With Per-Block Weight Profiling)</h3>
 <p>Run <code>model_forensics.py</code> from your terminal to scan all local ComfyUI &amp; Magic Mirror checkpoints and compute per-block cross-attention energy &amp; SLG candidate blocks on CPU (0 VRAM):</p>
-<div class="box">/home/rawmeat/.venv/bin/python /opt/git/magic-mirror/model_forensics.py --all --weights</div>
+<div class="box">python model_forensics.py --all --weights</div>
 <p class="muted">Inspect a single file: pass its path instead of <code>--all</code>. Add <code>--json</code> for machine-readable output.</p>
 """
 
 
-CLI_FORENSICS_CMD = "/home/rawmeat/.venv/bin/python /opt/git/magic-mirror/model_forensics.py --all --weights"
+CLI_FORENSICS_CMD = "python model_forensics.py --all --weights"
 
 SHORTCUTS_ROWS: list[tuple[str, str]] = [
     ("Ctrl + 1 .. 5", "Switch workspace tabs (Image, Video, Comic & Sheet, Model Viewer 3D, Negative Sculpt)"),

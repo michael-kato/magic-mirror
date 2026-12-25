@@ -24,9 +24,9 @@ import numpy as np
 
 
 DEFAULT_MODEL_SCAN_DIRS = [
-    Path("/home/rawmeat/.comfy/ComfyUI/models/diffusion_models"),
-    Path("/home/rawmeat/.comfy/ComfyUI/models/checkpoints"),
-    Path("/home/rawmeat/models"),
+    Path.home() / ".comfy" / "ComfyUI" / "models" / "diffusion_models",
+    Path.home() / ".comfy" / "ComfyUI" / "models" / "checkpoints",
+    Path.home() / "models",
 ]
 
 
