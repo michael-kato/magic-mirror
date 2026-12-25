@@ -56,6 +56,10 @@ class VideoGenTab(BaseWorkspaceTab):
         super().__init__(parent)
         self.engine = engine
         self._local_assets = local_assets
+        self._assets_loaded: bool = bool(
+            local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
+        )
+        self._manual_models: dict[str, dict[str, Any]] = {}
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
@@ -353,19 +357,59 @@ class VideoGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
+    def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        prev_mid = self.selected_model_id()
+        prev_te = self.combo_te.currentData()
+        prev_vae = self.combo_vae.currentData()
+        self._local_assets = local_assets
+        self._assets_loaded = True
+
+        self.combo_te.blockSignals(True)
+        self.combo_te.clear()
+        self.combo_te.addItem("Auto (match video model)", None)
+        for enc in self._local_assets.get("text_encoders") or []:
+            self.combo_te.addItem(enc["name"], enc["path"])
+        if prev_te is not None:
+            idx = self.combo_te.findData(prev_te)
+            if idx >= 0:
+                self.combo_te.setCurrentIndex(idx)
+        self.combo_te.blockSignals(False)
+
+        self.combo_vae.blockSignals(True)
+        self.combo_vae.clear()
+        self.combo_vae.addItem("Auto (match video model)", None)
+        for v in self._local_assets.get("vaes") or []:
+            self.combo_vae.addItem(v["name"], v["path"])
+        if prev_vae is not None:
+            idx = self.combo_vae.findData(prev_vae)
+            if idx >= 0:
+                self.combo_vae.setCurrentIndex(idx)
+        self.combo_vae.blockSignals(False)
+
+        self._populate_models(preserve_selection=prev_mid)
+
+    def _populate_models(self, preserve_selection: str = "") -> None:
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
         all_m = list(self._local_assets.get("models") or [])
+        discovered_ids = {m["id"] for m in all_m}
+        manual_extra = [m for mid, m in self._manual_models.items() if mid not in discovered_ids]
         vid_models = [m for m in all_m if is_video_model_meta(m)]
         other_models = [m for m in all_m if not is_video_model_meta(m)]
-        for m in vid_models + other_models:
-            prefix = "" if is_video_model_meta(m) else "[Other] "
+        for m in manual_extra + vid_models + other_models:
+            prefix = "" if (is_video_model_meta(m) or m["id"] in self._manual_models) else "[Other] "
             self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
             self._preset_by_id[m["id"]] = m
+        restored = False
+        if preserve_selection:
+            idx = self.combo_model.findData(preserve_selection)
+            if idx >= 0:
+                self.combo_model.setCurrentIndex(idx)
+                restored = True
         self.combo_model.blockSignals(False)
-        self._on_model_changed()
+        if not restored:
+            self._on_model_changed()
 
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
@@ -523,10 +567,25 @@ class VideoGenTab(BaseWorkspaceTab):
         path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", "/home/rawmeat/models", "Models (*.safetensors *.ckpt)")
         if not path:
             return
-        meta = classify_local_model(Path(path))
+        te_files = (
+            [Path(e["path"]) for e in (self._local_assets.get("text_encoders") or [])]
+            if self._assets_loaded
+            else None
+        )
+        vae_files = (
+            [Path(v["path"]) for v in (self._local_assets.get("vaes") or [])]
+            if self._assets_loaded
+            else None
+        )
+        meta = classify_local_model(Path(path), text_encoder_files=te_files, vae_files=vae_files)
+        self._manual_models[meta["id"]] = meta
         self._preset_by_id[meta["id"]] = meta
-        self.combo_model.insertItem(0, meta["name"], meta["id"])
-        self.combo_model.setCurrentIndex(0)
+        existing = self.combo_model.findData(meta["id"])
+        if existing >= 0:
+            self.combo_model.setCurrentIndex(existing)
+        else:
+            self.combo_model.insertItem(0, meta["name"], meta["id"])
+            self.combo_model.setCurrentIndex(0)
 
     def _on_load_clicked(self) -> None:
         if self._busy:

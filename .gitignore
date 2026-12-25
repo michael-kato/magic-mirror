@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+.cache/
 models/
 model_settings.json
 model_roots.json

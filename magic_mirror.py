@@ -392,6 +392,26 @@ class MirrorWorker(QObject):
 # Main Window — Modular Tabbed Shell
 # ---------------------------------------------------------------------------
 
+class _AssetDiscoveryThread(QThread):
+    """Lightweight background thread for startup local model/encoder/VAE discovery."""
+
+    assets_ready = Signal(object)
+
+    def __init__(self, discover_fn: Any, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._discover_fn = discover_fn
+
+    def run(self) -> None:
+        try:
+            assets = self._discover_fn()
+            if isinstance(assets, dict):
+                self.assets_ready.emit(assets)
+                return
+        except Exception:
+            pass
+        self.assets_ready.emit({"models": [], "text_encoders": [], "vaes": [], "native_runtime": True})
+
+
 class MagicMirrorWindow(QMainWindow):
     sig_load = Signal(str, str, object, object)
     sig_generate = Signal(str, object)
@@ -418,7 +438,13 @@ class MagicMirrorWindow(QMainWindow):
         apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
 
         self.engine = DiffusionEngine()
-        self._local_assets = self.engine.list_local_assets()
+        self._local_assets: dict[str, Any] = {
+            "models": [],
+            "text_encoders": [],
+            "vaes": [],
+            "native_runtime": True,
+        }
+        self._assets_ready = False
         self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
         self._busy = False
         self._pending_auto_scan = False
@@ -465,6 +491,12 @@ class MagicMirrorWindow(QMainWindow):
         self._setup_toast()
         self._setup_shortcuts()
         self._refresh_hw_pill()
+        self._set_status_text("Scanning local models…")
+
+        # Discover local models, text encoders, and VAEs off the UI thread
+        self._discovery_thread = _AssetDiscoveryThread(self.engine.list_local_assets, self)
+        self._discovery_thread.assets_ready.connect(self._on_local_assets_ready)
+        self._discovery_thread.start()
 
         # Connect zero-GPU-context sysfs/proc resource poller + emergency watchdog
         self.sig_telemetry.connect(self._on_telemetry_snapshot)
@@ -753,6 +785,20 @@ class MagicMirrorWindow(QMainWindow):
         msg = dec.reason + (f"\n\nTip: {dec.suggestion}" if dec.suggestion else "")
         QMessageBox.warning(self, "Safety Guard — Insufficient VRAM / RAM", msg)
         return False
+
+    @Slot(object)
+    def _on_local_assets_ready(self, assets: dict[str, Any]) -> None:
+        self._local_assets = assets
+        self._assets_ready = True
+        self.image_tab.set_local_assets(assets)
+        self.video_tab.set_local_assets(assets)
+        self.comic_tab.set_local_assets(assets)
+        if not self._busy:
+            self._refresh_hw_pill()
+            st = self.engine.get_status()
+            if st.get("vram_used_gb") is None or st.get("vram_total_gb") is None:
+                n_models = len(assets.get("models") or [])
+                self._set_status_text(f"Local-only · Ready ({n_models} models)")
 
     def _set_status_text(self, text: str) -> None:
         if text:
@@ -1093,6 +1139,8 @@ class MagicMirrorWindow(QMainWindow):
         self.image_tab.stop_timers()
         self.video_tab.stop_timers()
         self._cancel_active()
+        if hasattr(self, "_discovery_thread") and self._discovery_thread.isRunning():
+            self._discovery_thread.wait(3000)
         self._thread.quit()
         self._thread.wait(3000)
         super().closeEvent(event)

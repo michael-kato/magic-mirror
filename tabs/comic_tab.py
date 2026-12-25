@@ -378,7 +378,12 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
-    def _populate_models(self) -> None:
+    def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        prev_mid = self.selected_model_id()
+        self._local_assets = local_assets
+        self._populate_models(preserve_selection=prev_mid)
+
+    def _populate_models(self, preserve_selection: str = "") -> None:
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
@@ -388,6 +393,10 @@ class ComicTab(BaseWorkspaceTab):
         for m in cosmos_m + other_m:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
+        if preserve_selection:
+            idx = self.combo_model.findData(preserve_selection)
+            if idx >= 0:
+                self.combo_model.setCurrentIndex(idx)
         self.combo_model.blockSignals(False)
 
     def selected_model_id(self) -> str:
