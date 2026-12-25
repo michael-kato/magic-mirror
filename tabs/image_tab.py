@@ -25,14 +25,18 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
+from engine import MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
 from .common import BaseWorkspaceTab, PictureTile, blend_attention, is_video_model_meta, pil_to_qpixmap
+from .model_insights import ModelInsightsDrawer
+from .widgets import MaskCanvasWidget
 
 
 class ImageGenTab(BaseWorkspaceTab):
@@ -41,11 +45,12 @@ class ImageGenTab(BaseWorkspaceTab):
     tab_id = "image_gen"
     tab_title = "Image Generation"
 
-    load_model_requested = Signal(str, str, object, object)
+    load_model_requested = Signal(str, str, object, object, bool)
     generate_requested = Signal(object)
     compare_requested = Signal(object)
     cancel_requested = Signal()
     send_frame_to_video_requested = Signal(object, str)  # (PIL, label)
+    probe_model_requested = Signal()
     toast_requested = Signal(str)
 
     _SIZE_STEPS = (256, 512, 640, 768, 1024)
@@ -110,30 +115,60 @@ class ImageGenTab(BaseWorkspaceTab):
         p_outer.setContentsMargins(10, 7, 10, 7)
         p_outer.setSpacing(6)
 
-        # Row 0: Image Model Picker
+        # Row 0: Image Model Picker + Online Presets + Inpaint Mask + Model Insights
         mrow = QHBoxLayout()
         mrow.setSpacing(8)
         mlbl = QLabel("Image Model")
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
-        self.combo_model.setMinimumWidth(260)
+        self.combo_model.setMinimumWidth(240)
         self.combo_model.currentIndexChanged.connect(self._on_model_changed)
+
+        self.edit_custom_model = QLineEdit()
+        self.edit_custom_model.setPlaceholderText("owner/repo-id (e.g. black-forest-labs/FLUX.1-schnell)")
+        self.edit_custom_model.setVisible(False)
+        self.edit_custom_model.setMinimumWidth(200)
+
+        self.chk_online_presets = QCheckBox("Online Presets")
+        self.chk_online_presets.setChecked(False)
+        self.chk_online_presets.setToolTip(
+            "Enable HuggingFace model presets and custom repo IDs (disabled by default to keep local-only privacy)"
+        )
+        self.chk_online_presets.toggled.connect(self._on_online_presets_toggled)
+
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
         self.btn_load.clicked.connect(self._on_load_clicked)
         self.btn_browse = QPushButton("Browse…")
         self.btn_browse.setObjectName("GhostBtn")
         self.btn_browse.clicked.connect(self._on_browse_model)
+
+        self.btn_inpaint_mask = QPushButton("Inpaint Mask")
+        self.btn_inpaint_mask.setObjectName("ChipBtn")
+        self.btn_inpaint_mask.setCheckable(True)
+        self.btn_inpaint_mask.setToolTip("Toggle interactive inpainting mask painter")
+        self.btn_inpaint_mask.toggled.connect(self._toggle_mask_panel)
+
         self.btn_more = QPushButton("More Settings ▾")
         self.btn_more.setObjectName("GhostBtn")
         self.btn_more.setCheckable(True)
         self.btn_more.toggled.connect(self._toggle_drawer)
 
+        self.btn_insights = QPushButton("Model Insights")
+        self.btn_insights.setObjectName("TealBtn")
+        self.btn_insights.setCheckable(True)
+        self.btn_insights.setToolTip("Toggle inline Model Insights drawer (checkpoint forensics & prompt probing)")
+        self.btn_insights.toggled.connect(self._toggle_insights_drawer)
+
         mrow.addWidget(mlbl)
         mrow.addWidget(self.combo_model, 1)
+        mrow.addWidget(self.edit_custom_model, 1)
+        mrow.addWidget(self.chk_online_presets)
         mrow.addWidget(self.btn_load)
         mrow.addWidget(self.btn_browse)
+        mrow.addWidget(self.btn_inpaint_mask)
         mrow.addWidget(self.btn_more)
+        mrow.addWidget(self.btn_insights)
         p_outer.addLayout(mrow)
 
         # Row 1: Prompt + Grid + Generate + Live + Seed + Compare
@@ -283,14 +318,28 @@ class ImageGenTab(BaseWorkspaceTab):
 
         root.addWidget(pbar)
 
-        # 2) Full-Width Hero Image Grid Canvas
+        # 2) Full-Width Hero Image Grid Canvas + Collapsible Inline Model Insights Side Drawer
+        self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.workspace_splitter.setHandleWidth(6)
+
         self.tile_area = QWidget()
         self.tile_grid = QGridLayout(self.tile_area)
         self.tile_grid.setContentsMargins(0, 0, 0, 0)
         self.tile_grid.setSpacing(8)
         self.tiles: list[PictureTile] = []
         self._rebuild_tiles(1)
-        root.addWidget(self.tile_area, 1)
+
+        self.insights_drawer = ModelInsightsDrawer()
+        self.insights_drawer.setVisible(False)
+        self.insights_drawer.probe_model_requested.connect(self.probe_model_requested.emit)
+        self.insights_drawer.apply_negative_requested.connect(self._on_apply_insight_negative)
+        self.insights_drawer.append_prompt_requested.connect(self._on_append_insight_prompt)
+
+        self.workspace_splitter.addWidget(self.tile_area)
+        self.workspace_splitter.addWidget(self.insights_drawer)
+        self.workspace_splitter.setStretchFactor(0, 13)
+        self.workspace_splitter.setStretchFactor(1, 7)
+        root.addWidget(self.workspace_splitter, 1)
 
         # 3) Word Cross-Attention Glow Strip + Save / Send-to-Video
         wg_row = QHBoxLayout()
@@ -430,6 +479,64 @@ class ImageGenTab(BaseWorkspaceTab):
         dl.addWidget(self.edit_neg, 3, 1, 1, 5)
         dl.addWidget(self.combo_neg_preset, 3, 6, 1, 2)
 
+        # Collapsible Inpainting Mask Painter (collapsed by default)
+        self.mask_panel = QFrame()
+        self.mask_panel.setObjectName("MetaCard")
+        self.mask_panel.setVisible(False)
+        mp_lay = QVBoxLayout(self.mask_panel)
+        mp_lay.setContentsMargins(10, 8, 10, 8)
+        mp_lay.setSpacing(6)
+
+        mp_hdr = QHBoxLayout()
+        mp_hdr.setSpacing(6)
+        mp_title = QLabel("Inpainting Mask Painter")
+        mp_title.setObjectName("SectionTitle")
+        self.btn_mask_clear_img = QPushButton("Clear Input")
+        self.btn_mask_clear_img.setObjectName("GhostBtn")
+        self.btn_mask_clear_img.clicked.connect(self._on_clear_input_image)
+        self.btn_paint_mask = QPushButton("Paint Mask")
+        self.btn_paint_mask.setObjectName("ChipBtn")
+        self.btn_paint_mask.setCheckable(True)
+        self.btn_paint_mask.toggled.connect(self._on_paint_mask_toggled)
+        self.btn_clear_mask = QPushButton("Clear Mask")
+        self.btn_clear_mask.setObjectName("GhostBtn")
+        self.btn_clear_mask.clicked.connect(self._on_clear_mask)
+        mp_hdr.addWidget(mp_title)
+        mp_hdr.addStretch(1)
+        mp_hdr.addWidget(self.btn_mask_clear_img)
+        mp_hdr.addWidget(self.btn_paint_mask)
+        mp_hdr.addWidget(self.btn_clear_mask)
+        mp_lay.addLayout(mp_hdr)
+
+        self.mask_canvas = MaskCanvasWidget()
+        mp_lay.addWidget(self.mask_canvas)
+
+        mp_sliders = QHBoxLayout()
+        mp_sliders.setSpacing(10)
+        self.lbl_mask_brush = QLabel("Mask Brush: 24px")
+        self.lbl_mask_brush.setObjectName("MutedText")
+        self.slider_mask_brush = QSlider(Qt.Orientation.Horizontal)
+        self.slider_mask_brush.setRange(4, 80)
+        self.slider_mask_brush.setValue(24)
+        self.slider_mask_brush.valueChanged.connect(self._on_mask_brush_changed)
+
+        self.lbl_strength = QLabel("Strength: 0.75")
+        self.lbl_strength.setObjectName("MutedText")
+        self.slider_strength = QSlider(Qt.Orientation.Horizontal)
+        self.slider_strength.setRange(5, 100)
+        self.slider_strength.setValue(75)
+        self.slider_strength.valueChanged.connect(
+            lambda v: self.lbl_strength.setText(f"Strength: {v / 100.0:.2f}")
+        )
+        mp_sliders.addWidget(self.lbl_mask_brush)
+        mp_sliders.addWidget(self.slider_mask_brush, 1)
+        mp_sliders.addSpacing(8)
+        mp_sliders.addWidget(self.lbl_strength)
+        mp_sliders.addWidget(self.slider_strength, 1)
+        mp_lay.addLayout(mp_sliders)
+
+        dl.addWidget(self.mask_panel, 4, 0, 1, 8)
+
         self.combo_decoder.currentIndexChanged.connect(self._on_drawer_dec_changed)
         self.spin_steps.valueChanged.connect(self._on_steps_spin_changed)
         self.spin_cfg.valueChanged.connect(self._on_cfg_spin_changed)
@@ -442,6 +549,7 @@ class ImageGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def _populate_models(self) -> None:
+        prev_id = self.selected_model_id()
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
@@ -451,17 +559,52 @@ class ImageGenTab(BaseWorkspaceTab):
         for m in img_models + vid_models:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
+
+        if self.chk_online_presets.isChecked():
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            hf_img = [p for p in MODEL_PRESETS if not is_video_model_meta(p)]
+            hf_vid = [p for p in MODEL_PRESETS if is_video_model_meta(p)]
+            for preset in hf_img + hf_vid:
+                self._preset_by_id[preset["id"]] = preset
+                self.combo_model.addItem(f"[HF] {preset['name']}", preset["id"])
+            self.combo_model.addItem("Custom HuggingFace Repo ID...", "__custom__")
+
+        if prev_id:
+            for i in range(self.combo_model.count()):
+                if self.combo_model.itemData(i) == prev_id:
+                    self.combo_model.setCurrentIndex(i)
+                    break
         self.combo_model.blockSignals(False)
 
         if self.combo_model.count() > 0:
             mid = self.selected_model_id()
             preset = self._preset_by_id.get(mid) or {}
             initial = self._model_settings.get(mid, preset)
-            self._apply_settings_dict(initial)
+            if initial:
+                self._apply_settings_dict(initial)
             self._on_model_changed()
+        else:
+            self.edit_custom_model.setVisible(False)
+
+    def _on_online_presets_toggled(self, checked: bool) -> None:
+        if not checked:
+            self.edit_custom_model.setVisible(False)
+        self._populate_models()
 
     def selected_model_id(self) -> str:
-        return str(self.combo_model.currentData() or "")
+        data = str(self.combo_model.currentData() or "")
+        if data == "__custom__":
+            return self.edit_custom_model.text().strip()
+        return data
+
+    def allow_online_download(self) -> bool:
+        if not self.chk_online_presets.isChecked():
+            return False
+        data = str(self.combo_model.currentData() or "")
+        if data == "__custom__":
+            return True
+        return any(p["id"] == data for p in MODEL_PRESETS)
 
     def set_prompt(self, text: str) -> None:
         self.edit_prompt.setText(text)
@@ -487,6 +630,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_gen.style().polish(self.btn_gen)
         for b in (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_compare):
             b.setEnabled(not busy)
+        self.insights_drawer.set_busy(busy)
         if not busy and self._pending_live_regen and self.btn_live_mode.isChecked():
             self._pending_live_regen = False
             self._on_generate_clicked()
@@ -670,6 +814,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_load_model_cfg.setText("Load Saved" if has_saved else "No Saved")
 
     def _on_model_changed(self) -> None:
+        is_custom = str(self.combo_model.currentData() or "") == "__custom__"
+        self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
         self._refresh_model_cfg_buttons()
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
@@ -715,11 +861,49 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_pick_input_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
-            self._input_pil = None
-            self.lbl_input_img.setText("None")
+            self._on_clear_input_image()
             return
         self._input_pil = Image.open(path).convert("RGB")
+        self.mask_canvas.set_image(self._input_pil)
         self.lbl_input_img.setText(Path(path).name)
+
+    def _on_clear_input_image(self) -> None:
+        self._input_pil = None
+        self.mask_canvas.set_image(None)
+        self.lbl_input_img.setText("None")
+
+    def _on_paint_mask_toggled(self, checked: bool) -> None:
+        self.mask_canvas.paint_enabled = checked
+        self.mask_canvas.update()
+
+    def _on_clear_mask(self) -> None:
+        self.mask_canvas.clear_mask()
+
+    def _on_mask_brush_changed(self, val: int) -> None:
+        self.mask_canvas.brush_radius = int(val)
+        self.lbl_mask_brush.setText(f"Mask Brush: {val}px")
+
+    def _toggle_mask_panel(self, checked: bool) -> None:
+        self.mask_panel.setVisible(checked)
+        if checked and not self.drawer.isVisible():
+            self.btn_more.setChecked(True)
+
+    def _toggle_insights_drawer(self, checked: bool) -> None:
+        self.insights_drawer.setVisible(checked)
+        if checked:
+            total = max(900, self.workspace_splitter.width())
+            self.workspace_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
+
+    def set_probe_report(self, report: Any) -> None:
+        self.insights_drawer.set_probe_report(report)
+
+    def _on_apply_insight_negative(self, neg_text: str) -> None:
+        self.set_negative_prompt(neg_text)
+        self.toast_requested.emit("Applied recommended negative prompt")
+
+    def _on_append_insight_prompt(self, text: str) -> None:
+        self.append_prompt(text)
+        self.toast_requested.emit("Appended insight tags to prompt")
 
     def _toggle_drawer(self, checked: bool) -> None:
         self.drawer.setVisible(checked)
@@ -829,6 +1013,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self.toast_requested.emit("Copied image to clipboard")
         elif action == "input" and im is not None:
             self._input_pil = im.copy()
+            self.mask_canvas.set_image(self._input_pil)
             self.lbl_input_img.setText(f"Tile {idx + 1}")
             self.toast_requested.emit(f"Using tile {idx + 1} as img2img input")
         elif action == "send_video" and im is not None:
@@ -864,7 +1049,9 @@ class ImageGenTab(BaseWorkspaceTab):
             "model_id": self.selected_model_id(),
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
-            "input_image_pil": self._input_pil,
+            "input_image_pil": self.mask_canvas.get_image_pil() if self.mask_canvas.base_pil is not None else self._input_pil,
+            "mask_image_pil": self.mask_canvas.get_mask_pil(),
+            "strength": self.slider_strength.value() / 100.0,
             "emit_pil": True,
             "capture_spatial_attn": True,
             "progressive": bool(self.chk_progressive.isChecked()),
@@ -879,7 +1066,9 @@ class ImageGenTab(BaseWorkspaceTab):
             return
         mid = self.selected_model_id()
         if mid:
-            self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
+            self.load_model_requested.emit(
+                mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData(), self.allow_online_download()
+            )
 
     def _on_generate_clicked(self) -> None:
         if self._busy:

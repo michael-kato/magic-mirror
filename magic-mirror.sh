@@ -16,12 +16,16 @@ export QT_LOGGING_RULES="*.debug=false;*.info=false;*.warning=false"
 export PYTHONDONTWRITEBYTECODE=1
 
 ENTRY="magic_mirror.py"
-if [[ "${1:-}" == "--classic" ]]; then
-    shift
-    ENTRY="viewer.py"
-fi
+ARGS=()
+for arg in "$@"; do
+    if [[ "$arg" == "--classic" ]]; then
+        echo "Warning: --classic (viewer.py) is deprecated and has been unified into magic_mirror.py. Launching magic_mirror.py..." >&2
+    else
+        ARGS+=("$arg")
+    fi
+done
 
 if [[ -x "/home/rawmeat/.venv/bin/python" ]]; then
-    exec /home/rawmeat/.venv/bin/python "$ENTRY" "$@"
+    exec /home/rawmeat/.venv/bin/python "$ENTRY" "${ARGS[@]}"
 fi
-exec uv run python "$ENTRY" "$@"
+exec uv run python "$ENTRY" "${ARGS[@]}"

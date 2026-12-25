@@ -26,10 +26,57 @@ QMainWindow {
     letter-spacing: 1.8px;
     color: #f3f6ff;
 }
-#TopBar, #PromptBar, #BottomBar, #SettingsDrawer, #SidePanel, #SectionCard {
+#TopBar, #PromptBar, #BottomBar, #SettingsDrawer, #SidePanel, #SectionCard, #InsightsDrawer {
     background-color: #101420;
     border: 1px solid #1e2538;
     border-radius: 12px;
+}
+#MetaCard {
+    background-color: #0b0e18;
+    border: 1px solid #222b44;
+    border-radius: 8px;
+}
+QGroupBox {
+    background-color: #0d111c;
+    border: 1px solid #1e2538;
+    border-radius: 10px;
+    margin-top: 10px;
+    padding: 12px 10px 10px 10px;
+    font-weight: 600;
+    color: #d6e0f8;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 6px;
+}
+#GuardPillBtn {
+    background-color: #141c2e;
+    border: 1px solid #2f8580;
+    border-radius: 12px;
+    padding: 4px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #9debe0;
+}
+#GuardPillBtn:hover {
+    background-color: #1a263e;
+    border-color: #46e0cd;
+    color: #e9fffb;
+}
+#BoosterChip {
+    background-color: #141a2b;
+    border: 1px solid #25304d;
+    border-radius: 12px;
+    padding: 4px 10px;
+    font-size: 11px;
+    color: #c5d0ec;
+    text-align: left;
+}
+#BoosterChip:hover:enabled {
+    border-color: #46e0cd;
+    color: #ffffff;
+    background-color: #1b243b;
 }
 #Canvas3DFrame {
     background-color: #070912;
