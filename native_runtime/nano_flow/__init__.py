@@ -1,0 +1,61 @@
+"""
+Zero-dependency (Python 3.12 + Pillow only) end-to-end flow-matching image
+generation runtime for GPU-less / NumPy-less / PyTorch-less sandboxes.
+
+Mirrors Magic Mirror's native Cosmos / Wan 2.1 pipeline end to end:
+  1. Pure-Python prompt encoding (positive + negative semantic conditioning)
+  2. Seeded 16-channel Wan 2.1 / Cosmos Gaussian initial latent
+  3. Exact `build_flow_sigmas` schedule (shift=3.0, simple / karras)
+  4. Micro-DiT AdaLN-Zero velocity network with full Classifier-Free Guidance (CFG)
+     and Euler / Heun / DPM++ 2M flow-matching integration
+  5. Final decode through `TieredTinyCPUDecoder(tier="micro").decode_final()`
+
+CLI usage:
+    python -m native_runtime.nano_flow "sunset over alpine mountains and calm lake" -o out.png
+    python -m native_runtime.nano_flow --benchmark
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from .model import NanoFlowModel, build_flow_sigmas_pure
+from .noise import _fbm_2d, _hash_grid_2d, _synthesize_prior_latent, _value_noise_2d
+from .pipeline import (
+    NanoFlowPipeline,
+    NanoGenerationResult,
+    _compute_image_fidelity_metrics,
+    _refine_pil_fidelity,
+    generate_nano_image,
+)
+from .prompt import NanoPromptConditioning, NanoPromptEncoder
+from .tensor import NanoTensor, encode_rgb_field_to_wan21_latent
+
+_CLI_EXPORTS = frozenset(
+    {
+        "run_sandbox_benchmark",
+        "main",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CLI_EXPORTS:
+        from . import cli
+
+        return getattr(cli, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "NanoFlowModel",
+    "NanoFlowPipeline",
+    "NanoGenerationResult",
+    "NanoPromptConditioning",
+    "NanoPromptEncoder",
+    "NanoTensor",
+    "build_flow_sigmas_pure",
+    "encode_rgb_field_to_wan21_latent",
+    "generate_nano_image",
+    "main",
+    "run_sandbox_benchmark",
+]
