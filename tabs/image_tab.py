@@ -30,8 +30,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import MODEL_PRESETS
-from native_runtime.backend import classify_local_model
+from engine_presets import MODEL_PRESETS
+from native_runtime.discovery import classify_local_model
 from prompt_probe import get_family_presets
 
 from .common import (

@@ -776,7 +776,7 @@ class SnippetResolver:
         guard: Any = None,
     ) -> list[tuple[str, str, Image.Image]]:
         """Universal fallback using engine.generate_stream for any HF diffusers model."""
-        from engine import GenerateRequest
+        from engine_presets import GenerateRequest
 
         out_all: list[tuple[str, str, Image.Image]] = []
         steps = 6 if tier == "crisp" else 2
