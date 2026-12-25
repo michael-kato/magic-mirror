@@ -23,6 +23,7 @@ import requests
 from PIL import Image
 
 from logging_utils import log_warning
+from model_schema import ModelSpec
 
 HOSTED_MODEL_PREFIX = "hosted:"
 
@@ -32,75 +33,81 @@ AI_HORDE_ANON_KEY = "0000000000"
 AI_HORDE_CLIENT_AGENT = "MagicMirror:0.1:github.com/magic-mirror"
 
 HOSTED_MODEL_PRESETS: list[dict[str, Any]] = [
-    {
-        "id": "hosted:pollinations:flux",
-        "name": "☁ Free Hosted · Pollinations Flux (No Sign-Up)",
-        "short_name": "Pollinations Flux",
-        "provider": "pollinations",
-        "remote_model": "flux",
-        "family": "hosted",
-        "arch": "Free Hosted · Pollinations",
-        "input_kind": "text",
-        "modality": "image",
-        "is_hosted": True,
-        "default_steps": 1,
-        "default_cfg": 0.0,
-        "default_size": 768,
-        "default_width": 768,
-        "default_height": 768,
-        "default_scheduler": "default",
-        "description": (
+    ModelSpec(
+        id="hosted:pollinations:flux",
+        name="☁ Free Hosted · Pollinations Flux (No Sign-Up)",
+        family="hosted",
+        arch="Free Hosted · Pollinations",
+        input_kind="text",
+        modality="image",
+        default_steps=1,
+        default_cfg=0.0,
+        default_size=768,
+        default_width=768,
+        default_height=768,
+        default_scheduler="default",
+        description=(
             "Free community-hosted Flux image generation via Pollinations.ai. "
             "No account or API key required — prompts are sent over HTTPS."
         ),
-        "homepage": "https://pollinations.ai/",
-    },
-    {
-        "id": "hosted:pollinations:turbo",
-        "name": "☁ Free Hosted · Pollinations Turbo (No Sign-Up)",
-        "short_name": "Pollinations Turbo",
-        "provider": "pollinations",
-        "remote_model": "turbo",
-        "family": "hosted",
-        "arch": "Free Hosted · Pollinations",
-        "input_kind": "text",
-        "modality": "image",
-        "is_hosted": True,
-        "default_steps": 1,
-        "default_cfg": 0.0,
-        "default_size": 512,
-        "default_width": 512,
-        "default_height": 512,
-        "default_scheduler": "default",
-        "description": (
+        extra={
+            "short_name": "Pollinations Flux",
+            "provider": "pollinations",
+            "remote_model": "flux",
+            "is_hosted": True,
+            "homepage": "https://pollinations.ai/",
+        },
+    ).to_dict(),
+    ModelSpec(
+        id="hosted:pollinations:turbo",
+        name="☁ Free Hosted · Pollinations Turbo (No Sign-Up)",
+        family="hosted",
+        arch="Free Hosted · Pollinations",
+        input_kind="text",
+        modality="image",
+        default_steps=1,
+        default_cfg=0.0,
+        default_size=512,
+        default_width=512,
+        default_height=512,
+        default_scheduler="default",
+        description=(
             "Fast, free keyless Turbo image generation via Pollinations.ai. "
             "No sign-up required — great for rapid previews without local GPU weights."
         ),
-        "homepage": "https://pollinations.ai/",
-    },
-    {
-        "id": "hosted:aihorde:auto",
-        "name": "☁ Free Hosted · AI Horde Community (No Sign-Up)",
-        "short_name": "AI Horde Community",
-        "provider": "aihorde",
-        "remote_model": "auto",
-        "family": "hosted",
-        "arch": "Free Hosted · AI Horde",
-        "input_kind": "text",
-        "modality": "image",
-        "is_hosted": True,
-        "default_steps": 24,
-        "default_cfg": 7.0,
-        "default_size": 512,
-        "default_width": 512,
-        "default_height": 512,
-        "default_scheduler": "default",
-        "description": (
+        extra={
+            "short_name": "Pollinations Turbo",
+            "provider": "pollinations",
+            "remote_model": "turbo",
+            "is_hosted": True,
+            "homepage": "https://pollinations.ai/",
+        },
+    ).to_dict(),
+    ModelSpec(
+        id="hosted:aihorde:auto",
+        name="☁ Free Hosted · AI Horde Community (No Sign-Up)",
+        family="hosted",
+        arch="Free Hosted · AI Horde",
+        input_kind="text",
+        modality="image",
+        default_steps=24,
+        default_cfg=7.0,
+        default_size=512,
+        default_width=512,
+        default_height=512,
+        default_scheduler="default",
+        description=(
             "Volunteer-powered Stable Diffusion network using the anonymous key "
             "(no sign-up). Supports negative prompts, steps, and CFG; queue wait times vary."
         ),
-        "homepage": "https://aihorde.net/",
-    },
+        extra={
+            "short_name": "AI Horde Community",
+            "provider": "aihorde",
+            "remote_model": "auto",
+            "is_hosted": True,
+            "homepage": "https://aihorde.net/",
+        },
+    ).to_dict(),
 ]
 
 _PRESET_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in HOSTED_MODEL_PRESETS}
