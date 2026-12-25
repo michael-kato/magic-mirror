@@ -158,7 +158,7 @@ def latent_to_rgb_48ch_pils(
     if rgb.shape[-2] != ph or rgb.shape[-1] != pw:
         rgb = F.interpolate(rgb, size=(ph, pw), mode="bilinear", align_corners=False)
     arr = rgb.mul_(255.0).round_().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-    return [Image.fromarray(f, mode="RGB") for f in arr]
+    return [Image.fromarray(f) for f in arr]
 
 
 def latent_video_to_rgb_48ch_u8_gpu(

@@ -1,6 +1,7 @@
 """Tests for inline recovery banner, action guards, and in-memory diagnostics."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import stat
 import sys
@@ -15,7 +16,7 @@ from PIL import Image
 
 # Allow running tests in lightweight environments without torch/diffusers installed.
 def _install_optional_ml_stubs() -> None:
-    if "torch" not in sys.modules:
+    if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
         torch_stub = types.ModuleType("torch")
         torch_stub.cuda = types.SimpleNamespace(
             is_available=lambda: False,
@@ -37,6 +38,8 @@ def _install_optional_ml_stubs() -> None:
         torch_stub.device = lambda d="cpu": d
         class _NNStub(types.ModuleType):
             def __getattr__(self, name: str) -> Any:
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
                 return object
 
         nn_stub = _NNStub("torch.nn")
@@ -49,15 +52,17 @@ def _install_optional_ml_stubs() -> None:
 
     class _AnyAttrModule(types.ModuleType):
         def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
             return object
 
-    if "diffusers" not in sys.modules:
+    if "diffusers" not in sys.modules and importlib.util.find_spec("diffusers") is None:
         sys.modules["diffusers"] = _AnyAttrModule("diffusers")
 
-    if "transformers" not in sys.modules:
+    if "transformers" not in sys.modules and importlib.util.find_spec("transformers") is None:
         sys.modules["transformers"] = _AnyAttrModule("transformers")
 
-    if "safetensors" not in sys.modules:
+    if "safetensors" not in sys.modules and importlib.util.find_spec("safetensors") is None:
         st_mod = types.ModuleType("safetensors")
         st_torch = types.ModuleType("safetensors.torch")
         st_torch.load_file = lambda *_a, **_kw: {}

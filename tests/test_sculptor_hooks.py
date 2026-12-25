@@ -13,26 +13,12 @@ from engine import DiffusionEngine, GenerateRequest
 from gpu_accel import has_active_hooks
 from native_runtime.backend import NativeLocalPipelineFacade, StreamDispatchRequest
 from native_runtime.cosmos_dit import CosmosImageDiT
-from native_runtime.cosmos_video import CosmosPredict2VideoDiT
 from xray import NegativeLoRASculptor, discover_cross_attn_layers
 
 
 def _make_cosmos_image_dit(num_blocks: int = 28) -> CosmosImageDiT:
     return CosmosImageDiT(
         in_channels=16,
-        out_channels=16,
-        model_channels=32,
-        num_blocks=num_blocks,
-        num_heads=2,
-        crossattn_emb_channels=16,
-        adaln_lora_dim=16,
-        concat_padding_mask=True,
-    )
-
-
-def _make_cosmos_video_dit(num_blocks: int = 28) -> CosmosPredict2VideoDiT:
-    return CosmosPredict2VideoDiT(
-        in_channels=17,
         out_channels=16,
         model_channels=32,
         num_blocks=num_blocks,
@@ -324,7 +310,7 @@ def test_cosmos_28_block_idle_zero_callbacks_and_compile_eligible() -> None:
     assert len(sculptor._handles) == 0
     assert not has_active_hooks(dit.blocks)
 
-    # Verify compile eligibility matches CosmosImageDiT.forward & CosmosPredict2VideoDiT.forward
+    # Verify compile eligibility matches CosmosImageDiT.forward
     # when MAGIC_MIRROR_COMPILE=1 sets _compile_enabled=True on CUDA
     with patch.dict(os.environ, {"MAGIC_MIRROR_COMPILE": "1"}):
         assert os.environ.get("MAGIC_MIRROR_COMPILE", "0") == "1"
@@ -332,12 +318,3 @@ def test_cosmos_28_block_idle_zero_callbacks_and_compile_eligible() -> None:
         has_skv = any(blk.self_attn._shared_kv is not None for blk in dit.blocks)
         use_compiled_image = dit._compile_enabled and (not has_active_hooks(dit.blocks)) and (not has_skv)
         assert use_compiled_image is True
-
-    video_dit = _make_cosmos_video_dit(num_blocks=28)
-    video_pipe = SimpleNamespace(transformer=video_dit)
-    sculptor.attach(video_pipe)
-    assert len(sculptor._handles) == 0
-    assert not has_active_hooks(video_dit.blocks)
-    video_dit._compile_enabled = True
-    use_compiled_video = video_dit._compile_enabled and (not has_active_hooks(video_dit.blocks))
-    assert use_compiled_video is True

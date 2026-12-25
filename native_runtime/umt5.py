@@ -29,7 +29,34 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from resource_guard import assert_ram_for_file
 
-from .t5_old import FP8Linear, T5LayerNorm
+
+class FP8Linear(nn.Module):
+    """Lightweight Linear that stores FP8 (or BF16) weights compactly and dequantizes on-the-fly."""
+
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = nn.Parameter(torch.empty((out_features, in_features), dtype=torch.bfloat16), requires_grad=False)
+        self.register_buffer("scale_weight", None, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight.to(device=x.device, dtype=x.dtype)
+        if self.scale_weight is not None:
+            w = w * self.scale_weight.to(device=x.device, dtype=x.dtype)
+        return F.linear(x, w)
+
+
+class T5LayerNorm(nn.Module):
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        var = x.float().pow(2).mean(-1, keepdim=True)
+        xn = x.float() * torch.rsqrt(var + self.variance_epsilon)
+        return (self.weight.to(device=x.device, dtype=torch.float32) * xn).to(x.dtype)
 
 
 def _clean_wan_prompt(text: str) -> str:

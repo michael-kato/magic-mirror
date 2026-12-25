@@ -23,6 +23,7 @@ from PIL import Image
 from logging_utils import configure_logging, log_warning, suppress_stdio
 from native_runtime.backend import (
     StreamDispatchRequest,
+    _AsyncFramePresenter,
     _resolve_stream_dispatch_request,
     classify_local_model,
 )
@@ -30,7 +31,7 @@ from native_runtime.sampler import _UNSET
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
-    latent_to_rgb_pils,
+    latent_to_rgb_uint8_gpu,
 )
 
 EXT_BACKEND_ROOT = Path(os.environ.get("MAGIC_MIRROR_EXT_BACKEND", "")).expanduser() if os.environ.get("MAGIC_MIRROR_EXT_BACKEND") else None
@@ -83,14 +84,18 @@ def _ensure_external_imported() -> tuple[Any, Any, Any, Any, Any, Path]:
     return sd, sample, samplers, mm, utils, root
 
 
-def _ext_image_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
+def _ext_image_to_uint8_gpu(tensor: torch.Tensor) -> torch.Tensor:
     t = tensor.detach().float().clamp(0.0, 1.0)
     if t.ndim == 5:
         t = t[:, 0]
-    arr = t.mul(255.0).round().to(torch.uint8).cpu().numpy()
-    if arr.ndim == 3:
-        arr = arr[None, ...]
-    return [Image.fromarray(frame[..., :3]) for frame in arr]
+    if t.ndim == 3:
+        t = t.unsqueeze(0)
+    return t[..., :3].mul(255.0).round().to(torch.uint8).contiguous()
+
+
+def _ext_image_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
+    arr = _ext_image_to_uint8_gpu(tensor).cpu().numpy()
+    return [Image.fromarray(frame) for frame in arr]
 
 
 _RGB_MAT_CACHE: dict[tuple[str, str, int], tuple[torch.Tensor, torch.Tensor | None]] = {}
@@ -133,6 +138,45 @@ def _get_rgb_proj(
     return mat, b_vec
 
 
+def _latent_rgb_preview_uint8_gpu(
+    latents: torch.Tensor,
+    width: int,
+    height: int,
+    latent_fmt: Any = None,
+    max_preview_side: int = 256,
+) -> torch.Tensor:
+    with torch.inference_mode():
+        x = latents.detach()
+        if x.ndim == 5:
+            x = x[:, :, 0]
+        if x.ndim != 4:
+            count = max(1, x.shape[0]) if x.ndim > 0 else 1
+            out = torch.empty((count, max_preview_side, max_preview_side, 3), dtype=torch.uint8)
+            out[..., 0] = 20
+            out[..., 1] = 20
+            out[..., 2] = 28
+            return out
+
+        factors = getattr(latent_fmt, "latent_rgb_factors", None) if latent_fmt is not None else None
+        has_custom_factors = factors is not None and len(factors) == x.shape[1]
+        if x.shape[1] == 16 and not has_custom_factors:
+            return latent_to_rgb_uint8_gpu(x, width, height, max_preview_side=max_preview_side)
+
+        x_f = x.float()
+        mat, b_vec = _get_rgb_proj(x_f.shape[1], x_f.device, latent_fmt=latent_fmt)
+        rgb = torch.einsum("bchw,cd->bdhw", x_f, mat)
+        if b_vec is not None:
+            rgb = rgb + b_vec
+        rgb = ((rgb + 1.0) * 0.5).clamp_(0.0, 1.0)
+
+        scale = min(1.0, float(max_preview_side) / max(1.0, float(max(width, height))))
+        pw = max(64, int(round(width * scale)))
+        ph = max(64, int(round(height * scale)))
+        if rgb.shape[-2] != ph or rgb.shape[-1] != pw:
+            rgb = torch.nn.functional.interpolate(rgb, size=(ph, pw), mode="bilinear", align_corners=False)
+        return rgb.mul_(255.0).to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+
+
 def _latent_rgb_preview(
     latents: torch.Tensor,
     width: int,
@@ -140,31 +184,9 @@ def _latent_rgb_preview(
     latent_fmt: Any = None,
     max_preview_side: int = 256,
 ) -> list[Image.Image]:
-    x = latents.detach()
-    if x.ndim == 5:
-        x = x[:, :, 0]
-    if x.ndim != 4:
-        count = max(1, x.shape[0]) if x.ndim > 0 else 1
-        return [Image.new("RGB", (max_preview_side, max_preview_side), (20, 20, 28)) for _ in range(count)]
-
-    factors = getattr(latent_fmt, "latent_rgb_factors", None) if latent_fmt is not None else None
-    has_custom_factors = factors is not None and len(factors) == x.shape[1]
-    if x.shape[1] == 16 and not has_custom_factors:
-        return latent_to_rgb_pils(x, width, height, max_preview_side=max_preview_side)
-
-    x_f = x.float()
-    mat, b_vec = _get_rgb_proj(x_f.shape[1], x_f.device, latent_fmt=latent_fmt)
-    rgb = torch.einsum("bchw,cd->bdhw", x_f, mat)
-    if b_vec is not None:
-        rgb = rgb + b_vec
-    rgb = ((rgb + 1.0) * 0.5).clamp_(0.0, 1.0)
-
-    scale = min(1.0, float(max_preview_side) / max(1.0, float(max(width, height))))
-    pw = max(64, int(round(width * scale)))
-    ph = max(64, int(round(height * scale)))
-    if rgb.shape[-2] != ph or rgb.shape[-1] != pw:
-        rgb = torch.nn.functional.interpolate(rgb, size=(ph, pw), mode="bilinear", align_corners=False)
-    arr = rgb.mul_(255.0).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+    arr = _latent_rgb_preview_uint8_gpu(
+        latents, width, height, latent_fmt=latent_fmt, max_preview_side=max_preview_side
+    ).cpu().numpy()
     return [Image.fromarray(f) for f in arr]
 
 
@@ -425,6 +447,7 @@ def run_external_stream(
     height = max(256, (height // 16) * 16)
 
     use_half_step = bool(getattr(req, "half_step_cfg", True))
+    capture_spatial_attn = bool(getattr(req, "capture_spatial_attn", False))
 
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -432,7 +455,6 @@ def run_external_stream(
         "global_step": 0,
         "call_idx": 0,
         "stage_tag": "",
-        "in_cond_pass": False,
         "cur_x": None,
         "cur_sigma": None,
         "cur_w": width,
@@ -464,6 +486,8 @@ def run_external_stream(
 
     negative = _encode_cond(req.negative_prompt.strip())
 
+    presenter: _AsyncFramePresenter | None = None
+
     def _emit_preview_tensor(
         x_tensor: torch.Tensor,
         step_num: float,
@@ -471,7 +495,7 @@ def run_external_stream(
         dec_override: str | None = None,
     ) -> None:
         nonlocal last_emit_t
-        if cancel_event.is_set():
+        if cancel_event.is_set() or presenter is None:
             return
         try:
             cw, ch = state["cur_w"], state["cur_h"]
@@ -481,9 +505,9 @@ def run_external_stream(
                     if latent_fmt is not None and hasattr(latent_fmt, "process_out"):
                         z = latent_fmt.process_out(z)
                     dec = vae.decode(z)
-                    pils, dec_used = _ext_image_to_pils(dec), "vae"
+                    u8_gpu, dec_used = _ext_image_to_uint8_gpu(dec), "vae"
             else:
-                pils = _latent_rgb_preview(x_tensor, cw, ch, latent_fmt=latent_fmt, max_preview_side=256)
+                u8_gpu = _latent_rgb_preview_uint8_gpu(x_tensor, cw, ch, latent_fmt=latent_fmt, max_preview_side=256)
                 dec_used = "latent_rgb"
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
@@ -498,9 +522,8 @@ def run_external_stream(
                 "elapsed_ms": int((now - t_start) * 1000),
                 "step_ms": step_ms,
                 "is_video": False,
-                "pil_images": pils,
             }
-            emit(ev)
+            presenter.submit_gpu_uint8(u8_gpu, ev)
         except Exception:
             log_warning("preview decode failed")
 
@@ -526,20 +549,20 @@ def run_external_stream(
         allow_cfg = cfg > 1.01 and cond_neg is not None
 
         if not allow_cfg:
-            state["in_cond_pass"] = True
-            try:
-                out = cs.calc_cond_batch(model, [cond_pos], x_in, sigma, m_opts)
-            finally:
-                state["in_cond_pass"] = False
+            out = cs.calc_cond_batch(model, [cond_pos], x_in, sigma, m_opts)
             return [out[0], out[0]]
 
-        state["in_cond_pass"] = True
-        try:
-            out_pos = cs.calc_cond_batch(model, [cond_pos], x_in, sigma, m_opts)[0]
-        finally:
-            state["in_cond_pass"] = False
+        if not use_half_step:
+            if capture_spatial_attn:
+                # SpatialAttentionCapture slices the trailing batch_size items from CFG-doubled batches
+                out = cs.calc_cond_batch(model, [cond_neg, cond_pos], x_in, sigma, m_opts)
+                return [out[1], out[0]]
+            out = cs.calc_cond_batch(model, [cond_pos, cond_neg], x_in, sigma, m_opts)
+            return [out[0], out[1]]
 
-        if use_half_step and isinstance(out_pos, torch.Tensor) and state["global_step"] < steps:
+        out_pos = cs.calc_cond_batch(model, [cond_pos], x_in, sigma, m_opts)[0]
+
+        if isinstance(out_pos, torch.Tensor) and state["global_step"] < steps:
             _emit_preview_tensor(out_pos, state["global_step"] + 0.5, "cfg½", dec_override="latent_rgb")
 
         if cancel_event.is_set():
@@ -595,7 +618,6 @@ def run_external_stream(
     state["cur_w"], state["cur_h"] = width, height
     latent_in = base_latent if base_latent is not None else _make_empty_latent(width, height)
     init_noise = _make_noise(latent_in.shape, torch.float32, offset=0)
-    _emit_preview_tensor(init_noise, 0, "noise", dec_override="latent_rgb")
 
     def _cb(step: int, x0_denoised: torch.Tensor, x_t: torch.Tensor, _tot: int) -> None:
         if cancel_event.is_set():
@@ -610,25 +632,30 @@ def run_external_stream(
         if req.step_delay_ms > 0:
             time.sleep(min(2.0, req.step_delay_ms / 1000.0))
 
-    with suppress_stdio():
-        samples = sample.sample(
-            work_patcher,
-            init_noise.to(dtype=latent_in.dtype),
-            steps,
-            cfg,
-            sampler_name,
-            ext_sched,
-            positive,
-            negative,
-            latent_in,
-            denoise=denoise,
-            disable_noise=False,
-            force_full_denoise=True,
-            noise_mask=noise_mask,
-            callback=_cb,
-            disable_pbar=True,
-            seed=int(seeds[0]),
-        )
+    presenter = _AsyncFramePresenter(emit)
+    try:
+        _emit_preview_tensor(init_noise, 0, "noise", dec_override="latent_rgb")
+        with suppress_stdio():
+            samples = sample.sample(
+                work_patcher,
+                init_noise.to(dtype=latent_in.dtype),
+                steps,
+                cfg,
+                sampler_name,
+                ext_sched,
+                positive,
+                negative,
+                latent_in,
+                denoise=denoise,
+                disable_noise=False,
+                force_full_denoise=True,
+                noise_mask=noise_mask,
+                callback=_cb,
+                disable_pbar=True,
+                seed=int(seeds[0]),
+            )
+    finally:
+        presenter.flush()
 
     if cancel_event.is_set():
         raise mm.InterruptProcessingException()

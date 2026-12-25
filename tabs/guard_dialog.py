@@ -1,11 +1,14 @@
-"""System Guard & Diagnostics dialog — opened from the global top-bar Guard pill."""
+"""System Guard, VRAM Eviction Manager & Diagnostics dialog — opened from the global top bar."""
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QDialog,
@@ -13,52 +16,183 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from model_atlas import get_cache_stats
-from resource_guard import ResourceGuard, ResourceSnapshot
+from resource_guard import (
+    EvictResult,
+    ResourceGuard,
+    ResourceSnapshot,
+    VramProcess,
+    evict_vram_processes,
+    list_vram_processes,
+)
 
 from .common import MAGIC_MIRROR_STYLE
 
 
-class SystemGuardDialog(QDialog):
-    """Compact dialog for ResourceGuard policy controls, live telemetry, cache stats, and collapsible engine status JSON."""
+def _fmt_vram_bytes(nbytes: int) -> str:
+    gb = nbytes / float(1024**3)
+    if gb >= 0.95:
+        return f"{gb:.2f} GB"
+    mb = nbytes / (1024.0 * 1024.0)
+    return f"{mb:.0f} MB"
 
-    def __init__(self, engine: Any, guard: ResourceGuard, parent: QWidget | None = None) -> None:
+
+class SystemGuardDialog(QDialog):
+    """Dialog for VRAM process eviction, ResourceGuard policy controls, live telemetry, and engine status."""
+
+    vram_changed = Signal(str)
+
+    def __init__(
+        self,
+        engine: Any,
+        guard: ResourceGuard,
+        parent: QWidget | None = None,
+        *,
+        unload_model_cb: Callable[[], dict[str, Any] | None] | None = None,
+        vram_scanner: Callable[[], list[VramProcess]] | None = None,
+        vram_evictor: Callable[..., list[EvictResult]] | None = None,
+        confirm_evict: bool = True,
+    ) -> None:
         super().__init__(parent)
         self.engine = engine
         self.guard = guard
-        self.setWindowTitle("System Guard & Diagnostics")
-        self.setMinimumSize(640, 400)
-        self.resize(700, 440)
+        self._unload_model_cb = unload_model_cb
+        self._vram_scanner = vram_scanner or (lambda: list_vram_processes(min_mb=1.0))
+        self._vram_evictor = vram_evictor or evict_vram_processes
+        self._confirm_evict = bool(confirm_evict)
+        self._vram_procs: list[VramProcess] = []
+        self.setWindowTitle("VRAM Manager & System Guard")
+        self.setMinimumSize(720, 560)
+        self.resize(820, 680)
         self.setStyleSheet(MAGIC_MIRROR_STYLE)
         self._build_ui()
         self.refresh_diagnostics()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
 
         # Header + Live Telemetry Pill
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
-        title = QLabel("🛡 System Guard & Diagnostics")
+        title = QLabel("🛡 VRAM Manager & System Guard")
         title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f3f6ff;")
         self.lbl_live_telemetry = QLabel("Polling kernel sysfs & /proc/meminfo…")
         self.lbl_live_telemetry.setObjectName("StatusPill")
         hdr.addWidget(title)
         hdr.addStretch(1)
         hdr.addWidget(self.lbl_live_telemetry)
-        root.addLayout(hdr)
+        outer.addLayout(hdr)
 
-        # 1) ResourceGuard Policy Card
+        # Scrollable main body so all sections remain accessible on smaller screens
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 4, 0)
+        root.setSpacing(10)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
+        # 1) GPU VRAM Programs & Eviction Card
+        vram_card = QFrame()
+        vram_card.setObjectName("SectionCard")
+        vl = QVBoxLayout(vram_card)
+        vl.setContentsMargins(14, 12, 14, 12)
+        vl.setSpacing(8)
+
+        vhdr = QHBoxLayout()
+        vhdr.setSpacing(8)
+        v_title = QLabel("🧹 Programs Using GPU VRAM")
+        v_title.setObjectName("SectionTitle")
+        self.lbl_vram_summary = QLabel("Scanning GPU processes…")
+        self.lbl_vram_summary.setObjectName("CardSub")
+
+        self.btn_refresh_vram = QPushButton("Refresh")
+        self.btn_refresh_vram.setObjectName("GhostBtn")
+        self.btn_refresh_vram.clicked.connect(self.refresh_vram_processes)
+
+        self.btn_unload_mirror = QPushButton("Unload Mirror Model")
+        self.btn_unload_mirror.setObjectName("TealBtn")
+        self.btn_unload_mirror.setToolTip(
+            "Unload Magic Mirror's currently loaded diffusion model and empty the PyTorch GPU cache"
+        )
+        self.btn_unload_mirror.clicked.connect(self._on_unload_mirror_model)
+
+        vhdr.addWidget(v_title)
+        vhdr.addWidget(self.lbl_vram_summary, 1)
+        vhdr.addWidget(self.btn_refresh_vram)
+        vhdr.addWidget(self.btn_unload_mirror)
+        vl.addLayout(vhdr)
+
+        self.tbl_vram_procs = QTableWidget(0, 6)
+        self.tbl_vram_procs.setHorizontalHeaderLabels(["", "PID", "Program", "VRAM", "Role", "Action"])
+        self.tbl_vram_procs.verticalHeader().setVisible(False)
+        self.tbl_vram_procs.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.tbl_vram_procs.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_vram_procs.setAlternatingRowColors(True)
+        self.tbl_vram_procs.setMinimumHeight(160)
+        self.tbl_vram_procs.setMaximumHeight(240)
+        hh = self.tbl_vram_procs.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_vram_procs.setColumnWidth(0, 28)
+        vl.addWidget(self.tbl_vram_procs)
+
+        vact = QHBoxLayout()
+        vact.setSpacing(8)
+        self.chk_force_kill = QCheckBox("Force Kill (SIGKILL) if stuck")
+        self.chk_force_kill.setChecked(False)
+        self.chk_force_kill.setToolTip(
+            "When unchecked, sends graceful SIGTERM. Check to escalate to SIGKILL if a GPU program refuses to exit."
+        )
+
+        self.btn_evict_selected = QPushButton("Evict Selected")
+        self.btn_evict_selected.setObjectName("DangerBtn")
+        self.btn_evict_selected.clicked.connect(self._on_evict_selected)
+
+        self.btn_evict_all = QPushButton("Evict All User GPU Apps")
+        self.btn_evict_all.setObjectName("DangerBtn")
+        self.btn_evict_all.setToolTip(
+            "Terminate all non-system user programs holding VRAM (never kills Magic Mirror or your desktop compositor)"
+        )
+        self.btn_evict_all.clicked.connect(self._on_evict_all_user_apps)
+
+        vact.addWidget(self.chk_force_kill)
+        vact.addStretch(1)
+        vact.addWidget(self.btn_evict_selected)
+        vact.addWidget(self.btn_evict_all)
+        vl.addLayout(vact)
+
+        self.lbl_evict_result = QLabel("")
+        self.lbl_evict_result.setObjectName("CardSub")
+        self.lbl_evict_result.setWordWrap(True)
+        self.lbl_evict_result.setVisible(False)
+        vl.addWidget(self.lbl_evict_result)
+
+        root.addWidget(vram_card)
+
+        # 2) ResourceGuard Policy Card
         guard_card = QFrame()
         guard_card.setObjectName("SectionCard")
         gl = QGridLayout(guard_card)
@@ -111,7 +245,7 @@ class SystemGuardDialog(QDialog):
         gl.addWidget(self.spin_max_other_gpu, 3, 3)
         root.addWidget(guard_card)
 
-        # 2) Local Cache Disk Statistics Card (read-only stats; Clear Cards lives in Model Viewer 3D)
+        # 3) Local Cache Disk Statistics Card (read-only stats; Clear Cards lives in Model Viewer 3D)
         cache_card = QFrame()
         cache_card.setObjectName("SectionCard")
         cl = QHBoxLayout(cache_card)
@@ -136,7 +270,7 @@ class SystemGuardDialog(QDialog):
         cl.addWidget(self.btn_refresh_stats)
         root.addWidget(cache_card)
 
-        # 3) Collapsible Raw Engine Status JSON
+        # 4) Collapsible Raw Engine Status JSON
         diag_card = QFrame()
         diag_card.setObjectName("SectionCard")
         dl = QVBoxLayout(diag_card)
@@ -163,7 +297,7 @@ class SystemGuardDialog(QDialog):
         self.txt_diag.setVisible(False)
         self.txt_diag.setMinimumHeight(150)
         dl.addWidget(self.txt_diag, 1)
-        root.addWidget(diag_card, 1)
+        root.addWidget(diag_card)
 
         # Footer Close Button
         footer = QHBoxLayout()
@@ -172,10 +306,222 @@ class SystemGuardDialog(QDialog):
         btn_close.setObjectName("PrimaryBtn")
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
-        root.addLayout(footer)
+        outer.addLayout(footer)
 
         for btn in self.findChildren(QPushButton):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    # ------------------------------------------------------------------
+    # VRAM Process Table & Eviction Actions
+    # ------------------------------------------------------------------
+
+    def refresh_vram_processes(self) -> None:
+        procs = self._vram_scanner()
+        self._vram_procs = list(procs)
+        self.tbl_vram_procs.setRowCount(0)
+
+        evictable = [p for p in procs if p.can_signal]
+        total_bytes = sum(p.vram_bytes for p in procs)
+        evict_bytes = sum(p.vram_bytes for p in evictable)
+
+        if not procs:
+            self.lbl_vram_summary.setText("No processes detected holding GPU VRAM.")
+        else:
+            self.lbl_vram_summary.setText(
+                f"{len(procs)} process(es) · {_fmt_vram_bytes(total_bytes)} tracked "
+                f"({len(evictable)} evictable · {_fmt_vram_bytes(evict_bytes)})"
+            )
+
+        for row_idx, proc in enumerate(procs):
+            self.tbl_vram_procs.insertRow(row_idx)
+            self.tbl_vram_procs.setRowHeight(row_idx, 30)
+
+            # Col 0: Selection checkbox (only for evictable user apps)
+            chk_item = QTableWidgetItem()
+            chk_item.setData(Qt.ItemDataRole.UserRole, proc.pid)
+            if proc.can_signal:
+                chk_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                chk_item.setCheckState(Qt.CheckState.Unchecked)
+            else:
+                chk_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.tbl_vram_procs.setItem(row_idx, 0, chk_item)
+
+            # Col 1: PID
+            pid_item = QTableWidgetItem(str(proc.pid))
+            pid_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.tbl_vram_procs.setItem(row_idx, 1, pid_item)
+
+            # Col 2: Program name + cmdline snippet
+            display_cmd = proc.name
+            if proc.cmdline and proc.cmdline != proc.name:
+                short_cmd = proc.cmdline if len(proc.cmdline) <= 68 else f"{proc.cmdline[:65]}…"
+                display_cmd = f"{proc.name}  ({short_cmd})"
+            name_item = QTableWidgetItem(display_cmd)
+            name_item.setToolTip(f"{proc.cmdline}\nSource: {proc.source}")
+            self.tbl_vram_procs.setItem(row_idx, 2, name_item)
+
+            # Col 3: VRAM
+            vram_item = QTableWidgetItem(_fmt_vram_bytes(proc.vram_bytes))
+            vram_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if proc.vram_gb >= 4.0:
+                vram_item.setForeground(QColor("#ff9aa8"))
+            elif proc.vram_gb >= 1.0:
+                vram_item.setForeground(QColor("#ffcf7d"))
+            else:
+                vram_item.setForeground(QColor("#9ae6d8"))
+            self.tbl_vram_procs.setItem(row_idx, 3, vram_item)
+
+            # Col 4: Role badge
+            if proc.is_self:
+                role_txt = "Magic Mirror"
+                role_color = QColor("#46e0cd")
+            elif proc.is_protected:
+                role_txt = "🛡 Protected"
+                role_color = QColor("#8ea0c2")
+            elif not proc.can_signal:
+                role_txt = proc.reason or "Locked"
+                role_color = QColor("#8ea0c2")
+            else:
+                role_txt = "User GPU App"
+                role_color = QColor("#e6ecff")
+            role_item = QTableWidgetItem(role_txt)
+            role_item.setForeground(role_color)
+            role_item.setToolTip(proc.reason)
+            self.tbl_vram_procs.setItem(row_idx, 4, role_item)
+
+            # Col 5: Per-row Action button
+            if proc.is_self:
+                btn = QPushButton("Unload")
+                btn.setObjectName("TealBtn")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setToolTip("Unload Magic Mirror's loaded model from VRAM")
+                btn.clicked.connect(self._on_unload_mirror_model)
+                self.tbl_vram_procs.setCellWidget(row_idx, 5, btn)
+            elif proc.can_signal:
+                btn = QPushButton("Evict")
+                btn.setObjectName("DangerBtn")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setToolTip(f"Terminate {proc.name} (PID {proc.pid}) to free {_fmt_vram_bytes(proc.vram_bytes)}")
+                btn.clicked.connect(lambda _chk=False, p=proc: self._evict_targets([p]))
+                self.tbl_vram_procs.setCellWidget(row_idx, 5, btn)
+            else:
+                lbl = QLabel("Protected" if proc.is_protected else "Locked")
+                lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                lbl.setStyleSheet("color:#6f7f9f; font-size:11px;")
+                self.tbl_vram_procs.setCellWidget(row_idx, 5, lbl)
+
+        self.btn_evict_selected.setEnabled(bool(evictable))
+        self.btn_evict_all.setEnabled(bool(evictable))
+        has_model = getattr(self.engine, "pipe", None) is not None or bool(getattr(self.engine, "model_id", None))
+        self.btn_unload_mirror.setEnabled(has_model or self._unload_model_cb is not None)
+
+    def _selected_evictable_procs(self) -> list[VramProcess]:
+        by_pid = {p.pid: p for p in self._vram_procs if p.can_signal}
+        chosen: list[VramProcess] = []
+        for row in range(self.tbl_vram_procs.rowCount()):
+            item = self.tbl_vram_procs.item(row, 0)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                pid = item.data(Qt.ItemDataRole.UserRole)
+                if pid in by_pid:
+                    chosen.append(by_pid[pid])
+        return chosen
+
+    def _set_evict_feedback(self, text: str) -> None:
+        self.lbl_evict_result.setText(text)
+        self.lbl_evict_result.setVisible(bool(text))
+
+    def _on_unload_mirror_model(self) -> None:
+        before = self.guard.sample_now()
+        try:
+            if self._unload_model_cb is not None:
+                self._unload_model_cb()
+            elif hasattr(self.engine, "unload_model"):
+                self.engine.unload_model()
+        except Exception as exc:
+            self._set_evict_feedback(f"Unload failed: {exc}")
+            return
+
+        after = self.guard.sample_now()
+        delta_txt = ""
+        if before.vram_free_gb is not None and after.vram_free_gb is not None:
+            freed = max(0.0, after.vram_free_gb - before.vram_free_gb)
+            delta_txt = f" · Free VRAM: {before.vram_free_gb:.1f} → {after.vram_free_gb:.1f} GB (+{freed:.2f} GB)"
+        msg = f"Unloaded Magic Mirror model & emptied GPU cache{delta_txt}"
+        self._set_evict_feedback(msg)
+        self.refresh_diagnostics()
+        self.vram_changed.emit(msg)
+
+    def _on_evict_selected(self) -> None:
+        targets = self._selected_evictable_procs()
+        if not targets:
+            self._set_evict_feedback("Check one or more user GPU programs above, or click a row's Evict button.")
+            return
+        self._evict_targets(targets)
+
+    def _on_evict_all_user_apps(self) -> None:
+        targets = [p for p in self._vram_procs if p.can_signal]
+        if not targets:
+            self._set_evict_feedback("No evictable user GPU programs found.")
+            return
+        self._evict_targets(targets)
+
+    def _evict_targets(self, targets: Sequence[VramProcess]) -> None:
+        evictable = [p for p in targets if p.can_signal]
+        if not evictable:
+            self._set_evict_feedback("No evictable programs selected (protected desktop apps are skipped).")
+            return
+
+        force = bool(self.chk_force_kill.isChecked())
+        if self._confirm_evict:
+            total_str = _fmt_vram_bytes(sum(p.vram_bytes for p in evictable))
+            lines = "\n".join(
+                f"  • {p.name} (PID {p.pid}) — {_fmt_vram_bytes(p.vram_bytes)}"
+                for p in evictable[:10]
+            )
+            if len(evictable) > 10:
+                lines += f"\n  … and {len(evictable) - 10} more"
+            sig_note = "SIGTERM (escalating to SIGKILL if stuck)" if force else "graceful SIGTERM"
+            reply = QMessageBox.question(
+                self,
+                "Evict Programs from VRAM?",
+                f"Send {sig_note} to {len(evictable)} program(s) holding ~{total_str} VRAM?\n\n"
+                f"{lines}\n\n"
+                "Any unsaved work inside those programs will be lost.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        before = self.guard.sample_now()
+        results = self._vram_evictor([p.pid for p in evictable], force=force, wait_s=2.0)
+        after = self.guard.sample_now()
+
+        freed_ok = [r for r in results if r.status in ("exited", "killed", "not_found")]
+        stuck = [r for r in results if r.status == "still_running"]
+        denied = [r for r in results if r.status in ("permission_denied", "error")]
+
+        parts: list[str] = []
+        if freed_ok:
+            parts.append(f"Evicted {len(freed_ok)} program(s)")
+        if stuck:
+            parts.append(f"{len(stuck)} still running (try Force Kill)")
+        if denied:
+            parts.append(f"{len(denied)} denied/failed")
+        if before.vram_free_gb is not None and after.vram_free_gb is not None:
+            delta = after.vram_free_gb - before.vram_free_gb
+            sign = "+" if delta >= 0 else ""
+            parts.append(f"Free VRAM: {before.vram_free_gb:.1f} → {after.vram_free_gb:.1f} GB ({sign}{delta:.2f} GB)")
+
+        summary = " · ".join(parts) if parts else "No changes."
+        self._set_evict_feedback(summary)
+        self.refresh_diagnostics()
+        if freed_ok:
+            self.vram_changed.emit(summary)
+
+    # ------------------------------------------------------------------
+    # Policy & Diagnostics
+    # ------------------------------------------------------------------
 
     def _on_policy_changed(self) -> None:
         p = self.guard.policy
@@ -190,10 +536,19 @@ class SystemGuardDialog(QDialog):
         self.btn_toggle_json.setText("▾ Raw Engine Status JSON" if checked else "▸ Raw Engine Status JSON")
         if checked:
             self.refresh_diagnostics()
-            self.resize(self.width(), max(self.height(), 580))
+            self.resize(self.width(), max(self.height(), 720))
+
+    def _build_diagnostics_status(self, snap: ResourceSnapshot | None = None) -> dict[str, Any]:
+        st = dict(self.engine.get_status())
+        if snap is None:
+            snap = self.guard.latest()
+        if snap is not None and snap.vram_used_gb is not None and snap.vram_total_gb is not None:
+            st["vram_used_gb"] = round(snap.vram_used_gb, 2)
+            st["vram_total_gb"] = round(snap.vram_total_gb, 2)
+        return st
 
     def _on_copy_json(self) -> None:
-        st = self.engine.get_status()
+        st = self._build_diagnostics_status()
         raw = json.dumps(st, indent=2, default=str)
         self.txt_diag.setPlainText(raw)
         QApplication.clipboard().setText(raw)
@@ -212,6 +567,7 @@ class SystemGuardDialog(QDialog):
         )
 
     def refresh_diagnostics(self) -> None:
+        self.refresh_vram_processes()
         stats = get_cache_stats()
         self.lbl_cache_stats.setText(
             f"Cached embedding atlases: {stats['atlas_count']}  ·  "
@@ -220,5 +576,5 @@ class SystemGuardDialog(QDialog):
         )
         snap = self.guard.latest()
         self.update_telemetry(snap)
-        st = self.engine.get_status()
+        st = self._build_diagnostics_status(snap)
         self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))

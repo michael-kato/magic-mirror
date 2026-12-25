@@ -106,11 +106,12 @@ def _make_missing_dep_stubs() -> dict[str, types.ModuleType]:
         stubs["torch"] = _make_torch_stub()
         for submod in (
             "native_runtime.cosmos_dit",
-            "native_runtime.cosmos_video",
             "native_runtime.qwen3",
             "native_runtime.sampler",
-            "native_runtime.t5_old",
             "native_runtime.taew21",
+            "native_runtime.umt5",
+            "native_runtime.wan22_dit",
+            "native_runtime.wan22_vae",
             "native_runtime.wan_vae",
         ):
             mod = types.ModuleType(submod)

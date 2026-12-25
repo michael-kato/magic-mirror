@@ -1,4 +1,4 @@
-"""Contract tests for the seven refactored high-arity entrypoints and their frozen parameter dataclasses."""
+"""Contract tests for the refactored high-arity entrypoints and their frozen parameter dataclasses."""
 from __future__ import annotations
 
 import dataclasses
@@ -20,8 +20,6 @@ from native_runtime import backend as backend_mod
 from native_runtime.backend import run_native_stream
 from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
 from native_runtime.cosmos_dit import CosmosImageDiT
-from native_runtime.cosmos_video import VideoSamplingConfig as CosmosVideoSamplingConfig
-from native_runtime.cosmos_video import sample_cosmos_video_streaming
 from native_runtime.sampler import FlowSamplingConfig, VideoSamplingConfig, sample_flow_streaming
 from native_runtime.wan22_dit import VideoSamplingConfig as Wan22VideoSamplingConfig
 from native_runtime.wan22_dit import sample_wan22_video_streaming
@@ -36,7 +34,6 @@ from resource_guard import GuardPolicy, PreflightParams, ResourceGuard, Resource
 def test_dataclasses_are_frozen_and_exported() -> None:
     assert "StreamDispatchRequest" in native_runtime.__all__
     assert native_runtime.StreamDispatchRequest is StreamDispatchRequest
-    assert CosmosVideoSamplingConfig is VideoSamplingConfig
     assert Wan22VideoSamplingConfig is VideoSamplingConfig
 
     flow_cfg = FlowSamplingConfig(width=512, height=512, steps=8, cfg=4.0)
@@ -132,12 +129,6 @@ def test_entrypoint_signatures() -> None:
     assert sig_flow.parameters["config"].default is None
     for name in ("dit", "cond_pos", "cond_neg", "seeds", "width", "height", "steps", "cfg", "emit_preview"):
         assert name in sig_flow.parameters
-
-    sig_cosmos = inspect.signature(sample_cosmos_video_streaming)
-    assert sig_cosmos.parameters["config"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert sig_cosmos.parameters["config"].default is None
-    for name in ("dit", "cond_pos", "cond_neg", "seeds", "num_frames", "steps", "cfg", "emit_video_preview"):
-        assert name in sig_cosmos.parameters
 
     sig_wan = inspect.signature(sample_wan22_video_streaming)
     assert sig_wan.parameters["config"].kind is inspect.Parameter.KEYWORD_ONLY
@@ -248,85 +239,6 @@ def test_sample_flow_streaming_dataclass_legacy_and_conflict() -> None:
         )
 
 
-def test_sample_cosmos_video_streaming_dataclass_legacy_and_conflict() -> None:
-    class _DummyVideoDiT:
-        def __call__(
-            self,
-            x: torch.Tensor,
-            t: torch.Tensor,
-            cond: torch.Tensor,
-            *,
-            cond_mask_inv: torch.Tensor | None = None,
-            cache_state: Any = None,
-            use_cache: bool = False,
-            step_idx: int = 0,
-            record_anchor: bool = False,
-            has_i2v_frame0: bool = False,
-        ) -> torch.Tensor:
-            return x[:, :16] * 0.05
-
-    dit = _DummyVideoDiT()
-    cond_pos = torch.ones((1, 2, 4), dtype=torch.float32)
-    cond_neg = torch.zeros((1, 2, 4), dtype=torch.float32)
-    cancel = threading.Event()
-    previews_cfg: list[tuple[float, str, int, int]] = []
-    previews_leg: list[tuple[float, str, int, int]] = []
-
-    cfg = VideoSamplingConfig(
-        width=16,
-        height=16,
-        num_frames=5,
-        steps=1,
-        cfg=1.0,
-        half_step_cfg=False,
-        use_teacache=False,
-    )
-    out_cfg = sample_cosmos_video_streaming(
-        dit=dit,  # type: ignore[arg-type]
-        cond_pos=cond_pos,
-        cond_neg=cond_neg,
-        seeds=[7],
-        device=torch.device("cpu"),
-        dtype=torch.float32,
-        cancel_event=cancel,
-        emit_video_preview=lambda _lat, step, stage, w, h: previews_cfg.append((step, stage, w, h)),
-        config=cfg,
-    )
-    out_leg = sample_cosmos_video_streaming(
-        dit,  # type: ignore[arg-type]
-        cond_pos,
-        cond_neg,
-        [7],
-        16,
-        16,
-        5,
-        1,
-        1.0,
-        False,
-        False,
-        torch.device("cpu"),
-        torch.float32,
-        cancel,
-        lambda _lat, step, stage, w, h: previews_leg.append((step, stage, w, h)),
-    )
-    torch.testing.assert_close(out_cfg, out_leg)
-    assert previews_cfg == previews_leg
-
-    with pytest.raises(TypeError, match="Cannot specify both 'config'"):
-        sample_cosmos_video_streaming(
-            dit=dit,  # type: ignore[arg-type]
-            cond_pos=cond_pos,
-            cond_neg=cond_neg,
-            seeds=[7],
-            num_frames=9,
-            device=torch.device("cpu"),
-            dtype=torch.float32,
-            cancel_event=cancel,
-            emit_video_preview=lambda *_a: None,
-            config=cfg,
-        )
-
-
 def test_sample_wan22_video_streaming_dataclass_legacy_and_conflict() -> None:
     class _DummyWanDiT:
         def __call__(self, x: torch.Tensor, t: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
@@ -426,7 +338,7 @@ def test_run_consistent_cosmos_panels_dataclass_legacy_and_conflict() -> None:
 
 
 def test_stream_dispatch_request_native_and_external_contracts() -> None:
-    facade = SimpleNamespace(is_wan22_video=False, is_video_model=True)
+    facade = SimpleNamespace(is_wan22_video=True, is_video_model=True)
     cancel = threading.Event()
     emit = lambda _ev: None
     dispatch = StreamDispatchRequest(
@@ -446,11 +358,11 @@ def test_stream_dispatch_request_native_and_external_contracts() -> None:
 
     seen: list[StreamDispatchRequest] = []
 
-    def _capture_cosmos(arg: StreamDispatchRequest) -> tuple[list[Any], int]:
+    def _capture_wan22(arg: StreamDispatchRequest) -> tuple[list[Any], int]:
         seen.append(arg)
         return [], 2
 
-    with patch.object(backend_mod, "_run_cosmos_video_stream", side_effect=_capture_cosmos):
+    with patch.object(backend_mod, "_run_wan22_video_stream", side_effect=_capture_wan22):
         assert run_native_stream(dispatch) == ([], 2)
         assert run_native_stream(request=dispatch) == ([], 2)
         assert (
