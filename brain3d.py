@@ -1,3 +1,5 @@
+"""Interactive 3D PySide6 canvas (`Embedding3DCanvas`) for visualizing embedding atlas word-search heatmaps, concept galaxy layouts, and Brain X-Ray activations with smooth Inferno color ramps and throttled paint/timer lifecycles."""
+
 from __future__ import annotations
 
 import math

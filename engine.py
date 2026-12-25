@@ -1,3 +1,5 @@
+"""Core diffusion orchestration engine (`DiffusionEngine`, `GenerateRequest`, and `CATALOG_MODEL_PRESETS`) supporting universal live step streaming across Hugging Face `diffusers` pipelines and the offline pure-PyTorch `native_runtime` backend."""
+
 from __future__ import annotations
 
 import os
@@ -82,7 +84,7 @@ class _GenerationCancelled(Exception):
     """Internal exception raised inside scheduler.step to stop any pipeline immediately."""
 
 
-MODEL_PRESETS: list[dict[str, Any]] = [
+CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     {
         "id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
         "name": "Wan 2.2 TI2V 5B (Video + I2V DiT)",
@@ -235,6 +237,9 @@ MODEL_PRESETS: list[dict[str, Any]] = [
         "description": "12B Rectified-Flow DiT (uses auto CPU offload on 16 GB VRAM)",
     },
 ]
+
+# Backward-compatible alias for external callers; prefer CATALOG_MODEL_PRESETS.
+MODEL_PRESETS = CATALOG_MODEL_PRESETS
 
 # 9 creative interpretations used when "Style Lenses" mode is enabled for text prompts
 STYLE_LENSES: list[tuple[str, str]] = [
