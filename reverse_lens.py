@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,66 +14,87 @@ from xray import discover_cross_attn_layers, encode_text_embeddings
 # Broad, balanced visual concept atlas (objects, colors, materials, lighting, moods,
 # styles, environments, camera/composition, and common unwanted artifacts) encoded through
 # the model's own text encoder so weight axes map cleanly into the exact output space of W_K/W_V.
+# Single source of truth driving both VISUAL_CONCEPT_ATLAS and categorize_concept_word().
+_VISUAL_CONCEPT_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "color": (
+        "red", "crimson", "orange", "amber", "yellow", "gold", "green", "emerald", "lime",
+        "teal", "cyan", "blue", "cobalt", "indigo", "purple", "violet", "magenta", "pink",
+        "white", "ivory", "silver", "gray", "charcoal", "black", "brown", "ochre", "sepia",
+        "pastel", "neon", "monochrome", "iridescent", "rainbow", "saturated", "desaturated",
+    ),
+    "light": (
+        "sunlight", "moonlight", "starlight", "candlelight", "firelight", "bioluminescence",
+        "fluorescent", "backlit", "silhouette", "chiaroscuro", "volumetric", "godrays", "glow",
+        "shadow", "darkness", "overexposed", "fog", "mist", "haze", "smoke", "steam", "dust",
+        "rain", "storm", "lightning", "snow", "frost", "aurora", "sunset", "sunrise", "night",
+        "twilight", "daylight", "overcast", "underwater", "bokeh", "lens flare", "bloom",
+    ),
+    "material": (
+        "glass", "crystal", "ice", "water", "liquid", "mercury", "chrome", "steel", "brass",
+        "copper", "rust", "stone", "marble", "granite", "concrete", "brick", "clay", "ceramic",
+        "porcelain", "wood", "bark", "moss", "paper", "parchment", "fabric", "silk", "velvet",
+        "wool", "leather", "fur", "feathers", "scales", "skin", "bone", "plastic", "rubber",
+        "wax", "sand", "mud", "ash", "lava", "magma", "plasma", "lace", "wireframe",
+        "glossy", "matte", "metallic", "translucent", "transparent", "rough", "smooth", "wet",
+        "dry", "cracked", "melted", "frozen",
+    ),
+    "nature": (
+        "forest", "jungle", "tree", "leaf", "flower", "petal", "rose", "lotus", "mushroom",
+        "fungi", "coral", "seaweed", "vine", "cactus", "grass", "meadow", "mountain", "volcano",
+        "canyon", "cliff", "cave", "glacier", "desert", "dune", "ocean", "wave", "river",
+        "waterfall", "lake", "island", "cloud", "sky", "galaxy", "nebula", "planet", "moon",
+        "sun", "fire", "flame", "ember", "explosion", "human", "face", "portrait", "eyes",
+        "hands", "crowd", "child", "woman", "man", "skull", "skeleton", "cat", "dog", "wolf",
+        "fox", "lion", "tiger", "bear", "deer", "horse", "bird", "owl", "eagle", "crow",
+        "flamingo", "fish", "whale", "shark", "octopus", "jellyfish", "butterfly", "moth",
+        "beetle", "spider", "snake", "dragon", "angel", "monster", "floating", "flying",
+    ),
+    "place": (
+        "city", "skyline", "street", "alley", "village", "castle", "cathedral", "temple",
+        "church", "mosque", "ruins", "pyramid", "tower", "bridge", "lighthouse", "house",
+        "cabin", "room", "interior", "hallway", "library", "laboratory", "factory", "stage",
+        "corridor", "window", "door", "archway", "stairs", "column", "dome", "garden",
+        "car", "train", "ship", "boat", "airplane", "spaceship", "bicycle", "clockwork",
+        "gear", "machine", "computer", "screen", "lamp", "lantern", "mirror", "crown",
+        "sword", "armor", "book", "scroll", "bottle", "cup", "chair", "table", "bed",
+        "umbrella", "hat", "glasses", "mask", "jewelry", "gemstone", "origami", "balloon",
+        "food", "fruit", "bread", "coffee", "flower vase", "musical instrument",
+        "robot", "cyborg", "statue",
+    ),
+    "style": (
+        "photograph", "candid", "35mm film", "polaroid", "macro", "wide angle", "fisheye",
+        "aerial", "isometric", "close up", "long exposure", "cinematic", "documentary",
+        "oil painting", "watercolor", "gouache", "acrylic", "pastel drawing", "charcoal sketch",
+        "pencil drawing", "ink wash", "line art", "woodcut", "engraving", "etching", "mosaic",
+        "stained glass", "fresco", "graffiti", "collage", "origami art", "claymation",
+        "3d render", "cgi", "low poly", "voxel", "pixel art", "vector", "minimalist",
+        "abstract", "geometric", "fractal", "surreal", "psychedelic", "baroque", "gothic",
+        "art nouveau", "art deco", "cyberpunk", "steampunk", "vaporwave", "noir", "anime",
+        "manga", "comic book", "cartoon", "chibi", "illustration", "concept art", "fantasy",
+        "sci-fi", "horror", "vintage", "retro", "futuristic", "brutalist", "impressionist",
+        "expressionist", "cubist", "photorealistic", "hyperrealistic", "sculptural",
+    ),
+    "artifact": (
+        "text", "watermark", "logo", "signature", "caption", "border", "frame", "grid",
+        "collage grid", "blurry", "out of focus", "noisy", "grainy", "pixelated", "jpeg artifact",
+        "distorted", "deformed", "ugly", "cluttered", "chaotic", "flat", "cartoonish",
+        "plastic skin", "oversaturated", "washed out", "vignette", "lens distortion",
+        "symmetry", "centered", "diagonal", "spiral", "pattern", "stripes", "polka dots",
+        "checkerboard",
+    ),
+}
+
 VISUAL_CONCEPT_ATLAS: list[str] = [
-    # Colors & palettes
-    "red", "crimson", "orange", "amber", "yellow", "gold", "green", "emerald", "lime",
-    "teal", "cyan", "blue", "cobalt", "indigo", "purple", "violet", "magenta", "pink",
-    "white", "ivory", "silver", "gray", "charcoal", "black", "brown", "ochre", "sepia",
-    "pastel", "neon", "monochrome", "iridescent", "rainbow", "saturated", "desaturated",
-    # Lighting & atmosphere
-    "sunlight", "moonlight", "starlight", "candlelight", "firelight", "bioluminescence",
-    "fluorescent", "backlit", "silhouette", "chiaroscuro", "volumetric", "godrays", "glow",
-    "shadow", "darkness", "overexposed", "fog", "mist", "haze", "smoke", "steam", "dust",
-    "rain", "storm", "lightning", "snow", "frost", "aurora", "sunset", "sunrise", "night",
-    "twilight", "daylight", "overcast", "underwater", "bokeh", "lens flare", "bloom",
-    # Materials & textures
-    "glass", "crystal", "ice", "water", "liquid", "mercury", "chrome", "steel", "brass",
-    "copper", "rust", "stone", "marble", "granite", "concrete", "brick", "clay", "ceramic",
-    "porcelain", "wood", "bark", "moss", "paper", "parchment", "fabric", "silk", "velvet",
-    "wool", "leather", "fur", "feathers", "scales", "skin", "bone", "plastic",
-    "rubber", "wax", "sand", "mud", "ash", "lava", "magma", "plasma", "lace", "wireframe",
-    # Nature & organisms
-    "forest", "jungle", "tree", "leaf", "flower", "petal", "rose", "lotus", "mushroom",
-    "fungi", "coral", "seaweed", "vine", "cactus", "grass", "meadow", "mountain", "volcano",
-    "canyon", "cliff", "cave", "glacier", "desert", "dune", "ocean", "wave", "river",
-    "waterfall", "lake", "island", "cloud", "sky", "galaxy", "nebula", "planet", "moon",
-    "sun", "fire", "flame", "ember", "explosion",
-    "human", "face", "portrait", "eyes", "hands", "crowd", "child", "woman", "man", "skull",
-    "skeleton", "cat", "dog", "wolf", "fox", "lion", "tiger", "bear", "deer", "horse",
-    "bird", "owl", "eagle", "crow", "flamingo", "fish", "whale", "shark", "octopus",
-    "jellyfish", "butterfly", "moth", "beetle", "spider", "snake", "dragon", "angel",
-    "monster", "robot", "cyborg", "statue",
-    # Architecture, spaces & objects
-    "city", "skyline", "street", "alley", "village", "castle", "cathedral", "temple",
-    "church", "mosque", "ruins", "pyramid", "tower", "bridge", "lighthouse", "house",
-    "cabin", "room", "interior", "hallway", "library", "laboratory", "factory", "stage",
-    "corridor", "window", "door", "archway", "stairs", "column", "dome", "garden",
-    "car", "train", "ship", "boat", "airplane", "spaceship", "bicycle", "clockwork",
-    "gear", "machine", "computer", "screen", "lamp", "lantern", "mirror", "crown",
-    "sword", "armor", "book", "scroll", "bottle", "cup", "chair", "table", "bed",
-    "umbrella", "hat", "glasses", "mask", "jewelry", "gemstone", "origami", "balloon",
-    "food", "fruit", "bread", "coffee", "flower vase", "musical instrument",
-    # Art styles & mediums
-    "photograph", "candid", "35mm film", "polaroid", "macro", "wide angle", "fisheye",
-    "aerial", "isometric", "close up", "long exposure", "cinematic", "documentary",
-    "oil painting", "watercolor", "gouache", "acrylic", "pastel drawing", "charcoal sketch",
-    "pencil drawing", "ink wash", "line art", "woodcut", "engraving", "etching", "mosaic",
-    "stained glass", "fresco", "graffiti", "collage", "origami art", "claymation",
-    "3d render", "cgi", "low poly", "voxel", "pixel art", "vector", "minimalist",
-    "abstract", "geometric", "fractal", "surreal", "psychedelic", "baroque", "gothic",
-    "art nouveau", "art deco", "cyberpunk", "steampunk", "vaporwave", "noir", "anime",
-    "manga", "comic book", "cartoon", "chibi", "illustration", "concept art", "fantasy",
-    "sci-fi", "horror", "vintage", "retro", "futuristic", "brutalist", "impressionist",
-    "expressionist", "cubist", "photorealistic", "hyperrealistic", "sculptural",
-    # Quality, framing & common unwanted artifacts (prime negative-sculpting targets!)
-    "text", "watermark", "logo", "signature", "caption", "border", "frame", "grid",
-    "collage grid", "blurry", "out of focus", "noisy", "grainy", "pixelated", "jpeg artifact",
-    "distorted", "deformed", "ugly", "cluttered", "chaotic", "flat", "cartoonish",
-    "plastic skin", "oversaturated", "washed out", "vignette", "lens distortion",
-    "symmetry", "centered", "diagonal", "spiral", "pattern", "stripes", "polka dots",
-    "checkerboard", "glossy", "matte", "metallic", "translucent", "transparent", "rough",
-    "smooth", "wet", "dry", "cracked", "melted", "frozen", "floating", "flying",
+    word for words in _VISUAL_CONCEPT_CATEGORIES.values() for word in words
 ]
+_CATEGORY_WORDS: dict[str, set[str]] = {
+    cat: set(words) for cat, words in _VISUAL_CONCEPT_CATEGORIES.items()
+}
+_WORD_TO_CATEGORY: dict[str, str] = {
+    word.lower(): cat
+    for cat, words in _VISUAL_CONCEPT_CATEGORIES.items()
+    for word in words
+}
 
 
 @dataclass
@@ -177,30 +199,42 @@ def _extract_raw_vocab_embeddings(pipe: Any, target_dim: int) -> tuple[list[str]
 
 
 @torch.inference_mode()
-def _build_concept_atlas_embeddings(
+def encode_concept_bank_raw(
     pipe: Any,
+    words: list[str],
     device: str = "cuda",
-    extra_words: list[str] | None = None,
+    fallback_cap: int | None = 64,
+    status_cb: Callable[[str], None] | None = None,
 ) -> tuple[list[str], torch.Tensor]:
     """
-    Encode the curated Visual Concept Atlas (+ optional user words) through the model's own
-    text encoder so the resulting embeddings live in the exact output space read by W_K and W_V.
-    """
-    words = list(dict.fromkeys([w.strip() for w in (VISUAL_CONCEPT_ATLAS + (extra_words or [])) if w.strip()]))
+    Encode concept words into raw unnormalized float32 CPU embeddings in the model's
+    text-encoder / cross-attention input space.
 
-    # Fast batched path when pipe has standard tokenizer + text_encoder (SD 1.5 / CLIP)
+    Priority:
+      1. Native `pipe.encode_concept_batch` (non-video models), with shape validation and fallback.
+      2. Batched single-encoder CLIP (`tokenizer` + `text_encoder`, no `text_encoder_2`).
+      3. Universal single-word `encode_text_embeddings` fallback capped by `fallback_cap`.
+    """
+    # Path 1: Native fast batched encoder (e.g. Cosmos)
+    if hasattr(pipe, "encode_concept_batch") and not getattr(pipe, "is_video_model", False):
+        if status_cb:
+            status_cb(f"Encoding {len(words)} visual concepts through model text encoder…")
+        try:
+            mat_b, _ = pipe.encode_concept_batch(words)
+            if isinstance(mat_b, torch.Tensor) and mat_b.ndim == 2 and mat_b.shape[0] == len(words):
+                return list(words), mat_b.detach().float().cpu()
+        except Exception:
+            pass
+
+    # Path 2: Standard diffusers CLIP / single text encoder
     tok = getattr(pipe, "tokenizer", None)
     te = getattr(pipe, "text_encoder", None)
     te2 = getattr(pipe, "text_encoder_2", None)
-
-    vecs: list[torch.Tensor] = []
-    used_fast = False
-
-    if tok is not None and te is not None and te2 is None and hasattr(te, "device"):
+    if tok is not None and te is not None and te2 is None and hasattr(te, "parameters"):
         try:
             te_dev = next(te.parameters()).device
             batch_sz = 64
-            all_pooled: list[torch.Tensor] = []
+            pooled: list[torch.Tensor] = []
             special_ids = set(getattr(tok, "all_special_ids", []) or [])
             for start in range(0, len(words), batch_sz):
                 chunk = words[start : start + batch_sz]
@@ -211,46 +245,48 @@ def _build_concept_atlas_embeddings(
                     max_length=min(getattr(tok, "model_max_length", 77), 32),
                     return_tensors="pt",
                 )
-                input_ids = enc["input_ids"].to(te_dev)
-                out = te(input_ids=input_ids)
+                out = te(input_ids=enc["input_ids"].to(te_dev))
                 hidden = out[0].float()  # [B, L, D]
                 ids_cpu = enc["input_ids"]
                 for bi in range(hidden.shape[0]):
                     valid = [j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids]
                     if not valid:
                         valid = [min(1, hidden.shape[1] - 1)]
-                    all_pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
-            vecs = all_pooled
-            used_fast = True
+                    pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
+            return list(words), torch.stack(pooled, dim=0)
         except Exception:
-            used_fast = False
+            pass
 
-    if not used_fast and hasattr(pipe, "encode_concept_batch") and not getattr(pipe, "is_video_model", False):
-        try:
-            mat_b, _ = pipe.encode_concept_batch(words)
-            if isinstance(mat_b, torch.Tensor) and mat_b.ndim == 2 and mat_b.shape[0] == len(words):
-                mat = mat_b.detach().float().cpu()
-                mat = mat - mat.mean(dim=0, keepdim=True)
-                mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-                return words, mat
-        except Exception:
-            used_fast = False
+    # Path 3: Universal single-word fallback (SDXL, FLUX, Wan, Cosmos OldT5-XXL, etc.)
+    selected_words = list(words)
+    if fallback_cap is not None and fallback_cap > 0 and len(selected_words) > fallback_cap:
+        step = max(1, len(selected_words) // fallback_cap)
+        selected_words = selected_words[::step][:fallback_cap]
 
-    if not used_fast:
-        # Universal fallback using pipe.encode_prompt (works for SDXL, Wan, Cosmos, Krea2, PixArt, Sana, FLUX!).
-        # Pick 64 diverse core concepts spanning all 7 visual categories so slow CPU T5 encoders
-        # finish quickly instead of stalling for minutes.
-        if len(words) > 64:
-            step = max(1, len(words) // 64)
-            words = words[::step][:64]
-        for w in words:
-            emb, _, mask = encode_text_embeddings(pipe, w, device=device)
-            valid = [i for i, ok in enumerate(mask) if ok]
-            if not valid:
-                valid = [min(1, emb.shape[1] - 1)]
-            vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
+    vecs: list[torch.Tensor] = []
+    for idx, w in enumerate(selected_words):
+        if status_cb and idx % 16 == 0:
+            status_cb(f"Encoding concepts ({idx + 1}/{len(selected_words)})…")
+        emb, _, mask = encode_text_embeddings(pipe, w, device=device)
+        valid = [i for i, ok in enumerate(mask) if ok]
+        if not valid:
+            valid = [min(1, emb.shape[1] - 1)]
+        vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
+    return selected_words, torch.stack(vecs, dim=0)
 
-    mat = torch.stack(vecs, dim=0)  # [N, D]
+
+@torch.inference_mode()
+def _build_concept_atlas_embeddings(
+    pipe: Any,
+    device: str = "cuda",
+    extra_words: list[str] | None = None,
+) -> tuple[list[str], torch.Tensor]:
+    """
+    Encode the curated Visual Concept Atlas (+ optional user words) through the model's own
+    text encoder so the resulting embeddings live in the exact output space read by W_K and W_V.
+    """
+    words = list(dict.fromkeys([w.strip() for w in (VISUAL_CONCEPT_ATLAS + (extra_words or [])) if w.strip()]))
+    words, mat = encode_concept_bank_raw(pipe, words, device=device, fallback_cap=64)
     mat = mat - mat.mean(dim=0, keepdim=True)
     mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
     return words, mat
@@ -398,6 +434,38 @@ def _decode_layer_batched(
     )
 
 
+def _decode_layer_with_fallback(
+    layer: Any,
+    target_dim: int,
+    vocab_mat_t_dev: torch.Tensor,
+    vocab_mat_t_cpu: torch.Tensor,
+    top_axes: int,
+    top_words: int,
+    compute_device: torch.device,
+) -> tuple[
+    list[float],
+    list[list[float]],
+    np.ndarray,
+    list[list[list[float]]],
+    list[list[list[int]]],
+    list[list[list[float]]],
+    list[list[list[int]]],
+    int,
+]:
+    """Decode one layer on `compute_device`, clearing CUDA cache and retrying on CPU on RuntimeError."""
+    if compute_device.type != "cpu":
+        try:
+            return _decode_layer_batched(
+                layer, target_dim, vocab_mat_t_dev, top_axes, top_words, compute_device
+            )
+        except RuntimeError:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    return _decode_layer_batched(
+        layer, target_dim, vocab_mat_t_cpu, top_axes, top_words, torch.device("cpu")
+    )
+
+
 @torch.inference_mode()
 def decode_model_dictionary(
     pipe: Any,
@@ -440,48 +508,24 @@ def decode_model_dictionary(
         if layer.in_features != target_dim:
             continue
 
-        if compute_device.type != "cpu":
-            try:
-                (
-                    total_energy_sq_list,
-                    s_top_list,
-                    v_units_np,
-                    pos_vals_list,
-                    pos_idx_list,
-                    neg_vals_list,
-                    neg_idx_list,
-                    k,
-                ) = _decode_layer_batched(
-                    layer, target_dim, vocab_mat_t_dev, top_axes, top_words, compute_device
-                )
-            except RuntimeError:
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                (
-                    total_energy_sq_list,
-                    s_top_list,
-                    v_units_np,
-                    pos_vals_list,
-                    pos_idx_list,
-                    neg_vals_list,
-                    neg_idx_list,
-                    k,
-                ) = _decode_layer_batched(
-                    layer, target_dim, vocab_mat_t_cpu, top_axes, top_words, torch.device("cpu")
-                )
-        else:
-            (
-                total_energy_sq_list,
-                s_top_list,
-                v_units_np,
-                pos_vals_list,
-                pos_idx_list,
-                neg_vals_list,
-                neg_idx_list,
-                k,
-            ) = _decode_layer_batched(
-                layer, target_dim, vocab_mat_t_cpu, top_axes, top_words, torch.device("cpu")
-            )
+        (
+            total_energy_sq_list,
+            s_top_list,
+            v_units_np,
+            pos_vals_list,
+            pos_idx_list,
+            neg_vals_list,
+            neg_idx_list,
+            k,
+        ) = _decode_layer_with_fallback(
+            layer,
+            target_dim,
+            vocab_mat_t_dev,
+            vocab_mat_t_cpu,
+            top_axes,
+            top_words,
+            compute_device,
+        )
 
         for hi in range(layer.num_heads):
             total_energy = float(total_energy_sq_list[hi])
@@ -528,82 +572,8 @@ def decode_model_dictionary(
 # 3D Concept Galaxy Layout (PCA in the model's own embedding space)
 # ---------------------------------------------------------------------------
 
-_CATEGORY_WORDS: dict[str, set[str]] = {
-    "color": {
-        "red", "crimson", "orange", "amber", "yellow", "gold", "green", "emerald", "lime",
-        "teal", "cyan", "blue", "cobalt", "indigo", "purple", "violet", "magenta", "pink",
-        "white", "ivory", "silver", "gray", "charcoal", "black", "brown", "ochre", "sepia",
-        "pastel", "neon", "monochrome", "iridescent", "rainbow", "saturated", "desaturated",
-    },
-    "light": {
-        "sunlight", "moonlight", "starlight", "candlelight", "firelight", "bioluminescence",
-        "fluorescent", "backlit", "silhouette", "chiaroscuro", "volumetric", "godrays", "glow",
-        "shadow", "darkness", "overexposed", "fog", "mist", "haze", "smoke", "steam", "dust",
-        "rain", "storm", "lightning", "snow", "frost", "aurora", "sunset", "sunrise", "night",
-        "twilight", "daylight", "overcast", "underwater", "bokeh", "lens flare", "bloom",
-    },
-    "material": {
-        "glass", "crystal", "ice", "water", "liquid", "mercury", "chrome", "steel", "brass",
-        "copper", "rust", "stone", "marble", "granite", "concrete", "brick", "clay", "ceramic",
-        "porcelain", "wood", "bark", "moss", "paper", "parchment", "fabric", "silk", "velvet",
-        "wool", "leather", "fur", "feathers", "scales", "skin", "bone", "plastic", "rubber",
-        "wax", "sand", "mud", "ash", "lava", "magma", "plasma", "lace", "wireframe",
-        "glossy", "matte", "metallic", "translucent", "transparent", "rough", "smooth", "wet",
-        "dry", "cracked", "melted", "frozen",
-    },
-    "nature": {
-        "forest", "jungle", "tree", "leaf", "flower", "petal", "rose", "lotus", "mushroom",
-        "fungi", "coral", "seaweed", "vine", "cactus", "grass", "meadow", "mountain", "volcano",
-        "canyon", "cliff", "cave", "glacier", "desert", "dune", "ocean", "wave", "river",
-        "waterfall", "lake", "island", "cloud", "sky", "galaxy", "nebula", "planet", "moon",
-        "sun", "fire", "flame", "ember", "explosion", "human", "face", "portrait", "eyes",
-        "hands", "crowd", "child", "woman", "man", "skull", "skeleton", "cat", "dog", "wolf",
-        "fox", "lion", "tiger", "bear", "deer", "horse", "bird", "owl", "eagle", "crow",
-        "flamingo", "fish", "whale", "shark", "octopus", "jellyfish", "butterfly", "moth",
-        "beetle", "spider", "snake", "dragon", "angel", "monster", "floating", "flying",
-    },
-    "place": {
-        "city", "skyline", "street", "alley", "village", "castle", "cathedral", "temple",
-        "church", "mosque", "ruins", "pyramid", "tower", "bridge", "lighthouse", "house",
-        "cabin", "room", "interior", "hallway", "library", "laboratory", "factory", "stage",
-        "corridor", "window", "door", "archway", "stairs", "column", "dome", "garden",
-        "car", "train", "ship", "boat", "airplane", "spaceship", "bicycle", "clockwork",
-        "gear", "machine", "computer", "screen", "lamp", "lantern", "mirror", "crown",
-        "sword", "armor", "book", "scroll", "bottle", "cup", "chair", "table", "bed",
-        "umbrella", "hat", "glasses", "mask", "jewelry", "gemstone", "origami", "balloon",
-        "food", "fruit", "bread", "coffee", "flower vase", "musical instrument",
-        "robot", "cyborg", "statue",
-    },
-    "style": {
-        "photograph", "candid", "35mm film", "polaroid", "macro", "wide angle", "fisheye",
-        "aerial", "isometric", "close up", "long exposure", "cinematic", "documentary",
-        "oil painting", "watercolor", "gouache", "acrylic", "pastel drawing", "charcoal sketch",
-        "pencil drawing", "ink wash", "line art", "woodcut", "engraving", "etching", "mosaic",
-        "stained glass", "fresco", "graffiti", "collage", "origami art", "claymation",
-        "3d render", "cgi", "low poly", "voxel", "pixel art", "vector", "minimalist",
-        "abstract", "geometric", "fractal", "surreal", "psychedelic", "baroque", "gothic",
-        "art nouveau", "art deco", "cyberpunk", "steampunk", "vaporwave", "noir", "anime",
-        "manga", "comic book", "cartoon", "chibi", "illustration", "concept art", "fantasy",
-        "sci-fi", "horror", "vintage", "retro", "futuristic", "brutalist", "impressionist",
-        "expressionist", "cubist", "photorealistic", "hyperrealistic", "sculptural",
-    },
-    "artifact": {
-        "text", "watermark", "logo", "signature", "caption", "border", "frame", "grid",
-        "collage grid", "blurry", "out of focus", "noisy", "grainy", "pixelated", "jpeg artifact",
-        "distorted", "deformed", "ugly", "cluttered", "chaotic", "flat", "cartoonish",
-        "plastic skin", "oversaturated", "washed out", "vignette", "lens distortion",
-        "symmetry", "centered", "diagonal", "spiral", "pattern", "stripes", "polka dots",
-        "checkerboard",
-    },
-}
-
-
 def categorize_concept_word(word: str) -> str:
-    wl = word.strip().lower()
-    for cat, wset in _CATEGORY_WORDS.items():
-        if wl in wset:
-            return cat
-    return "other"
+    return _WORD_TO_CATEGORY.get(word.strip().lower(), "other")
 
 
 @dataclass

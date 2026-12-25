@@ -29,6 +29,7 @@ from PIL import Image
 from reverse_lens import (
     VISUAL_CONCEPT_ATLAS,
     categorize_concept_word,
+    encode_concept_bank_raw,
 )
 from xray import discover_cross_attn_layers, encode_text_embeddings
 
@@ -300,66 +301,6 @@ def _encode_single_word_raw(pipe: Any, word: str, device: str = "cuda") -> torch
     return emb[0, valid, :].float().mean(dim=0).cpu()
 
 
-@torch.inference_mode()
-def _encode_concept_bank_raw(
-    pipe: Any,
-    words: list[str],
-    device: str = "cuda",
-    status_cb: Callable[[str], None] | None = None,
-) -> tuple[list[str], torch.Tensor]:
-    """Encode concept list in the model's real text-encoder / cross-attention space."""
-    # Path 1: Native Cosmos fast batched encoder (encodes all ~480 concepts cleanly!)
-    if hasattr(pipe, "encode_concept_batch") and not getattr(pipe, "is_video_model", False):
-        if status_cb:
-            status_cb(f"Encoding {len(words)} visual concepts through model text encoder…")
-        mat, _ = pipe.encode_concept_batch(words)
-        return words, mat.detach().float().cpu()
-
-    # Path 2: Standard diffusers CLIP / single text encoder
-    tok = getattr(pipe, "tokenizer", None)
-    te = getattr(pipe, "text_encoder", None)
-    te2 = getattr(pipe, "text_encoder_2", None)
-    if tok is not None and te is not None and te2 is None and hasattr(te, "parameters"):
-        try:
-            te_dev = next(te.parameters()).device
-            batch_sz = 64
-            pooled: list[torch.Tensor] = []
-            special_ids = set(getattr(tok, "all_special_ids", []) or [])
-            for start in range(0, len(words), batch_sz):
-                chunk = words[start : start + batch_sz]
-                enc = tok(
-                    chunk,
-                    padding=True,
-                    truncation=True,
-                    max_length=min(getattr(tok, "model_max_length", 77), 32),
-                    return_tensors="pt",
-                )
-                out = te(input_ids=enc["input_ids"].to(te_dev))
-                hidden = out[0].float()
-                ids_cpu = enc["input_ids"]
-                for bi in range(hidden.shape[0]):
-                    valid = [j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids]
-                    if not valid:
-                        valid = [min(1, hidden.shape[1] - 1)]
-                    pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
-            return words, torch.stack(pooled, dim=0)
-        except Exception:
-            pass
-
-    # Path 3: Universal fallback (SDXL, FLUX, Wan, Cosmos OldT5-XXL on CPU)
-    # Keep count brisk for very heavy CPU encoders like OldT5-XXL
-    cap = 72 if getattr(pipe, "is_video_model", False) else 128
-    if len(words) > cap:
-        step = max(1, len(words) // cap)
-        words = words[::step][:cap]
-    vecs: list[torch.Tensor] = []
-    for idx, w in enumerate(words):
-        if status_cb and idx % 16 == 0:
-            status_cb(f"Encoding concepts ({idx + 1}/{len(words)})…")
-        vecs.append(_encode_single_word_raw(pipe, w, device=device))
-    return words, torch.stack(vecs, dim=0)
-
-
 def _atlas_cache_path(model_key: str, vocab_count: int) -> Path:
     ATLAS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     return ATLAS_CACHE_DIR / f"atlas_{_safe_hash(f'{model_key}|v2|{vocab_count}')}.pt"
@@ -405,7 +346,14 @@ def build_or_load_embedding_atlas(
         except Exception:
             pass
 
-    words, raw_mat = _encode_concept_bank_raw(pipe, words_full, device=device, status_cb=status_cb)
+    fallback_cap = 72 if getattr(pipe, "is_video_model", False) else 128
+    words, raw_mat = encode_concept_bank_raw(
+        pipe,
+        words_full,
+        device=device,
+        fallback_cap=fallback_cap,
+        status_cb=status_cb,
+    )
     if status_cb:
         status_cb("Measuring denoiser weight sensitivity across layers…")
     weight_energy = _compute_weight_energies(pipe, raw_mat)

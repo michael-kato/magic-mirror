@@ -408,6 +408,228 @@ def test_benchmark_batched_gram_faster_than_svd() -> None:
     )
 
 
+class _DummyTokenizer:
+    model_max_length = 77
+    all_special_ids = [0, 99]
+
+    def __call__(
+        self,
+        chunk: list[str],
+        padding: bool = True,
+        truncation: bool = True,
+        max_length: int = 32,
+        return_tensors: str = "pt",
+    ) -> dict[str, torch.Tensor]:
+        # Each word maps to [BOS=0, word_id, EOS=99]
+        rows = [[0, (abs(hash(w)) % 50) + 1, 99] for w in chunk]
+        return {"input_ids": torch.tensor(rows, dtype=torch.long)}
+
+
+class _DummyTextEncoder(nn.Module):
+    def __init__(self, dim: int = 8) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(100, dim)
+        with torch.no_grad():
+            for i in range(100):
+                self.emb.weight[i].fill_(float(i))
+        self.calls: int = 0
+
+    def forward(self, input_ids: torch.Tensor) -> tuple[torch.Tensor]:
+        self.calls += 1
+        return (self.emb(input_ids),)
+
+
+def test_encode_concept_bank_raw_prefers_native_batch_over_clip(monkeypatch: pytest.MonkeyPatch) -> None:
+    te = _DummyTextEncoder(dim=6)
+    status_msgs: list[str] = []
+
+    class _DualCapablePipe:
+        tokenizer = _DummyTokenizer()
+        text_encoder = te
+        text_encoder_2 = None
+
+        def encode_concept_batch(self, words: list[str]) -> tuple[torch.Tensor, None]:
+            return torch.full((len(words), 6), 42.0, dtype=torch.float32), None
+
+    def _forbid_single_word(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("encode_text_embeddings should not be called when native batch succeeds")
+
+    monkeypatch.setattr(reverse_lens, "encode_text_embeddings", _forbid_single_word)
+
+    words, mat = reverse_lens.encode_concept_bank_raw(
+        _DualCapablePipe(),
+        ["red", "blue", "green"],
+        device="cpu",
+        status_cb=status_msgs.append,
+    )
+    assert words == ["red", "blue", "green"]
+    assert mat.shape == (3, 6)
+    assert mat.dtype == torch.float32
+    assert torch.allclose(mat, torch.full((3, 6), 42.0))
+    assert te.calls == 0
+    assert len(status_msgs) == 1
+
+
+@pytest.mark.parametrize("failure_mode", ["exception", "wrong_rows", "wrong_ndim", "video_model"])
+def test_encode_concept_bank_raw_falls_through_native_to_clip(
+    failure_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    te = _DummyTextEncoder(dim=6)
+
+    class _FallbackPipe:
+        tokenizer = _DummyTokenizer()
+        text_encoder = te
+        text_encoder_2 = None
+        is_video_model = failure_mode == "video_model"
+
+        def encode_concept_batch(self, words: list[str]) -> tuple[torch.Tensor, None]:
+            if failure_mode == "exception":
+                raise RuntimeError("native encoder failed")
+            if failure_mode == "wrong_rows":
+                return torch.zeros((len(words) + 1, 6)), None
+            if failure_mode == "wrong_ndim":
+                return torch.zeros((len(words), 1, 6)), None
+            raise AssertionError("encode_concept_batch must not be called for video models")
+
+    def _forbid_single_word(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("encode_text_embeddings should not be called when CLIP succeeds")
+
+    monkeypatch.setattr(reverse_lens, "encode_text_embeddings", _forbid_single_word)
+
+    words, mat = reverse_lens.encode_concept_bank_raw(
+        _FallbackPipe(),
+        ["red", "blue"],
+        device="cpu",
+    )
+    assert words == ["red", "blue"]
+    assert mat.shape == (2, 6)
+    assert te.calls == 1
+    # Special token IDs (0 and 99) must be filtered out; each word vector equals its non-special token ID
+    assert torch.all(mat > 0.0) and torch.all(mat < 99.0)
+
+
+def test_encode_concept_bank_raw_single_word_fallback_respects_cap_and_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encoded_words: list[str] = []
+    status_msgs: list[str] = []
+
+    class _DualEncoderPipe:
+        # Having text_encoder_2 forces Path 3 (single-word fallback)
+        tokenizer = _DummyTokenizer()
+        text_encoder = _DummyTextEncoder(dim=8)
+        text_encoder_2 = object()
+
+    def _fake_encode_text_embeddings(pipe: Any, word: str, device: str = "cpu") -> tuple[torch.Tensor, list[str], list[bool]]:
+        encoded_words.append(word)
+        idx = float(len(encoded_words))
+        emb = torch.tensor([[[0.0] * 8, [idx] * 8, [999.0] * 8]], dtype=torch.float32)
+        return emb, ["<bos>", word, "<eos>"], [False, True, False]
+
+    monkeypatch.setattr(reverse_lens, "encode_text_embeddings", _fake_encode_text_embeddings)
+
+    input_words = [f"word_{i}" for i in range(40)]
+    words, mat = reverse_lens.encode_concept_bank_raw(
+        _DualEncoderPipe(),
+        input_words,
+        device="cpu",
+        fallback_cap=18,
+        status_cb=status_msgs.append,
+    )
+    assert len(words) == 18
+    assert encoded_words == words
+    assert mat.shape == (18, 8)
+    # idx 0 and idx 16 trigger status_cb
+    assert len(status_msgs) == 2
+
+
+def test_build_concept_atlas_embeddings_caps_at_64_and_normalizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    call_count = 0
+
+    class _FallbackOnlyPipe:
+        pass
+
+    def _fake_encode_text_embeddings(pipe: Any, word: str, device: str = "cpu") -> tuple[torch.Tensor, list[str], list[bool]]:
+        nonlocal call_count
+        call_count += 1
+        g = torch.Generator().manual_seed(call_count)
+        emb = torch.randn((1, 3, 12), generator=g, dtype=torch.float32) + 5.0
+        return emb, ["<bos>", word, "<eos>"], [False, True, False]
+
+    monkeypatch.setattr(reverse_lens, "encode_text_embeddings", _fake_encode_text_embeddings)
+
+    words, mat = reverse_lens._build_concept_atlas_embeddings(_FallbackOnlyPipe(), device="cpu")
+    assert len(words) == 64
+    assert call_count == 64
+    assert mat.shape == (64, 12)
+    # Output must be L2-normalized per row
+    norms = mat.norm(dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
+
+
+@pytest.mark.parametrize("is_video_model,expected_cap", [(True, 72), (False, 128)])
+def test_model_atlas_passes_expected_fallback_cap(
+    is_video_model: bool,
+    expected_cap: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import model_atlas
+
+    monkeypatch.setattr(model_atlas, "ATLAS_CACHE_DIR", tmp_path)
+
+    captured: dict[str, Any] = {}
+
+    def _spy_encode_concept_bank_raw(
+        pipe: Any,
+        words: list[str],
+        device: str = "cuda",
+        fallback_cap: int | None = 64,
+        status_cb: Any = None,
+    ) -> tuple[list[str], torch.Tensor]:
+        captured["fallback_cap"] = fallback_cap
+        subset = words[:8]
+        g = torch.Generator().manual_seed(7)
+        return subset, torch.randn((len(subset), 16), generator=g, dtype=torch.float32)
+
+    monkeypatch.setattr(model_atlas, "encode_concept_bank_raw", _spy_encode_concept_bank_raw)
+
+    pipe = _SyntheticPipe(num_layers=1, num_heads=2, head_dim=4, in_features=16, seed=11)
+    pipe.is_video_model = is_video_model  # type: ignore[attr-defined]
+
+    atlas = model_atlas.build_or_load_embedding_atlas(
+        pipe,
+        model_key=f"test_cap_{is_video_model}",
+        device="cpu",
+    )
+    assert captured["fallback_cap"] == expected_cap
+    assert len(atlas.words) == 8
+
+
+def test_visual_concept_atlas_and_categories_parity() -> None:
+    atlas = reverse_lens.VISUAL_CONCEPT_ATLAS
+    assert len(atlas) == 391
+    assert len(set(atlas)) == 391
+
+    # Every word in VISUAL_CONCEPT_ATLAS must map to a known category (never "other")
+    seen_categories: set[str] = set()
+    for word in atlas:
+        cat = reverse_lens.categorize_concept_word(word)
+        assert cat != "other", f"Unexpected uncategorized atlas word: {word!r}"
+        seen_categories.add(cat)
+    assert seen_categories == {"color", "light", "material", "nature", "place", "style", "artifact"}
+
+    # Category sets must be pairwise disjoint and their union must equal VISUAL_CONCEPT_ATLAS
+    cat_sets = list(reverse_lens._CATEGORY_WORDS.values())
+    assert sum(len(s) for s in cat_sets) == len(atlas)
+    assert set().union(*cat_sets) == set(atlas)
+
+    # Whitespace/casing normalization and unknown fallback
+    assert reverse_lens.categorize_concept_word("  Crimson ") == "color"
+    assert reverse_lens.categorize_concept_word("Jpeg Artifact") == "artifact"
+    assert reverse_lens.categorize_concept_word("nonexistent_concept_xyz") == "other"
+
+
 if __name__ == "__main__":
     stats = run_synthetic_benchmark()
     print("Synthetic 28-layer x 32-head (896 heads, head_dim=64, in_features=2048) benchmark:")
