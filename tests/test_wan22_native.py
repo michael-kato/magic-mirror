@@ -639,3 +639,141 @@ def test_umt5_fp8_linear_and_layer_norm() -> None:
     y = norm(x)
     assert y.shape == x.shape
     assert torch.isfinite(y).all()
+
+
+def test_wan22_video_stream_full_vae_live_preview_and_dit_restore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    class _FakeVAE:
+        def __init__(self, *, fail_once: bool = False, cancel_on_decode: threading.Event | None = None) -> None:
+            self.decode_calls = 0
+            self.fail_once = fail_once
+            self.cancel_on_decode = cancel_on_decode
+
+        def decode(self, z: torch.Tensor) -> torch.Tensor:
+            self.decode_calls += 1
+            if self.cancel_on_decode is not None:
+                self.cancel_on_decode.set()
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("simulated vae preview error")
+            b, _c, t_lat, h_lat, w_lat = z.shape
+            return torch.zeros((b, 3, t_lat, h_lat * 2, w_lat * 2), dtype=torch.float32)
+
+    class _FakeFacade:
+        def __init__(self, vae: _FakeVAE) -> None:
+            self.device = torch.device("cpu")
+            self.dtype = torch.float32
+            self.is_wan22_video = True
+            self.cpu_decode_default = False
+            self.latent_fmt = Wan22LatentFormat()
+            self.dit = Wan22TI2VDiT(
+                in_channels=48,
+                out_channels=48,
+                dim=32,
+                ffn_dim=64,
+                num_heads=4,
+                num_layers=1,
+                text_dim=16,
+                freq_dim=16,
+                patch_size=(1, 2, 2),
+            )
+            self.vae = vae
+            self.moves: list[str] = []
+
+        def _move_only(self, active: str) -> None:
+            self.moves.append(active)
+
+        def encode_prompt_cached(self, _text: str) -> torch.Tensor:
+            return torch.zeros((1, 4, 16), dtype=torch.float32)
+
+    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
+        lat = torch.zeros((1, 48, 2, 4, 4), dtype=torch.float32)
+        kwargs["emit_video_preview"](lat, 1.0, "x0", kwargs["width"], kwargs["height"])
+        return lat
+
+    monkeypatch.setattr(backend, "sample_wan22_video_streaming", _fake_sampler)
+
+    req = SimpleNamespace(
+        run_id="wan22_vae_preview",
+        steps=2,
+        num_frames=5,
+        guidance_scale=5.0,
+        negative_prompt="",
+        half_step_cfg=False,
+        preview_decoder="vae",
+        scheduler="euler",
+    )
+
+    # 1) Normal Full VAE live preview emits decoder='vae' and restores DiT before returning to sampling
+    vae = _FakeVAE()
+    facade = _FakeFacade(vae)
+    emitted: list[dict[str, Any]] = []
+    final_vids, steps = backend._run_wan22_video_stream(
+        facade=facade,  # type: ignore[arg-type]
+        caps={},
+        req=req,
+        prompts=["a glowing reef"],
+        labels=["clip"],
+        seeds=[123],
+        width=256,
+        height=256,
+        input_pil=None,
+        cancel_event=threading.Event(),
+        emit=emitted.append,
+    )
+    assert steps == 2
+    assert len(final_vids) == 1
+    assert len(emitted) == 1
+    assert emitted[0]["decoder"] == "vae"
+    assert emitted[0]["is_video"] is True
+    assert len(emitted[0]["pil_videos"]) == 1
+    assert len(emitted[0]["pil_videos"][0]) == 2
+    assert vae.decode_calls == 2  # 1 live preview + 1 final decode
+    assert facade.moves == ["dit", "vae", "dit", "vae"]
+
+    # 2) Exception during Full VAE preview still restores DiT in finally
+    failing_vae = _FakeVAE(fail_once=True)
+    failing_facade = _FakeFacade(failing_vae)
+    with pytest.raises(RuntimeError, match="simulated vae preview error"):
+        backend._run_wan22_video_stream(
+            facade=failing_facade,  # type: ignore[arg-type]
+            caps={},
+            req=req,
+            prompts=["a glowing reef"],
+            labels=["clip"],
+            seeds=[123],
+            width=256,
+            height=256,
+            input_pil=None,
+            cancel_event=threading.Event(),
+            emit=lambda _ev: None,
+        )
+    assert failing_facade.moves == ["dit", "vae", "dit"]
+
+    # 3) Cancel during decode restores DiT and suppresses preview submission
+    cancel_ev = threading.Event()
+    cancel_vae = _FakeVAE(cancel_on_decode=cancel_ev)
+    cancel_facade = _FakeFacade(cancel_vae)
+    cancel_emitted: list[dict[str, Any]] = []
+    out_vids, out_steps = backend._run_wan22_video_stream(
+        facade=cancel_facade,  # type: ignore[arg-type]
+        caps={},
+        req=req,
+        prompts=["a glowing reef"],
+        labels=["clip"],
+        seeds=[123],
+        width=256,
+        height=256,
+        input_pil=None,
+        cancel_event=cancel_ev,
+        emit=cancel_emitted.append,
+    )
+    assert out_vids == []
+    assert out_steps == 0
+    assert cancel_emitted == []
+    assert cancel_facade.moves == ["dit", "vae", "dit"]
+

@@ -254,3 +254,159 @@ def test_global_qmenu_styles_apply_across_all_menus(
     for _owner, menu in captured:
         assert menu.styleSheet() == ""
         assert len(menu.actions()) > 0
+
+
+def test_video_tab_tile_actions_double_click_and_handoffs(
+    window: magic_mirror.MagicMirrorWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tabs.video_tab as video_tab_mod
+    from error_recovery import map_exception_to_recovery
+    from tabs.common import (
+        TILE_ACTION_COMPARE,
+        TILE_ACTION_COPY,
+        TILE_ACTION_INPUT,
+        TILE_ACTION_SAVE,
+        TILE_ACTION_SEND_VIDEO,
+        TILE_ACTIONS,
+    )
+
+    window.switch_to_tab("video_gen")
+    _flush_events(qapp)
+
+    vid_tab = window.video_tab
+    img_tab = window.image_tab
+    vid_tab.stop_timers()
+    vid_tab._history = []
+    vid_tab._step_idx = -1
+
+    # 1) Empty state: double-click and all 5 tile actions cleanly no-op
+    compare_calls: list[str] = []
+    monkeypatch.setattr(img_tab, "trigger_compare", lambda: compare_calls.append(img_tab.edit_prompt.text()))
+    img_tab._input_pil = None
+    vid_tab._input_pil = None
+
+    vid_tab.tile.double_clicked.emit(0)
+    for act in TILE_ACTIONS:
+        vid_tab.tile.context_action.emit(0, act)
+    _flush_events(qapp)
+    assert compare_calls == []
+    assert img_tab._input_pil is None
+    assert vid_tab._input_pil is None
+
+    # 2) Populate a 3-frame video clip and scrub to Frame 2 (index 1)
+    frames = [
+        Image.new("RGB", (64, 48), (200, 10, 10)),
+        Image.new("RGB", (64, 48), (10, 200, 20)),
+        Image.new("RGB", (64, 48), (10, 20, 200)),
+    ]
+    vid_tab.handle_stream_event({"type": "run_start", "run_id": "vid_actions", "seeds": [42]})
+    vid_tab.handle_stream_event(
+        {"type": "step", "step": 1, "total_steps": 1, "stage": "final", "pil_videos": [frames]}
+    )
+    vid_tab.slider_vid.setValue(1)
+    _flush_events(qapp)
+    assert vid_tab.get_current_frame_pil() is frames[1]
+
+    # Double-click saves active frame as PNG
+    dbl_png = tmp_path / "dbl_frame.png"
+    monkeypatch.setattr(
+        video_tab_mod.QFileDialog,
+        "getSaveFileName",
+        lambda *_a, **_k: (str(dbl_png), "PNG Image (*.png)"),
+    )
+    vid_tab.tile.double_clicked.emit(0)
+    assert dbl_png.is_file()
+    with Image.open(dbl_png) as saved:
+        assert saved.getpixel((0, 0)) == (10, 200, 20)
+
+    # TILE_ACTION_SAVE saves PNG and emits recovery_requested on save error
+    act_png = tmp_path / "act_frame.png"
+    monkeypatch.setattr(
+        video_tab_mod.QFileDialog,
+        "getSaveFileName",
+        lambda *_a, **_k: (str(act_png), "PNG Image (*.png)"),
+    )
+    vid_tab.tile.context_action.emit(0, TILE_ACTION_SAVE)
+    assert act_png.is_file()
+
+    recoveries: list[Any] = []
+    vid_tab.recovery_requested.connect(lambda info, cb: recoveries.append((info, cb)))
+    fake_err = map_exception_to_recovery(OSError("Disk full"))
+    monkeypatch.setattr(video_tab_mod, "safe_save_image", lambda *_a, **_k: fake_err)
+    vid_tab.tile.context_action.emit(0, TILE_ACTION_SAVE)
+    assert len(recoveries) == 1
+    assert recoveries[0][0] is fake_err
+
+    # TILE_ACTION_COPY copies active frame to clipboard
+    QApplication.clipboard().clear()
+    vid_tab.tile.context_action.emit(0, TILE_ACTION_COPY)
+    assert not QApplication.clipboard().pixmap().isNull()
+
+    # TILE_ACTION_SEND_VIDEO loads active frame as Video Start Frame (I2V)
+    vid_tab.tile.context_action.emit(0, TILE_ACTION_SEND_VIDEO)
+    assert vid_tab._input_pil is not None
+    assert vid_tab._input_pil.getpixel((0, 0)) == (10, 200, 20)
+    assert "Video Frame 2" in vid_tab.lbl_i2v_info.text()
+
+    # TILE_ACTION_INPUT hands frame to ImageGenTab as img2img input and switches tab
+    vid_tab.tile.context_action.emit(0, TILE_ACTION_INPUT)
+    _flush_events(qapp)
+    assert window.tabs.currentWidget() is img_tab
+    assert img_tab._input_pil is not None
+    assert img_tab._input_pil.getpixel((0, 0)) == (10, 200, 20)
+    assert img_tab.lbl_input_img.text() == "Video Frame 2"
+
+    # TILE_ACTION_COMPARE hands video prompt to ImageGenTab compare flow
+    window.switch_to_tab("video_gen")
+    vid_tab.edit_prompt.setText("ocean waves at dusk")
+    vid_tab.tile.context_action.emit(0, TILE_ACTION_COMPARE)
+    _flush_events(qapp)
+    assert window.tabs.currentWidget() is img_tab
+    assert img_tab.edit_prompt.text() == "ocean waves at dusk"
+    assert compare_calls == ["ocean waves at dusk"]
+
+    vid_tab.stop_timers()
+
+
+def test_video_tab_scrubber_pauses_and_fps_updates_live_timer(
+    window: magic_mirror.MagicMirrorWindow, qapp: QApplication
+) -> None:
+    window.switch_to_tab("video_gen")
+    _flush_events(qapp)
+
+    vid_tab = window.video_tab
+    frames = [Image.new("RGB", (64, 48), (i * 40, 80, 120)) for i in range(5)]
+    vid_tab.spin_fps.setValue(24)
+    vid_tab.handle_stream_event({"type": "run_start", "run_id": "vid_fps", "seeds": [7]})
+    vid_tab.handle_stream_event(
+        {"type": "step", "step": 1, "total_steps": 1, "stage": "final", "pil_videos": [frames]}
+    )
+    _flush_events(qapp)
+
+    assert vid_tab._vid_playing is True
+    assert vid_tab._vid_timer.isActive() is True
+
+    # Editing spin_fps updates active timer interval immediately
+    vid_tab.spin_fps.setValue(10)
+    assert vid_tab._vid_timer.interval() == 100
+    vid_tab.spin_fps.setValue(25)
+    assert vid_tab._vid_timer.interval() == 40
+
+    # Scrubbing slider_vid stops playback so _on_vid_tick cannot overwrite it
+    vid_tab.slider_vid.setValue(3)
+    _flush_events(qapp)
+    assert vid_tab._vid_playing is False
+    assert vid_tab._vid_timer.isActive() is False
+    assert vid_tab._vid_frame_idx == 3
+    assert vid_tab.btn_vid_play.text() == "▶ Play Clip"
+
+    # Changing spin_fps while paused must not restart playback
+    vid_tab.spin_fps.setValue(12)
+    assert vid_tab._vid_playing is False
+    assert vid_tab._vid_timer.isActive() is False
+
+    vid_tab.stop_timers()
+

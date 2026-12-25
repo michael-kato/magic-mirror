@@ -11,6 +11,7 @@ from PIL import Image
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -33,7 +34,19 @@ from engine import CATALOG_MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap, safe_open_image
+from .common import (
+    TILE_ACTION_COMPARE,
+    TILE_ACTION_COPY,
+    TILE_ACTION_INPUT,
+    TILE_ACTION_SAVE,
+    TILE_ACTION_SEND_VIDEO,
+    BaseWorkspaceTab,
+    PictureTile,
+    is_video_model_meta,
+    pil_to_qpixmap,
+    safe_open_image,
+    safe_save_image,
+)
 from .model_insights import ModelInsightsDrawer
 
 
@@ -48,6 +61,8 @@ class VideoGenTab(BaseWorkspaceTab):
     cancel_requested = Signal()
     export_video_requested = Signal(str, int, str, int)          # (run_id, tile_idx, path, fps)
     grab_from_image_requested = Signal()
+    send_frame_to_image_requested = Signal(object, str)          # (PIL.Image, label)
+    compare_prompt_requested = Signal(str)                       # prompt text
     probe_model_requested = Signal()
     toast_requested = Signal(str)
 
@@ -219,6 +234,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_fps.setValue(24)
         self.spin_fps.setFixedWidth(58)
         lbl_fps.setBuddy(self.spin_fps)
+        self.spin_fps.valueChanged.connect(self._on_fps_changed)
 
         lbl_res = QLabel("Resolution")
         lbl_res.setObjectName("MutedText")
@@ -334,6 +350,8 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.tile = PictureTile(0, placeholder="Your live video frames will stream & loop here")
         self.tile.set_scale_cache_capacity(self._max_frame_pixmap_cache)
+        self.tile.double_clicked.connect(lambda _idx: self.save_frame_png())
+        self.tile.context_action.connect(self._on_tile_context_action)
 
         self.insights_drawer = ModelInsightsDrawer()
         self.insights_drawer.setVisible(False)
@@ -648,6 +666,66 @@ class VideoGenTab(BaseWorkspaceTab):
     def set_negative_prompt(self, text: str) -> None:
         self.edit_neg.setText(text)
         self._last_auto_neg = text
+
+    def get_current_frame_pil(self) -> Image.Image | None:
+        if not self._history or not (0 <= self._step_idx < len(self._history)):
+            return None
+        rec = self._history[self._step_idx]
+        vids = rec.get("pil_videos") or []
+        if vids and vids[0]:
+            frames = vids[0]
+            fi = max(0, min(self._vid_frame_idx, len(frames) - 1))
+            return frames[fi]
+        imgs = rec.get("pil_images") or []
+        if imgs:
+            return imgs[0]
+        return None
+
+    def _current_frame_label(self) -> str:
+        if 0 <= self._step_idx < len(self._history):
+            vids = self._history[self._step_idx].get("pil_videos") or []
+            if vids and vids[0]:
+                fi = max(0, min(self._vid_frame_idx, len(vids[0]) - 1))
+                return f"Video Frame {fi + 1}"
+        return "Video Frame 1"
+
+    def save_frame_png(self) -> None:
+        im = self.get_current_frame_pil()
+        if im is None:
+            return
+        frame_num = 1
+        if 0 <= self._step_idx < len(self._history):
+            vids = self._history[self._step_idx].get("pil_videos") or []
+            if vids and vids[0]:
+                frame_num = max(0, min(self._vid_frame_idx, len(vids[0]) - 1)) + 1
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Video Frame", f"magic_mirror_frame_{frame_num}.png", "PNG Image (*.png)"
+        )
+        if not path:
+            return
+        err = safe_save_image(im, path)
+        if err is not None:
+            self.recovery_requested.emit(err, self.save_frame_png)
+            return
+        self.toast_requested.emit(f"Saved {Path(path).name}")
+
+    def _on_tile_context_action(self, _idx: int, action: str) -> None:
+        im = self.get_current_frame_pil()
+        if im is None:
+            return
+        label = self._current_frame_label()
+        if action == TILE_ACTION_SAVE:
+            self.save_frame_png()
+        elif action == TILE_ACTION_COPY:
+            QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
+            self.toast_requested.emit("Copied video frame to clipboard")
+        elif action == TILE_ACTION_INPUT:
+            self.send_frame_to_image_requested.emit(im.copy(), label)
+        elif action == TILE_ACTION_SEND_VIDEO:
+            self.set_start_frame(im, label)
+            self.toast_requested.emit(f"Using {label} as Video Start Frame (I2V)")
+        elif action == TILE_ACTION_COMPARE:
+            self.compare_prompt_requested.emit(self.edit_prompt.text().strip())
 
     def set_start_frame(self, pil_img: Image.Image, label: str = "Image Tab frame") -> None:
         self._input_pil = pil_img.copy().convert("RGB")
@@ -1015,7 +1093,12 @@ class VideoGenTab(BaseWorkspaceTab):
         self._vid_timer.stop()
         self.btn_vid_play.setText("▶ Play Clip")
 
+    def _on_fps_changed(self, fps: int) -> None:
+        if self._vid_playing and self._vid_timer.isActive():
+            self._vid_timer.setInterval(max(20, int(1000 / max(1, int(fps)))))
+
     def _on_vid_scrub(self, fi: int) -> None:
+        self._stop_vid()
         self._vid_frame_idx = fi
         if self._step_idx < 0 or self._step_idx >= len(self._history):
             return

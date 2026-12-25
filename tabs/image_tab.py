@@ -893,6 +893,11 @@ class ImageGenTab(BaseWorkspaceTab):
         self.edit_prompt.setText(text)
         self.edit_prompt.setFocus()
 
+    def set_input_image(self, pil_img: Image.Image, label: str = "Input image") -> None:
+        self._input_pil = pil_img.copy().convert("RGB")
+        self.mask_canvas.set_image(self._input_pil)
+        self.lbl_input_img.setText(label)
+
     def get_current_pil(self) -> Image.Image | None:
         if not self._history or not (0 <= self._step_idx < len(self._history)):
             return None
@@ -1423,9 +1428,7 @@ class ImageGenTab(BaseWorkspaceTab):
             QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
             self.toast_requested.emit("Copied image to clipboard")
         elif action == TILE_ACTION_INPUT and im is not None:
-            self._input_pil = im.copy()
-            self.mask_canvas.set_image(self._input_pil)
-            self.lbl_input_img.setText(f"Tile {idx + 1}")
+            self.set_input_image(im, f"Tile {idx + 1}")
             self.toast_requested.emit(f"Using tile {idx + 1} as img2img input")
         elif action == TILE_ACTION_SEND_VIDEO and im is not None:
             self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {idx + 1}")

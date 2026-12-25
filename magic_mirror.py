@@ -781,6 +781,8 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.cancel_requested.connect(self._cancel_active)
         self.video_tab.export_video_requested.connect(self._start_export_video)
         self.video_tab.grab_from_image_requested.connect(self._grab_image_for_video)
+        self.video_tab.send_frame_to_image_requested.connect(self._handoff_video_frame_to_image)
+        self.video_tab.compare_prompt_requested.connect(self._handoff_comic_compare_in_image)
         self.video_tab.probe_model_requested.connect(self._start_probe_activations)
         self.video_tab.toast_requested.connect(self._show_toast)
 
@@ -1649,6 +1651,11 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.set_start_frame(pil_img, label)
         self.switch_to_tab("video_gen")
         self._show_toast("Loaded start frame in Video Generation (I2V)")
+
+    def _handoff_video_frame_to_image(self, pil_img: Any, label: str) -> None:
+        self.image_tab.set_input_image(pil_img, label)
+        self.switch_to_tab("image_gen")
+        self._show_toast(f"Loaded {label} as img2img input")
 
     def _grab_image_for_video(self) -> None:
         im = self.image_tab.get_current_pil()
