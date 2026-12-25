@@ -66,9 +66,18 @@ class ModelViewerTab(BaseWorkspaceTab):
     sculpt_changed = Signal()
     toast_requested = Signal(str)
 
-    def __init__(self, engine: Any, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        parent: QWidget | None = None,
+        *,
+        prefs: Any = None,
+        schedule_save_cb: Any = None,
+    ) -> None:
         super().__init__(parent)
         self.engine = engine
+        self._prefs = prefs
+        self._schedule_save_cb = schedule_save_cb
         self._busy = False
         self._selected_info: dict[str, Any] | None = None
         self._atlas: EmbeddingAtlas | None = None
@@ -78,6 +87,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._filtered_dict_entries: list[HeadDictionaryEntry] = []
         self._selected_dict_entry: HeadDictionaryEntry | None = None
         self._build_ui()
+        self._restore_preferences()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -190,6 +200,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.chk_auto_resolve.setToolTip(
             "When enabled (and GPU headroom is healthy), automatically resolves visible heatmap nodes into 3D cards after orbiting"
         )
+        self.chk_auto_resolve.toggled.connect(self._on_auto_resolve_toggled)
 
         self.btn_resolve_visible = QPushButton("Resolve Visible (4)")
         self.btn_resolve_visible.setObjectName("GhostBtn")
@@ -831,16 +842,59 @@ class ModelViewerTab(BaseWorkspaceTab):
         if checked:
             self.toast_requested.emit("Probe Mode ON — click empty 3D space between words to blend & preview")
 
+    def _restore_preferences(self) -> None:
+        if self._prefs is None:
+            return
+        toggles = getattr(self._prefs, "toggles", None)
+        if not isinstance(toggles, dict):
+            return
+        auto_res = bool(toggles.get("viewer_auto_resolve", False))
+        billboards = bool(toggles.get("viewer_billboards", True))
+        autorot = bool(toggles.get("viewer_autorot", True))
+        card_sz = max(60, min(180, int(toggles.get("viewer_card_size", 105))))
+
+        self.chk_auto_resolve.blockSignals(True)
+        self.chk_auto_resolve.setChecked(auto_res)
+        self.chk_auto_resolve.blockSignals(False)
+
+        self.chk_billboards.blockSignals(True)
+        self.chk_billboards.setChecked(billboards)
+        self.chk_billboards.blockSignals(False)
+        self.canvas.show_billboards = billboards
+
+        self.chk_autorot.blockSignals(True)
+        self.chk_autorot.setChecked(autorot)
+        self.chk_autorot.blockSignals(False)
+        self.canvas.set_auto_rotate(autorot)
+
+        self.slider_card_sz.blockSignals(True)
+        self.slider_card_sz.setValue(card_sz)
+        self.slider_card_sz.blockSignals(False)
+        self.canvas.billboard_scale = card_sz / 100.0
+        self.canvas.update()
+
+    def _persist_toggle(self, key: str, value: Any) -> None:
+        if self._prefs is not None and isinstance(getattr(self._prefs, "toggles", None), dict):
+            self._prefs.toggles[key] = value
+            if callable(self._schedule_save_cb):
+                self._schedule_save_cb()
+
+    def _on_auto_resolve_toggled(self, checked: bool) -> None:
+        self._persist_toggle("viewer_auto_resolve", bool(checked))
+
     def _on_billboards_toggled(self, checked: bool) -> None:
         self.canvas.show_billboards = checked
         self.canvas.update()
+        self._persist_toggle("viewer_billboards", bool(checked))
 
     def _on_autorot_toggled(self, checked: bool) -> None:
         self.canvas.set_auto_rotate(checked)
+        self._persist_toggle("viewer_autorot", bool(checked))
 
     def _on_card_size_changed(self, val: int) -> None:
         self.canvas.billboard_scale = val / 100.0
         self.canvas.update()
+        self._persist_toggle("viewer_card_size", int(val))
 
     def _on_viewport_settled(self) -> None:
         if not self.isVisible() or self._busy or self._atlas is None:

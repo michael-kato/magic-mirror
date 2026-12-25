@@ -11,6 +11,7 @@ from PIL import Image
 from PySide6.QtCore import QCoreApplication, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -629,6 +630,57 @@ def safe_save_image(img: Image.Image, path: str | Path) -> RecoveryInfo | None:
     except Exception as exc:
         record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
         return map_exception_to_recovery(exc, operation="save_image", context={"path": str(path)})
+
+
+def open_file_with_memory(
+    parent: QWidget,
+    title: str,
+    file_filter: str,
+    prefs: Any,
+    category: str,
+    *,
+    save_cb: Callable[[], Any] | None = None,
+    default_dir: Path | None = None,
+) -> str:
+    """Open a QFileDialog starting in the last valid folder for ``category`` and remember the chosen folder."""
+    if prefs is not None and hasattr(prefs, "dialog_path"):
+        start = prefs.dialog_path(category, "", default_dir=default_dir)
+    elif default_dir is not None and default_dir.is_dir():
+        start = str(default_dir)
+    else:
+        start = str(Path.home())
+    path, _ = QFileDialog.getOpenFileName(parent, title, start, file_filter)
+    if path and prefs is not None and hasattr(prefs, "remember_folder"):
+        prefs.remember_folder(category, path)
+        if callable(save_cb):
+            save_cb()
+    return path
+
+
+def save_file_with_memory(
+    parent: QWidget,
+    title: str,
+    default_filename: str,
+    file_filter: str,
+    prefs: Any,
+    category: str,
+    *,
+    save_cb: Callable[[], Any] | None = None,
+    default_dir: Path | None = None,
+) -> str:
+    """Open a save QFileDialog starting in the last valid folder for ``category`` and remember the chosen folder."""
+    if prefs is not None and hasattr(prefs, "dialog_path"):
+        start = prefs.dialog_path(category, default_filename, default_dir=default_dir)
+    elif default_dir is not None and default_dir.is_dir():
+        start = str(default_dir / default_filename) if default_filename else str(default_dir)
+    else:
+        start = str(Path.home() / default_filename) if default_filename else str(Path.home())
+    path, _ = QFileDialog.getSaveFileName(parent, title, start, file_filter)
+    if path and prefs is not None and hasattr(prefs, "remember_folder"):
+        prefs.remember_folder(category, path)
+        if callable(save_cb):
+            save_cb()
+    return path
 
 
 class RecoveryBanner(QFrame):

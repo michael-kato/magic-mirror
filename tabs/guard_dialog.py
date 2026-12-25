@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -29,6 +29,8 @@ from .common import MAGIC_MIRROR_STYLE
 
 class SystemGuardDialog(QDialog):
     """Compact dialog for ResourceGuard policy controls, live telemetry, cache stats, and collapsible engine status JSON."""
+
+    policy_changed = Signal(object)
 
     def __init__(self, engine: Any, guard: ResourceGuard, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -184,6 +186,7 @@ class SystemGuardDialog(QDialog):
         p.min_ram_avail_gb = float(self.spin_min_ram.value())
         p.emergency_vram_free_gb = float(self.spin_emerg_vram.value())
         p.max_other_gpu_busy_pct = int(self.spin_max_other_gpu.value())
+        self.policy_changed.emit(p)
 
     def _on_toggle_json(self, checked: bool) -> None:
         self.txt_diag.setVisible(checked)

@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -89,6 +89,12 @@ from tabs import (
 from xray import ConceptXRayResult, SuppressionRule, scan_concept_xray
 from prompt_probe import probe_model_text_activations
 from help_guide import HelpAboutDialog
+from workspace_prefs import (
+    SaveResult,
+    WorkspacePreferences,
+    clamp_window_geometry,
+    default_preferences_path,
+)
 
 SETTINGS_PATH = Path(__file__).resolve().parent / "model_settings.json"
 
@@ -488,13 +494,29 @@ class MagicMirrorWindow(QMainWindow):
     sig_guard_abort = Signal(str, object)  # (reason, ResourceSnapshot)
     sig_ui_exception = Signal(str, str)    # (exc_type, sanitized_message)
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        prefs_path: Path | None = None,
+        legacy_settings_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle("Magic Mirror — Diffusion Studio & 3D Model Viewer")
-        self.resize(1520, 920)
         self.setMinimumSize(1160, 720)
 
-        self.guard = ResourceGuard(GuardPolicy())
+        self._restoring_layout = True
+        self._prefs = WorkspacePreferences(
+            path=prefs_path if prefs_path is not None else default_preferences_path(),
+            legacy_path=legacy_settings_path if legacy_settings_path is not None else SETTINGS_PATH,
+        )
+        self._prefs.load()
+        self._prefs_dirty = False
+        self._prefs_save_timer = QTimer(self)
+        self._prefs_save_timer.setSingleShot(True)
+        self._prefs_save_timer.setInterval(250)
+        self._prefs_save_timer.timeout.connect(self._on_debounced_prefs_save)
+
+        self.guard = ResourceGuard(self._prefs.to_guard_policy())
         apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
 
         self.engine = DiffusionEngine()
@@ -505,7 +527,7 @@ class MagicMirrorWindow(QMainWindow):
             "native_runtime": True,
         }
         self._assets_ready = False
-        self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
+        self._model_settings: dict[str, dict[str, Any]] = self._prefs.image_model_settings
         self._busy = False
         self._pending_auto_scan = False
         self._guard_dialog: SystemGuardDialog | None = None
@@ -556,6 +578,8 @@ class MagicMirrorWindow(QMainWindow):
         self._thread.start()
 
         self._build_ui()
+        self._restore_workspace_layout()
+        self._restoring_layout = False
         self._setup_toast()
         self._setup_shortcuts()
         self._refresh_hw_pill()
@@ -579,22 +603,100 @@ class MagicMirrorWindow(QMainWindow):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
     # ------------------------------------------------------------------
-    # Settings Persistence
+    # Settings & Workspace Preferences Persistence
     # ------------------------------------------------------------------
 
-    def _load_settings_file(self) -> dict[str, dict[str, Any]]:
-        try:
-            if SETTINGS_PATH.is_file():
-                return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        return {}
+    def _available_screen_rects(self) -> list[tuple[int, int, int, int]]:
+        rects: list[tuple[int, int, int, int]] = []
+        primary = QGuiApplication.primaryScreen()
+        if primary is not None:
+            g = primary.availableGeometry()
+            rects.append((g.x(), g.y(), g.width(), g.height()))
+        for scr in QGuiApplication.screens():
+            if scr is primary:
+                continue
+            g = scr.availableGeometry()
+            rects.append((g.x(), g.y(), g.width(), g.height()))
+        return rects
 
-    def _save_settings_file(self) -> None:
-        try:
-            SETTINGS_PATH.write_text(json.dumps(self._model_settings, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+    def _restore_workspace_layout(self) -> None:
+        win_cfg = self._prefs.window
+        w = int(win_cfg.get("width", 1520))
+        h = int(win_cfg.get("height", 920))
+        x = win_cfg.get("x")
+        y = win_cfg.get("y")
+        screens = self._available_screen_rects()
+        if x is not None and y is not None:
+            cx, cy, cw, ch = clamp_window_geometry((int(x), int(y), w, h), screens, min_size=(1160, 720))
+            self.setGeometry(cx, cy, cw, ch)
+        else:
+            if screens:
+                _, _, cw, ch = clamp_window_geometry((screens[0][0], screens[0][1], w, h), screens, min_size=(1160, 720))
+                self.resize(cw, ch)
+            else:
+                self.resize(max(1160, w), max(720, h))
+
+        self.image_tab.restore_splitter_state(
+            win_cfg.get("image_splitter_sizes"),
+            bool(win_cfg.get("image_insights_visible", False)),
+        )
+        active_tab = str(win_cfg.get("active_tab_id") or "image_gen")
+        if active_tab in self._tab_by_id:
+            self.switch_to_tab(active_tab)
+
+    def _capture_workspace_state(self) -> None:
+        geom = self.geometry()
+        self._prefs.window["x"] = int(geom.x())
+        self._prefs.window["y"] = int(geom.y())
+        self._prefs.window["width"] = int(geom.width())
+        self._prefs.window["height"] = int(geom.height())
+        idx = self.tabs.currentIndex()
+        if 0 <= idx < len(self._tab_specs):
+            self._prefs.window["active_tab_id"] = self._tab_specs[idx].tab_id
+        sizes, visible = self.image_tab.get_splitter_state()
+        if sizes is not None:
+            self._prefs.window["image_splitter_sizes"] = sizes
+        self._prefs.window["image_insights_visible"] = bool(visible)
+        self._prefs.update_guard_policy(self.guard.policy)
+        self.comic_tab.sync_to_prefs(mark_custom=False)
+
+    def _schedule_prefs_save(self) -> None:
+        if self._restoring_layout:
+            return
+        self._prefs_dirty = True
+        self._prefs_save_timer.start()
+
+    def _on_debounced_prefs_save(self) -> None:
+        self._prefs_dirty = False
+        self._save_preferences(notify_on_error=True)
+
+    def _save_preferences(self, *, notify_on_error: bool = True) -> SaveResult:
+        res = self._prefs.save()
+        if not res.ok:
+            record_diagnostic("preferences", "save_preferences", res.error, level="error")
+            if notify_on_error and hasattr(self, "recovery_banner"):
+                info = map_exception_to_recovery(
+                    res.exception or res.error or "Failed to save workspace preferences",
+                    operation="save_preferences",
+                )
+                self._show_recovery_banner(info, retry_cb=lambda: self._save_preferences(notify_on_error=True))
+        return res
+
+    def flush_preferences(self, *, notify_on_error: bool = True) -> SaveResult:
+        if self._prefs_save_timer.isActive():
+            self._prefs_save_timer.stop()
+        self._prefs_dirty = False
+        return self._save_preferences(notify_on_error=notify_on_error)
+
+    def _load_settings_file(self) -> dict[str, dict[str, Any]]:
+        self._prefs.load()
+        return self._prefs.image_model_settings
+
+    def _save_settings_file(self) -> SaveResult:
+        if self._prefs_save_timer.isActive():
+            self._prefs_save_timer.stop()
+        self._prefs_dirty = False
+        return self._save_preferences(notify_on_error=False)
 
     # ------------------------------------------------------------------
     # UI Construction & Modular Tab Registration
@@ -663,11 +765,40 @@ class MagicMirrorWindow(QMainWindow):
         self.tabs.setObjectName("MainTabs")
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
-        self.image_tab = ImageGenTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
-        self.video_tab = VideoGenTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
-        self.comic_tab = ComicTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
-        self.viewer_tab = ModelViewerTab(self.engine)
-        self.sculpt_tab = SculptTab(self.engine)
+        self.image_tab = ImageGenTab(
+            self.engine,
+            self._local_assets,
+            self._prefs.image_model_settings,
+            self._save_settings_file,
+            prefs=self._prefs,
+            schedule_save_cb=self._schedule_prefs_save,
+        )
+        self.video_tab = VideoGenTab(
+            self.engine,
+            self._local_assets,
+            self._prefs.video_model_settings,
+            self._save_settings_file,
+            prefs=self._prefs,
+            schedule_save_cb=self._schedule_prefs_save,
+        )
+        self.comic_tab = ComicTab(
+            self.engine,
+            self._local_assets,
+            self._prefs.comic_model_settings,
+            self._save_settings_file,
+            prefs=self._prefs,
+            schedule_save_cb=self._schedule_prefs_save,
+        )
+        self.viewer_tab = ModelViewerTab(
+            self.engine,
+            prefs=self._prefs,
+            schedule_save_cb=self._schedule_prefs_save,
+        )
+        self.sculpt_tab = SculptTab(
+            self.engine,
+            prefs=self._prefs,
+            schedule_save_cb=self._schedule_prefs_save,
+        )
 
         self.register_tab(TabSpec("image_gen", "🖼 Image Generation", self.image_tab))
         self.register_tab(TabSpec("video_gen", "🎬 Video Generation", self.video_tab))
@@ -874,13 +1005,20 @@ class MagicMirrorWindow(QMainWindow):
     def _show_shortcuts_dialog(self) -> None:
         self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT)
 
+    def _on_guard_policy_changed(self, policy: GuardPolicy) -> None:
+        self._prefs.update_guard_policy(policy)
+        self._schedule_prefs_save()
+
     def _show_guard_dialog(self) -> None:
         dlg = SystemGuardDialog(self.engine, self.guard, parent=self)
+        dlg.policy_changed.connect(self._on_guard_policy_changed)
         self._guard_dialog = dlg
         try:
             dlg.exec()
         finally:
             self._guard_dialog = None
+            if self._prefs_dirty:
+                self.flush_preferences(notify_on_error=True)
 
     # ------------------------------------------------------------------
     # Busy & Status Coordination
@@ -1042,6 +1180,9 @@ class MagicMirrorWindow(QMainWindow):
         self._active_tab_idx = idx
         if 0 <= idx < len(self._tab_specs):
             self._tab_specs[idx].widget.on_activated()
+            if not self._restoring_layout:
+                self._prefs.window["active_tab_id"] = self._tab_specs[idx].tab_id
+                self._schedule_prefs_save()
 
     # ------------------------------------------------------------------
     # Worker Dispatchers
@@ -1448,6 +1589,8 @@ class MagicMirrorWindow(QMainWindow):
             self._show_toast("Restored all faded heads")
 
     def closeEvent(self, event: Any) -> None:
+        self._capture_workspace_state()
+        self.flush_preferences(notify_on_error=False)
         register_ui_error_callback(None)
         self.guard.stop_polling()
         self.image_tab.stop_timers()

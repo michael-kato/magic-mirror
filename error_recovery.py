@@ -66,6 +66,7 @@ _OP_TITLES: dict[str, str] = {
     "probe_activations": "Prompt activation probe failed",
     "open_image": "Couldn't open image file",
     "save_image": "Couldn't save image file",
+    "save_preferences": "Couldn't save workspace preferences",
     "preflight": "Safety Guard paused run",
     "ui_action": "Unexpected workspace error",
 }
@@ -149,17 +150,23 @@ def map_exception_to_recovery(
         or "errno 30" in lower
         or "access is denied" in lower
     ):
-        if op in ("save_image", "save_lora", "export_video"):
+        if op == "save_preferences":
+            title = "Couldn't save workspace preferences: folder is not writable"
+            guidance = "Check permissions on your configuration folder and retry."
+            retry_label = "Retry"
+        elif op in ("save_image", "save_lora", "export_video"):
             title = "Couldn't save file: folder is not writable"
             guidance = "Choose a writable folder and try saving again."
+            retry_label = "Choose Another Path"
         else:
             title = "Couldn't access file: permission denied"
             guidance = "Check folder permissions or choose another path."
+            retry_label = "Choose Another Path"
         return RecoveryInfo(
             title=title,
             guidance=guidance,
             category="permission",
-            retry_label="Choose Another Path",
+            retry_label=retry_label,
             help_tab=HELP_TAB_SHORTCUTS,
             details=sanitized_details,
             operation=op,
@@ -168,10 +175,10 @@ def map_exception_to_recovery(
     # 4) Disk full
     if "no space left on device" in lower or "errno 28" in lower or "disk full" in lower:
         return RecoveryInfo(
-            title="Not enough disk space",
-            guidance="Free up disk space or choose another folder on a drive with space.",
+            title="Couldn't save workspace preferences: disk full" if op == "save_preferences" else "Not enough disk space",
+            guidance="Free up disk space and retry saving." if op == "save_preferences" else "Free up disk space or choose another folder on a drive with space.",
             category="disk_full",
-            retry_label="Choose Another Path",
+            retry_label="Retry" if op == "save_preferences" else "Choose Another Path",
             help_tab=HELP_TAB_SHORTCUTS,
             details=sanitized_details,
             operation=op,
@@ -275,7 +282,18 @@ def map_exception_to_recovery(
             operation=op,
         )
 
-    # 10) Save image generic OSError / ValueError
+    # 10) Save image / preferences generic OSError / ValueError
+    if op == "save_preferences":
+        return RecoveryInfo(
+            title="Couldn't save workspace preferences",
+            guidance="Check folder permissions and available disk space, then retry.",
+            category="file_write",
+            retry_label="Retry",
+            help_tab=HELP_TAB_SHORTCUTS,
+            details=sanitized_details,
+            operation=op,
+        )
+
     if op == "save_image":
         return RecoveryInfo(
             title="Couldn't save image file",

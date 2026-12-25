@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from engine import MODEL_PRESETS
+from error_recovery import map_exception_to_recovery
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
@@ -44,9 +45,11 @@ from .common import (
     PictureTile,
     blend_attention,
     is_video_model_meta,
+    open_file_with_memory,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    save_file_with_memory,
 )
 from .model_insights import ModelInsightsDrawer
 from .widgets import MaskCanvasWidget
@@ -81,6 +84,9 @@ class ImageGenTab(BaseWorkspaceTab):
         model_settings: dict[str, dict[str, Any]],
         save_settings_cb: Any,
         parent: QWidget | None = None,
+        *,
+        prefs: Any = None,
+        schedule_save_cb: Any = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
@@ -91,6 +97,9 @@ class ImageGenTab(BaseWorkspaceTab):
         self._manual_models: dict[str, dict[str, Any]] = {}
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
+        self._prefs = prefs
+        self._schedule_save_cb = schedule_save_cb
+        self._preferred_splitter_sizes: list[int] | None = None
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
 
@@ -118,6 +127,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._live_timer.timeout.connect(self._trigger_live_regen)
 
         self._build_ui()
+        self._restore_toggle_preferences()
         self._populate_models()
 
     def _build_ui(self) -> None:
@@ -355,6 +365,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.workspace_splitter.addWidget(self.insights_drawer)
         self.workspace_splitter.setStretchFactor(0, 13)
         self.workspace_splitter.setStretchFactor(1, 7)
+        self.workspace_splitter.splitterMoved.connect(self._on_splitter_moved)
         root.addWidget(self.workspace_splitter, 1)
 
         # 3) Word Cross-Attention Glow Strip + Save / Send-to-Video
@@ -641,9 +652,23 @@ class ImageGenTab(BaseWorkspaceTab):
         else:
             self.edit_custom_model.setVisible(False)
 
+    def _restore_toggle_preferences(self) -> None:
+        if self._prefs is None:
+            return
+        toggles = getattr(self._prefs, "toggles", None)
+        if isinstance(toggles, dict):
+            online = bool(toggles.get("image_online_presets", False))
+            self.chk_online_presets.blockSignals(True)
+            self.chk_online_presets.setChecked(online)
+            self.chk_online_presets.blockSignals(False)
+
     def _on_online_presets_toggled(self, checked: bool) -> None:
         if not checked:
             self.edit_custom_model.setVisible(False)
+        if self._prefs is not None and isinstance(getattr(self._prefs, "toggles", None), dict):
+            self._prefs.toggles["image_online_presets"] = bool(checked)
+            if callable(self._schedule_save_cb):
+                self._schedule_save_cb()
         self._populate_models()
 
     def selected_model_id(self) -> str:
@@ -846,7 +871,14 @@ class ImageGenTab(BaseWorkspaceTab):
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
             "scheduler": str(self.combo_sampler.currentData() or "euler"),
         }
-        self._save_settings_cb()
+        res = self._save_settings_cb()
+        if hasattr(res, "ok") and not res.ok:
+            info = map_exception_to_recovery(
+                getattr(res, "exception", None) or getattr(res, "error", "") or "Failed to save workspace preferences",
+                operation="save_preferences",
+            )
+            self.recovery_requested.emit(info, self._on_save_for_model_clicked)
+            return
         self._refresh_model_cfg_buttons()
         self.toast_requested.emit(f"Saved settings for {Path(mid).name}")
 
@@ -880,9 +912,10 @@ class ImageGenTab(BaseWorkspaceTab):
             self.combo_neg_preset.addItem(label, neg_txt)
         self.combo_neg_preset.blockSignals(False)
 
+        has_saved_neg = mid in self._model_settings and "negative_prompt" in self._model_settings[mid]
         cur_neg = self.edit_neg.text().strip()
         rec_neg = str(preset.get("default_negative_prompt") or fam_presets.get("default_negative") or "")
-        if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
+        if not has_saved_neg and rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
             self.edit_neg.setText(rec_neg)
             self._last_auto_neg = rec_neg
 
@@ -903,8 +936,15 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _on_browse_model(self) -> None:
         models_dir = Path.home() / "models"
-        start_dir = str(models_dir) if models_dir.is_dir() else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", start_dir, "Models (*.safetensors *.ckpt)")
+        path = open_file_with_memory(
+            self,
+            "Choose Image Model",
+            "Models (*.safetensors *.ckpt)",
+            self._prefs,
+            "model_browse",
+            save_cb=self._schedule_save_cb,
+            default_dir=models_dir,
+        )
         if not path:
             return
         te_files = (
@@ -928,7 +968,14 @@ class ImageGenTab(BaseWorkspaceTab):
             self.combo_model.setCurrentIndex(0)
 
     def _on_pick_input_image(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        path = open_file_with_memory(
+            self,
+            "Pick Input Image",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+            self._prefs,
+            "input_image",
+            save_cb=self._schedule_save_cb,
+        )
         if not path:
             self._on_clear_input_image()
             return
@@ -962,11 +1009,44 @@ class ImageGenTab(BaseWorkspaceTab):
         if checked and not self.drawer.isVisible():
             self.btn_more.setChecked(True)
 
+    def _on_splitter_moved(self, _pos: int = 0, _index: int = 0) -> None:
+        sizes = [int(s) for s in self.workspace_splitter.sizes()]
+        if len(sizes) == 2 and sizes[0] > 0 and sizes[1] > 0:
+            self._preferred_splitter_sizes = sizes
+            if self._prefs is not None and isinstance(getattr(self._prefs, "window", None), dict):
+                self._prefs.window["image_splitter_sizes"] = list(sizes)
+                if callable(self._schedule_save_cb):
+                    self._schedule_save_cb()
+
+    def get_splitter_state(self) -> tuple[list[int] | None, bool]:
+        visible = bool(self.insights_drawer.isVisible() or self.btn_insights.isChecked())
+        sizes = [int(s) for s in self.workspace_splitter.sizes()]
+        if len(sizes) == 2 and sizes[0] > 0 and sizes[1] > 0:
+            self._preferred_splitter_sizes = list(sizes)
+        return (list(self._preferred_splitter_sizes) if self._preferred_splitter_sizes else None, visible)
+
+    def restore_splitter_state(self, sizes: list[int] | None, visible: bool) -> None:
+        if isinstance(sizes, list) and len(sizes) == 2 and sizes[0] > 0 and sizes[1] > 0:
+            self._preferred_splitter_sizes = [int(sizes[0]), int(sizes[1])]
+        self.btn_insights.blockSignals(True)
+        self.btn_insights.setChecked(bool(visible))
+        self.btn_insights.blockSignals(False)
+        self.insights_drawer.setVisible(bool(visible))
+        if visible and self._preferred_splitter_sizes:
+            self.workspace_splitter.setSizes(list(self._preferred_splitter_sizes))
+
     def _toggle_insights_drawer(self, checked: bool) -> None:
         self.insights_drawer.setVisible(checked)
         if checked:
-            total = max(900, self.workspace_splitter.width())
-            self.workspace_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
+            if self._preferred_splitter_sizes and len(self._preferred_splitter_sizes) == 2:
+                self.workspace_splitter.setSizes(list(self._preferred_splitter_sizes))
+            else:
+                total = max(900, self.workspace_splitter.width())
+                self.workspace_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
+        if self._prefs is not None and isinstance(getattr(self._prefs, "window", None), dict):
+            self._prefs.window["image_insights_visible"] = bool(checked)
+            if callable(self._schedule_save_cb):
+                self._schedule_save_cb()
 
     def set_probe_report(self, report: Any) -> None:
         self.insights_drawer.set_probe_report(report)
@@ -1322,7 +1402,15 @@ class ImageGenTab(BaseWorkspaceTab):
         im = self.get_current_pil()
         if im is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Picture", "magic_mirror.png", "PNG Image (*.png)")
+        path = save_file_with_memory(
+            self,
+            "Save Picture",
+            "magic_mirror.png",
+            "PNG Image (*.png)",
+            self._prefs,
+            "export_image",
+            save_cb=self._schedule_save_cb,
+        )
         if path:
             err = safe_save_image(im, path)
             if err is not None:

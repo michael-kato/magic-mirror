@@ -40,9 +40,11 @@ from .common import (
     BaseWorkspaceTab,
     PictureTile,
     is_video_model_meta,
+    open_file_with_memory,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    save_file_with_memory,
 )
 
 
@@ -140,12 +142,18 @@ class ComicTab(BaseWorkspaceTab):
         model_settings: dict[str, dict[str, Any]],
         save_settings_cb: Any,
         parent: QWidget | None = None,
+        *,
+        prefs: Any = None,
+        schedule_save_cb: Any = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
         self._local_assets = local_assets
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
+        self._prefs = prefs
+        self._schedule_save_cb = schedule_save_cb
+        self._restoring = False
         self._preset_by_id: dict[str, dict[str, Any]] = {}
 
         self._busy = False
@@ -157,7 +165,12 @@ class ComicTab(BaseWorkspaceTab):
 
         self._build_ui()
         self._populate_models()
-        self._apply_story_preset(STORY_PRESETS[1][0], STORY_PRESETS[1][1], silent=True)
+        if not self._restore_saved_state():
+            self._restoring = True
+            try:
+                self._apply_story_preset(STORY_PRESETS[1][0], STORY_PRESETS[1][1], silent=True)
+            finally:
+                self._restoring = False
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -178,6 +191,7 @@ class ComicTab(BaseWorkspaceTab):
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
         self.combo_model.setMinimumWidth(240)
+        self.combo_model.currentIndexChanged.connect(self._on_model_changed)
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
         self.btn_load.clicked.connect(self._on_load_clicked)
@@ -206,6 +220,7 @@ class ComicTab(BaseWorkspaceTab):
         self.edit_char = QLineEdit()
         self.edit_char.setPlaceholderText("Shared character appearance, outfit & art style kept identical across every panel…")
         self.edit_char.returnPressed.connect(self._on_generate_clicked)
+        self.edit_char.textChanged.connect(self._on_script_edited)
         r1.addWidget(clbl)
         r1.addWidget(self.edit_char, 1)
         tl.addLayout(r1)
@@ -224,6 +239,7 @@ class ComicTab(BaseWorkspaceTab):
             "Free Pose: zero spatial bias (best for extreme angles & cross-page locked reference images)."
         )
         self.combo_style.setFixedWidth(182)
+        self.combo_style.currentIndexChanged.connect(self._on_settings_edited)
 
         self.lbl_cons = QLabel("Consistency: 65%")
         self.lbl_cons.setObjectName("MutedText")
@@ -232,7 +248,7 @@ class ComicTab(BaseWorkspaceTab):
         self.slider_cons.setRange(0, 100)
         self.slider_cons.setValue(65)
         self.slider_cons.setFixedWidth(110)
-        self.slider_cons.valueChanged.connect(lambda v: self.lbl_cons.setText(f"Consistency: {v}%"))
+        self.slider_cons.valueChanged.connect(self._on_consistency_changed)
 
         lbl_n = QLabel("Panels")
         lbl_n.setObjectName("MutedText")
@@ -249,6 +265,7 @@ class ComicTab(BaseWorkspaceTab):
         for w, h in ((512, 512), (640, 640), (640, 448), (448, 640), (768, 512), (512, 768)):
             self.combo_res.addItem(f"{w}×{h}", (w, h))
         self.combo_res.setFixedWidth(96)
+        self.combo_res.currentIndexChanged.connect(self._on_settings_edited)
 
         lbl_st = QLabel("Steps")
         lbl_st.setObjectName("MutedText")
@@ -256,6 +273,7 @@ class ComicTab(BaseWorkspaceTab):
         self.spin_steps.setRange(6, 40)
         self.spin_steps.setValue(16)
         self.spin_steps.setFixedWidth(54)
+        self.spin_steps.valueChanged.connect(self._on_settings_edited)
 
         lbl_cfg = QLabel("CFG")
         lbl_cfg.setObjectName("MutedText")
@@ -264,6 +282,7 @@ class ComicTab(BaseWorkspaceTab):
         self.spin_cfg.setSingleStep(0.5)
         self.spin_cfg.setValue(4.5)
         self.spin_cfg.setFixedWidth(60)
+        self.spin_cfg.valueChanged.connect(self._on_settings_edited)
 
         lbl_sd = QLabel("Seed")
         lbl_sd.setObjectName("MutedText")
@@ -354,11 +373,13 @@ class ComicTab(BaseWorkspaceTab):
         neg_lbl = QLabel("Avoid (Negative Prompt)")
         neg_lbl.setObjectName("MutedText")
         self.edit_neg = QLineEdit(get_family_presets("cosmos_image")["default_negative"])
+        self.edit_neg.textChanged.connect(self._on_settings_edited)
         ll.addWidget(neg_lbl)
         ll.addWidget(self.edit_neg)
 
         self.chk_labels = QCheckBox("Stamp panel labels on exported page")
         self.chk_labels.setChecked(False)
+        self.chk_labels.toggled.connect(self._on_settings_edited)
         ll.addWidget(self.chk_labels)
 
         exp_row = QHBoxLayout()
@@ -414,11 +435,126 @@ class ComicTab(BaseWorkspaceTab):
         for m in cosmos_m + other_m:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
+        restored = False
         if preserve_selection:
             idx = self.combo_model.findData(preserve_selection)
             if idx >= 0:
                 self.combo_model.setCurrentIndex(idx)
+                restored = True
         self.combo_model.blockSignals(False)
+        if not restored and self.combo_model.count() > 0:
+            self._on_model_changed()
+
+    def _on_consistency_changed(self, val: int) -> None:
+        self.lbl_cons.setText(f"Consistency: {val}%")
+        self._on_settings_edited()
+
+    def _apply_model_settings_dict(self, cfg: dict[str, Any]) -> None:
+        self._restoring = True
+        try:
+            if "width" in cfg and "height" in cfg:
+                target = (int(cfg["width"]), int(cfg["height"]))
+                for i in range(self.combo_res.count()):
+                    if self.combo_res.itemData(i) == target:
+                        self.combo_res.setCurrentIndex(i)
+                        break
+            if "steps" in cfg:
+                self.spin_steps.setValue(max(6, min(40, int(cfg["steps"]))))
+            if "cfg" in cfg:
+                self.spin_cfg.setValue(max(1.0, min(12.0, float(cfg["cfg"]))))
+            if "negative_prompt" in cfg and isinstance(cfg["negative_prompt"], str):
+                self.edit_neg.setText(cfg["negative_prompt"])
+            if "style" in cfg:
+                for i in range(self.combo_style.count()):
+                    if self.combo_style.itemData(i) == cfg["style"]:
+                        self.combo_style.setCurrentIndex(i)
+                        break
+            if "consistency" in cfg:
+                cval = max(0, min(100, int(cfg["consistency"])))
+                self.slider_cons.setValue(cval)
+                self.lbl_cons.setText(f"Consistency: {cval}%")
+        finally:
+            self._restoring = False
+
+    def _on_model_changed(self) -> None:
+        mid = self.selected_model_id()
+        if mid and mid in self._model_settings:
+            self._apply_model_settings_dict(self._model_settings[mid])
+
+    def _restore_saved_state(self) -> bool:
+        if self._prefs is None or not isinstance(getattr(self._prefs, "comic", None), dict):
+            return False
+        c = self._prefs.comic
+        if not c.get("has_custom_script"):
+            return False
+        self._restoring = True
+        try:
+            panels = list(c.get("panels") or [])
+            n = int(c.get("panel_count") or len(panels) or 4)
+            if n not in (2, 4, 6):
+                n = 4
+            self.combo_count.blockSignals(True)
+            for i in range(self.combo_count.count()):
+                if int(self.combo_count.itemData(i)) == n:
+                    self.combo_count.setCurrentIndex(i)
+                    break
+            self.combo_count.blockSignals(False)
+            self._rebuild_panel_slots(n)
+            self.edit_char.setText(str(c.get("character", "")))
+            for i, txt in enumerate(panels):
+                if i < len(self._panel_edits):
+                    self._panel_edits[i].setText(str(txt))
+            self._apply_model_settings_dict(c)
+            self.chk_labels.setChecked(bool(c.get("stamp_labels", False)))
+        finally:
+            self._restoring = False
+        return True
+
+    def sync_to_prefs(self, *, mark_custom: bool = False) -> None:
+        if self._prefs is None or not isinstance(getattr(self._prefs, "comic", None), dict):
+            return
+        w, h = self.combo_res.currentData() or (512, 512)
+        c = self._prefs.comic
+        if mark_custom:
+            c["has_custom_script"] = True
+        if c.get("has_custom_script"):
+            c["character"] = self.edit_char.text()
+            c["panels"] = [e.text() for e in self._panel_edits]
+            c["panel_count"] = int(self.combo_count.currentData() or len(self._panel_edits) or 4)
+        c["style"] = str(self.combo_style.currentData() or "concat_rope")
+        c["consistency"] = int(self.slider_cons.value())
+        c["width"] = int(w)
+        c["height"] = int(h)
+        c["steps"] = int(self.spin_steps.value())
+        c["cfg"] = float(self.spin_cfg.value())
+        c["negative_prompt"] = self.edit_neg.text()
+        c["stamp_labels"] = bool(self.chk_labels.isChecked())
+
+        mid = self.selected_model_id()
+        if mid:
+            self._model_settings[mid] = {
+                "width": int(w),
+                "height": int(h),
+                "steps": int(self.spin_steps.value()),
+                "cfg": float(self.spin_cfg.value()),
+                "negative_prompt": self.edit_neg.text(),
+                "style": str(self.combo_style.currentData() or "concat_rope"),
+                "consistency": int(self.slider_cons.value()),
+            }
+
+    def _on_script_edited(self) -> None:
+        if self._restoring:
+            return
+        self.sync_to_prefs(mark_custom=True)
+        if callable(self._schedule_save_cb):
+            self._schedule_save_cb()
+
+    def _on_settings_edited(self) -> None:
+        if self._restoring:
+            return
+        self.sync_to_prefs(mark_custom=False)
+        if callable(self._schedule_save_cb):
+            self._schedule_save_cb()
 
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
@@ -445,6 +581,7 @@ class ComicTab(BaseWorkspaceTab):
             ed = QLineEdit(old_texts[i] if i < len(old_texts) else "")
             ed.setPlaceholderText(f"Scene, pose, expression & camera for panel {i + 1}…")
             ed.returnPressed.connect(self._on_generate_clicked)
+            ed.textChanged.connect(self._on_script_edited)
             rl.addWidget(lbl)
             rl.addWidget(ed)
             self.panel_prompt_lay.addWidget(row_w)
@@ -471,6 +608,7 @@ class ComicTab(BaseWorkspaceTab):
     def _on_panel_count_changed(self) -> None:
         n = int(self.combo_count.currentData() or 4)
         self._rebuild_panel_slots(n)
+        self._on_script_edited()
 
     def _show_story_presets_menu(self) -> None:
         menu = QMenu(self)
@@ -502,6 +640,9 @@ class ComicTab(BaseWorkspaceTab):
         if "consistency" in cfg:
             self.slider_cons.setValue(int(round(float(cfg["consistency"]) * 100)))
         if not silent:
+            self.sync_to_prefs(mark_custom=True)
+            if callable(self._schedule_save_cb):
+                self._schedule_save_cb()
             self.toast_requested.emit(f"Loaded preset: {name}")
 
     # ------------------------------------------------------------------
@@ -524,7 +665,14 @@ class ComicTab(BaseWorkspaceTab):
                 break
 
     def _on_pick_ref(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Pick Character Reference Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        path = open_file_with_memory(
+            self,
+            "Pick Character Reference Image",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+            self._prefs,
+            "input_image",
+            save_cb=self._schedule_save_cb,
+        )
         if not path:
             return
         img, err = safe_open_image(path, convert_rgb=True)
@@ -635,7 +783,15 @@ class ComicTab(BaseWorkspaceTab):
         if not (0 <= idx < len(self._final_pils)):
             return
         im = self._final_pils[idx]
-        path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", f"panel_{idx + 1}.png", "PNG (*.png)")
+        path = save_file_with_memory(
+            self,
+            f"Save Panel {idx + 1}",
+            f"panel_{idx + 1}.png",
+            "PNG (*.png)",
+            self._prefs,
+            "export_image",
+            save_cb=self._schedule_save_cb,
+        )
         if not path:
             return
         err = safe_save_image(im, path)
@@ -681,7 +837,15 @@ class ComicTab(BaseWorkspaceTab):
     def _on_save_page(self) -> None:
         if not self._final_pils:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Composed Comic Page", "comic_page.png", "PNG (*.png)")
+        path = save_file_with_memory(
+            self,
+            "Save Composed Comic Page",
+            "comic_page.png",
+            "PNG (*.png)",
+            self._prefs,
+            "export_image",
+            save_cb=self._schedule_save_cb,
+        )
         if not path:
             return
         cols = 2 if len(self._final_pils) <= 4 else 3

@@ -16,8 +16,10 @@ from .common import (
     PictureTile,
     RecoveryBanner,
     is_video_model_meta,
+    open_file_with_memory,
     safe_open_image,
     safe_save_image,
+    save_file_with_memory,
 )
 from .guard_dialog import SystemGuardDialog
 from .image_tab import ImageGenTab
@@ -58,6 +60,8 @@ __all__ = [
     "InfernoLegendBar",
     "XRayHeatmapWidget",
     "is_video_model_meta",
+    "open_file_with_memory",
     "safe_open_image",
     "safe_save_image",
+    "save_file_with_memory",
 ]

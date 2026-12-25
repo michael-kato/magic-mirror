@@ -30,10 +30,19 @@ from PySide6.QtWidgets import (
 )
 
 from engine import MODEL_PRESETS
+from error_recovery import map_exception_to_recovery
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap, safe_open_image
+from .common import (
+    BaseWorkspaceTab,
+    PictureTile,
+    is_video_model_meta,
+    open_file_with_memory,
+    pil_to_qpixmap,
+    safe_open_image,
+    save_file_with_memory,
+)
 from .model_insights import ModelInsightsDrawer
 
 
@@ -58,6 +67,9 @@ class VideoGenTab(BaseWorkspaceTab):
         model_settings: dict[str, dict[str, Any]],
         save_settings_cb: Any,
         parent: QWidget | None = None,
+        *,
+        prefs: Any = None,
+        schedule_save_cb: Any = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
@@ -68,6 +80,8 @@ class VideoGenTab(BaseWorkspaceTab):
         self._manual_models: dict[str, dict[str, Any]] = {}
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
+        self._prefs = prefs
+        self._schedule_save_cb = schedule_save_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
 
@@ -91,6 +105,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._replay_timer.timeout.connect(self._on_replay_tick)
 
         self._build_ui()
+        self._restore_toggle_preferences()
         self._populate_models()
 
     def _build_ui(self) -> None:
@@ -242,6 +257,13 @@ class VideoGenTab(BaseWorkspaceTab):
             "Low-rank AdaLN gate caching + online TTC (~160 MB cache VRAM)."
         )
 
+        self.btn_save_model_cfg = QPushButton("Save for Model")
+        self.btn_save_model_cfg.setObjectName("GhostBtn")
+        self.btn_save_model_cfg.clicked.connect(self._on_save_for_model_clicked)
+        self.btn_load_model_cfg = QPushButton("Load Saved")
+        self.btn_load_model_cfg.setObjectName("GhostBtn")
+        self.btn_load_model_cfg.clicked.connect(self._on_load_saved_model_cfg_clicked)
+
         vrow.addWidget(lbl_fr)
         vrow.addWidget(self.spin_frames)
         vrow.addWidget(lbl_fps)
@@ -255,6 +277,8 @@ class VideoGenTab(BaseWorkspaceTab):
         vrow.addWidget(self.chk_half_step)
         vrow.addWidget(self.chk_teacache)
         vrow.addStretch(1)
+        vrow.addWidget(self.btn_save_model_cfg)
+        vrow.addWidget(self.btn_load_model_cfg)
         p_outer.addLayout(vrow)
 
         # I2V Start Frame Strip
@@ -474,12 +498,28 @@ class VideoGenTab(BaseWorkspaceTab):
                 self.combo_model.setCurrentIndex(idx)
                 restored = True
         self.combo_model.blockSignals(False)
-        if not restored:
+        if restored:
+            self._refresh_model_cfg_buttons()
+        else:
             self._on_model_changed()
+
+    def _restore_toggle_preferences(self) -> None:
+        if self._prefs is None:
+            return
+        toggles = getattr(self._prefs, "toggles", None)
+        if isinstance(toggles, dict):
+            online = bool(toggles.get("video_online_presets", False))
+            self.chk_online_presets.blockSignals(True)
+            self.chk_online_presets.setChecked(online)
+            self.chk_online_presets.blockSignals(False)
 
     def _on_online_presets_toggled(self, checked: bool) -> None:
         if not checked:
             self.edit_custom_model.setVisible(False)
+        if self._prefs is not None and isinstance(getattr(self._prefs, "toggles", None), dict):
+            self._prefs.toggles["video_online_presets"] = bool(checked)
+            if callable(self._schedule_save_cb):
+                self._schedule_save_cb()
         self._populate_models()
 
     def selected_model_id(self) -> str:
@@ -578,26 +618,97 @@ class VideoGenTab(BaseWorkspaceTab):
     # Actions
     # ------------------------------------------------------------------
 
+    def _apply_settings_dict(self, cfg_dict: dict[str, Any]) -> None:
+        frames = max(5, min(81, int(cfg_dict.get("frames", cfg_dict.get("default_frames", 25)))))
+        fps = max(6, min(30, int(cfg_dict.get("fps", cfg_dict.get("default_fps", 16)))))
+        steps = max(1, min(60, int(cfg_dict.get("steps", cfg_dict.get("default_steps", 24)))))
+        cfg = max(0.0, min(15.0, float(cfg_dict.get("cfg", cfg_dict.get("default_cfg", 6.5)))))
+        dw = int(cfg_dict.get("width", cfg_dict.get("default_width", 640)))
+        dh = int(cfg_dict.get("height", cfg_dict.get("default_height", 384)))
+
+        self.spin_frames.setValue(frames)
+        self.spin_fps.setValue(fps)
+        self.spin_steps.setValue(steps)
+        self.spin_cfg.setValue(cfg)
+        if "teacache" in cfg_dict:
+            self.chk_teacache.setChecked(bool(cfg_dict["teacache"]))
+        elif "default_teacache" in cfg_dict:
+            self.chk_teacache.setChecked(bool(cfg_dict["default_teacache"]))
+        if "half_step_cfg" in cfg_dict:
+            self.chk_half_step.setChecked(bool(cfg_dict["half_step_cfg"]))
+        for i in range(self.combo_res.count()):
+            if self.combo_res.itemData(i) == (dw, dh):
+                self.combo_res.setCurrentIndex(i)
+                break
+        if "negative_prompt" in cfg_dict:
+            self.edit_neg.setText(str(cfg_dict["negative_prompt"]))
+        if "liteca_mode" in cfg_dict:
+            for i in range(self.combo_liteca_mode.count()):
+                if self.combo_liteca_mode.itemData(i) == cfg_dict["liteca_mode"]:
+                    self.combo_liteca_mode.setCurrentIndex(i)
+                    break
+        if "text_encoder_path" in cfg_dict:
+            idx = self.combo_te.findData(cfg_dict["text_encoder_path"])
+            if idx >= 0:
+                self.combo_te.setCurrentIndex(idx)
+        if "vae_path" in cfg_dict:
+            idx = self.combo_vae.findData(cfg_dict["vae_path"])
+            if idx >= 0:
+                self.combo_vae.setCurrentIndex(idx)
+
+    def _on_save_for_model_clicked(self) -> None:
+        mid = self.selected_model_id()
+        if not mid:
+            return
+        w, h = self.combo_res.currentData() or (832, 480)
+        self._model_settings[mid] = {
+            "frames": int(self.spin_frames.value()),
+            "fps": int(self.spin_fps.value()),
+            "steps": int(self.spin_steps.value()),
+            "cfg": float(self.spin_cfg.value()),
+            "width": int(w),
+            "height": int(h),
+            "teacache": bool(self.chk_teacache.isChecked()),
+            "half_step_cfg": bool(self.chk_half_step.isChecked()),
+            "negative_prompt": self.edit_neg.text(),
+            "text_encoder_path": self.combo_te.currentData(),
+            "vae_path": self.combo_vae.currentData(),
+            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
+        }
+        res = self._save_settings_cb()
+        if hasattr(res, "ok") and not res.ok:
+            info = map_exception_to_recovery(
+                getattr(res, "exception", None) or getattr(res, "error", "") or "Failed to save workspace preferences",
+                operation="save_preferences",
+            )
+            self.recovery_requested.emit(info, self._on_save_for_model_clicked)
+            return
+        self._refresh_model_cfg_buttons()
+        self.toast_requested.emit(f"Saved settings for {Path(mid).name}")
+
+    def _on_load_saved_model_cfg_clicked(self) -> None:
+        mid = self.selected_model_id()
+        if mid in self._model_settings:
+            self._apply_settings_dict(self._model_settings[mid])
+            self.toast_requested.emit(f"Loaded saved settings for {Path(mid).name}")
+
+    def _refresh_model_cfg_buttons(self) -> None:
+        has_saved = self.selected_model_id() in self._model_settings
+        self.btn_load_model_cfg.setEnabled(has_saved)
+        self.btn_load_model_cfg.setText("Load Saved" if has_saved else "No Saved")
+
     def _on_model_changed(self) -> None:
         is_custom = str(self.combo_model.currentData() or "") == "__custom__"
         self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
+        self._refresh_model_cfg_buttons()
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
         family = str(preset.get("family", "cosmos_video"))
         fam_presets = get_family_presets(family)
-        if preset:
-            self.spin_frames.setValue(int(preset.get("default_frames", 25)))
-            self.spin_fps.setValue(int(preset.get("default_fps", 16)))
-            self.spin_steps.setValue(int(preset.get("default_steps", 24)))
-            self.spin_cfg.setValue(float(preset.get("default_cfg", 6.5)))
-            if "default_teacache" in preset:
-                self.chk_teacache.setChecked(bool(preset["default_teacache"]))
-            dw = int(preset.get("default_width", 640))
-            dh = int(preset.get("default_height", 384))
-            for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (dw, dh):
-                    self.combo_res.setCurrentIndex(i)
-                    break
+        if mid in self._model_settings:
+            self._apply_settings_dict(self._model_settings[mid])
+        elif preset:
+            self._apply_settings_dict(preset)
 
         # Refresh negative preset dropdown for this model family
         self.combo_neg_preset.blockSignals(True)
@@ -607,10 +718,11 @@ class VideoGenTab(BaseWorkspaceTab):
             self.combo_neg_preset.addItem(label, neg_txt)
         self.combo_neg_preset.blockSignals(False)
 
-        # Auto-seed recommended negative prompt if blank or previously auto-populated
+        # Auto-seed recommended negative prompt if blank or previously auto-populated (and not explicitly saved)
+        has_saved_neg = mid in self._model_settings and "negative_prompt" in self._model_settings[mid]
         cur_neg = self.edit_neg.text().strip()
         rec_neg = str(preset.get("default_negative_prompt") or fam_presets.get("default_negative") or "")
-        if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
+        if not has_saved_neg and rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
             self.edit_neg.setText(rec_neg)
             self._last_auto_neg = rec_neg
 
@@ -652,8 +764,15 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _on_browse_model(self) -> None:
         models_dir = Path.home() / "models"
-        start_dir = str(models_dir) if models_dir.is_dir() else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Video Model", start_dir, "Models (*.safetensors *.gguf *.ckpt)")
+        path = open_file_with_memory(
+            self,
+            "Choose Video Model",
+            "Models (*.safetensors *.gguf *.ckpt)",
+            self._prefs,
+            "model_browse",
+            save_cb=self._schedule_save_cb,
+            default_dir=models_dir,
+        )
         if not path:
             return
         te_files = (
@@ -740,7 +859,14 @@ class VideoGenTab(BaseWorkspaceTab):
         self._on_generate_clicked()
 
     def _on_pick_start_frame(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Pick Video Start Frame", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        path = open_file_with_memory(
+            self,
+            "Pick Video Start Frame",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+            self._prefs,
+            "input_image",
+            save_cb=self._schedule_save_cb,
+        )
         if not path:
             return
         img, err = safe_open_image(path, convert_rgb=True)
@@ -904,8 +1030,14 @@ class VideoGenTab(BaseWorkspaceTab):
         if not self._active_run_id:
             self.toast_requested.emit("Generate a video clip first before exporting")
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, f"Save {fmt.upper()}", f"magic_mirror.{fmt}", f"{fmt.upper()} (*.{fmt})"
+        path = save_file_with_memory(
+            self,
+            f"Save {fmt.upper()}",
+            f"magic_mirror.{fmt}",
+            f"{fmt.upper()} (*.{fmt})",
+            self._prefs,
+            "export_video",
+            save_cb=self._schedule_save_cb,
         )
         if path:
             self.export_video_requested.emit(self._active_run_id, 0, path, int(self.spin_fps.value()))

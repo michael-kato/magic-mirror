@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from error_recovery import map_exception_to_recovery
 from xray import SuppressionRule
 
-from .common import BaseWorkspaceTab
+from .common import BaseWorkspaceTab, open_file_with_memory, save_file_with_memory
 
 
 class SculptTab(BaseWorkspaceTab):
@@ -38,9 +38,18 @@ class SculptTab(BaseWorkspaceTab):
     compare_in_image_requested = Signal()
     sculpt_changed = Signal()
 
-    def __init__(self, engine: Any, parent: Any = None) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        parent: Any = None,
+        *,
+        prefs: Any = None,
+        schedule_save_cb: Any = None,
+    ) -> None:
         super().__init__(parent)
         self.engine = engine
+        self._prefs = prefs
+        self._schedule_save_cb = schedule_save_cb
         self._busy = False
         self._build_ui()
         self.refresh_view()
@@ -308,8 +317,14 @@ class SculptTab(BaseWorkspaceTab):
         self.lbl_scale.setText(f"Global Erase Strength: {val}%")
 
     def _on_save_clicked(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Negative LoRA", "magic_mirror_negative.safetensors", "SafeTensors (*.safetensors)"
+        path = save_file_with_memory(
+            self,
+            "Save Negative LoRA",
+            "magic_mirror_negative.safetensors",
+            "SafeTensors (*.safetensors)",
+            self._prefs,
+            "lora",
+            save_cb=self._schedule_save_cb,
         )
         if path:
             self.save_lora_requested.emit(path)
@@ -318,8 +333,13 @@ class SculptTab(BaseWorkspaceTab):
         if not self._has_loaded_model():
             self._emit_model_required("load_lora")
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load Negative LoRA", "", "SafeTensors (*.safetensors)"
+        path = open_file_with_memory(
+            self,
+            "Load Negative LoRA",
+            "SafeTensors (*.safetensors)",
+            self._prefs,
+            "lora",
+            save_cb=self._schedule_save_cb,
         )
         if path:
             self.load_lora_requested.emit(path)
