@@ -881,8 +881,9 @@ class DiffusionEngine:
                             text_encoder_path=text_encoder_path,
                             vae_path=vae_path,
                             emit=emit,
+                            device=self.device,
                         )
-                        offload_tag = "ext_fallback"
+                        offload_tag = "cpu" if self.device == "cpu" else "ext_fallback"
                     self.pipe = facade
                     self.model_id = model_id
                     self.family = caps["family"]
@@ -901,7 +902,7 @@ class DiffusionEngine:
 
                     self.loading = False
                     self.status_message = f"Ready — {model_path.name} ({caps['arch']})"
-                    return self.get_status(query_cuda=True)
+                    return self.get_status(query_cuda=(self.device == "cuda"))
 
                 if not allow_online and not model_path.exists():
                     raise ValueError(
