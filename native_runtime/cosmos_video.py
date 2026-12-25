@@ -375,7 +375,6 @@ def sample_cosmos_video_streaming(
                 dit,
                 t_flow_schedule,
                 lc_cfg,
-                include_zero_t=has_i2v,
                 device=device,
                 dtype=dtype,
             )

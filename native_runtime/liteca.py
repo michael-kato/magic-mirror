@@ -28,7 +28,6 @@ Core formulation:
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -140,11 +139,6 @@ class LiteCaSchedule:
         model_channels: int,
         basis_b: torch.Tensor,
         w_weights: torch.Tensor,
-        gate_mean: torch.Tensor | None = None,
-        basis_b_zero: torch.Tensor | None = None,
-        explained_variance: float = 1.0,
-        singular_values: list[float] | None = None,
-        build_ms: float = 0.0,
     ) -> None:
         self.c_start = int(c_start)
         self.c_end = int(c_end)
@@ -155,19 +149,8 @@ class LiteCaSchedule:
         self.model_channels = int(model_channels)
         # basis_b: (S, K) FP32 on CPU
         self.basis_b = basis_b.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        # basis_b_zero: (K,) FP32 on CPU (constant coordinate for t=0.0 I2V frame 0)
-        self.basis_b_zero = (
-            basis_b_zero.detach().to(device="cpu", dtype=torch.float32).contiguous()
-            if basis_b_zero is not None
-            else None
-        )
         # w_weights: (M, K, D) in target dtype/device
         self.w_weights = w_weights.detach().contiguous()
-        # Optional gate_mean (M, D) kept on CPU only if requested for reconstruction diagnostics
-        self.gate_mean = gate_mean.detach().cpu() if gate_mean is not None else None
-        self.explained_variance = float(explained_variance)
-        self.singular_values = list(singular_values or [])
-        self.build_ms = float(build_ms)
         # Cached (device, dtype) -> reshaped (M, K, 1, 1, 1, D) weights for zero-overhead accumulate
         self._w_view_cache: dict[tuple[str, torch.dtype], torch.Tensor] = {}
 
@@ -193,29 +176,6 @@ class LiteCaSchedule:
         diff = self.basis_b[s_t] - self.basis_b[s_a]
         return [float(diff[k].item()) for k in range(self.rank)]
 
-    def get_frame_basis(self, step_idx: int, t_lat: int = 1, has_i2v_frame0: bool = False) -> torch.Tensor:
-        """
-        Return per-frame basis coordinates of shape (T, K) in FP32 on CPU.
-        For I2V (has_i2v_frame0=True), frame 0 uses basis_b_zero (t=0.0) while
-        frames 1..T-1 use basis_b[step_idx].
-        """
-        s_t = max(0, min(self.num_steps - 1, int(step_idx)))
-        out = self.basis_b[s_t].unsqueeze(0).expand(max(1, int(t_lat)), self.rank).clone()
-        if has_i2v_frame0 and self.basis_b_zero is not None and out.shape[0] >= 1:
-            out[0] = self.basis_b_zero
-        return out
-
-    def reconstruct_gates(self, step_idx: int) -> torch.Tensor:
-        """Reconstruct approximate AdaLN gates (M, D) at step_idx (requires gate_mean)."""
-        if self.gate_mean is None:
-            raise RuntimeError("gate_mean was not retained; build with keep_gate_mean=True.")
-        s_t = max(0, min(self.num_steps - 1, int(step_idx)))
-        if self.rank <= 0:
-            return self.gate_mean.clone()
-        b_t = self.basis_b[s_t]  # (K,)
-        w_cpu = self.w_weights.detach().to(device="cpu", dtype=torch.float32)  # (M, K, D)
-        return self.gate_mean + torch.einsum("k,mkd->md", b_t, w_cpu)
-
     def clear(self) -> None:
         self._w_view_cache.clear()
 
@@ -226,8 +186,6 @@ class LiteCaSchedule:
         t_schedule: Sequence[float],
         config: LiteCaConfig | None = None,
         *,
-        include_zero_t: bool = False,
-        keep_gate_mean: bool = False,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> "LiteCaSchedule":
@@ -235,7 +193,6 @@ class LiteCaSchedule:
         Precompute rank-K AdaLN gate SVD for a CosmosImageDiT or CosmosPredict2VideoDiT.
         Evaluates only t_embedder + adaln_modulation_* linear layers (zero attention/MLP FLOPs).
         """
-        t0 = time.perf_counter()
         cfg = config or LiteCaConfig()
         n_b = len(dit.blocks)
         raw_start, raw_end = int(cfg.cache_range[0]), int(cfg.cache_range[1])
@@ -267,18 +224,12 @@ class LiteCaSchedule:
                 model_channels=d_model,
                 basis_b=torch.zeros((s_len, 0), dtype=torch.float32),
                 w_weights=torch.zeros((n_mod, 0, d_model), device=model_dev, dtype=model_dt),
-                basis_b_zero=torch.zeros((0,), dtype=torch.float32) if include_zero_t else None,
-                explained_variance=1.0,
-                singular_values=[],
-                build_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
         t_vals = [float(v) for v in t_schedule]
-        if include_zero_t:
-            t_vals.append(0.0)
 
         with torch.inference_mode():
-            t_in = torch.tensor(t_vals, dtype=torch.float32, device=model_dev).unsqueeze(0)  # (1, S[+1])
+            t_in = torch.tensor(t_vals, dtype=torch.float32, device=model_dev).unsqueeze(0)  # (1, S)
             emb_raw = dit.t_embedder[0](t_in).to(dtype=model_dt)
             t_emb, adaln_lora = dit.t_embedder[1](emb_raw)
             t_emb = dit.t_embedding_norm(t_emb)
@@ -292,12 +243,10 @@ class LiteCaSchedule:
                     blk.adaln_modulation_mlp,
                 ):
                     _, _, g = (mod(t_emb) + adaln_lora).chunk(3, dim=-1)
-                    gate_list.append(g[0].float())  # (S[+1], D)
+                    gate_list.append(g[0].float())  # (S, D)
 
-            # G_all: (M, S[+1], D) in FP32
-            g_all = torch.stack(gate_list, dim=0)
-            g_sched = g_all[:, :s_len, :]  # (M, S, D)
-            g_zero = g_all[:, s_len, :] if include_zero_t else None  # (M, D)
+            # G_sched: (M, S, D) in FP32
+            g_sched = torch.stack(gate_list, dim=0)
 
             g_mean = g_sched.mean(dim=1, keepdim=True)  # (M, 1, D)
             g_centered = g_sched - g_mean  # (M, S, D)
@@ -325,17 +274,9 @@ class LiteCaSchedule:
                     model_channels=d_model,
                     basis_b=torch.zeros((s_len, k_eff), dtype=torch.float32),
                     w_weights=torch.zeros((n_mod, k_eff, d_model), device=model_dev, dtype=model_dt),
-                    gate_mean=g_mean.squeeze(1) if keep_gate_mean else None,
-                    basis_b_zero=torch.zeros((k_eff,), dtype=torch.float32) if include_zero_t else None,
-                    explained_variance=1.0,
-                    singular_values=[0.0] * k_eff,
-                    build_ms=(time.perf_counter() - t0) * 1000.0,
                 )
 
             u_k = eigvecs[:, :k_eff].contiguous()  # (S, K) on CPU FP32
-            top_eigs = eigvals[:k_eff]
-            s_vals = torch.sqrt(top_eigs)
-            explained = float(top_eigs.sum().item() / total_energy)
 
             # Scale basis_b to unit RMS (~1.0) so w_weights keeps exact gate magnitude in BF16
             rms_scale = math.sqrt(float(s_len))
@@ -346,19 +287,8 @@ class LiteCaSchedule:
             w_flat = torch.matmul(u_k_dev.transpose(0, 1), a_mat) / rms_scale  # (K, M*D)
             w_weights = w_flat.reshape(k_eff, n_mod, d_model).permute(1, 0, 2).contiguous()
 
-            # Optional I2V frame-0 (t=0.0) coordinate projected onto w_weights
-            basis_b_zero: torch.Tensor | None = None
-            if include_zero_t and g_zero is not None:
-                gz_c = (g_zero - g_mean.squeeze(1)).reshape(-1)  # (M*D,)
-                # Since rows of w_flat are orthogonal with ||w_flat[k]||^2 = top_eigs[k] / s_len:
-                w_norm_sq = (w_flat * w_flat).sum(dim=1).clamp_min(1e-12)
-                b0 = torch.matmul(w_flat, gz_c) / w_norm_sq
-                basis_b_zero = b0.detach().cpu().float()
-
             w_out = w_weights.to(dtype=model_dt).contiguous()
-            gm_out = g_mean.squeeze(1).detach().cpu().float() if keep_gate_mean else None
 
-        build_ms = (time.perf_counter() - t0) * 1000.0
         return cls(
             c_start=c_start,
             c_end=c_end,
@@ -367,11 +297,6 @@ class LiteCaSchedule:
             model_channels=d_model,
             basis_b=basis_b,
             w_weights=w_out,
-            gate_mean=gm_out,
-            basis_b_zero=basis_b_zero,
-            explained_variance=explained,
-            singular_values=[float(v.item()) for v in s_vals],
-            build_ms=build_ms,
         )
 
 
@@ -592,25 +517,6 @@ class LiteCaState:
                 err_sq = float((e_f * e_f).sum().item())
             self.last_rel_error = math.sqrt(max(0.0, err_sq) / max(true_sq, eps))
         return self.ttc_lambda
-
-    def update_ttc(
-        self,
-        true_delta: torch.Tensor,
-        step_idx: int,
-        *,
-        has_i2v_frame0: bool | None = None,
-    ) -> float:
-        """
-        Public online TTC update against the currently stored anchor state.
-        Returns the updated clipped (and EMA-smoothed after first update) ttc_lambda.
-        """
-        if not self.config.ttc_enabled or self.c_res is None or self.anchor_step is None:
-            return self.ttc_lambda
-        i2v = self.has_i2v_frame0 if has_i2v_frame0 is None else bool(has_i2v_frame0)
-        u_pred = self._compute_basis_term(step_idx, i2v)
-        if u_pred is None:
-            return self.ttc_lambda
-        return self._solve_ttc(true_delta, self.c_res, u_pred, has_i2v_frame0=i2v)
 
     def finish_anchor(self, true_delta: torch.Tensor | None = None) -> float:
         """Finalize anchor step, run TTC against previous anchor if available, and free temporaries."""

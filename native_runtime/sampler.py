@@ -130,7 +130,6 @@ def sample_flow_streaming(
                 dit,
                 t_schedule,
                 lc_cfg,
-                include_zero_t=False,
                 device=device,
                 dtype=dtype,
             )
