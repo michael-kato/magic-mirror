@@ -32,8 +32,9 @@ import random
 import sys
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -59,6 +60,7 @@ from PySide6.QtWidgets import (
 
 from engine import DiffusionEngine, GenerateRequest
 from error_recovery import RecoveryInfo, map_exception_to_recovery
+from hosted_backend import is_hosted_model_id
 from model_atlas import (
     EmbeddingAtlas,
     SnippetResolver,
@@ -79,6 +81,7 @@ from tabs import (
     BaseWorkspaceTab,
     ComicTab,
     ImageGenTab,
+    ModelHubDialog,
     ModelViewerTab,
     RecoveryBanner,
     SculptTab,
@@ -205,12 +208,21 @@ class MirrorWorker(QObject):
         finally:
             self.busy_done.emit()
 
+    def _require_local_pipe(self, feature: str) -> Any:
+        pipe = getattr(self.engine, "pipe", None)
+        if pipe is None:
+            raise RuntimeError("Load a model first.")
+        if getattr(pipe, "is_hosted", False):
+            raise RuntimeError(
+                f"{feature} inspects local model weights and cannot run on a remote hosted model. "
+                "Download a free local model via '⬇ Get Models' to inspect its weights."
+            )
+        return pipe
+
     @Slot()
     def scan_3d(self) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("3D Model Viewer")
             key = str(self.engine.model_id or "model")
 
             # 1) Build or load dense 3D Embedding Atlas + weight energies
@@ -247,9 +259,7 @@ class MirrorWorker(QObject):
     @Slot(str, str)
     def search_heatmap(self, query: str, heat_mode: str) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("3D Heatmap Search")
             key = str(self.engine.model_id or "model")
             if self.active_atlas is None:
                 self.active_atlas = build_or_load_embedding_atlas(pipe, model_key=key, device=self.engine.device)
@@ -297,9 +307,7 @@ class MirrorWorker(QObject):
     @Slot()
     def rebuild_lora(self) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("Negative Sculpt")
             summary = self.engine.sculptor.rebuild_negative_lora(pipe, device=self.engine.device)
             self.lora_rebuilt.emit(summary)
         except Exception as exc:
@@ -427,9 +435,7 @@ class MirrorWorker(QObject):
     @Slot()
     def probe_activations(self) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load an image or video model first.")
+            pipe = self._require_local_pipe("Prompt Activation Probe")
             st = self.engine.get_status()
             rep = probe_model_text_activations(
                 pipe,
@@ -508,7 +514,9 @@ class MagicMirrorWindow(QMainWindow):
         self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
         self._busy = False
         self._pending_post_load_cb: Callable[[], None] | None = None
+        self._pending_select_model_path: str = ""
         self._guard_dialog: SystemGuardDialog | None = None
+        self._model_hub_dialog: ModelHubDialog | None = None
         self._tab_specs: list[TabSpec] = []
         self._tab_by_id: dict[str, BaseWorkspaceTab] = {}
         self._active_tab_idx: int = -1
@@ -621,12 +629,26 @@ class MagicMirrorWindow(QMainWindow):
         self.lbl_active_model = QLabel("No model loaded yet")
         self.lbl_active_model.setObjectName("CardSub")
 
+        self.btn_get_models = QPushButton("⬇ Get Models")
+        self.btn_get_models.setObjectName("TealBtn")
+        self.btn_get_models.setToolTip(
+            "Download free no-sign-up models (Hugging Face, ModelScope, Civitai, OpenModelDB) or use Free Hosted Cloud"
+        )
+        self.btn_get_models.clicked.connect(lambda: self._show_model_hub_dialog(ModelHubDialog.TAB_QUICK_DOWNLOAD))
+
         self.pill_health = QPushButton("🛡 Guard Active ▾")
         self.pill_health.setObjectName("GuardPillBtn")
         self.pill_health.setToolTip(
-            "Click to open System Guard & Diagnostics (live VRAM/RAM reserves, cache stats, and engine status)"
+            "Click to open VRAM Manager & System Guard (evict GPU programs, VRAM/RAM reserves, diagnostics)"
         )
         self.pill_health.clicked.connect(self._show_guard_dialog)
+
+        self.btn_evict_vram = QPushButton("🧹 Free VRAM")
+        self.btn_evict_vram.setObjectName("GhostBtn")
+        self.btn_evict_vram.setToolTip(
+            "Inspect programs holding GPU VRAM, unload Magic Mirror's model, or evict other GPU apps"
+        )
+        self.btn_evict_vram.clicked.connect(self._show_guard_dialog)
 
         self.pill_status = QLabel("Local-only · Ready")
         self.pill_status.setObjectName("StatusPill")
@@ -635,6 +657,11 @@ class MagicMirrorWindow(QMainWindow):
         self.btn_help.setObjectName("GhostBtn")
         self.btn_help.setToolTip("Model Tuning Guide, Prompt Blueprints, Weight Tools, Shortcuts & About (F1)")
         help_menu = QMenu(self)
+        help_menu.addAction(
+            "⬇ Get Free Models & Hosting Links…",
+            lambda: self._show_model_hub_dialog(ModelHubDialog.TAB_QUICK_DOWNLOAD),
+        )
+        help_menu.addSeparator()
         help_menu.addAction("📘 Model Cheat Sheet (Resolutions, CFG, CLIP/SLG)", lambda: self._show_help_dialog(HelpAboutDialog.TAB_CHEAT_SHEET))
         help_menu.addAction("✍️ Prompt Blueprints (Positive & Negative)", lambda: self._show_help_dialog(HelpAboutDialog.TAB_PROMPTS))
         help_menu.addAction("🔬 Weight Inspection Tools & CLI", lambda: self._show_help_dialog(HelpAboutDialog.TAB_TOOLS))
@@ -646,7 +673,9 @@ class MagicMirrorWindow(QMainWindow):
         tl.addWidget(brand)
         tl.addSpacing(12)
         tl.addWidget(self.lbl_active_model, 1)
+        tl.addWidget(self.btn_get_models)
         tl.addWidget(self.pill_health)
+        tl.addWidget(self.btn_evict_vram)
         tl.addWidget(self.pill_status)
         tl.addWidget(self.btn_help)
         root.addWidget(top)
@@ -700,6 +729,7 @@ class MagicMirrorWindow(QMainWindow):
         self.image_tab.cancel_requested.connect(self._cancel_active)
         self.image_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
         self.image_tab.probe_model_requested.connect(self._start_probe_activations)
+        self.image_tab.get_models_requested.connect(lambda: self._show_model_hub_dialog(ModelHubDialog.TAB_QUICK_DOWNLOAD))
         self.image_tab.toast_requested.connect(self._show_toast)
 
         # Video Generation tab
@@ -874,8 +904,57 @@ class MagicMirrorWindow(QMainWindow):
     def _show_shortcuts_dialog(self) -> None:
         self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT)
 
+    def _show_model_hub_dialog(self, initial_tab: int = ModelHubDialog.TAB_QUICK_DOWNLOAD) -> None:
+        dlg = ModelHubDialog(self, initial_tab=initial_tab)
+        dlg.models_changed.connect(self._on_hub_models_changed)
+        dlg.use_hosted_requested.connect(self._on_use_hosted_from_hub)
+        self._model_hub_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._model_hub_dialog = None
+
+    def _on_hub_models_changed(self, saved_path: str) -> None:
+        if saved_path:
+            self._pending_select_model_path = saved_path
+        self._rescan_local_assets()
+
+    def _on_use_hosted_from_hub(self, hosted_id: str) -> None:
+        self.switch_to_tab("image_gen")
+        if self.image_tab.select_model_by_id(hosted_id):
+            self._start_load_model(hosted_id, "auto", None, None, True)
+
+    def _rescan_local_assets(self) -> None:
+        if hasattr(self, "_discovery_thread") and self._discovery_thread.isRunning():
+            return
+        self._set_status_text("Rescanning local models…")
+        self._discovery_thread = _AssetDiscoveryThread(self.engine.list_local_assets, self)
+        self._discovery_thread.assets_ready.connect(self._on_local_assets_ready)
+        self._discovery_thread.start()
+
+    def _unload_current_model(self) -> dict[str, Any] | None:
+        if self._busy:
+            self._cancel_active()
+            if getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
+                raise RuntimeError("A generation or model load is still winding down. Wait a moment and try again.")
+        st = self.engine.unload_model()
+        self.lbl_active_model.setText("No model loaded yet")
+        self._refresh_hw_pill()
+        return st
+
+    def _on_vram_evicted(self, summary: str) -> None:
+        self._refresh_hw_pill()
+        if summary:
+            self._show_toast(f"🧹 {summary}", duration_ms=4200)
+
     def _show_guard_dialog(self) -> None:
-        dlg = SystemGuardDialog(self.engine, self.guard, parent=self)
+        dlg = SystemGuardDialog(
+            self.engine,
+            self.guard,
+            parent=self,
+            unload_model_cb=self._unload_current_model,
+        )
+        dlg.vram_changed.connect(self._on_vram_evicted)
         self._guard_dialog = dlg
         try:
             dlg.exec()
@@ -900,12 +979,19 @@ class MagicMirrorWindow(QMainWindow):
             self.pill_health.setStyleSheet(
                 "background-color:#381620; border:1px solid #ef5369; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffd0d7; font-weight:700;"
             )
+            self.btn_evict_vram.setStyleSheet(
+                "background-color:#381620; border:1px solid #ef5369; color:#ffd0d7; font-weight:700;"
+            )
         elif snap.health == "warn":
             self.pill_health.setStyleSheet(
                 "background-color:#2f2414; border:1px solid #e6a84c; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffe2a8; font-weight:600;"
             )
+            self.btn_evict_vram.setStyleSheet(
+                "background-color:#2f2414; border:1px solid #e6a84c; color:#ffe2a8; font-weight:600;"
+            )
         else:
             self.pill_health.setStyleSheet("")
+            self.btn_evict_vram.setStyleSheet("")
         if self._guard_dialog is not None:
             self._guard_dialog.update_telemetry(snap)
 
@@ -944,12 +1030,20 @@ class MagicMirrorWindow(QMainWindow):
         self.image_tab.set_local_assets(assets)
         self.video_tab.set_local_assets(assets)
         self.comic_tab.set_local_assets(assets)
+        if self._pending_select_model_path:
+            target_path = self._pending_select_model_path
+            self._pending_select_model_path = ""
+            selected = self.image_tab.select_model_by_id(target_path)
+            self.video_tab.select_model_by_id(target_path)
+            if selected:
+                self._show_toast(f"Model ready: {Path(target_path).name}")
         if not self._busy:
-            self._refresh_hw_pill()
-            st = self.engine.get_status()
-            if st.get("vram_used_gb") is None or st.get("vram_total_gb") is None:
+            if not self._refresh_hw_pill():
                 n_models = len(assets.get("models") or [])
-                self._set_status_text(f"Local-only · Ready ({n_models} models)")
+                if n_models > 0:
+                    self._set_status_text(f"Local-only · Ready ({n_models} models)")
+                else:
+                    self._set_status_text("Ready · Free Hosted or Get Models")
 
     def _set_status_error_style(self, is_error: bool) -> None:
         self.pill_status.setProperty("error", is_error)
@@ -1023,17 +1117,34 @@ class MagicMirrorWindow(QMainWindow):
             cb = lambda: self.switch_to_tab("image_gen")
         self._show_recovery_banner(rec, retry_cb=cb)
 
-    def _refresh_hw_pill(self) -> None:
-        st = self.engine.get_status()
+    def _refresh_hw_pill(self, status: dict[str, Any] | None = None) -> bool:
+        st = status if status is not None else self.engine.get_status()
         mid = st.get("model_id")
+        caps = st.get("capabilities") or {}
         if mid:
-            arch = (st.get("capabilities") or {}).get("arch", st.get("family", ""))
-            self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
+            arch = caps.get("arch", st.get("family", ""))
+            if caps.get("is_hosted") or is_hosted_model_id(str(mid)):
+                display_name = str(caps.get("short_name") or mid)
+                self.lbl_active_model.setText(f"Loaded: ☁ {display_name}  ({arch} · No Sign-Up)")
+            else:
+                self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
         else:
-            self.lbl_active_model.setText("No model loaded yet — load a model from Image or Video tab")
-        if st.get("vram_used_gb") is not None and st.get("vram_total_gb") is not None:
+            self.lbl_active_model.setText("No model loaded yet — pick a local or Free Hosted model, or click Get Models")
+        if mid and (caps.get("is_hosted") or is_hosted_model_id(str(mid))):
+            short = str(caps.get("short_name") or "Hosted")[:24]
+            self.pill_status.setText(f"☁ {short}  ·  Free Cloud")
+            return True
+        snap = self.guard.latest() if self.guard is not None else None
+        vram_used = snap.vram_used_gb if snap is not None else None
+        vram_total = snap.vram_total_gb if snap is not None else None
+        if vram_used is None or vram_total is None:
+            vram_used = st.get("vram_used_gb")
+            vram_total = st.get("vram_total_gb")
+        if vram_used is not None and vram_total is not None:
             short = Path(str(mid)).stem[:18] if mid else "Idle"
-            self.pill_status.setText(f"● {short}  ·  {st['vram_used_gb']:.1f}/{st['vram_total_gb']:.0f} GB")
+            self.pill_status.setText(f"● {short}  ·  {vram_used:.1f}/{vram_total:.0f} GB")
+            return True
+        return False
 
     def _on_tab_changed(self, idx: int) -> None:
         prev = self._active_tab_idx
@@ -1077,6 +1188,10 @@ class MagicMirrorWindow(QMainWindow):
         self._start_load_model(mid, "auto", None, None, post_load_cb=on_ready_cb)
         return False
 
+    @property
+    def _pending_auto_scan(self) -> bool:
+        return self._pending_post_load_cb is not None
+
     def _start_load_model(
         self,
         mid: str,
@@ -1090,15 +1205,22 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             return
         self._pending_post_load_cb = None
+        hosted = is_hosted_model_id(mid)
+        effective_online = bool(allow_online or hosted)
         self._last_operation = "load_model"
-        self._last_retry_cb = lambda m=mid, o=offload, t=te, v=vae: self._start_load_model(m, o, t, v)
+        self._last_retry_cb = (
+            lambda m=mid, o=offload, t=te, v=vae, ao=effective_online: self._start_load_model(m, o, t, v, ao)
+        )
         self._dismiss_recovery_banner()
-        if not self._preflight_or_notify("load_model", model_path=mid):
+        if not hosted and not self._preflight_or_notify("load_model", model_path=mid):
             self._pending_post_load_cb = None
             return
-        self._pending_post_load_cb = post_load_cb if post_load_cb is not None else self._run_background_auto_scan
+        if post_load_cb is not None:
+            self._pending_post_load_cb = post_load_cb
+        elif not hosted:
+            self._pending_post_load_cb = self._run_background_auto_scan
         self._set_busy(True)
-        self.sig_load.emit(mid, offload, te, vae, bool(allow_online))
+        self.sig_load.emit(mid, offload, te, vae, effective_online)
 
     def _start_generate(self, tab_id: str, kw: dict[str, Any]) -> None:
         if self._busy:
@@ -1109,6 +1231,10 @@ class MagicMirrorWindow(QMainWindow):
             self.video_tab._on_generate_clicked if tab_id == "video_gen" else self.image_tab.trigger_generate
         )
         self._dismiss_recovery_banner()
+        req_mid = str(kw.get("model_id") or "")
+        is_hosted = is_hosted_model_id(req_mid) or (
+            not req_mid and bool(getattr(self.engine.pipe, "is_hosted", False))
+        )
         action = "video_gen" if tab_id == "video_gen" else "image_gen"
         caps = getattr(self.engine, "capabilities", None) or {}
         spatial_stride = int(caps.get("spatial_stride", 16))
@@ -1116,7 +1242,7 @@ class MagicMirrorWindow(QMainWindow):
             sel_mid = self.video_tab.selected_model_id().lower()
             if "wan2.2" in sel_mid or "ti2v" in sel_mid:
                 spatial_stride = 32
-        if not self._preflight_or_notify(
+        if not is_hosted and not self._preflight_or_notify(
             action,
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),
@@ -1305,7 +1431,7 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(object)
     def _on_model_loaded(self, status: dict[str, Any]) -> None:
-        self._refresh_hw_pill()
+        self._refresh_hw_pill(status)
         for spec in self._tab_specs:
             spec.widget.on_model_loaded(status)
         self.sculpt_tab.refresh_view()
@@ -1313,7 +1439,6 @@ class MagicMirrorWindow(QMainWindow):
     @Slot()
     def _on_busy_done(self) -> None:
         self._set_busy(False)
-        self._refresh_hw_pill()
         cb = self._pending_post_load_cb
         self._pending_post_load_cb = None
         if cb is not None and getattr(self.engine, "pipe", None) is not None:
@@ -1325,6 +1450,13 @@ class MagicMirrorWindow(QMainWindow):
             msg = str(ev.get("message", "Unknown error"))
             record_diagnostic(f"stream:{target_tab}", "StreamError", msg, level="error")
             self._on_error(map_exception_to_recovery(msg, operation="generate"))
+            return
+        if ev.get("type") == "status":
+            msg = str(ev.get("message") or "")
+            if msg:
+                self._set_status_text(msg)
+            if isinstance(ev.get("status"), dict):
+                self._refresh_hw_pill(ev["status"])
             return
         if target_tab == "video_gen" or ev.get("is_video"):
             self.video_tab.handle_stream_event(ev)

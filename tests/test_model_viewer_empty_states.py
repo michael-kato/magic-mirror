@@ -1,6 +1,7 @@
 """Headless Qt tests for unified Model Viewer empty states, 3D Demo Preview pill, and auto-load."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import types
@@ -15,12 +16,13 @@ import pytest
 
 
 def _install_optional_ml_stubs() -> None:
-    if "torch" not in sys.modules:
+    if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
         torch_stub = types.ModuleType("torch")
         torch_stub.cuda = types.SimpleNamespace(
             is_available=lambda: False,
             set_per_process_memory_fraction=lambda *_a, **_kw: None,
             empty_cache=lambda: None,
+            mem_get_info=lambda *_a, **_kw: (0, 0),
         )
         torch_stub.backends = types.SimpleNamespace(
             cuda=types.SimpleNamespace(matmul=types.SimpleNamespace(allow_tf32=False)),
@@ -41,6 +43,8 @@ def _install_optional_ml_stubs() -> None:
 
         class _NNStub(types.ModuleType):
             def __getattr__(self, name: str) -> Any:
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
                 return object
 
         nn_stub = _NNStub("torch.nn")
@@ -53,13 +57,20 @@ def _install_optional_ml_stubs() -> None:
 
     class _AnyAttrModule(types.ModuleType):
         def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
             return object
 
     for mod_name in ("diffusers", "transformers", "huggingface_hub", "accelerate", "ftfy"):
-        if mod_name not in sys.modules:
-            sys.modules[mod_name] = _AnyAttrModule(mod_name)
+        if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
+            mod = _AnyAttrModule(mod_name)
+            if mod_name == "huggingface_hub":
+                mod.hf_hub_url = lambda repo_id="", filename="", **_kw: (
+                    f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+                )
+            sys.modules[mod_name] = mod
 
-    if "safetensors" not in sys.modules:
+    if "safetensors" not in sys.modules and importlib.util.find_spec("safetensors") is None:
         st_mod = types.ModuleType("safetensors")
         st_torch = types.ModuleType("safetensors.torch")
         st_torch.load_file = lambda *_a, **_kw: {}

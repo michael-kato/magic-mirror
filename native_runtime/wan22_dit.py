@@ -153,15 +153,55 @@ class WanFFN(nn.Module):
         return self.fc2(F.gelu(self.fc1(x), approximate="tanh"))
 
 
-def _expand_per_frame_mod(mod: torch.Tensor, seq_len: int) -> torch.Tensor:
+def _apply_per_frame_shift_scale(
+    x: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
     """
-    Expand per-frame modulation `(B, T, C)` -> `(B, T * S_spatial, C)` without materializing
-    huge intermediate tensors before chunking. If `mod` is `(B, 1, C)`, broadcasts natively.
+    Apply per-frame `(shift, scale)` modulation of shape `(B, T, C)` to `x` of shape
+    `(B, seq_len, C)` via 4D broadcasting over `(B, T, S_spatial, C)` without
+    materializing full-sequence modulation copies.
     """
-    if mod.shape[1] == 1 or mod.shape[1] == seq_len:
-        return mod
-    rep = seq_len // mod.shape[1]
-    return mod.repeat_interleave(rep, dim=1)
+    b, seq_len, c = x.shape
+    t = shift.shape[1]
+    if scale.shape[1] != t:
+        raise ValueError(f"shift and scale frame count mismatch: {t} vs {scale.shape[1]}")
+    if t == 1 or t == seq_len:
+        return x * (1.0 + scale) + shift
+    if t <= 0 or seq_len % t != 0:
+        raise ValueError(
+            f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
+        )
+    s_spatial = seq_len // t
+    x_4d = x.reshape(b, t, s_spatial, c)
+    out = x_4d * (1.0 + scale.unsqueeze(2)) + shift.unsqueeze(2)
+    return out.reshape(b, seq_len, c)
+
+
+def _apply_per_frame_gate_residual(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Apply per-frame gated residual `x + y * gate` in float32 via 4D broadcasting over
+    `(B, T, S_spatial, C)` without materializing full-sequence gate copies, returning
+    `x.dtype`.
+    """
+    b, seq_len, c = x.shape
+    t = gate.shape[1]
+    if t == 1 or t == seq_len:
+        return (x.float() + y.float() * gate).to(x.dtype)
+    if t <= 0 or seq_len % t != 0:
+        raise ValueError(
+            f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
+        )
+    s_spatial = seq_len // t
+    x_4d = x.float().reshape(b, t, s_spatial, c)
+    y_4d = y.float().reshape(b, t, s_spatial, c)
+    out = x_4d + y_4d * gate.unsqueeze(2)
+    return out.reshape(b, seq_len, c).to(x.dtype)
 
 
 class Wan22Block(nn.Module):
@@ -187,34 +227,27 @@ class Wan22Block(nn.Module):
         x: (B, L, C)
         e: (B, 6, C) [uniform timestep] OR (B, T, 6, C) [per-frame TI2V timestep]
         """
-        seq_len = x.shape[1]
         mod_p = self.modulation.to(device=x.device, dtype=torch.float32)
         if e.ndim == 4:
             # (B, T, 6, C) -> 6 x (B, T, C)
-            m0, m1, m2, m3, m4, m5 = (mod_p.unsqueeze(0) + e.float()).unbind(dim=2)
-            s0 = _expand_per_frame_mod(m0, seq_len)
-            sc0 = _expand_per_frame_mod(m1, seq_len)
-            g0 = _expand_per_frame_mod(m2, seq_len)
-            s1 = _expand_per_frame_mod(m3, seq_len)
-            sc1 = _expand_per_frame_mod(m4, seq_len)
-            g1 = _expand_per_frame_mod(m5, seq_len)
+            s0, sc0, g0, s1, sc1, g1 = (mod_p.unsqueeze(0) + e.float()).unbind(dim=2)
         else:
             # (B, 6, C) -> 6 x (B, 1, C)
             s0, sc0, g0, s1, sc1, g1 = (mod_p + e.float()).chunk(6, dim=1)
 
         # 1. Self-attention
-        h = (self.norm1(x) * (1.0 + sc0) + s0).to(x.dtype)
+        h = _apply_per_frame_shift_scale(self.norm1(x), s0, sc0).to(x.dtype)
         y = self.self_attn(h, freqs_cos, freqs_sin)
-        x = (x.float() + y.float() * g0).to(x.dtype)
+        x = _apply_per_frame_gate_residual(x, y, g0)
         del h, y
 
         # 2. Cross-attention
         x = x + self.cross_attn(self.norm3(x).to(x.dtype), context)
 
         # 3. Feed-forward
-        h = (self.norm2(x) * (1.0 + sc1) + s1).to(x.dtype)
+        h = _apply_per_frame_shift_scale(self.norm2(x), s1, sc1).to(x.dtype)
         y = self.ffn(h)
-        x = (x.float() + y.float() * g1).to(x.dtype)
+        x = _apply_per_frame_gate_residual(x, y, g1)
         return x
 
 
@@ -230,15 +263,12 @@ class Wan22Head(nn.Module):
         x: (B, L, C)
         t_emb: (B, C) or (B, T, C)
         """
-        seq_len = x.shape[1]
         mod_p = self.modulation.to(device=x.device, dtype=torch.float32)
         if t_emb.ndim == 3:
-            m0, m1 = (mod_p.unsqueeze(0) + t_emb.float().unsqueeze(2)).unbind(dim=2)
-            shift = _expand_per_frame_mod(m0, seq_len)
-            scale = _expand_per_frame_mod(m1, seq_len)
+            shift, scale = (mod_p.unsqueeze(0) + t_emb.float().unsqueeze(2)).unbind(dim=2)
         else:
             shift, scale = (mod_p + t_emb.float().unsqueeze(1)).chunk(2, dim=1)
-        h = (self.norm(x) * (1.0 + scale) + shift).to(x.dtype)
+        h = _apply_per_frame_shift_scale(self.norm(x), shift, scale).to(x.dtype)
         return self.head(h)
 
 
