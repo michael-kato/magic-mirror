@@ -333,7 +333,7 @@ class SpatialAttentionCapture:
         self._accum: np.ndarray | None = None  # [batch, seq_k, map_size, map_size]
         self._count: int = 0
 
-    def __enter__(self) -> "SpatialAttentionCapture":
+    def __enter__(self) -> SpatialAttentionCapture:
         layers = discover_cross_attn_layers(self.pipe)
         # Sample up to 10 middle/representative layers to keep overhead negligible
         if len(layers) > 10:

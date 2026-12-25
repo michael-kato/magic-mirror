@@ -17,9 +17,10 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 
 @dataclass
@@ -133,7 +134,7 @@ def _discover_drm_gpu_device() -> tuple[Path | None, Path | None]:
 def _read_proc_meminfo() -> dict[str, float]:
     out: dict[str, float] = {}
     try:
-        with open("/proc/meminfo", "r", encoding="ascii") as f:
+        with open("/proc/meminfo", encoding="ascii") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 2 and parts[0].endswith(":"):
