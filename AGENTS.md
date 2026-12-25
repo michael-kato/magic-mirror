@@ -33,7 +33,7 @@ Two modules historically exported `MODEL_PRESETS` with incompatible schemas. Alw
 
 ## Subsystem Map
 
-### Root Modules (17)
+### Root Modules (16)
 
 | Domain | Modules | Responsibility |
 | --- | --- | --- |
@@ -42,9 +42,11 @@ Two modules historically exported `MODEL_PRESETS` with incompatible schemas. Alw
 | **Interpretability & Prompting** | `xray.py`, `reverse_lens.py`, `model_atlas.py`, `model_forensics.py`, `prompt_probe.py` | Cross-attention X-Ray & `NegativeLoRASculptor`; weight-space SVD `decode_model_dictionary`; 3D `EmbeddingAtlas`; `.safetensors`/live checkpoint forensics; text-activation probing & `PROMPT_FAMILY_PRESETS`. |
 | **3D Visualization** | `brain3d.py` | `Embedding3DCanvas` interactive PySide6 3D viewport for atlas heatmaps, concept galaxies, and Brain X-Ray. |
 | **Help Dialog** | `help_guide.py` | In-app Help, tuning cheat sheet, prompt blueprints, shortcuts, and About dialog (backed by `assets/help/`). |
-| **Runtime Infrastructure** | `device_config.py`, `gpu_accel.py`, `logging_utils.py`, `resource_guard.py`, `error_recovery.py` | Explicit CPU/CUDA/MPS execution mode resolution (`MAGIC_MIRROR_DEVICE`, `--cpu`, `--device`); ROCm/CUDA env & PyTorch backend setup (call `configure_gpu_env()` before importing `torch`); quiet logging & diagnostics; cross-platform VRAM/RAM watchdog & eviction guards; plain-language error recovery mapping. |
+| **Runtime Infrastructure** | `device_config.py`, `gpu_accel.py`, `logging_utils.py`, `error_recovery.py` | Explicit CPU/CUDA/MPS execution mode resolution (`MAGIC_MIRROR_DEVICE`, `--cpu`, `--device`); ROCm/CUDA env & PyTorch backend setup (call `configure_gpu_env()` before importing `torch`); quiet logging & diagnostics; plain-language error recovery mapping. |
 
 ### Packages & Directories
+
+- **`resource_guard/`** (cross-platform VRAM/RAM telemetry, preflight policy, watchdog & GPU process eviction): `__init__.py` (public facade), `models.py`, `telemetry.py`, `policy.py`, `watchdog.py`, `eviction.py`.
 
 - **`assets/`** (static UI stylesheets & help HTML): `__init__.py`, `magic_mirror.qss` (tokenized dark-studio theme template), `help/help.css`, `help/model_cheat_sheet.html`, `help/prompt_blueprints.html`, `help/inspection_tools.html`, `help/about.html`.
 - **`tabs/`** (modular PySide6 workspace tabs & shared UI): `__init__.py`, `common.py`, `export_service.py`, `widgets.py`, `image_tab.py`, `video_tab.py`, `comic_tab.py`, `model_viewer_tab.py`, `sculpt_tab.py`, `model_insights.py`, `guard_dialog.py`, `model_hub_dialog.py`.

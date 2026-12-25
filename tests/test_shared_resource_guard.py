@@ -404,3 +404,87 @@ def test_sample_wan22_video_streaming_skips_watchdog_when_guard_disabled() -> No
         emit_video_preview=lambda *_a: None,
     )
     assert out.shape == (1, 48, 2, 16, 16)
+
+
+def test_package_facade_monkeypatch_routing_and_isolation(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # 1) Monkeypatching resource_guard._discover_drm_gpu_device and _read_proc_meminfo routes into ResourceGuard
+    fake_dev = tmp_path / "card0" / "device"
+    fake_dev.mkdir(parents=True)
+    gib = 1024**3
+    (fake_dev / "mem_info_vram_total").write_text(str(16 * gib), encoding="ascii")
+    (fake_dev / "mem_info_vram_used").write_text(str(4 * gib), encoding="ascii")
+    (fake_dev / "mem_info_gtt_total").write_text(str(16 * gib), encoding="ascii")
+    (fake_dev / "mem_info_gtt_used").write_text(str(0), encoding="ascii")
+    (fake_dev / "gpu_busy_percent").write_text("15", encoding="ascii")
+
+    discover_calls = 0
+    meminfo_calls = 0
+
+    def _fake_discover() -> tuple[Path, None]:
+        nonlocal discover_calls
+        discover_calls += 1
+        return fake_dev, None
+
+    def _fake_meminfo() -> dict[str, float]:
+        nonlocal meminfo_calls
+        meminfo_calls += 1
+        return {"MemTotal": 64.0, "MemAvailable": 48.0, "SwapTotal": 8.0, "SwapFree": 8.0}
+
+    monkeypatch.setattr(resource_guard, "_discover_drm_gpu_device", _fake_discover)
+    monkeypatch.setattr(resource_guard, "_read_proc_meminfo", _fake_meminfo)
+
+    guard = ResourceGuard(GuardPolicy(enabled=True, min_vram_free_gb=2.5, process_vram_fraction=0.72))
+    snap = guard.sample_now()
+    assert discover_calls == 1
+    assert meminfo_calls >= 2
+    assert snap.vram_total_gb == pytest.approx(16.0)
+    assert snap.vram_free_gb == pytest.approx(12.0)
+    assert snap.ram_avail_gb == pytest.approx(48.0)
+
+    # 2) Monkeypatching resource_guard.apply_safe_vram_ceiling routes into MemoryWatchdogContext
+    ceiling_calls: list[tuple[float, float]] = []
+
+    def _fake_ceiling(fraction: float = 0.75, reserve_gb: float = 2.5) -> bool:
+        ceiling_calls.append((fraction, reserve_gb))
+        return True
+
+    monkeypatch.setattr(resource_guard, "apply_safe_vram_ceiling", _fake_ceiling)
+    set_shared_guard(guard)
+    assert resource_guard._SHARED_GUARD is guard
+    with MemoryWatchdogContext(cancel_event=threading.Event(), context="hook_test", check_gpu=True):
+        pass
+    assert ceiling_calls == [(0.72, 2.5)]
+
+    # 3) resource_guard/eviction.py has no runtime import dependency from policy or watchdog
+    eviction_path = Path(resource_guard.__file__).resolve().parent / "eviction.py"
+    tree = ast.parse(eviction_path.read_text(encoding="utf-8"))
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_modules.add(alias.name)
+    assert "policy" not in imported_modules
+    assert "watchdog" not in imported_modules
+    assert "resource_guard.policy" not in imported_modules
+    assert "resource_guard.watchdog" not in imported_modules
+
+    # 4) Importing resource_guard in a fresh interpreter never imports torch
+    repo_root = Path(resource_guard.__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, resource_guard; assert 'torch' not in sys.modules"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
