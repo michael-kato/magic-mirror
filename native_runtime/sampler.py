@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from resource_guard import MemoryWatchdogContext, emergency_release_memory
+from resource_guard import MemoryWatchdogContext, ResourceGuard, emergency_release_memory
 
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
 
@@ -86,6 +86,7 @@ def sample_flow_streaming(
     multiplier: float = 1.0,
     liteca_mode: str = "balanced",
     liteca_config: LiteCaConfig | None = None,
+    guard: ResourceGuard | None = None,
 ) -> torch.Tensor:
     """
     Run pure-PyTorch flow-matching sampling at native target resolution with full CFG
@@ -143,8 +144,7 @@ def sample_flow_streaming(
             cancel_event=cancel_event,
             context="cosmos_image",
             check_gpu=(device.type == "cuda"),
-            vram_fraction=0.75,
-            vram_reserve_gb=2.5,
+            guard=guard,
         ) as watchdog, torch.inference_mode():
             if cancel_event.is_set():
                 if watchdog.abort_reason:

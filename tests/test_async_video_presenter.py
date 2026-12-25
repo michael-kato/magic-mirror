@@ -408,14 +408,19 @@ def test_run_wan22_video_stream_async_no_sync_cpu_on_denoising_thread() -> None:
     with (
         patch.object(backend_mod, "apply_safe_vram_ceiling"),
         patch.object(backend_mod, "protect_host_from_oom", return_value=True),
-        patch.object(backend_mod, "ResourceGuard") as mock_guard,
+        patch.object(backend_mod, "get_shared_guard") as mock_get_guard,
         patch.object(backend_mod, "latent_video_to_rgb_48ch_u8_gpu", side_effect=_fake_latent_preview),
         patch.object(backend_mod, "sample_wan22_video_streaming", side_effect=_fake_sampler),
         patch.object(backend_mod.torch, "empty", side_effect=_fake_empty),
         patch.object(backend_mod.torch.cuda, "Event", side_effect=lambda: _FakeCudaEvent([])),
         patch.object(backend_mod.torch.cuda, "empty_cache"),
     ):
-        mock_guard.return_value.check_preflight.return_value = SimpleNamespace(allowed=True, reason="", suggestion="")
+        mock_get_guard.return_value.policy = SimpleNamespace(
+            enabled=True,
+            process_vram_fraction=0.75,
+            min_vram_free_gb=2.5,
+        )
+        mock_get_guard.return_value.check_preflight.return_value = SimpleNamespace(allowed=True, reason="", suggestion="")
         final_videos, done_steps = _run_wan22_video_stream(
             facade=facade,  # type: ignore[arg-type]
             caps={},

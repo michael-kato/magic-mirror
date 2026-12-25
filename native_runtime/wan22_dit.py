@@ -24,11 +24,13 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from resource_guard import (
     MemoryWatchdogContext,
+    ResourceGuard,
     apply_safe_vram_ceiling,
     assert_memory_safe,
     assert_ram_for_file,
     compute_video_token_count,
     get_safe_video_token_limit,
+    get_shared_guard,
 )
 
 from .gguf_loader import (
@@ -645,6 +647,7 @@ def sample_wan22_video_streaming(
     cond_frame0_lat_in: torch.Tensor | None = None,
     sampler_name: str = "euler",
     shift: float = 5.0,
+    guard: ResourceGuard | None = None,
 ) -> torch.Tensor:
     """
     Pure-PyTorch Flow-Matching sampler for Wan 2.2 TI2V-5B (T2V & I2V).
@@ -657,17 +660,21 @@ def sample_wan22_video_streaming(
     t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
     lh, lw = height // 16, width // 16
 
-    if device.type == "cuda":
-        apply_safe_vram_ceiling(0.78, reserve_gb=2.2)
+    active_guard = guard if guard is not None else get_shared_guard()
+    if device.type == "cuda" and active_guard.policy.enabled:
+        apply_safe_vram_ceiling(
+            active_guard.policy.process_vram_fraction,
+            reserve_gb=active_guard.policy.min_vram_free_gb,
+        )
         n_tokens = compute_video_token_count(width, height, num_frames, spatial_stride=32) * max(1, batch_size)
-        max_tokens = get_safe_video_token_limit()
+        max_tokens = get_safe_video_token_limit(default_16g=active_guard.policy.max_safe_video_tokens_16g)
         if n_tokens > max_tokens:
             raise RuntimeError(
                 f"Blocked Wan 2.2 video generation ({num_frames}f @ {width}×{height}, batch={batch_size} -> "
                 f"{n_tokens:,} 3D tokens > safe GPU limit {max_tokens:,}). "
                 f"Lower resolution or frames to stay safely within 16 GB GPU limits."
             )
-        assert_memory_safe("wan22_video_preflight")
+        assert_memory_safe("wan22_video_preflight", guard=active_guard)
 
     sigmas = build_wan22_sigmas(steps, shift=shift)
     x = _make_seeded_noise((batch_size, 48, t_lat, lh, lw), seeds, offset=0).to(device=device, dtype=torch.float32)
@@ -692,12 +699,19 @@ def sample_wan22_video_streaming(
     prev_sigma: float | None = None
     use_heun_like = sampler_name in ("res_multistep", "dpmpp_2m", "unipc")
 
-    with MemoryWatchdogContext("wan22_video_sampling"):
+    with MemoryWatchdogContext(
+        cancel_event=cancel_event,
+        context="wan22_video_sampling",
+        check_gpu=(device.type == "cuda"),
+        guard=active_guard,
+    ) as watchdog:
         for i in range(steps):
             if cancel_event.is_set():
+                if watchdog.abort_reason:
+                    raise RuntimeError(watchdog.abort_reason)
                 raise CancelledError("Cancelled by user")
             if device.type == "cuda":
-                assert_memory_safe(f"wan22_step_{i}")
+                assert_memory_safe(f"wan22_step_{i}", guard=active_guard)
 
             sig = float(sigmas[i])
             sig_next = float(sigmas[i + 1])
@@ -723,6 +737,8 @@ def sample_wan22_video_streaming(
                     emit_video_preview(x0_half.detach(), i + 0.5, "cfg½", width, height)
 
                 if cancel_event.is_set():
+                    if watchdog.abort_reason:
+                        raise RuntimeError(watchdog.abort_reason)
                     raise CancelledError("Cancelled by user")
 
                 with torch.inference_mode():

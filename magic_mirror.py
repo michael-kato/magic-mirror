@@ -67,7 +67,14 @@ from model_atlas import (
     build_or_load_embedding_atlas,
     query_embedding_atlas,
 )
-from resource_guard import GuardPolicy, ResourceGuard, ResourceSnapshot, protect_host_from_oom, apply_safe_vram_ceiling
+from resource_guard import (
+    GuardPolicy,
+    ResourceGuard,
+    ResourceSnapshot,
+    apply_safe_vram_ceiling,
+    protect_host_from_oom,
+    set_shared_guard,
+)
 from reverse_lens import (
     ConceptGalaxyLayout,
     ModelDictionaryResult,
@@ -501,7 +508,12 @@ class MagicMirrorWindow(QMainWindow):
         self.setMinimumSize(1160, 720)
 
         self.guard = ResourceGuard(GuardPolicy())
-        apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
+        set_shared_guard(self.guard)
+        if self.guard.policy.enabled:
+            apply_safe_vram_ceiling(
+                self.guard.policy.process_vram_fraction,
+                reserve_gb=self.guard.policy.min_vram_free_gb,
+            )
 
         self.engine = DiffusionEngine()
         self._local_assets: dict[str, Any] = {
@@ -1176,7 +1188,9 @@ class MagicMirrorWindow(QMainWindow):
         effective_online = bool(allow_online or hosted)
         self._last_operation = "load_model"
         self._last_retry_cb = (
-            lambda m=mid, o=offload, t=te, v=vae, ao=effective_online: self._start_load_model(m, o, t, v, ao)
+            lambda m=mid, o=offload, t=te, v=vae, ao=effective_online: self._start_load_model(
+                m, o, t, v, allow_online=ao
+            )
         )
         self._dismiss_recovery_banner()
         if not hosted and not self._preflight_or_notify("load_model", model_path=mid):

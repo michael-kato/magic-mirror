@@ -27,7 +27,13 @@ os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
 from logging_utils import log_warning
 from prompt_probe import get_family_presets
-from resource_guard import ResourceGuard, apply_safe_vram_ceiling, assert_memory_safe, protect_host_from_oom
+from resource_guard import (
+    ResourceGuard,
+    apply_safe_vram_ceiling,
+    assert_memory_safe,
+    get_shared_guard,
+    protect_host_from_oom,
+)
 
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .qwen3 import Qwen3TextEncoder, load_qwen3_encoder
@@ -1450,11 +1456,23 @@ def run_native_stream(
     mask_pil: Image.Image | None,
     cancel_event: Any,
     emit: Callable[[dict[str, Any]], None],
+    guard: ResourceGuard | None = None,
 ) -> tuple[list[Any], int]:
     """Run pure-PyTorch Cosmos Image or Wan 2.2 TI2V-5B with live streaming."""
     if facade.is_wan22_video:
         return _run_wan22_video_stream(
-            facade, caps, req, prompts, labels, seeds, width, height, input_pil, cancel_event, emit
+            facade,
+            caps,
+            req,
+            prompts,
+            labels,
+            seeds,
+            width,
+            height,
+            input_pil,
+            cancel_event,
+            emit,
+            guard=guard,
         )
     width = max(256, (width // 16) * 16)
     height = max(256, (height // 16) * 16)
@@ -1651,6 +1669,7 @@ def run_native_stream(
             denoise_strength=denoise_strength,
             shift=3.0,
             multiplier=1.0,
+            guard=guard,
         )
     except CancelledError:
         presenter.flush()
@@ -1690,6 +1709,7 @@ def _run_wan22_video_stream(
     input_pil: Image.Image | None,
     cancel_event: Any,
     emit: Callable[[dict[str, Any]], None],
+    guard: ResourceGuard | None = None,
 ) -> tuple[list[list[Image.Image]], int]:
     """
     Standalone pure-PyTorch Wan 2.2 TI2V-5B streaming loop:
@@ -1706,9 +1726,14 @@ def _run_wan22_video_stream(
     num_frames = ((num_frames - 1) // 4) * 4 + 1
 
     protect_host_from_oom()
+    active_guard = guard if guard is not None else get_shared_guard()
     if facade.device.type == "cuda":
-        apply_safe_vram_ceiling(0.78, reserve_gb=2.2)
-        dec_guard = ResourceGuard().check_preflight(
+        if active_guard.policy.enabled:
+            apply_safe_vram_ceiling(
+                active_guard.policy.process_vram_fraction,
+                reserve_gb=active_guard.policy.min_vram_free_gb,
+            )
+        dec_guard = active_guard.check_preflight(
             "video_gen",
             model_loaded=True,
             width=width,
@@ -1820,6 +1845,7 @@ def _run_wan22_video_stream(
             cond_frame0_lat_in=cond_frame0_lat_in,
             sampler_name=str(getattr(req, "scheduler", "euler") or "euler"),
             shift=5.0,
+            guard=active_guard,
         )
     except CancelledError:
         presenter.flush(drop_pending=True)
