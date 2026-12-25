@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import MODEL_PRESETS
+from engine import CATALOG_MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
@@ -460,8 +460,8 @@ class VideoGenTab(BaseWorkspaceTab):
         if self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
-            hf_vid = [p for p in MODEL_PRESETS if is_video_model_meta(p)]
-            hf_other = [p for p in MODEL_PRESETS if not is_video_model_meta(p)]
+            hf_vid = [p for p in CATALOG_MODEL_PRESETS if is_video_model_meta(p)]
+            hf_other = [p for p in CATALOG_MODEL_PRESETS if not is_video_model_meta(p)]
             for preset in hf_vid + hf_other:
                 self._preset_by_id[preset["id"]] = preset
                 self.combo_model.addItem(f"[HF] {preset['name']}", preset["id"])
@@ -494,7 +494,7 @@ class VideoGenTab(BaseWorkspaceTab):
         data = str(self.combo_model.currentData() or "")
         if data == "__custom__":
             return True
-        return any(p["id"] == data for p in MODEL_PRESETS)
+        return any(p["id"] == data for p in CATALOG_MODEL_PRESETS)
 
     def set_prompt(self, text: str) -> None:
         self.edit_prompt.setText(text)

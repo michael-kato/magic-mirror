@@ -1,3 +1,5 @@
+"""Weight-space Reverse Model Dictionary that decodes diffusion cross-attention `W_K`/`W_V` axes via SVD against `VISUAL_CONCEPT_ATLAS`, categorizes discovered visual concepts, and computes 3D concept galaxy layouts for interactive exploration."""
+
 from __future__ import annotations
 
 import math

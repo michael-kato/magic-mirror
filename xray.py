@@ -1,3 +1,5 @@
+"""Cross-attention interpretability and negative concept sculpting utilities providing Brain X-Ray head/layer scanning (`scan_concept_xray`), live spatial cross-attention capture (`SpatialAttentionCapture`), and closed-form negative concept LoRA sculpting (`NegativeLoRASculptor`)."""
+
 from __future__ import annotations
 
 import inspect

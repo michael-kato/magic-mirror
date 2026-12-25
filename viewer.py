@@ -90,7 +90,7 @@ from PySide6.QtWidgets import (
 )
 
 from native_runtime import backend as local_backend
-from engine import DiffusionEngine, GenerateRequest, MODEL_PRESETS
+from engine import CATALOG_MODEL_PRESETS, DiffusionEngine, GenerateRequest
 from reverse_lens import HeadDictionaryEntry, ModelDictionaryResult, decode_model_dictionary
 from xray import (
     ConceptXRayResult,
@@ -1839,7 +1839,7 @@ class MainWindow(QMainWindow):
         if combined_local:
             self.combo_model.insertSeparator(self.combo_model.count())
             self._has_local_separator = True
-        for preset in MODEL_PRESETS:
+        for preset in CATALOG_MODEL_PRESETS:
             self._preset_by_id[preset["id"]] = preset
             self.combo_model.addItem(preset["name"], preset["id"])
         self.combo_model.addItem("Custom HuggingFace Repo ID...", "__custom__")
@@ -1990,7 +1990,7 @@ class MainWindow(QMainWindow):
             self.combo_model.insertSeparator(self.combo_model.count())
             self._has_local_separator = True
 
-        for preset in MODEL_PRESETS:
+        for preset in CATALOG_MODEL_PRESETS:
             self._preset_by_id[preset["id"]] = preset
             self.combo_model.addItem(preset["name"], preset["id"])
         self.combo_model.addItem("Custom HuggingFace Repo ID...", "__custom__")

@@ -57,7 +57,7 @@ GENERIC_DEFAULT_NEG = (
 )
 
 
-MODEL_PRESETS: dict[str, dict[str, Any]] = {
+PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
     "cosmos_video": {
         "prompt_style": "Natural descriptive prose (1–3 sentences describing physical motion, subject, lighting & camera).",
         "default_negative": COSMOS_OFFICIAL_NEG,
@@ -294,22 +294,25 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Backward-compatible alias for external callers; prefer PROMPT_FAMILY_PRESETS.
+MODEL_PRESETS = PROMPT_FAMILY_PRESETS
+
 
 def get_family_presets(family: str) -> dict[str, Any]:
     fam = (family or "custom").lower()
-    if fam in MODEL_PRESETS:
-        return MODEL_PRESETS[fam]
+    if fam in PROMPT_FAMILY_PRESETS:
+        return PROMPT_FAMILY_PRESETS[fam]
     if "anima" in fam or "cosmos_image" in fam:
-        return MODEL_PRESETS["cosmos_image"]
+        return PROMPT_FAMILY_PRESETS["cosmos_image"]
     if "cosmos" in fam:
-        return MODEL_PRESETS["cosmos_video"]
+        return PROMPT_FAMILY_PRESETS["cosmos_video"]
     if "wan" in fam:
-        return MODEL_PRESETS["wan"]
+        return PROMPT_FAMILY_PRESETS["wan"]
     if "krea" in fam:
-        return MODEL_PRESETS["krea2"]
+        return PROMPT_FAMILY_PRESETS["krea2"]
     if "sdxl" in fam:
-        return MODEL_PRESETS["sdxl"]
-    return MODEL_PRESETS["custom"]
+        return PROMPT_FAMILY_PRESETS["sdxl"]
+    return PROMPT_FAMILY_PRESETS["custom"]
 
 
 # ---------------------------------------------------------------------------
