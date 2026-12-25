@@ -549,26 +549,6 @@ class DiffusionEngine:
                 last_exc = exc
         raise RuntimeError(f"Failed to export video to {out_str}: {last_exc}") from last_exc
 
-    def search_class_labels(self, query: str, limit: int = 24) -> list[dict[str, Any]]:
-        pipe = self.pipe
-        labels_map = getattr(pipe, "labels", None)
-        if not isinstance(labels_map, dict):
-            return []
-        q = query.strip().lower()
-        results: list[tuple[int, str, int]] = []
-        for name, idx in labels_map.items():
-            nl = name.lower()
-            if not q:
-                results.append((0, name, int(idx)))
-            elif nl == q or str(idx) == q:
-                results.append((0, name, int(idx)))
-            elif nl.startswith(q):
-                results.append((1, name, int(idx)))
-            elif q in nl:
-                results.append((2, name, int(idx)))
-        results.sort(key=lambda t: (t[0], len(t[1]), t[2]))
-        return [{"name": n, "id": i} for _, n, i in results[:limit]]
-
     def cancel(self) -> None:
         self._cancel_event.set()
         pipe = self.pipe

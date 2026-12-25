@@ -20,28 +20,6 @@ def _make_stub_class(name: str) -> type:
     return type(name, (), {"__init__": lambda self, *args, **kwargs: None})
 
 
-def _make_qt_module(mod_name: str) -> types.ModuleType:
-    mod = types.ModuleType(mod_name)
-    cache: dict[str, Any] = {}
-
-    def __getattr__(attr: str) -> Any:
-        if attr in cache:
-            return cache[attr]
-        if attr == "Signal":
-            val: Any = lambda *args, **kwargs: MagicMock()
-        elif attr == "Slot":
-            val = lambda *args, **kwargs: (lambda fn: fn)
-        elif attr == "Qt":
-            val = MagicMock()
-        else:
-            val = _make_stub_class(attr)
-        cache[attr] = val
-        return val
-
-    mod.__getattr__ = __getattr__  # type: ignore[method-assign]
-    return mod
-
-
 def _make_torch_stub() -> types.ModuleType:
     torch_mod = types.ModuleType("torch")
 
@@ -124,19 +102,6 @@ def _make_missing_dep_stubs() -> dict[str, types.ModuleType]:
             mod.__getattr__ = _submod_getattr  # type: ignore[method-assign]
             stubs[submod] = mod
 
-    if importlib.util.find_spec("PySide6") is None:
-        pyside = types.ModuleType("PySide6")
-        qt_core = _make_qt_module("PySide6.QtCore")
-        qt_gui = _make_qt_module("PySide6.QtGui")
-        qt_widgets = _make_qt_module("PySide6.QtWidgets")
-        pyside.QtCore = qt_core  # type: ignore[attr-defined]
-        pyside.QtGui = qt_gui  # type: ignore[attr-defined]
-        pyside.QtWidgets = qt_widgets  # type: ignore[attr-defined]
-        stubs["PySide6"] = pyside
-        stubs["PySide6.QtCore"] = qt_core
-        stubs["PySide6.QtGui"] = qt_gui
-        stubs["PySide6.QtWidgets"] = qt_widgets
-
     return stubs
 
 
@@ -147,113 +112,6 @@ def _import_native_backend() -> types.ModuleType:
     with patch.dict(sys.modules, stubs):
         sys.modules.pop("native_runtime.backend", None)
         return importlib.import_module("native_runtime.backend")
-
-
-def _import_viewer_module() -> types.ModuleType:
-    stubs = _make_missing_dep_stubs()
-    if importlib.util.find_spec("torch") is None:
-        for mod_name in ("engine", "reverse_lens", "xray"):
-            mod = types.ModuleType(mod_name)
-            mod.__getattr__ = lambda attr: MagicMock()  # type: ignore[method-assign]
-            stubs[mod_name] = mod
-    if not stubs:
-        return importlib.import_module("viewer")
-    with patch.dict(sys.modules, stubs):
-        sys.modules.pop("viewer", None)
-        return importlib.import_module("viewer")
-
-
-class TestViewerDiscoverLocalAssetsFallback(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.viewer_mod = _import_viewer_module()
-
-    def _make_dummy_viewer(self, engine: Any) -> Any:
-        dummy = types.SimpleNamespace(engine=engine)
-        dummy._discover_local_assets = types.MethodType(
-            self.viewer_mod.MainWindow._discover_local_assets, dummy
-        )
-        return dummy
-
-    def test_uses_engine_list_local_assets_when_available(self) -> None:
-        expected = {
-            "models": [{"name": "cosmos-img"}],
-            "text_encoders": ["qwen.safetensors"],
-            "vaes": ["wan_vae.safetensors"],
-            "native_runtime": True,
-        }
-        engine = MagicMock()
-        engine.list_local_assets.return_value = expected
-        dummy = self._make_dummy_viewer(engine)
-
-        with patch.object(self.viewer_mod.local_backend, "discover_local_models") as mock_discover:
-            result = dummy._discover_local_assets()
-
-        self.assertEqual(result, expected)
-        mock_discover.assert_not_called()
-
-    def test_falls_back_to_local_backend_when_engine_lacks_method(self) -> None:
-        fallback_assets = {
-            "models": [{"name": "local-cosmos"}],
-            "text_encoders": ["qwen_3_06b_base.safetensors"],
-            "vaes": ["qwen_image_vae.safetensors"],
-        }
-        dummy = self._make_dummy_viewer(object())
-
-        with patch.object(
-            self.viewer_mod.local_backend,
-            "discover_local_models",
-            return_value=fallback_assets,
-        ) as mock_discover:
-            result = dummy._discover_local_assets()
-
-        self.assertEqual(result, fallback_assets)
-        mock_discover.assert_called_once_with()
-
-    def test_falls_back_to_local_backend_when_engine_raises(self) -> None:
-        fallback_assets = {
-            "models": [],
-            "text_encoders": ["qwen.safetensors"],
-            "vaes": [],
-        }
-        engine = MagicMock()
-        engine.list_local_assets.side_effect = RuntimeError("engine scan error")
-        dummy = self._make_dummy_viewer(engine)
-
-        with (
-            patch.object(self.viewer_mod, "log_warning") as mock_warn,
-            patch.object(
-                self.viewer_mod.local_backend,
-                "discover_local_models",
-                return_value=fallback_assets,
-            ) as mock_discover,
-        ):
-            result = dummy._discover_local_assets()
-
-        self.assertEqual(result, fallback_assets)
-        mock_discover.assert_called_once_with()
-        mock_warn.assert_called_once_with("local asset scan failed")
-
-    def test_returns_empty_asset_dict_when_both_discovery_paths_fail(self) -> None:
-        engine = MagicMock()
-        engine.list_local_assets.side_effect = RuntimeError("engine scan error")
-        dummy = self._make_dummy_viewer(engine)
-
-        with (
-            patch.object(self.viewer_mod, "log_warning") as mock_warn,
-            patch.object(
-                self.viewer_mod.local_backend,
-                "discover_local_models",
-                side_effect=OSError("disk error"),
-            ),
-        ):
-            result = dummy._discover_local_assets()
-
-        self.assertEqual(
-            result,
-            {"models": [], "text_encoders": [], "vaes": []},
-        )
-        self.assertEqual(mock_warn.call_count, 2)
 
 
 class TestNativeBackendCompileWarning(unittest.TestCase):
