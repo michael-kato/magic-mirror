@@ -35,7 +35,9 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -44,10 +46,11 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
-    QDoubleSpinBox,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -658,9 +661,21 @@ class MagicMirrorWindow(QMainWindow):
         self._toast_timer.start(duration_ms)
 
     def _is_typing_focus(self) -> bool:
-        return isinstance(QApplication.focusWidget(), (QLineEdit, QSpinBox, QDoubleSpinBox))
+        w = QApplication.focusWidget()
+        if w is None:
+            return False
+        if isinstance(w, (QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox)):
+            return not w.isReadOnly()
+        if isinstance(w, QComboBox):
+            if not w.isEditable():
+                return False
+            line_edit = w.lineEdit()
+            return line_edit is None or not line_edit.isReadOnly()
+        return False
 
     def _setup_shortcuts(self) -> None:
+        self._shortcuts: dict[str, QShortcut] = {}
+
         def bind(seq: str, fn: Any, skip_if_typing: bool = False) -> None:
             sc = QShortcut(QKeySequence(seq), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
@@ -668,19 +683,20 @@ class MagicMirrorWindow(QMainWindow):
                 sc.activated.connect(lambda f=fn: None if self._is_typing_focus() else f())
             else:
                 sc.activated.connect(fn)
+            self._shortcuts[seq] = sc
 
         for idx in range(6):
             bind(f"Ctrl+{idx + 1}", lambda i=idx: self.tabs.setCurrentIndex(i) if i < self.tabs.count() else None)
         bind("Ctrl+Return", self._shortcut_generate)
-        bind("Ctrl+R", self.image_tab.trigger_next_seeds)
-        bind("Ctrl+D", self._handoff_compare_in_image)
-        bind("Ctrl+Z", self._on_undo_sculpt)
-        bind("Ctrl+S", self.image_tab.save_png)
-        bind("Ctrl+F", lambda: (self.switch_to_tab("model_viewer"), self.viewer_tab.edit_search.setFocus(), self.viewer_tab.edit_search.selectAll()))
+        bind("Ctrl+R", self._shortcut_next_seed)
+        bind("Ctrl+D", self._shortcut_compare)
+        bind("Ctrl+Z", self._on_undo_sculpt, skip_if_typing=True)
+        bind("Ctrl+S", self._shortcut_save)
+        bind("Ctrl+F", self._shortcut_find)
         bind("Escape", self._on_escape)
         bind("F1", lambda: self._show_help_dialog(HelpAboutDialog.TAB_CHEAT_SHEET))
         for i in range(4):
-            bind(f"Alt+{i + 1}", lambda idx=i: (self.switch_to_tab("image_gen"), self.image_tab.apply_preset_index(idx)))
+            bind(f"Alt+{i + 1}", lambda idx=i: self._shortcut_preset(idx))
 
     def _shortcut_generate(self) -> None:
         cur = self.tabs.currentWidget()
@@ -692,6 +708,37 @@ class MagicMirrorWindow(QMainWindow):
             self.viewer_tab._on_search_submit()
         else:
             self.image_tab.trigger_generate()
+
+    def _shortcut_next_seed(self) -> None:
+        cur = self.tabs.currentWidget()
+        if cur is self.image_tab:
+            self.image_tab.trigger_next_seeds()
+        elif cur is self.video_tab:
+            self.video_tab._on_next_seed()
+
+    def _shortcut_compare(self) -> None:
+        if self.tabs.currentWidget() is self.image_tab:
+            self.image_tab.trigger_compare()
+
+    def _shortcut_save(self) -> None:
+        cur = self.tabs.currentWidget()
+        if cur is self.image_tab:
+            self.image_tab.save_png()
+        elif cur is self.video_tab:
+            self.video_tab._export_video("mp4")
+        elif cur is self.comic_tab:
+            self.comic_tab._on_save_page()
+        elif cur is self.sculpt_tab:
+            self.sculpt_tab._on_save_clicked()
+
+    def _shortcut_find(self) -> None:
+        if self.tabs.currentWidget() is self.viewer_tab:
+            self.viewer_tab.edit_search.setFocus()
+            self.viewer_tab.edit_search.selectAll()
+
+    def _shortcut_preset(self, idx: int) -> None:
+        if self.tabs.currentWidget() is self.image_tab:
+            self.image_tab.apply_preset_index(idx)
 
     def _on_escape(self) -> None:
         if self._busy:
