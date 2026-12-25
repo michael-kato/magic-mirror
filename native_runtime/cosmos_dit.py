@@ -25,12 +25,15 @@ def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch
 
 
 class SimpleRMSNorm(nn.Module):
+    """Lightweight RMS normalization layer over the trailing channel dimension."""
+
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply RMS normalization to ``x``."""
         return _rms_norm(x, self.weight, self.eps)
 
 
@@ -83,6 +86,8 @@ def apply_rms_rope_split_half(
 
 
 class VideoRopePosition3DEmb(nn.Module):
+    """3D axial rotary position embedding generator for video and image latents."""
+
     def __init__(
         self,
         head_dim: int,
@@ -101,6 +106,7 @@ class VideoRopePosition3DEmb(nn.Module):
         self.t_ntk_factor = t_extrapolation_ratio ** (dim_t / (dim_t - 2))
 
     def forward(self, x_B_T_H_W_D: torch.Tensor) -> torch.Tensor:
+        """Compute 3D RoPE rotation matrices for the spatiotemporal grid of ``x_B_T_H_W_D``."""
         _, T, H, W, _ = x_B_T_H_W_D.shape
         device = x_B_T_H_W_D.device
         h_freqs = 1.0 / ((10000.0 * self.h_ntk_factor) ** self.dim_spatial_range.to(device))
@@ -132,6 +138,8 @@ class VideoRopePosition3DEmb(nn.Module):
 # ---------------------------------------------------------------------------
 
 class GPT2FeedForward(nn.Module):
+    """Two-layer GELU feed-forward network used inside Cosmos DiT blocks."""
+
     def __init__(self, d_model: int, d_ff: int) -> None:
         super().__init__()
         self.activation = nn.GELU()
@@ -139,10 +147,13 @@ class GPT2FeedForward(nn.Module):
         self.layer2 = nn.Linear(d_ff, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the feed-forward projection to ``x``."""
         return self.layer2(self.activation(self.layer1(x)))
 
 
 class DiTAttention(nn.Module):
+    """Multi-head self- or cross-attention block with QK RMSNorm, RoPE, and shared-KV support."""
+
     def __init__(self, query_dim: int, context_dim: int | None = None, n_heads: int = 16, head_dim: int = 128) -> None:
         super().__init__()
         self.is_selfattn = context_dim is None
@@ -169,6 +180,7 @@ class DiTAttention(nn.Module):
         self.register_buffer("_qkv_fused", w_qkv, persistent=False)
 
     def invalidate_fused_qkv(self) -> None:
+        """Clear any pre-materialized fused QKV buffer."""
         self.register_buffer("_qkv_fused", None, persistent=False)
 
     def forward(
@@ -177,6 +189,7 @@ class DiTAttention(nn.Module):
         context: torch.Tensor | None = None,
         rope_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """Compute multi-head attention over ``x`` with optional ``context`` and RoPE embeddings."""
         if self.is_selfattn and context is None and self._qkv_fused is not None:
             # Fused 1-GEMM QKV projection for self-attention when pre-materialized
             qkv = F.linear(x, self._qkv_fused)
@@ -263,11 +276,14 @@ class DiTAttention(nn.Module):
 
 
 class Timesteps(nn.Module):
+    """Sinusoidal timestep encoder producing cosine/sine embeddings."""
+
     def __init__(self, num_channels: int) -> None:
         super().__init__()
         self.num_channels = num_channels
 
     def forward(self, timesteps_B_T: torch.Tensor) -> torch.Tensor:
+        """Encode scalar or per-frame timesteps into sinusoidal feature vectors."""
         timesteps = timesteps_B_T.flatten().float()
         half_dim = self.num_channels // 2
         exponent = -math.log(10000) * torch.arange(half_dim, dtype=torch.float32, device=timesteps.device) / half_dim
@@ -277,6 +293,8 @@ class Timesteps(nn.Module):
 
 
 class TimestepEmbedding(nn.Module):
+    """Two-layer MLP projecting sinusoidal timestep embeddings with optional AdaLN-LoRA output."""
+
     def __init__(self, in_features: int, out_features: int, use_adaln_lora: bool = True) -> None:
         super().__init__()
         self.use_adaln_lora = use_adaln_lora
@@ -285,6 +303,7 @@ class TimestepEmbedding(nn.Module):
         self.linear_2 = nn.Linear(out_features, 3 * out_features if use_adaln_lora else out_features, bias=False)
 
     def forward(self, sample: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Project ``sample`` and return ``(t_emb, adaln_lora)``."""
         emb = self.linear_2(self.activation(self.linear_1(sample)))
         if self.use_adaln_lora:
             return sample, emb
@@ -299,6 +318,7 @@ class _PatchRearrange(nn.Module):
         self.n = n
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Rearrange a 5D latent tensor into patchified spatiotemporal tokens."""
         b, c, tr, hm, wn = x.shape
         t, h, w = tr // self.r, hm // self.m, wn // self.n
         return (
@@ -309,6 +329,8 @@ class _PatchRearrange(nn.Module):
 
 
 class PatchEmbed(nn.Module):
+    """Spatiotemporal patch embedding layer for 5D Cosmos latents."""
+
     def __init__(self, spatial_patch_size: int, temporal_patch_size: int, in_channels: int, out_channels: int) -> None:
         super().__init__()
         self.proj = nn.Sequential(
@@ -317,10 +339,13 @@ class PatchEmbed(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Patchify and linearly project the 5D latent input ``x``."""
         return self.proj(x)
 
 
 class FinalLayer(nn.Module):
+    """AdaLN-modulated output projection mapping DiT hidden states back to patch space."""
+
     def __init__(self, hidden_size: int, spatial_patch_size: int, temporal_patch_size: int, out_channels: int, adaln_lora_dim: int = 256) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -333,6 +358,7 @@ class FinalLayer(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, emb: torch.Tensor, adaln_lora: torch.Tensor) -> torch.Tensor:
+        """Modulate and project ``x`` into output patch channels."""
         shift, scale = (self.adaln_modulation(emb) + adaln_lora[:, :, : 2 * self.hidden_size]).chunk(2, dim=-1)
         shift = shift.view(shift.shape[0], shift.shape[1], 1, 1, -1)
         scale = scale.view(scale.shape[0], scale.shape[1], 1, 1, -1)
@@ -340,6 +366,8 @@ class FinalLayer(nn.Module):
 
 
 class DiTBlock(nn.Module):
+    """Transformer block combining AdaLN-modulated self-attention, cross-attention, and MLP."""
+
     def __init__(self, x_dim: int, context_dim: int, num_heads: int, mlp_ratio: float = 4.0, adaln_lora_dim: int = 256) -> None:
         super().__init__()
         self.layer_norm_self_attn = nn.LayerNorm(x_dim, elementwise_affine=False, eps=1e-6)
@@ -361,6 +389,7 @@ class DiTBlock(nn.Module):
         rope_emb: torch.Tensor,
         adaln_lora: torch.Tensor,
     ) -> torch.Tensor:
+        """Run one DiT block pass over ``x`` conditioned on ``emb`` and ``context``."""
         residual_dtype = x.dtype
         compute_dtype = emb.dtype
 
@@ -462,6 +491,8 @@ def _apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torc
 
 
 class AdapterRotary(nn.Module):
+    """1D rotary position embedding generator for the Cosmos LLM adapter."""
+
     def __init__(self, head_dim: int) -> None:
         super().__init__()
         inv_freq = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
@@ -469,6 +500,7 @@ class AdapterRotary(nn.Module):
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor, pos_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(cos, sin)`` rotary tables for ``pos_ids`` matching ``x``'s device and dtype."""
         inv = self.inv_freq[None, :, None].float().expand(pos_ids.shape[0], -1, 1).to(x.device)
         freqs = (inv @ pos_ids[:, None, :].float()).transpose(1, 2)
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -476,6 +508,8 @@ class AdapterRotary(nn.Module):
 
 
 class AdapterAttention(nn.Module):
+    """Multi-head attention layer used inside Cosmos ``LLMAdapter`` blocks."""
+
     def __init__(self, query_dim: int, context_dim: int, n_heads: int, head_dim: int) -> None:
         super().__init__()
         inner = n_heads * head_dim
@@ -495,6 +529,7 @@ class AdapterAttention(nn.Module):
         pos_q: tuple[torch.Tensor, torch.Tensor] | None = None,
         pos_k: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """Compute rotary self- or cross-attention over ``x`` and optional ``context``."""
         ctx = x if context is None else context
         q = self.q_norm(self.q_proj(x).view(*x.shape[:-1], self.n_heads, self.head_dim)).transpose(1, 2)
         k = self.k_norm(self.k_proj(ctx).view(*ctx.shape[:-1], self.n_heads, self.head_dim)).transpose(1, 2)
@@ -507,6 +542,8 @@ class AdapterAttention(nn.Module):
 
 
 class AdapterBlock(nn.Module):
+    """Transformer block aligning LLM hidden states with target token embeddings."""
+
     def __init__(self, source_dim: int = 1024, model_dim: int = 1024, num_heads: int = 16, mlp_ratio: float = 4.0) -> None:
         super().__init__()
         hd = model_dim // num_heads
@@ -522,6 +559,7 @@ class AdapterBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, context: torch.Tensor, pos_q: Any, pos_k: Any) -> torch.Tensor:
+        """Run self-attention, cross-attention to ``context``, and the MLP residual branch."""
         x = x + self.self_attn(self.norm_self_attn(x), pos_q=pos_q, pos_k=pos_q)
         x = x + self.cross_attn(self.norm_cross_attn(x), context=context, pos_q=pos_q, pos_k=pos_k)
         x = x + self.mlp(self.norm_mlp(x))
@@ -529,6 +567,8 @@ class AdapterBlock(nn.Module):
 
 
 class LLMAdapter(nn.Module):
+    """Cross-attention adapter translating Qwen3 hidden states and T5 token IDs into DiT conditioning."""
+
     def __init__(self, source_dim: int = 1024, target_dim: int = 1024, model_dim: int = 1024, num_layers: int = 6, num_heads: int = 16) -> None:
         super().__init__()
         self.embed = nn.Embedding(32128, target_dim)
@@ -539,6 +579,7 @@ class LLMAdapter(nn.Module):
         self.norm = SimpleRMSNorm(target_dim, eps=1e-6)
 
     def forward(self, source_hidden: torch.Tensor, target_ids: torch.Tensor) -> torch.Tensor:
+        """Project ``source_hidden`` and ``target_ids`` into cross-attention conditioning tokens."""
         x = self.in_proj(self.embed(target_ids).to(dtype=source_hidden.dtype))
         pos_q = self.rotary_emb(x, torch.arange(x.shape[1], device=x.device).unsqueeze(0))
         pos_k = self.rotary_emb(x, torch.arange(source_hidden.shape[1], device=x.device).unsqueeze(0))
@@ -563,6 +604,7 @@ class _BlockSegment(nn.Module):
         rope_sin: torch.Tensor,
         adaln_lora: torch.Tensor,
     ) -> torch.Tensor:
+        """Run all DiT blocks in this segment sequentially."""
         rope = (rope_cos, rope_sin)
         for blk in self.blocks:
             h = blk(h, t_emb, context, rope, adaln_lora)
@@ -621,6 +663,7 @@ class CosmosImageDiT(nn.Module):
         self._compiled_segments.clear()
 
     def disable_compile(self) -> None:
+        """Disable compiled block execution and clear cached compiled segments."""
         self._compile_enabled = False
         self._compiled_segments.clear()
 
@@ -648,6 +691,7 @@ class CosmosImageDiT(nn.Module):
         return h
 
     def preprocess_text_embeds(self, text_embeds: torch.Tensor, text_ids: torch.Tensor, t5_weights: torch.Tensor | None = None, pad_to: int = 512) -> torch.Tensor:
+        """Run the LLM adapter, optional weighting, and padding on text conditioning."""
         out = self.llm_adapter(text_embeds, text_ids)
         if t5_weights is not None:
             out = out * t5_weights.to(out)
@@ -656,6 +700,7 @@ class CosmosImageDiT(nn.Module):
         return out
 
     def unpatchify(self, x: torch.Tensor) -> torch.Tensor:
+        """Restore patchified DiT output tokens back to 5D latent shape ``(B, C, T, H, W)``."""
         b, t, h, w, _ = x.shape
         p1, p2, pt = self.patch_spatial, self.patch_spatial, self.patch_temporal
         c = x.shape[-1] // (p1 * p2 * pt)
@@ -690,6 +735,7 @@ class CosmosImageDiT(nn.Module):
         step_idx: int = 0,
         record_anchor: bool = True,
     ) -> torch.Tensor:
+        """Predict denoised output over 5D latent ``x`` for ``timesteps`` and ``context``."""
         orig_t, orig_h, orig_w = x.shape[2], x.shape[3], x.shape[4]
         pad_h = (self.patch_spatial - (orig_h % self.patch_spatial)) % self.patch_spatial
         pad_w = (self.patch_spatial - (orig_w % self.patch_spatial)) % self.patch_spatial
@@ -797,3 +843,24 @@ def load_cosmos_image_dit(path: str, dtype: torch.dtype = torch.bfloat16) -> Cos
     except Exception:
         pass
     return model
+
+
+__all__ = [
+    "SimpleRMSNorm",
+    "apply_rms_rope_split_half",
+    "VideoRopePosition3DEmb",
+    "GPT2FeedForward",
+    "DiTAttention",
+    "Timesteps",
+    "TimestepEmbedding",
+    "PatchEmbed",
+    "FinalLayer",
+    "DiTBlock",
+    "AdapterRotary",
+    "AdapterAttention",
+    "AdapterBlock",
+    "LLMAdapter",
+    "CosmosImageDiT",
+    "load_cosmos_image_dit",
+]
+

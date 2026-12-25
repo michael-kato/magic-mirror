@@ -54,6 +54,8 @@ class GuardPolicy:
 
 @dataclass
 class ResourceSnapshot:
+    """Point-in-time VRAM, GTT, GPU, RAM, and swap telemetry snapshot."""
+
     timestamp: float
     vram_total_gb: float | None = None
     vram_used_gb: float | None = None
@@ -72,6 +74,7 @@ class ResourceSnapshot:
     source: str = "sysfs"
 
     def compact_label(self) -> str:
+        """Format key VRAM, GTT, RAM, GPU utilization, and temperature metrics as a single-line badge."""
         parts: list[str] = []
         if self.vram_used_gb is not None and self.vram_total_gb is not None:
             parts.append(f"VRAM {self.vram_used_gb:.1f}/{self.vram_total_gb:.0f}G")
@@ -87,6 +90,8 @@ class ResourceSnapshot:
 
 @dataclass
 class PreflightDecision:
+    """Admission gate decision describing whether a requested workload is safe to run."""
+
     allowed: bool
     severity: str  # "ok" | "warn" | "block"
     reason: str
@@ -171,6 +176,7 @@ class ResourceGuard:
         self._thread: threading.Thread | None = None
 
     def set_job_active(self, active: bool) -> None:
+        """Mark whether a generation or load job is active and reset emergency state when idle."""
         with self._lock:
             self._job_active = active
             if not active:
@@ -178,12 +184,15 @@ class ResourceGuard:
                 self._emergency_reason = ""
 
     def register_abort_callback(self, fn: Callable[[str, ResourceSnapshot], None]) -> None:
+        """Register a callback invoked when the memory watchdog triggers an emergency abort."""
         self._abort_callbacks.append(fn)
 
     def register_snapshot_callback(self, fn: Callable[[ResourceSnapshot], None]) -> None:
+        """Register a callback invoked on each background telemetry polling tick."""
         self._snapshot_callbacks.append(fn)
 
     def start_polling(self, interval_s: float = 0.75) -> None:
+        """Start the background telemetry polling and watchdog thread."""
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_ev.clear()
@@ -203,20 +212,24 @@ class ResourceGuard:
         self._thread.start()
 
     def stop_polling(self) -> None:
+        """Stop the background telemetry polling thread."""
         self._stop_ev.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
 
     def latest(self) -> ResourceSnapshot:
+        """Return the most recently sampled resource snapshot."""
         with self._lock:
             return self._latest
 
     def is_emergency(self) -> bool:
+        """Return True if an emergency memory abort has been triggered."""
         with self._lock:
             return bool(self._emergency_reason)
 
     def emergency_reason(self) -> str:
+        """Return the active emergency abort reason, or an empty string if healthy."""
         with self._lock:
             return self._emergency_reason
 
@@ -745,6 +758,7 @@ class MemoryWatchdogContext:
         self._thread: threading.Thread | None = None
 
     def check_or_raise(self, step_tag: str = "") -> ResourceSnapshot:
+        """Check memory safety for the current step and raise MemorySafetyError if unsafe."""
         if self.abort_reason:
             raise MemorySafetyError(self.abort_reason)
         lbl = f"{self.context}:{step_tag}" if step_tag else self.context
@@ -789,3 +803,21 @@ class MemoryWatchdogContext:
         if exc_type is not None:
             emergency_release_memory()
         return False
+
+
+__all__ = [
+    "MemorySafetyError",
+    "GuardPolicy",
+    "ResourceSnapshot",
+    "PreflightDecision",
+    "ResourceGuard",
+    "compute_video_token_count",
+    "get_safe_video_token_limit",
+    "apply_safe_vram_ceiling",
+    "protect_host_from_oom",
+    "emergency_release_memory",
+    "assert_memory_safe",
+    "assert_ram_for_file",
+    "MemoryWatchdogContext",
+]
+

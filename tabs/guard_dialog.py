@@ -199,6 +199,7 @@ class SystemGuardDialog(QDialog):
         QApplication.clipboard().setText(raw)
 
     def update_telemetry(self, snap: ResourceSnapshot) -> None:
+        """Render the latest VRAM, GTT, RAM, and GPU telemetry snapshot in the header label."""
         gtt = f" · GTT {snap.gtt_used_gb:.2f} GB" if snap.gtt_used_gb is not None else ""
         vram = (
             f"VRAM {snap.vram_used_gb:.2f}/{snap.vram_total_gb:.1f} GB ({snap.vram_free_gb:.2f} free)"
@@ -212,6 +213,7 @@ class SystemGuardDialog(QDialog):
         )
 
     def refresh_diagnostics(self) -> None:
+        """Reload disk cache statistics, resource telemetry, and engine status JSON."""
         stats = get_cache_stats()
         self.lbl_cache_stats.setText(
             f"Cached embedding atlases: {stats['atlas_count']}  ·  "
@@ -222,3 +224,9 @@ class SystemGuardDialog(QDialog):
         self.update_telemetry(snap)
         st = self.engine.get_status()
         self.txt_diag.setPlainText(json.dumps(st, indent=2, default=str))
+
+
+__all__ = [
+    "SystemGuardDialog",
+]
+

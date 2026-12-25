@@ -45,6 +45,8 @@ _PROMPT_KV_RE = re.compile(
 
 @dataclass(frozen=True)
 class DiagnosticEntry:
+    """Single sanitized in-memory diagnostic log record."""
+
     timestamp: str
     source: str
     level: str
@@ -52,6 +54,7 @@ class DiagnosticEntry:
     message: str
 
     def to_dict(self) -> dict[str, str]:
+        """Serialize this diagnostic entry into a plain string dictionary."""
         return {
             "timestamp": self.timestamp,
             "source": self.source,
@@ -268,3 +271,20 @@ def suppress_stdio() -> Iterator[None]:
     with open(os.devnull, "w", encoding="utf-8") as devnull:
         with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
             yield
+
+
+__all__ = [
+    "DiagnosticEntry",
+    "sanitize_message",
+    "record_diagnostic",
+    "get_diagnostic_entries",
+    "clear_diagnostic_entries",
+    "format_diagnostics_summary",
+    "register_ui_error_callback",
+    "configure_logging_env",
+    "configure_logging",
+    "install_qt_log_handler",
+    "log_warning",
+    "suppress_stdio",
+]
+

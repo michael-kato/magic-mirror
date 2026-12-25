@@ -88,10 +88,12 @@ class CosmosPredict2VideoDiT(nn.Module):
         self._compile_dynamic: bool = True
 
     def prepare_for_inference(self) -> None:
+        """Fuse self-attention QKV projections across all transformer blocks for inference."""
         for blk in self.blocks:
             blk.self_attn.prepare_fused_qkv()
 
     def enable_compile(self, mode: str = "default", dynamic: bool = True) -> None:
+        """Enable torch.compile compilation of transformer block segments."""
         self.prepare_for_inference()
         self._compile_mode = mode
         self._compile_dynamic = dynamic
@@ -99,6 +101,7 @@ class CosmosPredict2VideoDiT(nn.Module):
         self._compiled_segments.clear()
 
     def disable_compile(self) -> None:
+        """Disable torch.compile execution and clear cached compiled segments."""
         self._compile_enabled = False
         self._compiled_segments.clear()
 
@@ -132,6 +135,7 @@ class CosmosPredict2VideoDiT(nn.Module):
         return h
 
     def unpatchify(self, x: torch.Tensor) -> torch.Tensor:
+        """Unpack spatiotemporal patch tokens back into a 5D video latent tensor."""
         b, t, h, w, _ = x.shape
         p1, p2, pt = self.patch_spatial, self.patch_spatial, self.patch_temporal
         c = x.shape[-1] // (p1 * p2 * pt)
@@ -526,3 +530,12 @@ def sample_cosmos_video_streaming(
         emergency_release_memory()
 
     return x
+
+
+__all__ = [
+    "CosmosPredict2VideoDiT",
+    "load_cosmos_video_dit",
+    "build_cosmos_sigmas",
+    "sample_cosmos_video_streaming",
+]
+

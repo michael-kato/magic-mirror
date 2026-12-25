@@ -1,3 +1,4 @@
+"""Core diffusion engine managing model loading, streaming image/video generation, and previews."""
 from __future__ import annotations
 
 import os
@@ -297,6 +298,8 @@ LATENT_RGB_FLUX = (
 
 @dataclass
 class GenerateRequest:
+    """Parameters and runtime options for a single streaming diffusion generation run."""
+
     run_id: str
     prompt: str = ""
     negative_prompt: str = ""
@@ -451,6 +454,8 @@ def _should_enable_attention_slicing(device: str, is_rocm: bool) -> bool:
 
 
 class DiffusionEngine:
+    """Stateful inference engine orchestrating native, external, and Diffusers pipelines."""
+
     def __init__(self) -> None:
         self.device, self.default_fp16, self.bf16_ok, self.device_name = _detect_device()
         self.dtype: torch.dtype = self.default_fp16
@@ -481,6 +486,7 @@ class DiffusionEngine:
         self._fallback_rgb_cache: dict[int, torch.Tensor] = {}
 
     def get_status(self) -> dict[str, Any]:
+        """Return current device, VRAM, loaded model, and capability status metadata."""
         vram_used_gb = None
         vram_total_gb = None
         if self.device == "cuda":
@@ -509,17 +515,20 @@ class DiffusionEngine:
         }
 
     def list_local_assets(self) -> dict[str, Any]:
+        """Discover and return local model checkpoints, text encoders, and VAEs."""
         assets = discover_local_models()
         assets["native_runtime"] = True
         return assets
 
     def get_saved_video(self, run_id: str, tile_index: int) -> list[Image.Image] | None:
+        """Retrieve cached video frames for a completed generation run and tile index."""
         videos = self._last_run_videos.get(run_id)
         if not videos or tile_index < 0 or tile_index >= len(videos):
             return None
         return videos[tile_index]
 
     def export_video(self, run_id: str, tile_index: int, out_path: str, fps: int = 16) -> str:
+        """Encode and write cached video frames for a run tile to an MP4 or GIF file."""
         frames = self.get_saved_video(run_id, tile_index)
         if not frames:
             raise ValueError(f"Video not found in cache for run '{run_id}', tile {tile_index}")
@@ -550,6 +559,7 @@ class DiffusionEngine:
         raise RuntimeError(f"Failed to export video to {out_str}: {last_exc}") from last_exc
 
     def search_class_labels(self, query: str, limit: int = 24) -> list[dict[str, Any]]:
+        """Search class-conditional model labels by exact, prefix, or substring match."""
         pipe = self.pipe
         labels_map = getattr(pipe, "labels", None)
         if not isinstance(labels_map, dict):
@@ -570,6 +580,7 @@ class DiffusionEngine:
         return [{"name": n, "id": i} for _, n, i in results[:limit]]
 
     def cancel(self) -> None:
+        """Signal cancellation for any active generation or sampling loop."""
         self._cancel_event.set()
         pipe = self.pipe
         if pipe is not None:
@@ -720,6 +731,7 @@ class DiffusionEngine:
         vae_path: str | None = None,
         allow_online: bool = False,
     ) -> dict[str, Any]:
+        """Load a local checkpoint or Diffusers model and return updated engine status."""
         model_id = model_id.strip()
         if not model_id:
             raise ValueError("Model ID cannot be empty")
@@ -1039,6 +1051,7 @@ class DiffusionEngine:
             id_to_name = {int(v): k for k, v in labels_map.items()}
 
         def resolve_one(token: str) -> tuple[int, str]:
+            """Resolve a single class ID or name token into a (class_id, class_name) pair."""
             t = token.strip()
             if not t:
                 return 980, id_to_name.get(980, "Class 980")
@@ -1281,6 +1294,7 @@ class DiffusionEngine:
         req: GenerateRequest,
         emit: Callable[[dict[str, Any]], None],
     ) -> None:
+        """Execute a diffusion generation request and stream live step previews via emit."""
         if req.model_id and (
             req.model_id != self.model_id
             or (
@@ -1709,6 +1723,7 @@ class DiffusionEngine:
             hook_handle = None
 
             def capture_step0(_module: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                """Emit the initial step-0 noise preview before the first denoiser pass."""
                 if step_state["step0_done"]:
                     return
                 step_state["step0_done"] = True
@@ -1765,6 +1780,7 @@ class DiffusionEngine:
             orig_scheduler_step = scheduler.step
 
             def wrapped_scheduler_step(*s_args: Any, **s_kwargs: Any) -> Any:
+                """Wrap scheduler.step to check cancellation and emit live denoising previews."""
                 nonlocal last_step_t
                 if self._cancel_event.is_set():
                     raise _GenerationCancelled()
@@ -1987,3 +2003,16 @@ class DiffusionEngine:
                 offload_note = f" [{self.active_offload}]" if self.active_offload != "gpu" else ""
                 self.status_message = f"Ready — {self.model_id} ({self.capabilities.get('arch', 'UNet')}{offload_note})"
                 emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+
+
+__all__ = [
+    "MODEL_PRESETS",
+    "STYLE_LENSES",
+    "LATENT_RGB_SD15",
+    "LATENT_RGB_SDXL",
+    "LATENT_RGB_SD3",
+    "LATENT_RGB_FLUX",
+    "GenerateRequest",
+    "DiffusionEngine",
+]
+

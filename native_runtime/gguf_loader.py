@@ -42,6 +42,8 @@ _SUPPORTED_QT = frozenset(_GGML_BLOCK_SPEC.keys())
 
 @dataclass(frozen=True)
 class GGUFTensorInfo:
+    """Metadata describing a single tensor entry inside a GGUF file."""
+
     name: str
     shape: tuple[int, ...]  # PyTorch row-major shape (reversed from GGUF ne[])
     qtype: int
@@ -51,6 +53,8 @@ class GGUFTensorInfo:
 
 @dataclass
 class GGUFHeader:
+    """Parsed GGUF file header containing version, metadata, tensor index, and data offset."""
+
     version: int
     metadata: dict[str, Any]
     tensors: dict[str, GGUFTensorInfo]
@@ -239,6 +243,7 @@ class GGUFLinear(nn.Module):
             self.register_parameter("bias", None)
 
     def set_gguf_weight(self, data: torch.Tensor, scale: torch.Tensor | None, qtype: int, target_dtype: torch.dtype) -> None:
+        """Bind quantized or dequantized GGUF weight tensors onto this linear layer."""
         self.qtype = qtype
         if scale is not None and qtype in (GGML_TYPE_Q8_0, GGML_TYPE_Q4_0):
             self.weight = None
@@ -250,12 +255,14 @@ class GGUFLinear(nn.Module):
             self.weight = nn.Parameter(data.to(dtype=target_dtype).contiguous(), requires_grad=False)
 
     def set_bias(self, bias: torch.Tensor | None, target_dtype: torch.dtype) -> None:
+        """Bind or clear the optional bias parameter in target_dtype."""
         if bias is None:
             self.bias = None
         else:
             self.bias = nn.Parameter(bias.to(dtype=target_dtype).contiguous(), requires_grad=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Dequantize weights on the fly if needed and apply the linear projection."""
         if self.qweight is not None and self.qscale is not None:
             w = dequantize_gguf_tensor(self.qweight, self.qscale, self.qtype, dtype=x.dtype)
         else:
@@ -263,3 +270,20 @@ class GGUFLinear(nn.Module):
             w = self.weight.to(device=x.device, dtype=x.dtype)
         b = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
         return F.linear(x, w, b)
+
+
+__all__ = [
+    "GGUF_MAGIC",
+    "GGML_TYPE_F32",
+    "GGML_TYPE_F16",
+    "GGML_TYPE_Q4_0",
+    "GGML_TYPE_Q8_0",
+    "GGML_TYPE_BF16",
+    "GGUFTensorInfo",
+    "GGUFHeader",
+    "read_gguf_header",
+    "load_gguf_tensor_raw",
+    "dequantize_gguf_tensor",
+    "GGUFLinear",
+]
+

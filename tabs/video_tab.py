@@ -413,6 +413,7 @@ class VideoGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        """Populate video model, text encoder, and VAE selectors from discovered local assets."""
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
@@ -483,12 +484,14 @@ class VideoGenTab(BaseWorkspaceTab):
         self._populate_models()
 
     def selected_model_id(self) -> str:
+        """Return the currently selected video model identifier or custom HuggingFace repo ID."""
         data = str(self.combo_model.currentData() or "")
         if data == "__custom__":
             return self.edit_custom_model.text().strip()
         return data
 
     def allow_online_download(self) -> bool:
+        """Return True if the selected video model is an online HuggingFace preset or custom repo."""
         if not self.chk_online_presets.isChecked():
             return False
         data = str(self.combo_model.currentData() or "")
@@ -497,18 +500,22 @@ class VideoGenTab(BaseWorkspaceTab):
         return any(p["id"] == data for p in MODEL_PRESETS)
 
     def set_prompt(self, text: str) -> None:
+        """Replace the video prompt text and focus the prompt input field."""
         self.edit_prompt.setText(text)
         self.edit_prompt.setFocus()
 
     def append_prompt(self, suffix: str) -> None:
+        """Append ``suffix`` to the current video prompt separated by a comma."""
         cur = self.edit_prompt.text().strip()
         self.edit_prompt.setText(f"{cur}, {suffix}" if cur else suffix)
 
     def set_negative_prompt(self, text: str) -> None:
+        """Replace the negative prompt text and record it as the latest preset value."""
         self.edit_neg.setText(text)
         self._last_auto_neg = text
 
     def set_start_frame(self, pil_img: Image.Image, label: str = "Image Tab frame") -> None:
+        """Attach an image as the Image-to-Video starting frame and update its thumbnail."""
         self._input_pil = pil_img.copy().convert("RGB")
         pix = pil_to_qpixmap(self._input_pil).scaled(
             44, 28, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -519,6 +526,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_clear_i2v.setVisible(True)
 
     def on_busy_changed(self, busy: bool) -> None:
+        """Toggle video generation, export, and model controls when worker busy state changes."""
         self._busy = busy
         if busy:
             self.btn_gen.setText("Stop")
@@ -533,12 +541,14 @@ class VideoGenTab(BaseWorkspaceTab):
         self.insights_drawer.set_busy(busy)
 
     def on_deactivated(self) -> None:
+        """Pause looping video playback when the user switches away from this tab."""
         super().on_deactivated()
         if self._vid_playing:
             self._resume_vid_on_activate = True
             self._vid_timer.stop()
 
     def on_activated(self) -> None:
+        """Resume paused video playback when the user returns to this tab."""
         super().on_activated()
         if self._resume_vid_on_activate:
             self._resume_vid_on_activate = False
@@ -546,6 +556,7 @@ class VideoGenTab(BaseWorkspaceTab):
                 self._start_vid_play()
 
     def handle_stream_event(self, ev: dict[str, Any]) -> None:
+        """Process a streaming run_start, step, or run_complete event for video generation."""
         t = ev.get("type")
         if t == "run_start":
             self._stop_replay()
@@ -571,6 +582,7 @@ class VideoGenTab(BaseWorkspaceTab):
                     self._start_vid_play()
 
     def stop_timers(self) -> None:
+        """Stop active video playback and step replay timers."""
         self._stop_vid()
         self._stop_replay()
 
@@ -768,6 +780,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.workspace_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
 
     def set_probe_report(self, report: Any) -> None:
+        """Forward a completed prompt probe report into the model insights drawer."""
         self.insights_drawer.set_probe_report(report)
 
     def _on_apply_insight_negative(self, neg_text: str) -> None:
@@ -909,3 +922,9 @@ class VideoGenTab(BaseWorkspaceTab):
         )
         if path:
             self.export_video_requested.emit(self._active_run_id, 0, path, int(self.spin_fps.value()))
+
+
+__all__ = [
+    "VideoGenTab",
+]
+

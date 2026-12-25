@@ -199,6 +199,7 @@ def blend_attention_heatmap(
 
 
 def save_frames_as_gif(frames: list[Image.Image], out_path: str, fps: int = 16) -> str:
+    """Save a sequence of PIL frames as a looping animated GIF file."""
     if not frames:
         raise ValueError("No video frames available to export.")
     rgb_frames = [f.convert("RGB") for f in frames]
@@ -215,6 +216,7 @@ def save_frames_as_gif(frames: list[Image.Image], out_path: str, fps: int = 16) 
 
 
 def save_frames_as_mp4_fallback(frames: list[Image.Image], out_path: str, fps: int = 16) -> str:
+    """Encode a sequence of PIL frames to an H.264 MP4 file using imageio."""
     if not frames:
         raise ValueError("No video frames available to export.")
     import imageio.v2 as imageio
@@ -236,6 +238,7 @@ def build_generate_request(kwargs: dict[str, Any]) -> GenerateRequest:
 
 
 def is_video_preset(preset: dict[str, Any]) -> bool:
+    """Return True if the model preset metadata describes a video generation model."""
     if preset.get("default_frames"):
         return True
     blob = " ".join(
@@ -644,6 +647,8 @@ QStatusBar {
 # ---------------------------------------------------------------------------
 
 class GPUWorker(QObject):
+    """Background Qt worker handling model loading, generation, X-Ray, and video export."""
+
     status_updated = Signal(object)       # status event dict
     model_loaded = Signal(object)         # status dict
     stream_event = Signal(object)         # raw stream event dict
@@ -675,6 +680,7 @@ class GPUWorker(QObject):
         text_encoder_path: str | None = None,
         vae_path: str | None = None,
     ) -> None:
+        """Load the specified model checkpoint and attach the active sculptor."""
         try:
             def _emit(ev: dict[str, Any]) -> None:
                 self.status_updated.emit(ev)
@@ -703,6 +709,7 @@ class GPUWorker(QObject):
 
     @Slot(object)
     def run_generate(self, req_kwargs: dict[str, Any]) -> None:
+        """Execute a streaming generation request and emit step events."""
         try:
             req = build_generate_request(req_kwargs)
             self.engine.generate_stream(req, emit=lambda ev: self.stream_event.emit(ev))
@@ -713,6 +720,7 @@ class GPUWorker(QObject):
 
     @Slot(object)
     def run_ab_compare(self, req_kwargs: dict[str, Any]) -> None:
+        """Run paired unmodified-vs-sculpted generations with a shared seed."""
         cancelled = False
         try:
             base_id = str(req_kwargs.get("run_id") or uuid.uuid4().hex[:8])
@@ -775,6 +783,7 @@ class GPUWorker(QObject):
 
     @Slot(str, str)
     def run_scan_xray(self, search_word: str, baseline_word: str) -> None:
+        """Run a differential Brain X-Ray scan for search_word against baseline_word."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -796,6 +805,7 @@ class GPUWorker(QObject):
 
     @Slot(str, str)
     def run_decode_dictionary(self, mode: str, model_key: str) -> None:
+        """Decode the model's reverse-lens cross-attention concept dictionary."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -819,6 +829,7 @@ class GPUWorker(QObject):
 
     @Slot()
     def run_rebuild_lora(self) -> None:
+        """Rebuild closed-form Negative Concept LoRA weights from active suppression rules."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -834,6 +845,7 @@ class GPUWorker(QObject):
 
     @Slot(str, str, bool)
     def run_save_lora(self, path: str, model_id: str, bake_head_dampening: bool) -> None:
+        """Export active Negative Concept LoRA weights to a safetensors file."""
         try:
             sc = self._sculptor()
             saved = sc.save_lora(path, model_id=model_id, bake_head_dampening=bake_head_dampening)
@@ -845,6 +857,7 @@ class GPUWorker(QObject):
 
     @Slot(str)
     def run_load_lora(self, path: str) -> None:
+        """Load a saved Negative Concept LoRA safetensors file onto the active model."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -867,6 +880,7 @@ class GPUWorker(QObject):
         fps: int,
         fmt: str,
     ) -> None:
+        """Export video frames for a tile to MP4 or GIF format."""
         try:
             if fmt == "gif":
                 saved = save_frames_as_gif(frames, out_path, fps=fps)
@@ -901,14 +915,17 @@ class ImageCanvas(QWidget):
         self.setMinimumSize(96, 96)
 
     def set_pixmap(self, pixmap: QPixmap | None) -> None:
+        """Update the displayed pixmap and schedule a repaint."""
         self._pixmap = pixmap
         self.update()
 
     def set_placeholder(self, text: str) -> None:
+        """Set placeholder text shown when no pixmap is loaded."""
         self._placeholder = text
         self.update()
 
     def paintEvent(self, _event: Any) -> None:
+        """Paint the centered aspect-preserving pixmap or placeholder text."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -932,6 +949,8 @@ class ImageCanvas(QWidget):
 
 
 class TileWidget(QFrame):
+    """Selectable image or video preview tile with header badges and a context menu."""
+
     selected_clicked = Signal(int)
     save_png_requested = Signal(int)
     export_mp4_requested = Signal(int)
@@ -974,6 +993,7 @@ class TileWidget(QFrame):
         layout.addWidget(self.canvas, 1)
 
     def set_selected(self, selected: bool) -> None:
+        """Update the tile's selected state and refresh its Qt style."""
         if self._selected != selected:
             self._selected = selected
             self.setProperty("selected", "true" if selected else "false")
@@ -981,6 +1001,7 @@ class TileWidget(QFrame):
             self.style().polish(self)
 
     def set_ab_side(self, side: str) -> None:
+        """Configure the tile's visual styling for A/B base or sculpted side display."""
         self._ab_side = side
         self.setProperty("abSide", side)
         self.badge_left.setObjectName("TileBadgeSculpted" if side == "sculpted" else "TileBadge")
@@ -990,21 +1011,25 @@ class TileWidget(QFrame):
         self.style().polish(self)
 
     def set_labels(self, left_text: str, right_text: str = "") -> None:
+        """Set the left and right header badge texts on the tile."""
         self.badge_left.setText(left_text)
         self.badge_right.setText(right_text)
 
     def set_pil_image(self, img: Image.Image | None) -> None:
+        """Display a PIL image on the tile canvas, or clear it if None."""
         if img is None:
             self.canvas.set_pixmap(None)
         else:
             self.canvas.set_pixmap(pil_to_qpixmap(img))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Select this tile on left mouse click."""
         if event.button() == Qt.MouseButton.LeftButton:
             self.selected_clicked.emit(self.tile_index)
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        """Select this tile and open its context menu on left double-click."""
         if event.button() == Qt.MouseButton.LeftButton:
             self.selected_clicked.emit(self.tile_index)
             self._open_context_menu(event.position().toPoint())
@@ -1084,6 +1109,7 @@ class TileGridViewport(QWidget):
         self.tile_selected.emit(idx)
 
     def set_grid_mode(self, grid: int) -> None:
+        """Rebuild the viewport layout as a grid x grid matrix of preview tiles."""
         grid = max(1, min(3, int(grid)))
         if self.mode == "grid" and self.grid_size == grid and len(self.tiles) == grid * grid:
             return
@@ -1108,6 +1134,7 @@ class TileGridViewport(QWidget):
         self._on_tile_clicked(0)
 
     def set_ab_mode(self) -> None:
+        """Switch the viewport to side-by-side base vs. sculpted A/B comparison tiles."""
         if self.mode == "ab" and len(self.tiles) == 2:
             return
         self._clear_tiles()
@@ -1140,6 +1167,7 @@ class TileGridViewport(QWidget):
         label_right: str | None = None,
         is_video: bool = False,
     ) -> None:
+        """Update the image, badges, and video flag for tile index idx."""
         if 0 <= idx < len(self.tiles):
             tile = self.tiles[idx]
             tile.is_video = is_video
@@ -1155,11 +1183,14 @@ class TileGridViewport(QWidget):
 # ---------------------------------------------------------------------------
 
 class InfernoLegendBar(QWidget):
+    """Horizontal gradient bar displaying the Inferno colormap legend."""
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFixedHeight(16)
 
     def paintEvent(self, _event: Any) -> None:
+        """Paint the Inferno colormap gradient bar."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = self.rect().adjusted(0, 2, 0, -2)
@@ -1207,6 +1238,7 @@ class XRayHeatmapWidget(QWidget):
         xray_result: ConceptXRayResult | None,
         head_scales: dict[tuple[int, int], float],
     ) -> None:
+        """Load X-Ray scores and head dampening scales and resize the heatmap grid."""
         self.xray_result = xray_result
         self.head_scales = head_scales
         if xray_result is not None:
@@ -1220,6 +1252,7 @@ class XRayHeatmapWidget(QWidget):
         self.update()
 
     def set_brush_scale(self, scale: float) -> None:
+        """Set the target dampening scale in [0.0, 1.0] applied by left-click painting."""
         self.brush_scale = max(0.0, min(1.0, float(scale)))
 
     def _cell_rect(self, li: int, hi: int) -> QRectF:
@@ -1262,6 +1295,7 @@ class XRayHeatmapWidget(QWidget):
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Start painting or restoring attention head scales under the cursor."""
         if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             self._drag_button = event.button()
             self._last_painted_cell = None
@@ -1269,6 +1303,7 @@ class XRayHeatmapWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Update hovered cell, paint during drag, and display cell score tooltips."""
         pos = event.position()
         hit = self._hit_test(pos)
         if hit != self._hover_cell:
@@ -1295,16 +1330,19 @@ class XRayHeatmapWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """Finish head-scale drag painting on mouse release."""
         self._drag_button = None
         self._last_painted_cell = None
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event: Any) -> None:
+        """Clear the hovered cell highlight when the cursor leaves the widget."""
         self._hover_cell = None
         self.update()
         super().leaveEvent(event)
 
     def paintEvent(self, _event: Any) -> None:
+        """Render the layer-by-head Inferno heatmap and dampened-cell overlays."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(self.rect(), QColor("#0d1018"))
@@ -1424,6 +1462,7 @@ class MaskCanvasWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_image(self, img: Image.Image | None) -> None:
+        """Load a reference PIL image and initialize a blank matching mask."""
         if img is None:
             self.base_pil = None
             self.mask_pil = None
@@ -1436,6 +1475,7 @@ class MaskCanvasWidget(QWidget):
         self.mask_changed.emit()
 
     def clear_mask(self) -> None:
+        """Reset all painted inpaint mask strokes to blank."""
         if self.base_pil is not None:
             self.mask_pil = Image.new("L", self.base_pil.size, 0)
         else:
@@ -1445,15 +1485,18 @@ class MaskCanvasWidget(QWidget):
         self.mask_changed.emit()
 
     def has_mask_strokes(self) -> bool:
+        """Return True if any non-zero inpaint mask strokes have been painted."""
         if self.mask_pil is None or not self._mask_dirty:
             return False
         extrema = self.mask_pil.getextrema()
         return bool(extrema and extrema[1] > 0)
 
     def get_image_pil(self) -> Image.Image | None:
+        """Return a copy of the loaded base PIL image, or None."""
         return self.base_pil.copy() if self.base_pil is not None else None
 
     def get_mask_pil(self) -> Image.Image | None:
+        """Return a copy of the painted grayscale mask PIL image, or None if empty."""
         if self.mask_pil is None or not self.has_mask_strokes():
             return None
         return self.mask_pil.copy()
@@ -1483,6 +1526,7 @@ class MaskCanvasWidget(QWidget):
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Begin painting or erasing inpaint mask strokes on mouse press."""
         if self.paint_enabled and self.base_pil is not None:
             if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
                 pt = self._widget_to_image(event.position())
@@ -1494,6 +1538,7 @@ class MaskCanvasWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Continue stamping mask brush strokes while dragging."""
         if self._drawing and self.paint_enabled and self._last_img_pt is not None:
             pt = self._widget_to_image(event.position())
             if pt is not None:
@@ -1502,6 +1547,7 @@ class MaskCanvasWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """End the active mask stroke and emit mask_changed."""
         if self._drawing:
             self._drawing = False
             self._last_img_pt = None
@@ -1509,6 +1555,7 @@ class MaskCanvasWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event: Any) -> None:
+        """Paint the reference image with tinted mask overlay and paint border."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -1560,6 +1607,8 @@ class MaskCanvasWidget(QWidget):
 # ---------------------------------------------------------------------------
 
 class RuleItemWidget(QWidget):
+    """Row widget displaying a Negative LoRA suppression rule with toggle and delete controls."""
+
     toggled = Signal(int, bool)
     deleted = Signal(int)
 
@@ -1618,6 +1667,7 @@ class _AssetDiscoveryThread(QThread):
         self._discover_fn = discover_fn
 
     def run(self) -> None:
+        """Discover local checkpoints, text encoders, and VAEs in the background."""
         try:
             assets = self._discover_fn()
             if isinstance(assets, dict):
@@ -1629,6 +1679,8 @@ class _AssetDiscoveryThread(QThread):
 
 
 class MainWindow(QMainWindow):
+    """Legacy single-window Magic Mirror viewer and X-Ray sculpting application."""
+
     sig_load_model = Signal(str, str, object, object)
     sig_generate = Signal(object)
     sig_ab_compare = Signal(object)
@@ -4288,6 +4340,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def closeEvent(self, event: Any) -> None:
+        """Stop replay timers, cancel active generation, and join background threads on close."""
         self._stop_replay()
         self._stop_video_playback()
         self.engine.cancel()
@@ -4301,6 +4354,7 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
+    """Launch the legacy Magic Mirror Qt viewer application and return its exit code."""
     configure_logging()
     install_qt_log_handler()
     app = QApplication(sys.argv)
@@ -4310,6 +4364,32 @@ def main() -> int:
     win = MainWindow()
     win.show()
     return app.exec()
+
+
+__all__ = [
+    "INFERNO_LUT",
+    "TEXT_QUICK_CHIPS",
+    "CLASS_QUICK_CHIPS",
+    "RESOLUTION_PRESETS",
+    "FRAME_COUNTS",
+    "pil_to_qpixmap",
+    "blend_attention_heatmap",
+    "save_frames_as_gif",
+    "save_frames_as_mp4_fallback",
+    "build_generate_request",
+    "is_video_preset",
+    "DARK_STYLESHEET",
+    "GPUWorker",
+    "ImageCanvas",
+    "TileWidget",
+    "TileGridViewport",
+    "InfernoLegendBar",
+    "XRayHeatmapWidget",
+    "MaskCanvasWidget",
+    "RuleItemWidget",
+    "MainWindow",
+    "main",
+]
 
 
 if __name__ == "__main__":

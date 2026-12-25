@@ -50,16 +50,20 @@ class UMT5DenseGatedActDense(nn.Module):
         self.wo = FP8Linear(d_ff, d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply gated-GELU feed-forward projection to hidden states x."""
         return self.wo(F.gelu(self.wi_0(x), approximate="tanh") * self.wi_1(x))
 
 
 class UMT5LayerFF(nn.Module):
+    """Pre-norm residual wrapper around UMT5DenseGatedActDense."""
+
     def __init__(self, d_model: int, d_ff: int) -> None:
         super().__init__()
         self.DenseReluDense = UMT5DenseGatedActDense(d_model, d_ff)
         self.layer_norm = T5LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply layer normalization, gated feed-forward projection, and residual addition."""
         return x + self.DenseReluDense(self.layer_norm(x))
 
 
@@ -90,6 +94,7 @@ class UMT5Attention(nn.Module):
         return buckets + torch.where(is_small, rp, large)
 
     def compute_bias(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Compute per-layer relative position attention bias for length seq_len."""
         pos = torch.arange(seq_len, dtype=torch.long, device=device)
         rel = pos[None, :] - pos[:, None]
         buckets = self._relative_position_bucket(rel)
@@ -97,6 +102,7 @@ class UMT5Attention(nn.Module):
         return vals.permute(2, 0, 1).unsqueeze(0).contiguous()  # (1, H, S, S)
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Apply unscaled UMT5 multi-head self-attention with relative position bias."""
         b, s, _ = x.shape
         q = self.q(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
@@ -112,16 +118,21 @@ class UMT5Attention(nn.Module):
 
 
 class UMT5LayerSelfAttention(nn.Module):
+    """Pre-norm residual wrapper around UMT5Attention."""
+
     def __init__(self, d_model: int, inner_dim: int, num_heads: int) -> None:
         super().__init__()
         self.SelfAttention = UMT5Attention(d_model, inner_dim, num_heads)
         self.layer_norm = T5LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Apply layer normalization, self-attention, and residual addition."""
         return x + self.SelfAttention(self.layer_norm(x), mask=mask)
 
 
 class UMT5Block(nn.Module):
+    """Single UMT5 encoder block combining self-attention and gated feed-forward layers."""
+
     def __init__(self, d_model: int, inner_dim: int, d_ff: int, num_heads: int) -> None:
         super().__init__()
         self.layer = nn.ModuleList(
@@ -132,18 +143,22 @@ class UMT5Block(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Run self-attention and feed-forward sublayers on hidden states x."""
         x = self.layer[0](x, mask=mask)
         x = self.layer[1](x)
         return x
 
 
 class UMT5Stack(nn.Module):
+    """Stack of UMT5 encoder blocks followed by final RMS layer normalization."""
+
     def __init__(self, num_layers: int = 24, d_model: int = 4096, inner_dim: int = 4096, d_ff: int = 10240, num_heads: int = 64) -> None:
         super().__init__()
         self.block = nn.ModuleList([UMT5Block(d_model, inner_dim, d_ff, num_heads) for _ in range(num_layers)])
         self.final_layer_norm = T5LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Encode token embeddings through all UMT5 blocks and final normalization."""
         mask: torch.Tensor | None = None
         if attention_mask is not None and not bool(attention_mask.bool().all()):
             b, s = attention_mask.shape
@@ -163,6 +178,7 @@ class _SPieceTokenizerAdapter:
         self.pad_token_id: int = int(sp.pad_id()) if sp.pad_id() >= 0 else 0
 
     def encode_ids(self, text: str, max_len: int = 512) -> list[int]:
+        """Clean and encode text into SentencePiece token IDs with a trailing EOS token."""
         cleaned = _clean_wan_prompt(text)
         ids = list(self.sp.EncodeAsIds(cleaned))
         if len(ids) >= max_len:
@@ -171,6 +187,7 @@ class _SPieceTokenizerAdapter:
         return ids
 
     def tokenize(self, text: str) -> list[str]:
+        """Clean and split text into SentencePiece subword piece strings."""
         return list(self.sp.EncodeAsPieces(_clean_wan_prompt(text)))
 
 
@@ -304,3 +321,17 @@ def load_umt5_xxl(path: str | Path, dtype: torch.dtype = torch.bfloat16) -> UMT5
     gc.collect()
     model.eval()
     return model
+
+
+__all__ = [
+    "UMT5DenseGatedActDense",
+    "UMT5LayerFF",
+    "UMT5Attention",
+    "UMT5LayerSelfAttention",
+    "UMT5Block",
+    "UMT5Stack",
+    "UMT5XXLEncoder",
+    "find_umt5_path",
+    "load_umt5_xxl",
+]
+

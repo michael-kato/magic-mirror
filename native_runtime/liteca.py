@@ -59,6 +59,7 @@ class LiteCaConfig:
         is_video: bool = False,
         rank: int | None = None,
     ) -> "LiteCaConfig":
+        """Build a preset LiteCaConfig for 'balanced', 'fast', or 'off' caching modes."""
         m = str(mode or "balanced").strip().lower()
         if m in ("fast", "aggressive", "2x"):
             return cls(
@@ -217,6 +218,7 @@ class LiteCaSchedule:
         return self.gate_mean + torch.einsum("k,mkd->md", b_t, w_cpu)
 
     def clear(self) -> None:
+        """Clear cached per-step basis weight views."""
         self._w_view_cache.clear()
 
     @classmethod
@@ -403,9 +405,11 @@ class LiteCaState:
 
     @property
     def cache_range(self) -> tuple[int, int]:
+        """Return the inclusive-exclusive (start, end) block index range covered by this cache."""
         return (self.schedule.c_start, self.schedule.c_end)
 
     def can_predict(self, expected_shape: tuple[int, ...] | torch.Size) -> bool:
+        """Return True if an anchor residual with matching shape is available for prediction."""
         return (
             self.c_res is not None
             and self.anchor_step is not None
@@ -676,3 +680,12 @@ class LiteCaState:
         self._prev_c_res = None
         self._prev_u_pred = None
         self.last_rel_error = None
+
+
+__all__ = [
+    "LiteCaConfig",
+    "should_skip_step",
+    "LiteCaSchedule",
+    "LiteCaState",
+]
+

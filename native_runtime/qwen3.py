@@ -19,12 +19,15 @@ TOKENIZER_ROOT = Path(__file__).resolve().parent / "tokenizers"
 
 
 class RMSNorm(nn.Module):
+    """Root-mean-square layer normalization for Qwen3 attention and MLP blocks."""
+
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize tensor x along its last dimension using RMS scaling."""
         return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(x.dtype)
 
 
@@ -47,6 +50,8 @@ def _apply_split_half_rope(
 
 
 class Qwen3Attention(nn.Module):
+    """Grouped-query causal self-attention with Q/K RMSNorm and split-half RoPE."""
+
     def __init__(
         self,
         hidden_size: int = 1024,
@@ -73,6 +78,7 @@ class Qwen3Attention(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Apply rotary grouped-query self-attention to hidden states x."""
         b, s, _ = x.shape
         q = self.q_proj(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -90,6 +96,8 @@ class Qwen3Attention(nn.Module):
 
 
 class Qwen3MLP(nn.Module):
+    """SwiGLU feed-forward network used inside Qwen3 transformer layers."""
+
     def __init__(self, hidden_size: int = 1024, intermediate_size: int = 3072) -> None:
         super().__init__()
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
@@ -97,10 +105,13 @@ class Qwen3MLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply SwiGLU gated feed-forward projection to x."""
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class Qwen3Layer(nn.Module):
+    """Single pre-norm Qwen3 decoder transformer layer."""
+
     def __init__(
         self,
         hidden_size: int = 1024,
@@ -117,12 +128,15 @@ class Qwen3Layer(nn.Module):
         self.mlp = Qwen3MLP(hidden_size, intermediate_size)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Run pre-norm self-attention and MLP residual updates on hidden states x."""
         x = x + self.self_attn(self.input_layernorm(x), cos, sin, attn_mask)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
 
 class Qwen3Backbone(nn.Module):
+    """Pure-PyTorch Qwen3 transformer backbone producing contextual token hidden states."""
+
     def __init__(
         self,
         vocab_size: int = 151936,
@@ -149,6 +163,7 @@ class Qwen3Backbone(nn.Module):
 
     @torch.inference_mode()
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Encode token IDs through the Qwen3 layers and final RMSNorm."""
         b, s = input_ids.shape
         x = self.embed_tokens(input_ids)
         inv_freq = 1.0 / (
@@ -184,6 +199,7 @@ class Qwen3TextEncoder(nn.Module):
         self.pad_token_id = 151643
 
     def tokenize_cosmos_dual(self, text: str) -> tuple[list[int], list[int]]:
+        """Tokenize text with both the Qwen2.5 and T5 tokenizers for Cosmos dual conditioning."""
         q_ids = self.qwen_tokenizer(text, add_special_tokens=False)["input_ids"]
         if not q_ids:
             q_ids = [self.pad_token_id]
@@ -199,6 +215,7 @@ class Qwen3TextEncoder(nn.Module):
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode text into Qwen3 hidden states, T5 target token IDs, and token weights."""
         q_ids, t5_ids = self.tokenize_cosmos_dual(text)
         q_t = torch.tensor([q_ids], dtype=torch.long, device=device)
         t5_t = torch.tensor([t5_ids], dtype=torch.long, device=device)
@@ -208,6 +225,7 @@ class Qwen3TextEncoder(nn.Module):
 
 
 def load_qwen3_encoder(path: str, dtype: torch.dtype = torch.bfloat16) -> Qwen3TextEncoder:
+    """Load a local Qwen3 safetensors checkpoint into a Qwen3TextEncoder."""
     assert_ram_for_file(path, "load_qwen3_encoder")
     sd = safetensors_load_file(path, device="cpu")
     # Strip optional prefix (handles both "model.*" and bare keys)
@@ -241,3 +259,16 @@ def load_qwen3_encoder(path: str, dtype: torch.dtype = torch.bfloat16) -> Qwen3T
     del sd, clean_sd
     gc.collect()
     return Qwen3TextEncoder(backbone)
+
+
+__all__ = [
+    "TOKENIZER_ROOT",
+    "RMSNorm",
+    "Qwen3Attention",
+    "Qwen3MLP",
+    "Qwen3Layer",
+    "Qwen3Backbone",
+    "Qwen3TextEncoder",
+    "load_qwen3_encoder",
+]
+

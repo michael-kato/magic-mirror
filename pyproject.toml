@@ -31,3 +31,13 @@ torchvision = { index = "pytorch-rocm" }
 [[tool.uv.index]]
 name = "pytorch-rocm"
 url = "https://download.pytorch.org/whl/rocm6.4"
+
+[tool.ruff]
+exclude = ["tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["D100", "D101", "D102", "D103", "D104"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+

@@ -215,9 +215,11 @@ class ModelInsightsDrawer(QFrame):
             self._booster_grid.addWidget(btn, r, c)
 
     def set_busy(self, busy: bool) -> None:
+        """Enable or disable the probe trigger based on worker busy state."""
         self.btn_probe.setEnabled(not busy)
 
     def set_probe_report(self, report: Any) -> None:
+        """Populate metadata cards, booster chips, and recommendations from a probe report."""
         self._last_probe_report = report
         forensics = getattr(report, "forensics", None)
         self._last_forensics = forensics
@@ -250,6 +252,7 @@ class ModelInsightsDrawer(QFrame):
         self.btn_apply_combo.setEnabled(bool(self._recommended_combo))
 
     def set_forensics_report(self, forensics: CheckpointForensics) -> None:
+        """Populate metadata cards, booster chips, and templates from checkpoint forensics."""
         self._last_forensics = forensics
         self._update_metadata_cards(forensics)
         boosters = [str(tag) for tag, _cnt in (forensics.top_trained_tags or [])[:6]]
@@ -285,3 +288,9 @@ class ModelInsightsDrawer(QFrame):
             self.set_forensics_report(rep)
         except Exception as exc:
             self.txt_report.setPlainText(f"Failed to inspect {path}:\n{exc}")
+
+
+__all__ = [
+    "ModelInsightsDrawer",
+]
+

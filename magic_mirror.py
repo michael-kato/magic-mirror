@@ -98,6 +98,8 @@ SETTINGS_PATH = Path(__file__).resolve().parent / "model_settings.json"
 # ---------------------------------------------------------------------------
 
 class MirrorWorker(QObject):
+    """Background Qt worker executing GPU model loading, generation, scanning, and export jobs."""
+
     status_msg = Signal(str)
     model_loaded = Signal(object)
     stream_ev = Signal(str, object)                         # (target_tab_id, ev)
@@ -138,6 +140,7 @@ class MirrorWorker(QObject):
         vae_path: str | None,
         allow_online: bool = False,
     ) -> None:
+        """Load the requested model checkpoint in the background worker thread."""
         try:
             self.snippet_cancel.set()
             self.active_atlas = None
@@ -158,6 +161,7 @@ class MirrorWorker(QObject):
 
     @Slot(str, object)
     def generate(self, target_tab: str, kw: dict[str, Any]) -> None:
+        """Run a streaming image or video generation request and forward events to target_tab."""
         try:
             self.snippet_cancel.set()
             req = GenerateRequest(**kw)
@@ -169,6 +173,7 @@ class MirrorWorker(QObject):
 
     @Slot(object)
     def compare_ab(self, kw: dict[str, Any]) -> None:
+        """Run paired base-vs-sculpted A/B generations using the same seed."""
         try:
             self.snippet_cancel.set()
             base_id = uuid.uuid4().hex[:8]
@@ -207,6 +212,7 @@ class MirrorWorker(QObject):
 
     @Slot()
     def scan_3d(self) -> None:
+        """Build or load the 3D embedding atlas, head dictionary, and cached snippets."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -246,6 +252,7 @@ class MirrorWorker(QObject):
 
     @Slot(str, str)
     def search_heatmap(self, query: str, heat_mode: str) -> None:
+        """Query the 3D embedding atlas heatmap and run an accompanying X-Ray scan."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -276,6 +283,7 @@ class MirrorWorker(QObject):
 
     @Slot(object, str)
     def resolve_snippets(self, items: list[dict[str, Any]], tier: str) -> None:
+        """Resolve visual image snippets for visible 3D concept nodes at the requested tier."""
         try:
             if getattr(self.engine, "pipe", None) is None or not items:
                 return
@@ -296,6 +304,7 @@ class MirrorWorker(QObject):
 
     @Slot()
     def rebuild_lora(self) -> None:
+        """Recompute closed-form Negative Concept LoRA weights from active suppression rules."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -309,6 +318,7 @@ class MirrorWorker(QObject):
 
     @Slot(str, str)
     def save_lora(self, path: str, model_id: str) -> None:
+        """Export the active Negative Concept LoRA and head dampening to a safetensors file."""
         try:
             saved = self.engine.sculptor.save_lora(path, model_id=model_id, bake_head_dampening=True)
             self.lora_saved.emit(str(saved))
@@ -319,6 +329,7 @@ class MirrorWorker(QObject):
 
     @Slot(str)
     def load_lora(self, path: str) -> None:
+        """Load a saved Negative Concept LoRA safetensors file and attach it to the model."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -332,6 +343,7 @@ class MirrorWorker(QObject):
 
     @Slot(str, int, str, int)
     def export_video(self, run_id: str, tile_idx: int, path: str, fps: int) -> None:
+        """Export a cached generated video tile to MP4 or GIF on disk."""
         try:
             out = self.engine.export_video(run_id, tile_idx, path, fps=fps)
             self.video_exported.emit(out)
@@ -342,6 +354,7 @@ class MirrorWorker(QObject):
 
     @Slot(object)
     def generate_comic(self, kw: dict[str, Any]) -> None:
+        """Generate a consistent multi-panel comic sequence using the loaded Cosmos model."""
         try:
             self.snippet_cancel.set()
             self.engine._cancel_event.clear()
@@ -395,6 +408,7 @@ class MirrorWorker(QObject):
 
     @Slot(str, str)
     def scan_xray_2d(self, word: str, baseline: str) -> None:
+        """Run a 2D cross-attention concept X-Ray scan comparing word against baseline."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -409,6 +423,7 @@ class MirrorWorker(QObject):
 
     @Slot(str)
     def decode_dictionary(self, mode: str) -> None:
+        """Decode the reverse-lens semantic dictionary for all cross-attention heads."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -426,6 +441,7 @@ class MirrorWorker(QObject):
 
     @Slot()
     def probe_activations(self) -> None:
+        """Probe text-encoder and cross-attention activations to recommend prompt settings."""
         try:
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
@@ -459,6 +475,7 @@ class _AssetDiscoveryThread(QThread):
         self._discover_fn = discover_fn
 
     def run(self) -> None:
+        """Discover local checkpoints, text encoders, and VAEs on a background thread."""
         try:
             assets = self._discover_fn()
             if isinstance(assets, dict):
@@ -470,6 +487,8 @@ class _AssetDiscoveryThread(QThread):
 
 
 class MagicMirrorWindow(QMainWindow):
+    """Main modular tabbed desktop application window for Magic Mirror."""
+
     sig_load = Signal(str, str, object, object, bool)
     sig_generate = Signal(str, object)
     sig_compare = Signal(object)
@@ -686,6 +705,7 @@ class MagicMirrorWindow(QMainWindow):
         self.tabs.addTab(spec.widget, spec.title)
 
     def switch_to_tab(self, tab_id: str) -> None:
+        """Activate the workspace tab matching tab_id if registered."""
         w = self._tab_by_id.get(tab_id)
         if w is not None:
             idx = self.tabs.indexOf(w)
@@ -778,6 +798,7 @@ class MagicMirrorWindow(QMainWindow):
         self._toast_timer.start(duration_ms)
 
     def resizeEvent(self, event: Any) -> None:
+        """Reposition the floating toast notification when the window is resized."""
         super().resizeEvent(event)
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._position_toast()
@@ -799,6 +820,7 @@ class MagicMirrorWindow(QMainWindow):
         self._shortcuts: dict[str, QShortcut] = {}
 
         def bind(seq: str, fn: Any, skip_if_typing: bool = False) -> None:
+            """Bind a window-level keyboard shortcut sequence to a callback."""
             sc = QShortcut(QKeySequence(seq), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             if skip_if_typing:
@@ -1448,6 +1470,7 @@ class MagicMirrorWindow(QMainWindow):
             self._show_toast("Restored all faded heads")
 
     def closeEvent(self, event: Any) -> None:
+        """Stop timers, cancel active jobs, and shut down background threads on window close."""
         register_ui_error_callback(None)
         self.guard.stop_polling()
         self.image_tab.stop_timers()
@@ -1465,6 +1488,7 @@ class MagicMirrorWindow(QMainWindow):
 
 
 def main() -> int:
+    """Launch the Magic Mirror desktop Qt application and return its exit code."""
     protect_host_from_oom()
     configure_logging()
     install_qt_log_handler()
@@ -1474,6 +1498,14 @@ def main() -> int:
     win = MagicMirrorWindow()
     win.show()
     return app.exec()
+
+
+__all__ = [
+    "SETTINGS_PATH",
+    "MirrorWorker",
+    "MagicMirrorWindow",
+    "main",
+]
 
 
 if __name__ == "__main__":

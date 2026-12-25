@@ -50,18 +50,23 @@ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
 
 
 class WanRMSNorm(nn.Module):
+    """Float32-accumulated RMS normalization layer for Wan 2.2 DiT attention."""
+
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.bfloat16), requires_grad=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply RMS normalization to ``x``."""
         xf = x.float()
         inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (xf * inv).to(x.dtype) * self.weight.to(device=x.device, dtype=x.dtype)
 
 
 class WanFP32LayerNorm(nn.Module):
+    """LayerNorm executed in float32 for numerical stability in Wan 2.2 blocks."""
+
     def __init__(self, dim: int, eps: float = 1e-6, affine: bool = False) -> None:
         super().__init__()
         self.dim = dim
@@ -75,6 +80,7 @@ class WanFP32LayerNorm(nn.Module):
             self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize ``x`` in float32 along the final dimension."""
         w = self.weight.float().to(x.device) if self.weight is not None else None
         b = self.bias.float().to(x.device) if self.bias is not None else None
         return F.layer_norm(x.float(), (self.dim,), w, b, self.eps)
@@ -95,6 +101,8 @@ def _apply_wan_rope(x: torch.Tensor, freqs_cos: torch.Tensor, freqs_sin: torch.T
 
 
 class WanSelfAttention(nn.Module):
+    """Multi-head self-attention with 3D RoPE and GGUF-backed linear projections."""
+
     def __init__(self, dim: int, num_heads: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.dim = dim
@@ -108,6 +116,7 @@ class WanSelfAttention(nn.Module):
         self.norm_k = WanRMSNorm(dim, eps=eps)
 
     def forward(self, x: torch.Tensor, freqs_cos: torch.Tensor, freqs_sin: torch.Tensor) -> torch.Tensor:
+        """Compute rotary self-attention over token sequence ``x``."""
         b, s, _ = x.shape
         n, d = self.num_heads, self.head_dim
         q = _apply_wan_rope(self.norm_q(self.q(x)).view(b, s, n, d), freqs_cos, freqs_sin).transpose(1, 2)
@@ -119,6 +128,8 @@ class WanSelfAttention(nn.Module):
 
 
 class WanCrossAttention(nn.Module):
+    """Multi-head cross-attention conditioning video tokens on UMT5 text embeddings."""
+
     def __init__(self, dim: int, num_heads: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.dim = dim
@@ -132,6 +143,7 @@ class WanCrossAttention(nn.Module):
         self.norm_k = WanRMSNorm(dim, eps=eps)
 
     def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        """Attend from video tokens ``x`` to text conditioning ``context``."""
         b, s, _ = x.shape
         sc = context.shape[1]
         n, d = self.num_heads, self.head_dim
@@ -144,12 +156,15 @@ class WanCrossAttention(nn.Module):
 
 
 class WanFFN(nn.Module):
+    """Two-layer approximate-GELU feed-forward network with GGUF linear weights."""
+
     def __init__(self, dim: int, ffn_dim: int) -> None:
         super().__init__()
         self.fc1 = GGUFLinear(dim, ffn_dim, bias=True)
         self.fc2 = GGUFLinear(ffn_dim, dim, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the feed-forward projection to ``x``."""
         return self.fc2(F.gelu(self.fc1(x), approximate="tanh"))
 
 
@@ -165,6 +180,8 @@ def _expand_per_frame_mod(mod: torch.Tensor, seq_len: int) -> torch.Tensor:
 
 
 class Wan22Block(nn.Module):
+    """Single Wan 2.2 DiT transformer block with per-frame AdaLN modulation."""
+
     def __init__(self, dim: int, ffn_dim: int, num_heads: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.norm1 = WanFP32LayerNorm(dim, eps=eps, affine=False)
@@ -219,6 +236,8 @@ class Wan22Block(nn.Module):
 
 
 class Wan22Head(nn.Module):
+    """Final AdaLN-modulated linear projection head mapping tokens back to latent patches."""
+
     def __init__(self, dim: int, out_dim: int, patch_size: tuple[int, int, int], eps: float = 1e-6) -> None:
         super().__init__()
         self.norm = WanFP32LayerNorm(dim, eps=eps, affine=False)
@@ -726,3 +745,21 @@ def sample_wan22_video_streaming(
     if has_i2v and first_frame_mask is not None and cond_f0 is not None:
         x = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x
     return x
+
+
+__all__ = [
+    "sinusoidal_embedding_1d",
+    "WanRMSNorm",
+    "WanFP32LayerNorm",
+    "WanSelfAttention",
+    "WanCrossAttention",
+    "WanFFN",
+    "Wan22Block",
+    "Wan22Head",
+    "Wan22TI2VDiT",
+    "detect_wan22_ti2v_arch",
+    "load_wan22_ti2v_dit",
+    "build_wan22_sigmas",
+    "sample_wan22_video_streaming",
+]
+

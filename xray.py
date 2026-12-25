@@ -1,3 +1,4 @@
+"""Cross-attention concept X-Ray scanner, spatial attention capture, and Negative LoRA sculptor."""
 from __future__ import annotations
 
 import inspect
@@ -15,6 +16,8 @@ from safetensors.torch import save_file as save_safetensors
 
 @dataclass
 class CrossAttnLayerInfo:
+    """Metadata and linear projection references for a discovered cross-attention layer."""
+
     index: int
     name: str
     module: torch.nn.Module
@@ -31,6 +34,8 @@ class CrossAttnLayerInfo:
 
 @dataclass
 class ConceptXRayResult:
+    """Per-layer and per-head concept activation scores from a differential X-Ray scan."""
+
     search_word: str
     baseline_word: str
     layer_names: list[str]
@@ -43,6 +48,8 @@ class ConceptXRayResult:
 
 @dataclass
 class SuppressionRule:
+    """Configuration rule defining a concept or SVD axis to suppress via Negative LoRA."""
+
     erase: str = ""  # comma-separated unwanted word(s) / concept(s)
     target: str = ""  # neutral "" or safe neighbor concept to smooth toward
     preserve: str = ""  # optional comma-separated concepts to lock in place
@@ -350,6 +357,7 @@ class SpatialAttentionCapture:
             head_dim = layer.head_dim
 
             def make_q_hook(idx: int):
+                """Build a forward hook that caches conditional query activations for a layer."""
                 def _q_hook(_mod: Any, _inp: Any, out: torch.Tensor) -> None:
                     if isinstance(out, torch.Tensor) and out.ndim == 3:
                         # Take conditional slice if CFG doubled batch
@@ -359,6 +367,7 @@ class SpatialAttentionCapture:
                 return _q_hook
 
             def make_k_hook(idx: int, n_h: int, d_h: int):
+                """Build a forward hook that computes and accumulates spatial attention maps."""
                 def _k_hook(_mod: Any, _inp: Any, out: torch.Tensor) -> None:
                     q_cond = self._q_cache.pop(idx, None)
                     if q_cond is None or not isinstance(out, torch.Tensor) or out.ndim != 3:
@@ -466,6 +475,7 @@ class NegativeLoRASculptor:
         self._layers_cache: list[CrossAttnLayerInfo] = []
 
     def clear_hooks(self) -> None:
+        """Remove all attached forward hooks and clear cached layer references."""
         for h in self._handles:
             h.remove()
         self._handles.clear()
@@ -473,6 +483,7 @@ class NegativeLoRASculptor:
         self._layers_cache.clear()
 
     def set_head_scale(self, layer_idx: int, head_idx: int, scale: float) -> None:
+        """Set a strictly negative dampening scale in [0.0, 1.0] for one attention head."""
         # Strictly negative enforcement: clamp to [0.0, 1.0]
         s = max(0.0, min(1.0, float(scale)))
         if s >= 0.999:
@@ -481,6 +492,7 @@ class NegativeLoRASculptor:
             self.head_scales[(layer_idx, head_idx)] = s
 
     def reset_head_scales(self) -> None:
+        """Clear all per-head dampening scales and re-attach hooks if active."""
         self.head_scales.clear()
         if self._attached_pipe is not None and self._handles:
             self.attach(self._attached_pipe)
@@ -707,6 +719,7 @@ class NegativeLoRASculptor:
                 cached_ab: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
                 def make_lora_hook(a_cpu: torch.Tensor, b_cpu: torch.Tensor, cache: dict[str, Any]):
+                    """Build a forward hook that adds low-rank Negative LoRA deltas on the fly."""
                     def _hook(_m: Any, inp: tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
                         if not self.lora_enabled or abs(self.global_lora_scale) < 1e-6 or not inp:
                             return out
@@ -739,6 +752,7 @@ class NegativeLoRASculptor:
                 d_h = layer.head_dim
 
                 def make_dampen_hook(layer_i: int, num_h: int, head_d: int):
+                    """Build a forward hook that dampens selected cross-attention value heads."""
                     def _dh(_m: Any, _inp: Any, out: torch.Tensor) -> torch.Tensor:
                         if not self.dampen_enabled or not self.head_scales:
                             return out
@@ -833,3 +847,16 @@ class NegativeLoRASculptor:
         self.lora_enabled = True
         self.attach(pipe)
         return {"loaded_modules": len(self.lora_weights), "path": str(in_path)}
+
+
+__all__ = [
+    "CrossAttnLayerInfo",
+    "ConceptXRayResult",
+    "SuppressionRule",
+    "encode_text_embeddings",
+    "discover_cross_attn_layers",
+    "scan_concept_xray",
+    "SpatialAttentionCapture",
+    "NegativeLoRASculptor",
+]
+

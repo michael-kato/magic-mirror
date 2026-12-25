@@ -83,6 +83,7 @@ _EXTRA_VISUAL_CONCEPTS: list[str] = [
 
 
 def build_extended_concept_list() -> list[str]:
+    """Return the deduplicated visual concept atlas extended with extra artistic concepts."""
     return list(dict.fromkeys([w.strip() for w in (VISUAL_CONCEPT_ATLAS + _EXTRA_VISUAL_CONCEPTS) if w.strip()]))
 
 
@@ -119,6 +120,8 @@ def _pca_3d(vectors: torch.Tensor) -> np.ndarray:
 
 @dataclass
 class EmbeddingAtlas:
+    """Cached 3D PCA embedding atlas of visual concepts and denoiser weight energies."""
+
     model_key: str
     words: list[str]
     categories: list[str]
@@ -138,12 +141,14 @@ class EmbeddingAtlas:
             self.word_to_idx = {w.lower(): i for i, w in enumerate(self.words)}
 
     def project_vector_global(self, unit_vec: torch.Tensor) -> tuple[float, float, float]:
+        """Project a centered unit embedding vector into the atlas global 3D PCA space."""
         v = unit_vec.float().view(1, -1)
         c = (v @ self.pca_basis).squeeze(0).cpu().numpy()
         c = np.clip(c / np.where(self.pca_scales < 1e-5, 1.0, self.pca_scales), -1.35, 1.35)
         return (float(c[0]), float(c[1]), float(c[2]))
 
     def add_live_word(self, word: str, raw_vec: torch.Tensor, energy: float = 0.75) -> int:
+        """Insert a live query word and its embedding into the atlas and return its index."""
         wl = word.strip().lower()
         if wl in self.word_to_idx:
             return self.word_to_idx[wl]
@@ -503,12 +508,14 @@ def query_embedding_atlas(
 # ---------------------------------------------------------------------------
 
 def snippet_cache_dir_for_model(model_key: str) -> Path:
+    """Return and ensure the per-model disk cache directory for resolved image snippets."""
     d = SNIPPET_CACHE_DIR / _safe_hash(model_key or "default")
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def clear_snippet_cache(model_key: str | None = None) -> int:
+    """Delete cached PNG snippets for a specific model or all models and return the count removed."""
     removed = 0
     target = snippet_cache_dir_for_model(model_key) if model_key else SNIPPET_CACHE_DIR
     if not target.exists():
@@ -523,6 +530,7 @@ def clear_snippet_cache(model_key: str | None = None) -> int:
 
 
 def get_cache_stats() -> dict[str, Any]:
+    """Return disk cache counts and total megabytes for saved atlases and snippets."""
     atlas_files = list(ATLAS_CACHE_DIR.glob("*.pt")) if ATLAS_CACHE_DIR.is_dir() else []
     snippet_files = list(SNIPPET_CACHE_DIR.rglob("*.png")) if SNIPPET_CACHE_DIR.is_dir() else []
     total_bytes = sum(p.stat().st_size for p in atlas_files + snippet_files if p.is_file())
@@ -543,6 +551,7 @@ class SnippetResolver:
         self._mem_cache: dict[tuple[str, str], tuple[str, Image.Image]] = {}  # (model_key, key) -> (tier, PIL)
 
     def get_cached(self, model_key: str, item_key: str, want_tier: str = "glimpse") -> tuple[str, Image.Image] | None:
+        """Look up a cached snippet from memory or disk at or above the requested quality tier."""
         hit = self._mem_cache.get((model_key, item_key))
         if hit is not None:
             tier, img = hit
@@ -562,6 +571,7 @@ class SnippetResolver:
         return None
 
     def load_all_cached_for_model(self, model_key: str, words: list[str]) -> dict[str, tuple[str, Image.Image]]:
+        """Load all available cached snippets for the given concept words and model key."""
         found: dict[str, tuple[str, Image.Image]] = {}
         for w in words:
             hit = self.get_cached(model_key, w.lower(), want_tier="glimpse")
@@ -833,3 +843,19 @@ class SnippetResolver:
                     on_snippet(key, tier, im, elapsed_ms)
 
         return out_all
+
+
+__all__ = [
+    "CACHE_ROOT",
+    "ATLAS_CACHE_DIR",
+    "SNIPPET_CACHE_DIR",
+    "build_extended_concept_list",
+    "EmbeddingAtlas",
+    "build_or_load_embedding_atlas",
+    "query_embedding_atlas",
+    "snippet_cache_dir_for_model",
+    "clear_snippet_cache",
+    "get_cache_stats",
+    "SnippetResolver",
+]
+

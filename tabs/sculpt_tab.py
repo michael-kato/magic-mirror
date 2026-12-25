@@ -203,14 +203,17 @@ class SculptTab(BaseWorkspaceTab):
             self.btn_load.setToolTip(tip)
 
     def on_model_loaded(self, _status: dict[str, Any]) -> None:
+        """Refresh model-dependent controls after a model finishes loading."""
         self._update_model_guard_state()
 
     def on_busy_changed(self, busy: bool) -> None:
+        """Enable or disable sculpting controls when the GPU worker changes busy state."""
         self._busy = busy
         for b in (self.btn_add, self.btn_remove_rule, self.btn_clear_rules, self.btn_rebuild, self.btn_save, self.btn_load):
             b.setEnabled(not busy)
 
     def refresh_view(self) -> None:
+        """Synchronize the rule list, head-fade list, and global strength slider from the sculptor."""
         self._update_model_guard_state()
         sc = self.engine.sculptor
         self.list_rules.clear()
@@ -323,3 +326,9 @@ class SculptTab(BaseWorkspaceTab):
         )
         if path:
             self.load_lora_requested.emit(path)
+
+
+__all__ = [
+    "SculptTab",
+]
+

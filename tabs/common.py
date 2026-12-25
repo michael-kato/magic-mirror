@@ -507,6 +507,7 @@ _INFERNO = _build_inferno_lut()
 
 
 def pil_to_qpixmap(img: Image.Image) -> QPixmap:
+    """Convert a PIL image into an RGB ``QPixmap``."""
     rgb = img if img.mode == "RGB" else img.convert("RGB")
     raw = rgb.tobytes()
     qimg = QImage(raw, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
@@ -514,6 +515,7 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
 
 
 def blend_attention(img: Image.Image, heat_map: np.ndarray, opacity: float = 0.6) -> Image.Image:
+    """Overlay an Inferno-colored attention heatmap onto ``img`` at the given opacity."""
     base = np.asarray(img.convert("RGB"), dtype=np.float32)
     h, w, _ = base.shape
     hm = np.clip(heat_map, 0.0, 1.0)
@@ -527,6 +529,7 @@ def blend_attention(img: Image.Image, heat_map: np.ndarray, opacity: float = 0.6
 
 
 def is_video_model_meta(meta: dict[str, Any]) -> bool:
+    """Return True when a model metadata dict describes a video generation checkpoint."""
     if meta.get("modality") == "video" or meta.get("input_kind") == "video" or meta.get("default_frames"):
         return True
     if meta.get("modality") == "image":
@@ -551,6 +554,7 @@ class _SharedMorphClock:
         return self._timer
 
     def register(self, tile: PictureTile) -> None:
+        """Subscribe a morphing ``PictureTile`` to the shared animation timer."""
         tid = id(tile)
         if tid not in self._active:
             self._active[tid] = weakref.ref(tile, lambda _ref, k=tid: self._remove_key(k))
@@ -562,6 +566,7 @@ class _SharedMorphClock:
             timer.start(self._interval_ms)
 
     def unregister(self, tile: PictureTile) -> None:
+        """Unsubscribe ``tile`` from the shared animation timer."""
         self._remove_key(id(tile))
 
     def _remove_key(self, tid: int) -> None:
@@ -570,9 +575,11 @@ class _SharedMorphClock:
             self._timer.stop()
 
     def is_active(self) -> bool:
+        """Return True while the shared morph timer is running."""
         return self._timer is not None and isValid(self._timer) and self._timer.isActive()
 
     def active_count(self) -> int:
+        """Return the number of tiles currently registered for morph ticks."""
         return len(self._active)
 
     def _on_tick(self) -> None:
@@ -704,6 +711,7 @@ class RecoveryBanner(QFrame):
 
     @property
     def current_info(self) -> RecoveryInfo | None:
+        """Return the active ``RecoveryInfo`` displayed by the banner, if any."""
         return self._info
 
     def show_recovery(
@@ -742,6 +750,7 @@ class RecoveryBanner(QFrame):
             self.dismissed.emit()
 
     def mark_copied(self) -> None:
+        """Briefly change the copy button label to confirm details were copied."""
         self.btn_copy.setText("Copied")
         self._copy_reset_timer.start(1500)
 
@@ -756,6 +765,7 @@ class RecoveryBanner(QFrame):
         self.lbl_guidance.setText(elided)
 
     def resizeEvent(self, event: Any) -> None:
+        """Re-elide the guidance text when the banner is resized."""
         super().resizeEvent(event)
         self._update_elided_guidance()
 
@@ -854,6 +864,7 @@ class PictureTile(QFrame):
             get_shared_morph_clock().register(self)
 
     def set_progress(self, frac: float) -> None:
+        """Set the normalized progress bar fraction in ``[0.0, 1.0]``."""
         self._progress = max(0.0, min(1.0, float(frac)))
         self.update()
 
@@ -867,6 +878,7 @@ class PictureTile(QFrame):
         self.update()
 
     def set_selected(self, sel: bool) -> None:
+        """Update the selected border style state for this tile."""
         self.setProperty("selected", sel)
         self.style().unpolish(self)
         self.style().polish(self)
@@ -878,6 +890,7 @@ class PictureTile(QFrame):
         fast_scale: bool = False,
         morph: bool = False,
     ) -> None:
+        """Display ``pix`` with an optional caption badge and cross-fade morph transition."""
         self._caption = caption
         self._fast_scale = fast_scale
         clock = get_shared_morph_clock()
@@ -918,20 +931,24 @@ class PictureTile(QFrame):
         fast_scale: bool = False,
         morph: bool = False,
     ) -> None:
+        """Display a PIL image or ``QPixmap`` in the tile."""
         if img is None or isinstance(img, QPixmap):
             self.set_pixmap(img, caption=caption, fast_scale=fast_scale, morph=morph)
             return
         self.set_pixmap(pil_to_qpixmap(img), caption=caption, fast_scale=fast_scale, morph=morph)
 
     def set_placeholder(self, text: str) -> None:
+        """Set the placeholder message rendered when no image is loaded."""
         self._placeholder = text
         self.update()
 
     def resizeEvent(self, event: Any) -> None:
+        """Invalidate cached scaled pixmaps when the tile dimensions change."""
         super().resizeEvent(event)
         self._invalidate_scale_cache()
 
     def paintEvent(self, event: Any) -> None:
+        """Render the current pixmap, optional morph blend, caption badge, and progress bar."""
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self._fast_scale)
@@ -981,13 +998,16 @@ class PictureTile(QFrame):
         p.end()
 
     def mousePressEvent(self, event: Any) -> None:
+        """Emit ``clicked`` when the tile receives a left mouse press."""
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self.index)
 
     def mouseDoubleClickEvent(self, _event: Any) -> None:
+        """Emit ``double_clicked`` when the tile is double-clicked."""
         self.double_clicked.emit(self.index)
 
     def contextMenuEvent(self, event: Any) -> None:
+        """Show the tile action context menu and emit ``context_action`` for the chosen item."""
         if self._pix is None:
             return
         self.clicked.emit(self.index)
@@ -1039,3 +1059,24 @@ class BaseWorkspaceTab(QWidget):
 
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
+
+
+__all__ = [
+    "TILE_ACTION_SAVE",
+    "TILE_ACTION_COPY",
+    "TILE_ACTION_INPUT",
+    "TILE_ACTION_SEND_VIDEO",
+    "TILE_ACTION_COMPARE",
+    "TILE_ACTIONS",
+    "MAGIC_MIRROR_STYLE",
+    "pil_to_qpixmap",
+    "blend_attention",
+    "is_video_model_meta",
+    "get_shared_morph_clock",
+    "safe_open_image",
+    "safe_save_image",
+    "RecoveryBanner",
+    "PictureTile",
+    "BaseWorkspaceTab",
+]
+

@@ -661,17 +661,21 @@ class ModelViewerTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def on_activated(self) -> None:
+        """Resume 3D canvas animation timers when this tab becomes visible."""
         super().on_activated()
         self.canvas.resume_timers()
 
     def on_deactivated(self) -> None:
+        """Pause 3D canvas animation timers when switching away from this tab."""
         super().on_deactivated()
         self.canvas.pause_timers()
 
     def stop_timers(self) -> None:
+        """Stop all background timers owned by the 3D brain canvas."""
         self.canvas.pause_timers()
 
     def on_busy_changed(self, busy: bool) -> None:
+        """Enable or disable scan and decode controls when the GPU worker changes busy state."""
         self._busy = busy
         self.canvas.set_generating(busy)
         self.btn_scan.setEnabled(not busy)
@@ -681,6 +685,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
 
     def on_model_loaded(self, _status: dict[str, Any]) -> None:
+        """Reset cached atlas, dictionary, X-Ray, and preview state for a newly loaded model."""
         self._atlas = None
         self._dict_res = None
         self._xray_res = None
@@ -707,6 +712,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         head_scales: dict[tuple[int, int], float],
         erased_words: set[str],
     ) -> None:
+        """Populate the 3D canvas, dictionary list, and match panel from a completed model scan."""
         self._atlas = atlas
         self._dict_res = dict_res
         self._galaxy = galaxy
@@ -733,6 +739,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         head_scales: dict[tuple[int, int], float],
         erased_words: set[str],
     ) -> None:
+        """Apply a concept search heatmap and optional 2D X-Ray result to the viewer."""
         self._xray_res = xray_res
         self.canvas.set_scene_data(self._dict_res, xray_res, self._galaxy, head_scales, erased_words, atlas=self._atlas)
         self.canvas.set_heatmap_query_result(heat_res)
@@ -747,12 +754,14 @@ class ModelViewerTab(BaseWorkspaceTab):
                 self._request_resolve_visible(limit=4, is_background=True)
 
     def set_xray_2d_result(self, res: ConceptXRayResult) -> None:
+        """Display a 2D layer-by-head Concept X-Ray result in the heatmap tab."""
         self._xray_res = res
         self.xray_heatmap.set_data(res, self.engine.sculptor.head_scales)
         self._refresh_top_regions_list()
         self._update_shrunk_summary()
 
     def set_dictionary_result(self, res: ModelDictionaryResult) -> None:
+        """Load a decoded ``ModelDictionaryResult`` into the dictionary browser."""
         self._dict_res = res
         mode_lbl = "Concept Atlas" if res.mode == "concept_atlas" else "Native Vocab"
         self.lbl_dict_meta.setText(
@@ -761,6 +770,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._refresh_dict_list()
 
     def sync_sculpt_state(self, head_scales: dict[tuple[int, int], float], erased_words: set[str]) -> None:
+        """Synchronize updated head scale overrides and erased concepts across all viewer panes."""
         self.canvas.set_scene_data(self._dict_res, self._xray_res, self._galaxy, head_scales, erased_words, atlas=self._atlas)
         self.xray_heatmap.head_scales = head_scales
         self.xray_heatmap.update()
@@ -770,12 +780,14 @@ class ModelViewerTab(BaseWorkspaceTab):
             self._on_dict_head_selected(self.list_dict_heads.currentRow())
 
     def clear_pending_resolving(self) -> None:
+        """Clear any in-flight snippet resolving indicators on the 3D canvas."""
         if self.canvas.resolving_keys:
             self.canvas.resolving_keys.clear()
             self.canvas._sync_anim_timer()
             self.canvas.update()
 
     def on_snippet_resolved(self, key: str, tier: str, pil_img: Image.Image, elapsed_ms: int) -> None:
+        """Attach a resolved concept snippet image to the 3D canvas and active preview card."""
         self.canvas.set_snippet(key, tier, pil_img)
         if self._atlas is not None:
             self.lbl_atlas_stats.setText(
@@ -1294,3 +1306,9 @@ class ModelViewerTab(BaseWorkspaceTab):
         target = self.slider_brush_scale.value() / 100.0
         self.shrink_head_requested.emit(entry.layer_idx, entry.head_idx, target)
         self.toast_requested.emit(f"Shrunk {entry.layer_name} · H{entry.head_idx} to scale {target:.2f}")
+
+
+__all__ = [
+    "ModelViewerTab",
+]
+

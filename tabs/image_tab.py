@@ -572,6 +572,7 @@ class ImageGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        """Populate model, text encoder, and VAE selectors from discovered local assets."""
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
@@ -647,12 +648,14 @@ class ImageGenTab(BaseWorkspaceTab):
         self._populate_models()
 
     def selected_model_id(self) -> str:
+        """Return the currently selected model identifier or custom HuggingFace repo ID."""
         data = str(self.combo_model.currentData() or "")
         if data == "__custom__":
             return self.edit_custom_model.text().strip()
         return data
 
     def allow_online_download(self) -> bool:
+        """Return True if the selected model is an online HuggingFace preset or custom repo."""
         if not self.chk_online_presets.isChecked():
             return False
         data = str(self.combo_model.currentData() or "")
@@ -661,10 +664,12 @@ class ImageGenTab(BaseWorkspaceTab):
         return any(p["id"] == data for p in MODEL_PRESETS)
 
     def set_prompt(self, text: str) -> None:
+        """Replace the main prompt text and focus the prompt input box."""
         self.edit_prompt.setText(text)
         self.edit_prompt.setFocus()
 
     def get_current_pil(self) -> Image.Image | None:
+        """Return the PIL image for the currently selected tile at the active step."""
         if not self._history or not (0 <= self._step_idx < len(self._history)):
             return None
         imgs = self._history[self._step_idx].get("pil_images") or []
@@ -673,6 +678,7 @@ class ImageGenTab(BaseWorkspaceTab):
         return imgs[min(self._selected_tile, len(imgs) - 1)]
 
     def on_busy_changed(self, busy: bool) -> None:
+        """Update generation controls and live-regen state when worker busy state changes."""
         self._busy = busy
         if busy:
             self.btn_gen.setText("Stop")
@@ -690,6 +696,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self._on_generate_clicked()
 
     def handle_stream_event(self, ev: dict[str, Any]) -> None:
+        """Handle a streaming run_start, step, or run_complete event from the engine."""
         t = ev.get("type")
         if t == "run_start":
             self._stop_replay()
@@ -714,6 +721,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self._rebuild_word_strip()
 
     def handle_ab_event(self, side: str, ev: dict[str, Any]) -> None:
+        """Update the Original or Sculpted A/B comparison tile from a step event."""
         if ev.get("type") != "step":
             return
         idx = 0 if side == "base" else 1
@@ -723,20 +731,25 @@ class ImageGenTab(BaseWorkspaceTab):
             self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
 
     def trigger_generate(self) -> None:
+        """Programmatically trigger image generation or cancellation."""
         self._on_generate_clicked()
 
     def trigger_compare(self) -> None:
+        """Programmatically launch an A/B comparison run."""
         self._on_compare_clicked()
 
     def trigger_next_seeds(self) -> None:
+        """Programmatically generate a new batch using fresh random seeds."""
         self._on_next_seeds()
 
     def apply_preset_index(self, idx: int) -> None:
+        """Apply the workflow preset at ``idx`` if it is in range."""
         if 0 <= idx < len(self._WORKFLOW_PRESETS):
             label, cfg = self._WORKFLOW_PRESETS[idx]
             self._apply_preset(label.split()[0], cfg)
 
     def step_delta(self, delta: int) -> None:
+        """Move the step scrubber forward or backward by ``delta`` steps."""
         if not self._history:
             return
         nxt = max(0, min(len(self._history) - 1, self._step_idx + delta))
@@ -746,6 +759,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._render_step(nxt)
 
     def stop_timers(self) -> None:
+        """Stop active replay and live-typing debounce timers."""
         self._stop_replay()
         self._live_timer.stop()
 
@@ -894,10 +908,12 @@ class ImageGenTab(BaseWorkspaceTab):
             self.toast_requested.emit(f"Applied negative preset: {self.combo_neg_preset.currentText()}")
 
     def append_prompt(self, suffix: str) -> None:
+        """Append ``suffix`` to the current prompt separated by a comma."""
         cur = self.edit_prompt.text().strip()
         self.edit_prompt.setText(f"{cur}, {suffix}" if cur else suffix)
 
     def set_negative_prompt(self, text: str) -> None:
+        """Replace the negative prompt text and record it as the latest preset value."""
         self.edit_neg.setText(text)
         self._last_auto_neg = text
 
@@ -969,6 +985,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self.workspace_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
 
     def set_probe_report(self, report: Any) -> None:
+        """Forward a completed prompt probe report into the model insights drawer."""
         self.insights_drawer.set_probe_report(report)
 
     def _on_apply_insight_negative(self, neg_text: str) -> None:
@@ -1251,6 +1268,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._render_step(idx)
 
     def toggle_replay(self) -> None:
+        """Start or pause step-by-step replay of the current generation history."""
         if self._replay_timer.isActive():
             self._stop_replay()
             return
@@ -1319,6 +1337,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {self._selected_tile + 1}")
 
     def save_png(self) -> None:
+        """Prompt for a file path and save the currently selected image as PNG."""
         im = self.get_current_pil()
         if im is None:
             return
@@ -1329,3 +1348,9 @@ class ImageGenTab(BaseWorkspaceTab):
                 self.recovery_requested.emit(err, self.save_png)
                 return
             self.toast_requested.emit(f"Saved {Path(path).name}")
+
+
+__all__ = [
+    "ImageGenTab",
+]
+

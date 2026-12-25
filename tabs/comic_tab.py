@@ -400,6 +400,7 @@ class ComicTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        """Update the discovered local asset catalog and refresh the model selector."""
         prev_mid = self.selected_model_id()
         self._local_assets = local_assets
         self._populate_models(preserve_selection=prev_mid)
@@ -421,6 +422,7 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_model.blockSignals(False)
 
     def selected_model_id(self) -> str:
+        """Return the currently selected comic model identifier."""
         return str(self.combo_model.currentData() or "")
 
     def _rebuild_panel_slots(self, count: int) -> None:
@@ -509,6 +511,7 @@ class ComicTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_reference_image(self, pil_img: Image.Image, label: str = "Locked character") -> None:
+        """Lock an external or panel image as the cross-page character reference."""
         self._ref_pil = pil_img.copy().convert("RGB")
         pix = pil_to_qpixmap(self._ref_pil).scaled(
             38, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -593,6 +596,7 @@ class ComicTab(BaseWorkspaceTab):
         self.generate_comic_requested.emit(kw)
 
     def on_busy_changed(self, busy: bool) -> None:
+        """Toggle generate/stop controls when the shared GPU worker changes busy state."""
         self._busy = busy
         if busy:
             self.btn_gen.setText("Stop")
@@ -606,6 +610,7 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_presets.setEnabled(not busy)
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
+        """Process a streaming comic-generation step event and update panel tiles."""
         t = ev.get("type")
         if t == "step":
             imgs = ev.get("pil_images") or []
@@ -692,3 +697,10 @@ class ComicTab(BaseWorkspaceTab):
             self.recovery_requested.emit(err, self._on_save_page)
             return
         self.toast_requested.emit(f"Saved comic page: {Path(path).name}")
+
+
+__all__ = [
+    "STORY_PRESETS",
+    "ComicTab",
+]
+

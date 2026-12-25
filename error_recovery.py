@@ -327,3 +327,14 @@ def map_exception_to_recovery(
         details=sanitized_details,
         operation=op,
     )
+
+
+__all__ = [
+    "HELP_TAB_CHEAT_SHEET",
+    "HELP_TAB_PROMPTS",
+    "HELP_TAB_TOOLS",
+    "HELP_TAB_SHORTCUTS",
+    "RecoveryInfo",
+    "map_exception_to_recovery",
+]
+

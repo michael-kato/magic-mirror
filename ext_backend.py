@@ -49,6 +49,7 @@ def _resolve_ext_pkg() -> tuple[Path | None, str]:
 
 
 def external_backend_available() -> bool:
+    """Return True if an optional external Comfy-compatible backend package is available."""
     root, pkg = _resolve_ext_pkg()
     return root is not None and bool(pkg)
 
@@ -193,10 +194,12 @@ class ExternalPipelineFacade:
 
     @property
     def denoiser(self) -> torch.nn.Module | None:
+        """Return the active denoiser module (transformer or UNet)."""
         return self.transformer if self.transformer is not None else self.unet
 
     @torch.inference_mode()
     def encode_prompt(self, prompt: str, device: Any = None, **_kwargs: Any) -> tuple[torch.Tensor]:
+        """Encode a text prompt into conditioning embeddings using the external CLIP model."""
         tokens = self.clip.tokenize(prompt)
         cond_list = self.clip.encode_from_tokens_scheduled(tokens)
         cond_tensor = cond_list[0][0]
@@ -218,6 +221,7 @@ class ExternalPipelineFacade:
         return (cond_tensor,)
 
     def unload(self) -> None:
+        """Unload external models and release cached GPU memory."""
         try:
             _, _, _, mm, _, _ = _ensure_external_imported()
             mm.unload_all_models()
@@ -602,3 +606,14 @@ def run_external_stream(
         final_dec = vae.decode(samples)
     final_pils = _ext_image_to_pils(final_dec)
     return final_pils, steps
+
+
+__all__ = [
+    "EXT_BACKEND_ROOT",
+    "LATENT_RGB_4CH",
+    "external_backend_available",
+    "ExternalPipelineFacade",
+    "load_external_local_model",
+    "run_external_stream",
+]
+

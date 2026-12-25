@@ -61,6 +61,8 @@ _RGB_PROJ_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 class Wan21LatentFormat:
+    """Channel-wise mean/std normalization helper for 16-channel Wan 2.1 latents."""
+
     latent_channels = 16
     latent_dimensions = 3
     spacial_downscale_ratio = 8
@@ -71,6 +73,7 @@ class Wan21LatentFormat:
         self.std = torch.tensor(WAN21_LATENTS_STD, dtype=torch.float32).view(1, 16, 1, 1, 1)
 
     def process_in(self, latent: torch.Tensor) -> torch.Tensor:
+        """Normalize raw VAE latents into the DiT input distribution."""
         mean = self.mean.to(device=latent.device, dtype=latent.dtype)
         std = self.std.to(device=latent.device, dtype=latent.dtype)
         if latent.ndim == 4:
@@ -79,6 +82,7 @@ class Wan21LatentFormat:
         return (latent - mean) / std
 
     def process_out(self, latent: torch.Tensor) -> torch.Tensor:
+        """Denormalize DiT latents back into raw VAE decoder space."""
         mean = self.mean.to(device=latent.device, dtype=latent.dtype)
         std = self.std.to(device=latent.device, dtype=latent.dtype)
         if latent.ndim == 4:
@@ -119,6 +123,8 @@ def latent_to_rgb_pils(
 
 
 class CausalConv3d(nn.Conv3d):
+    """3D convolution with causal temporal padding and a bit-exact 2D fast path."""
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._causal_pad = 2 * self.padding[0]
@@ -160,6 +166,7 @@ class CausalConv3d(nn.Conv3d):
         cache_list: list[Any] | None = None,
         cache_idx: int | None = None,
     ) -> torch.Tensor:
+        """Apply causal 3D convolution to ``x`` using optional cached temporal context."""
         if cache_list is not None and cache_idx is not None:
             cache_x = cache_list[cache_idx]
             cache_list[cache_idx] = None
@@ -185,6 +192,8 @@ class CausalConv3d(nn.Conv3d):
 
 
 class RMSNormChannel(nn.Module):
+    """Channel-wise L2/RMS normalization with learnable scale and optional bias."""
+
     def __init__(self, dim: int, channel_first: bool = True, images: bool = True, bias: bool = False) -> None:
         super().__init__()
         bcast = (1, 1) if images else (1, 1, 1)
@@ -209,6 +218,7 @@ class RMSNormChannel(nn.Module):
         return g
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize ``x`` along the channel axis and apply learned affine weights."""
         dim = 1 if self.channel_first else -1
         g = self._get_gamma_scaled(x)
         out = F.normalize(x, dim=dim) * g
@@ -221,6 +231,8 @@ class RMSNormChannel(nn.Module):
 
 
 class Resample(nn.Module):
+    """Spatial and temporal up/downsampling block for the Wan 2.1 causal VAE."""
+
     def __init__(self, dim: int, mode: str) -> None:
         super().__init__()
         self.dim = dim
@@ -251,9 +263,11 @@ class Resample(nn.Module):
             self.resample = nn.Identity()
 
     def forward_2d(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the spatial 2D resampling branch for single-frame inputs."""
         return self.resample(x)
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None, final: bool = False) -> torch.Tensor | None:
+        """Apply 2D or 3D causal resampling to ``x`` with optional streaming cache."""
         b, c, t, h, w = x.size()
         if self.mode == "upsample3d" and feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
@@ -294,6 +308,8 @@ class Resample(nn.Module):
 
 
 class ResidualBlock(nn.Module):
+    """3D causal residual block supporting both streaming 3D and fast 2D execution."""
+
     def __init__(self, in_dim: int, out_dim: int, dropout: float = 0.0) -> None:
         super().__init__()
         self.residual = nn.Sequential(
@@ -308,6 +324,7 @@ class ResidualBlock(nn.Module):
         self.shortcut = CausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
 
     def forward_2d(self, x: torch.Tensor) -> torch.Tensor:
+        """Run the bit-exact 2D fast path over single-frame tensor ``x``."""
         old_x = x
         for layer in self.residual:
             if isinstance(layer, CausalConv3d):
@@ -320,6 +337,7 @@ class ResidualBlock(nn.Module):
         return x.add_(sc)
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None, final: bool = False) -> torch.Tensor:
+        """Run the 3D causal residual block over ``x`` with optional feature caching."""
         old_x = x
         for layer in self.residual:
             if isinstance(layer, CausalConv3d) and feat_cache is not None and feat_idx is not None:
@@ -334,6 +352,8 @@ class ResidualBlock(nn.Module):
 
 
 class AttentionBlock(nn.Module):
+    """Single-head spatial self-attention block used in the VAE bottleneck."""
+
     def __init__(self, dim: int) -> None:
         super().__init__()
         self.norm = RMSNormChannel(dim)
@@ -341,6 +361,7 @@ class AttentionBlock(nn.Module):
         self.proj = nn.Conv2d(dim, dim, 1)
 
     def forward_2d(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute spatial self-attention on a 4D single-frame tensor ``x``."""
         b, c, h, w = x.shape
         q, k, v = self.to_qkv(self.norm(x)).chunk(3, dim=1)
         q_s = q.flatten(2).transpose(1, 2).unsqueeze(1)
@@ -351,6 +372,7 @@ class AttentionBlock(nn.Module):
         return self.proj(out) + x
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None, final: bool = False) -> torch.Tensor:
+        """Compute per-frame spatial self-attention on a 5D video tensor ``x``."""
         identity = x
         b, c, t, h, w = x.size()
         x2d = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
@@ -366,6 +388,8 @@ class AttentionBlock(nn.Module):
 
 
 class Encoder3d(nn.Module):
+    """3D causal encoder network for the 16-channel Wan 2.1 VAE."""
+
     def __init__(
         self,
         dim: int = 96,
@@ -390,6 +414,7 @@ class Encoder3d(nn.Module):
         self.head = nn.Sequential(RMSNormChannel(dims[-1], images=False), nn.SiLU(), CausalConv3d(dims[-1], z_dim, 3, padding=1))
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None, final: bool = False) -> torch.Tensor | None:
+        """Encode 5D video chunk ``x`` into latent distribution parameters."""
         if feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
             cache_x = _next_causal_cache(feat_cache[idx], x)
@@ -417,6 +442,8 @@ class Encoder3d(nn.Module):
 
 
 class Decoder3d(nn.Module):
+    """3D causal decoder network for the 16-channel Wan 2.1 VAE."""
+
     def __init__(
         self,
         dim: int = 96,
@@ -443,6 +470,7 @@ class Decoder3d(nn.Module):
         self.head = nn.Sequential(RMSNormChannel(dims[-1], images=False), nn.SiLU(), CausalConv3d(dims[-1], output_channels, 3, padding=1))
 
     def forward_2d(self, x: torch.Tensor) -> torch.Tensor:
+        """Decode a 4D single-frame latent tensor using the 2D fast path."""
         x = self.conv1.forward_2d(x)
         for layer in self.middle:
             x = layer.forward_2d(x)
@@ -510,6 +538,7 @@ class Decoder3d(nn.Module):
         self._run_up(layer_idx + 1, next_ref, feat_cache, feat_idx, out_chunks)
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
+        """Decode a 5D latent chunk into RGB video frames with causal caching."""
         if feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
             cache_x = _next_causal_cache(feat_cache[idx], x)
@@ -533,6 +562,8 @@ def _count_cache_layers(model: nn.Module) -> int:
 
 
 class WanVAE(nn.Module):
+    """Standalone Wan 2.1 / Qwen-Image 16-channel 3D causal autoencoder."""
+
     def __init__(
         self,
         dim: int = 96,
@@ -549,6 +580,7 @@ class WanVAE(nn.Module):
 
     @torch.inference_mode()
     def encode(self, x: torch.Tensor) -> torch.Tensor:
+        """Encode 5D RGB frames ``(B, 3, T, H, W)`` in ``[-1, 1]`` into mean latents."""
         # x: (B, 3, T, H, W) in [-1, 1]
         t = x.shape[2]
         t = 1 + ((t - 1) // 4) * 4
@@ -577,6 +609,7 @@ class WanVAE(nn.Module):
 
     @torch.inference_mode()
     def decode(self, z: torch.Tensor) -> torch.Tensor:
+        """Decode 4D or 5D latents into RGB images or video frames."""
         # Single-frame T=1 fast path: 100% mathematically identical to 3D causal conv, ~3-5x faster!
         if z.ndim == 4:
             return self.decode_2d(z).unsqueeze(2)
@@ -617,3 +650,24 @@ def load_wan_vae(path: str, dtype: torch.dtype = torch.bfloat16) -> WanVAE:
     del sd
     gc.collect()
     return vae
+
+
+__all__ = [
+    "CACHE_T",
+    "WAN21_LATENT_RGB_16CH",
+    "WAN21_LATENT_RGB_BIAS",
+    "WAN21_LATENTS_MEAN",
+    "WAN21_LATENTS_STD",
+    "Wan21LatentFormat",
+    "latent_to_rgb_pils",
+    "CausalConv3d",
+    "RMSNormChannel",
+    "Resample",
+    "ResidualBlock",
+    "AttentionBlock",
+    "Encoder3d",
+    "Decoder3d",
+    "WanVAE",
+    "load_wan_vae",
+]
+

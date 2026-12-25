@@ -85,3 +85,11 @@ def has_active_hooks(module: Any) -> bool:
         if getattr(m, "_forward_hooks", None) or getattr(m, "_forward_pre_hooks", None):
             return True
     return False
+
+
+__all__ = [
+    "configure_gpu_env",
+    "configure_torch_backends",
+    "has_active_hooks",
+]
+

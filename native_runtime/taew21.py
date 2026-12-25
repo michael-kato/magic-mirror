@@ -16,11 +16,16 @@ from safetensors.torch import load_file as safetensors_load_file
 
 
 class Clamp(nn.Module):
+    """Smooth tanh activation clamping tensor values to (-3, 3)."""
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply scaled tanh clamping to x."""
         return torch.tanh(x / 3.0) * 3.0
 
 
 class MemBlock(nn.Module):
+    """Causal recurrent 2D residual block concatenating current and previous frame features."""
+
     def __init__(self, n_in: int, n_out: int) -> None:
         super().__init__()
         self.act = nn.ReLU(inplace=True)
@@ -34,16 +39,20 @@ class MemBlock(nn.Module):
         self.skip = nn.Conv2d(n_in, n_out, 1, bias=False) if n_in != n_out else nn.Identity()
 
     def forward(self, x: torch.Tensor, past: torch.Tensor) -> torch.Tensor:
+        """Combine current features x with past temporal state via residual convolution."""
         return self.act(self.conv(torch.cat([x, past], dim=1)) + self.skip(x))
 
 
 class TGrow(nn.Module):
+    """Temporal upsampling layer expanding frame count by stride via 1x1 channel projection."""
+
     def __init__(self, n_f: int, stride: int) -> None:
         super().__init__()
         self.stride = stride
         self.conv = nn.Conv2d(n_f, n_f * stride, 1, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Expand temporal frames by self.stride."""
         _, c, h, w = x.shape
         return self.conv(x).reshape(-1, c, h, w)
 
@@ -147,11 +156,13 @@ class TAEW21Decoder(nn.Module):
 
     @torch.inference_mode()
     def decode_to_uint8_gpu(self, z: torch.Tensor) -> torch.Tensor:
+        """Decode single-frame latents directly to an NHWC uint8 tensor on the active device."""
         rgb = self.decode_2d(z)
         return rgb.mul_(255.0).to(torch.uint8).permute(0, 2, 3, 1).contiguous()
 
     @torch.inference_mode()
     def decode_to_pils(self, z: torch.Tensor) -> list[Image.Image]:
+        """Decode single-frame latents into a list of RGB PIL images."""
         arr = self.decode_to_uint8_gpu(z).cpu().numpy()
         return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
 
@@ -225,3 +236,14 @@ def load_taew21(path: str, dtype: torch.dtype = torch.bfloat16) -> TAEW21Decoder
     model.load_state_dict(dec_sd, strict=True)
     model.to(dtype=dtype).eval()
     return model
+
+
+__all__ = [
+    "Clamp",
+    "MemBlock",
+    "TGrow",
+    "TAEW21Decoder",
+    "find_taew21_path",
+    "load_taew21",
+]
+

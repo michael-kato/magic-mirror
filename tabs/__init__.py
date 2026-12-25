@@ -30,6 +30,8 @@ from .widgets import InfernoLegendBar, MaskCanvasWidget, XRayHeatmapWidget
 
 @dataclass
 class TabSpec:
+    """Descriptor pairing a tab identifier and title with its workspace widget."""
+
     tab_id: str
     title: str
     widget: BaseWorkspaceTab

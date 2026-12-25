@@ -345,3 +345,10 @@ def run_consistent_cosmos_panels(
             arr = ((dec[0].float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
             final_pils.append(Image.fromarray(arr))
     return final_pils
+
+
+__all__ = [
+    "compose_comic_page",
+    "run_consistent_cosmos_panels",
+]
+

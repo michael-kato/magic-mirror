@@ -415,3 +415,14 @@ class HelpAboutDialog(QDialog):
         if cb is not None:
             cb.setText(CLI_FORENSICS_CMD)
             self.btn_copy_cli.setText("✓ Copied CLI Command!")
+
+
+__all__ = [
+    "MODEL_CHEAT_SHEET_HTML",
+    "PROMPT_BLUEPRINTS_HTML",
+    "INSPECTION_TOOLS_HTML",
+    "CLI_FORENSICS_CMD",
+    "SHORTCUTS_ROWS",
+    "HelpAboutDialog",
+]
+

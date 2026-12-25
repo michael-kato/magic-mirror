@@ -1,3 +1,4 @@
+"""Reverse-lens SVD concept decoder and 3D concept galaxy layout for cross-attention heads."""
 from __future__ import annotations
 
 import math
@@ -77,6 +78,8 @@ VISUAL_CONCEPT_ATLAS: list[str] = [
 
 @dataclass
 class AxisDecoding:
+    """Top singular-value axis decoded into positive and negative visual concepts."""
+
     axis_idx: int
     singular_value: float
     energy_fraction: float
@@ -87,6 +90,8 @@ class AxisDecoding:
 
 @dataclass
 class HeadDictionaryEntry:
+    """Decoded semantic dictionary entry for a single cross-attention head."""
+
     layer_idx: int
     layer_name: str
     head_idx: int
@@ -94,6 +99,7 @@ class HeadDictionaryEntry:
     axes: list[AxisDecoding]
 
     def summary_label(self) -> str:
+        """Return a compact +/- concept summary string for the head's primary SVD axis."""
         if not self.axes:
             return "(empty)"
         top_pos = ", ".join(w for w, _ in self.axes[0].pos_words[:4])
@@ -103,6 +109,8 @@ class HeadDictionaryEntry:
 
 @dataclass
 class ModelDictionaryResult:
+    """Complete reverse-lens concept dictionary across all cross-attention heads in a model."""
+
     mode: str  # "concept_atlas" | "raw_vocab"
     vocab_size: int
     text_dim: int
@@ -263,6 +271,7 @@ class ReverseLensCache:
         self._cache: dict[tuple[str, str], tuple[list[str], torch.Tensor]] = {}
 
     def clear(self) -> None:
+        """Clear all cached encoded concept matrices."""
         self._cache.clear()
 
     def get_matrix(
@@ -273,6 +282,7 @@ class ReverseLensCache:
         target_dim: int,
         device: str = "cuda",
     ) -> tuple[str, list[str], torch.Tensor]:
+        """Return or compute the normalized concept or vocabulary embedding matrix for a model."""
         ck = (model_key, mode)
         if ck in self._cache:
             words, mat = self._cache[ck]
@@ -599,6 +609,7 @@ _CATEGORY_WORDS: dict[str, set[str]] = {
 
 
 def categorize_concept_word(word: str) -> str:
+    """Assign a concept word to its semantic color/lighting/material/style category."""
     wl = word.strip().lower()
     for cat, wset in _CATEGORY_WORDS.items():
         if wl in wset:
@@ -608,6 +619,8 @@ def categorize_concept_word(word: str) -> str:
 
 @dataclass
 class ConceptStar3D:
+    """3D star coordinate and category for a single concept word in the galaxy layout."""
+
     word: str
     category: str
     pos: tuple[float, float, float]
@@ -615,6 +628,8 @@ class ConceptStar3D:
 
 @dataclass
 class HeadNode3D:
+    """3D coordinate and metadata for a cross-attention head node in the galaxy layout."""
+
     layer_idx: int
     layer_name: str
     head_idx: int
@@ -625,6 +640,8 @@ class HeadNode3D:
 
 @dataclass
 class ConceptGalaxyLayout:
+    """Shared 3D PCA layout containing concept stars and attention head nodes."""
+
     stars: list[ConceptStar3D]
     heads: list[HeadNode3D]
     word_to_pos: dict[str, tuple[float, float, float]]
@@ -714,4 +731,20 @@ def compute_3d_galaxy_layout(
         )
 
     return ConceptGalaxyLayout(stars=stars, heads=heads, word_to_pos=word_to_pos)
+
+
+__all__ = [
+    "VISUAL_CONCEPT_ATLAS",
+    "AxisDecoding",
+    "HeadDictionaryEntry",
+    "ModelDictionaryResult",
+    "ReverseLensCache",
+    "decode_model_dictionary",
+    "categorize_concept_word",
+    "ConceptStar3D",
+    "HeadNode3D",
+    "ConceptGalaxyLayout",
+    "compute_3d_galaxy_layout",
+]
+
 

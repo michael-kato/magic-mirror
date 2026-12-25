@@ -105,6 +105,8 @@ _RGB48_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 class Wan22LatentFormat:
+    """Channel-wise mean/std normalization helper for 48-channel Wan 2.2 latents."""
+
     latent_channels = 48
     latent_dimensions = 3
     spacial_downscale_ratio = 16
@@ -115,6 +117,7 @@ class Wan22LatentFormat:
         self.std = torch.tensor(WAN22_LATENTS_STD, dtype=torch.float32).view(1, 48, 1, 1, 1)
 
     def process_in(self, latent: torch.Tensor) -> torch.Tensor:
+        """Normalize raw VAE latents into the DiT input distribution."""
         mean = self.mean.to(device=latent.device, dtype=latent.dtype)
         std = self.std.to(device=latent.device, dtype=latent.dtype)
         if latent.ndim == 4:
@@ -123,6 +126,7 @@ class Wan22LatentFormat:
         return (latent - mean) / std
 
     def process_out(self, latent: torch.Tensor) -> torch.Tensor:
+        """Denormalize DiT latents back into raw VAE decoder space."""
         mean = self.mean.to(device=latent.device, dtype=latent.dtype)
         std = self.std.to(device=latent.device, dtype=latent.dtype)
         if latent.ndim == 4:
@@ -190,6 +194,7 @@ def latent_video_to_rgb_48ch_u8_gpu(
 
 
 def patchify_5d(x: torch.Tensor, patch_size: int = 2) -> torch.Tensor:
+    """Fold ``patch_size x patch_size`` spatial blocks of a 5D video tensor into channels."""
     if patch_size == 1:
         return x
     b, c, f, h, w = x.shape
@@ -200,6 +205,7 @@ def patchify_5d(x: torch.Tensor, patch_size: int = 2) -> torch.Tensor:
 
 
 def unpatchify_5d(x: torch.Tensor, patch_size: int = 2) -> torch.Tensor:
+    """Unfold channel-packed spatial patches of a 5D tensor back to full spatial resolution."""
     if patch_size == 1:
         return x
     b, cp, f, h, w = x.shape
@@ -211,6 +217,8 @@ def unpatchify_5d(x: torch.Tensor, patch_size: int = 2) -> torch.Tensor:
 
 
 class AvgDown3D(nn.Module):
+    """Parameter-free spatiotemporal average-pooling shortcut for Wan 2.2 encoder blocks."""
+
     def __init__(self, in_channels: int, out_channels: int, factor_t: int, factor_s: int = 1) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -221,6 +229,7 @@ class AvgDown3D(nn.Module):
         self.group_size = (in_channels * self.factor) // out_channels
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Downsample ``x`` spatiotemporally and average grouped channels."""
         pad_t = (self.factor_t - x.shape[2] % self.factor_t) % self.factor_t
         if pad_t:
             x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
@@ -232,6 +241,8 @@ class AvgDown3D(nn.Module):
 
 
 class DupUp3D(nn.Module):
+    """Parameter-free channel-duplication upsampling shortcut for Wan 2.2 decoder blocks."""
+
     def __init__(self, in_channels: int, out_channels: int, factor_t: int, factor_s: int = 1) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -242,6 +253,7 @@ class DupUp3D(nn.Module):
         self.repeats = (out_channels * self.factor) // in_channels
 
     def forward(self, x: torch.Tensor, first_chunk: bool = False) -> torch.Tensor:
+        """Upsample ``x`` by repeating channels and reshaping across space and time."""
         b, _, t, h, w = x.shape
         x = x.repeat_interleave(self.repeats, dim=1)
         x = x.view(b, self.out_channels, self.factor_t, self.factor_s, self.factor_s, t, h, w)
@@ -279,6 +291,7 @@ class Wan22Resample(nn.Module):
             self.resample = nn.Identity()
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
+        """Apply 2D or 3D causal resampling to ``x`` with optional streaming feature cache."""
         b, c, t, h, w = x.shape
         if self.mode == "upsample3d" and feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
@@ -316,6 +329,8 @@ class Wan22Resample(nn.Module):
 
 
 class Wan22ResidualBlock(nn.Module):
+    """3D causal residual block with RMS normalization and SiLU activations."""
+
     def __init__(self, in_dim: int, out_dim: int) -> None:
         super().__init__()
         self.residual = nn.Sequential(
@@ -330,6 +345,7 @@ class Wan22ResidualBlock(nn.Module):
         self.shortcut: nn.Module = WanCausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
+        """Run the causal residual block over ``x`` and add the shortcut branch."""
         h = self.shortcut(x)
         for layer in self.residual:
             if isinstance(layer, WanCausalConv3d) and feat_cache is not None and feat_idx is not None:
@@ -344,6 +360,8 @@ class Wan22ResidualBlock(nn.Module):
 
 
 class Wan22DownResidualBlock(nn.Module):
+    """Encoder downsampling stage combining residual blocks with an ``AvgDown3D`` shortcut."""
+
     def __init__(self, in_dim: int, out_dim: int, num_res: int, temporal_down: bool, down_flag: bool) -> None:
         super().__init__()
         self.avg_shortcut = AvgDown3D(in_dim, out_dim, factor_t=2 if temporal_down else 1, factor_s=2 if down_flag else 1)
@@ -357,6 +375,7 @@ class Wan22DownResidualBlock(nn.Module):
         self.downsamples = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
+        """Apply residual downsampling and add the average-pooled shortcut."""
         x_copy = x
         for m in self.downsamples:
             x = m(x, feat_cache, feat_idx)
@@ -364,6 +383,8 @@ class Wan22DownResidualBlock(nn.Module):
 
 
 class Wan22UpResidualBlock(nn.Module):
+    """Decoder upsampling stage combining residual blocks with an optional ``DupUp3D`` shortcut."""
+
     def __init__(self, in_dim: int, out_dim: int, num_res: int, temporal_up: bool, up_flag: bool) -> None:
         super().__init__()
         self.avg_shortcut: DupUp3D | None = (
@@ -385,6 +406,7 @@ class Wan22UpResidualBlock(nn.Module):
         feat_idx: list[int] | None = None,
         first_chunk: bool = False,
     ) -> torch.Tensor:
+        """Apply residual upsampling and add the duplicated shortcut when present."""
         x_copy = x
         for m in self.upsamples:
             x = m(x, feat_cache, feat_idx)
@@ -394,6 +416,8 @@ class Wan22UpResidualBlock(nn.Module):
 
 
 class Wan22Encoder3d(nn.Module):
+    """3D causal encoder network for the Wan 2.2 48-channel VAE."""
+
     def __init__(
         self,
         dim: int = 160,
@@ -424,6 +448,7 @@ class Wan22Encoder3d(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
+        """Encode patchified video frames ``x`` into latent distribution parameters."""
         if feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
             cache_x = _next_causal_cache(feat_cache[idx], x).clone()
@@ -449,6 +474,8 @@ class Wan22Encoder3d(nn.Module):
 
 
 class Wan22Decoder3d(nn.Module):
+    """3D causal decoder network for the Wan 2.2 48-channel VAE."""
+
     def __init__(
         self,
         dim: int = 256,
@@ -485,6 +512,7 @@ class Wan22Decoder3d(nn.Module):
         feat_idx: list[int] | None = None,
         first_chunk: bool = False,
     ) -> torch.Tensor:
+        """Decode latent chunk ``x`` into patchified RGB frames."""
         if feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
             cache_x = _next_causal_cache(feat_cache[idx], x).clone()
@@ -718,3 +746,28 @@ def load_wan22_vae(path: str | Path, dtype: torch.dtype = torch.bfloat16) -> Wan
     del sd, clean_sd
     gc.collect()
     return vae
+
+
+__all__ = [
+    "WAN22_LATENT_RGB_48CH",
+    "WAN22_LATENT_RGB_BIAS",
+    "WAN22_LATENTS_MEAN",
+    "WAN22_LATENTS_STD",
+    "Wan22LatentFormat",
+    "latent_to_rgb_48ch_pils",
+    "latent_video_to_rgb_48ch_u8_gpu",
+    "patchify_5d",
+    "unpatchify_5d",
+    "AvgDown3D",
+    "DupUp3D",
+    "Wan22Resample",
+    "Wan22ResidualBlock",
+    "Wan22DownResidualBlock",
+    "Wan22UpResidualBlock",
+    "Wan22Encoder3d",
+    "Wan22Decoder3d",
+    "Wan22VAE",
+    "find_wan22_vae_path",
+    "load_wan22_vae",
+]
+

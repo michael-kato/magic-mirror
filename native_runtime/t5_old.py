@@ -32,6 +32,7 @@ class FP8Linear(nn.Module):
         self.register_buffer("scale_weight", None, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Dequantize weights on the fly and apply a bias-free linear projection."""
         w = self.weight.to(device=x.device, dtype=x.dtype)
         if self.scale_weight is not None:
             w = w * self.scale_weight.to(device=x.device, dtype=x.dtype)
@@ -39,38 +40,49 @@ class FP8Linear(nn.Module):
 
 
 class T5LayerNorm(nn.Module):
+    """RMS layer normalization without mean subtraction or bias for T5 blocks."""
+
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize hidden states x by their root-mean-square magnitude."""
         var = x.float().pow(2).mean(-1, keepdim=True)
         xn = x.float() * torch.rsqrt(var + self.variance_epsilon)
         return (self.weight.to(device=x.device, dtype=torch.float32) * xn).to(x.dtype)
 
 
 class T5DenseReluDense(nn.Module):
+    """Two-layer ReLU feed-forward block used in Old T5-XXL v1.0."""
+
     def __init__(self, d_model: int, d_ff: int) -> None:
         super().__init__()
         self.wi = FP8Linear(d_model, d_ff)
         self.wo = FP8Linear(d_ff, d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Project x through the ReLU-activated hidden layer and back to d_model."""
         return self.wo(F.relu(self.wi(x)))
 
 
 class T5LayerFF(nn.Module):
+    """Pre-norm residual wrapper around T5DenseReluDense."""
+
     def __init__(self, d_model: int, d_ff: int) -> None:
         super().__init__()
         self.DenseReluDense = T5DenseReluDense(d_model, d_ff)
         self.layer_norm = T5LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply layer normalization, feed-forward projection, and residual addition."""
         return x + self.DenseReluDense(self.layer_norm(x))
 
 
 class T5Attention(nn.Module):
+    """Multi-head T5 v1.0 self-attention with shared relative position bias."""
+
     def __init__(self, d_model: int, inner_dim: int, num_heads: int, has_rel_bias: bool) -> None:
         super().__init__()
         self.num_heads = num_heads
@@ -95,6 +107,7 @@ class T5Attention(nn.Module):
         return buckets + torch.where(is_small, rp, large)
 
     def compute_bias(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Compute the relative position attention bias tensor for length seq_len."""
         assert self.relative_attention_bias is not None
         pos = torch.arange(seq_len, dtype=torch.long, device=device)
         rel = pos[None, :] - pos[:, None]
@@ -108,6 +121,7 @@ class T5Attention(nn.Module):
         mask: torch.Tensor | None = None,
         past_bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compute unscaled T5 v1.0 self-attention and return (output, position_bias)."""
         b, s, _ = x.shape
         q = self.q(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
@@ -127,17 +141,22 @@ class T5Attention(nn.Module):
 
 
 class T5LayerSelfAttention(nn.Module):
+    """Pre-norm residual wrapper around T5Attention."""
+
     def __init__(self, d_model: int, inner_dim: int, num_heads: int, has_rel_bias: bool) -> None:
         super().__init__()
         self.SelfAttention = T5Attention(d_model, inner_dim, num_heads, has_rel_bias)
         self.layer_norm = T5LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None, past_bias: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Apply layer normalization, self-attention, and residual addition."""
         out, past_bias = self.SelfAttention(self.layer_norm(x), mask=mask, past_bias=past_bias)
         return x + out, past_bias
 
 
 class T5Block(nn.Module):
+    """Single T5 encoder block combining self-attention and feed-forward sublayers."""
+
     def __init__(self, d_model: int, inner_dim: int, d_ff: int, num_heads: int, has_rel_bias: bool) -> None:
         super().__init__()
         self.layer = nn.ModuleList(
@@ -148,12 +167,15 @@ class T5Block(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None, past_bias: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run self-attention and feed-forward sublayers on x."""
         x, past_bias = self.layer[0](x, mask, past_bias)
         x = self.layer[1](x)
         return x, past_bias
 
 
 class T5Stack(nn.Module):
+    """Stack of T5 encoder blocks followed by final RMS layer normalization."""
+
     def __init__(self, num_layers: int = 24, d_model: int = 1024, inner_dim: int = 16384, d_ff: int = 65536, num_heads: int = 128) -> None:
         super().__init__()
         self.block = nn.ModuleList(
@@ -162,6 +184,7 @@ class T5Stack(nn.Module):
         self.final_layer_norm = T5LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Encode input embeddings through all T5 blocks and final normalization."""
         mask: torch.Tensor | None = None
         if attention_mask is not None and not bool(attention_mask.bool().all()):
             b, s = attention_mask.shape
@@ -184,6 +207,7 @@ class OldT5XXLEncoder(nn.Module):
 
     @torch.inference_mode()
     def encode_prompt(self, text: str, max_len: int = 512, device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        """Encode a text prompt into zero-padded Old T5-XXL hidden states of length max_len."""
         dev = device or torch.device("cpu")
         if max_len <= 0:
             return torch.zeros((1, 0, self.shared.embedding_dim), device=dev, dtype=dtype)
@@ -207,6 +231,7 @@ class OldT5XXLEncoder(nn.Module):
 
 
 def find_oldt5_path(te_dirs: list[Path], scanned_files: list[Path] | None = None) -> str | None:
+    """Locate a local Old T5-XXL safetensors checkpoint in te_dirs or scanned_files."""
     if scanned_files is not None:
         for f in scanned_files:
             if f.suffix.lower() == ".safetensors":
@@ -267,3 +292,20 @@ def load_oldt5_xxl(path: str, dtype: torch.dtype = torch.bfloat16) -> OldT5XXLEn
     gc.collect()
     model.eval()
     return model
+
+
+__all__ = [
+    "TOKENIZER_ROOT",
+    "FP8Linear",
+    "T5LayerNorm",
+    "T5DenseReluDense",
+    "T5LayerFF",
+    "T5Attention",
+    "T5LayerSelfAttention",
+    "T5Block",
+    "T5Stack",
+    "OldT5XXLEncoder",
+    "find_oldt5_path",
+    "load_oldt5_xxl",
+]
+

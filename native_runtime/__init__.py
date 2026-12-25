@@ -1,3 +1,4 @@
+"""Pure-PyTorch native local diffusion runtime package for Cosmos and Wan models."""
 from __future__ import annotations
 
 from gpu_accel import configure_gpu_env, configure_torch_backends

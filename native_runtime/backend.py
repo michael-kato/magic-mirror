@@ -313,6 +313,7 @@ def _find_matching_file(
 
 
 def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
+    """Return deduplicated name/path entries for discovered local text encoder files."""
     files = scanned_files if scanned_files is not None else _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _TEXT_ENCODER_EXTS)
     seen: set[str] = set()
     out: list[dict[str, str]] = []
@@ -324,6 +325,7 @@ def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[di
 
 
 def list_local_vaes(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
+    """Return deduplicated name/path entries for discovered local full VAE checkpoints."""
     files = scanned_files if scanned_files is not None else _scan_asset_files(LOCAL_VAE_DIRS, _VAE_EXTS)
     seen: set[str] = set()
     out: list[dict[str, str]] = []
@@ -347,6 +349,7 @@ def classify_local_model(
     *,
     _defer_cache_save: bool = False,
 ) -> dict[str, Any]:
+    """Inspect a local checkpoint file and return its family, defaults, and companion asset metadata."""
     name_l = path.name.lower()
     stem = path.stem.strip()
     try:
@@ -589,6 +592,7 @@ def _is_flat_aux_asset(name_l: str) -> bool:
 
 
 def discover_local_models() -> dict[str, Any]:
+    """Scan local model, text encoder, and VAE directories and return classified asset lists."""
     te_files = _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _ASSET_FILE_EXTS)
     vae_files = _scan_asset_files(LOCAL_VAE_DIRS, _ASSET_FILE_EXTS)
     flat_roots = {_USER_MODELS_ROOT, _APP_DIR / "models"}
@@ -685,6 +689,7 @@ class NativeLocalPipelineFacade:
 
     @property
     def denoiser(self) -> torch.nn.Module | None:
+        """Return the underlying DiT denoiser module."""
         return self.dit
 
     @torch.inference_mode()
@@ -796,6 +801,7 @@ class NativeLocalPipelineFacade:
         return ctx
 
     def tokenize_words(self, text: str) -> list[str]:
+        """Split text into cleaned subword tokens using the encoder's T5 tokenizer."""
         toks = self.text_encoder.t5_tokenizer.tokenize(text)
         out = [t.replace("▁", "").strip() for t in toks]
         return [t for t in out if t]
@@ -828,9 +834,11 @@ class NativeLocalPipelineFacade:
         return mat, mat.unsqueeze(1)
 
     def unload(self) -> None:
+        """Release all loaded model components and free GPU memory."""
         self.cleanup()
 
     def cleanup(self) -> None:
+        """Clear cached conditionings, drop model references, and empty the CUDA cache."""
         self._cond_cache.clear()
         self.dit = None  # type: ignore[assignment]
         self.transformer = None  # type: ignore[assignment]
@@ -849,6 +857,7 @@ def load_native_local_model(
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[NativeLocalPipelineFacade, dict[str, Any]]:
+    """Load a native Cosmos or Wan local checkpoint and return (facade, metadata)."""
     protect_host_from_oom()
     assert_memory_safe("load_native_local_model", min_ram_avail_gb=6.0, check_gpu=False)
     path = Path(model_path)
@@ -1048,6 +1057,7 @@ class _AsyncFramePresenter:
                         self._pinned_pool.pop(oldest, None)
 
     def submit_gpu_uint8(self, u8_gpu: torch.Tensor, ev_meta: dict[str, Any]) -> None:
+        """Queue a GPU uint8 image batch for asynchronous D2H copy and UI emission."""
         if u8_gpu.device.type == "cuda":
             cpu_buf = self._acquire_pinned(tuple(u8_gpu.shape))
             cpu_buf.copy_(u8_gpu, non_blocking=True)
@@ -1058,9 +1068,11 @@ class _AsyncFramePresenter:
             self._q.put((u8_gpu, None, ev_meta, False))
 
     def submit_pils(self, pils: list[Image.Image], ev_meta: dict[str, Any]) -> None:
+        """Queue pre-built PIL preview images for asynchronous UI emission."""
         self._q.put((pils, None, ev_meta, False))
 
     def flush(self) -> None:
+        """Drain all queued image previews, join the presenter thread, and clear pinned buffers."""
         self._q.put(None)
         self._thread.join(timeout=10.0)
         with self._pool_lock:
@@ -1185,6 +1197,7 @@ class _AsyncVideoFramePresenter:
                 self._release_pinned(old_payload)
 
     def submit_gpu_uint8(self, u8_gpu: torch.Tensor, ev_meta: dict[str, Any]) -> None:
+        """Queue a 5D GPU uint8 video batch for coalesced asynchronous D2H transfer and emission."""
         if self._stop:
             return
         if u8_gpu.device.type == "cuda":
@@ -1201,11 +1214,13 @@ class _AsyncVideoFramePresenter:
             self._enqueue((u8_gpu, None, ev_meta, False))
 
     def submit_pil_videos(self, pil_videos: list[list[Image.Image]], ev_meta: dict[str, Any]) -> None:
+        """Queue pre-built PIL video frame sequences for coalesced asynchronous emission."""
         if self._stop:
             return
         self._enqueue((pil_videos, None, ev_meta, False))
 
     def flush(self, *, drop_pending: bool = False) -> None:
+        """Stop the video presenter thread, optionally dropping pending frames, and free buffers."""
         dropped: tuple[Any, Any, dict[str, Any], bool] | None = None
         with self._cond:
             if self._stop:
@@ -1812,3 +1827,20 @@ def _run_wan22_video_stream(
         raise
     presenter.flush()
     return final_videos, steps
+
+
+__all__ = [
+    "LOCAL_MODEL_DIRS",
+    "LOCAL_TEXT_ENCODER_DIRS",
+    "LOCAL_VAE_DIRS",
+    "flush_arch_cache",
+    "is_native_supported",
+    "list_local_text_encoders",
+    "list_local_vaes",
+    "classify_local_model",
+    "discover_local_models",
+    "NativeLocalPipelineFacade",
+    "load_native_local_model",
+    "run_native_stream",
+]
+

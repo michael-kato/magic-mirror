@@ -57,7 +57,8 @@ def _make_seeded_noise(shape: tuple[int, ...], seeds: list[int], offset: int = 0
 
 
 class CancelledError(RuntimeError):
-    pass
+    """Raised when a native diffusion sampling loop is cancelled by the user or watchdog."""
+
 
 
 def sample_flow_streaming(
@@ -303,3 +304,11 @@ def sample_flow_streaming(
 
     assert x is not None
     return x
+
+
+__all__ = [
+    "build_flow_sigmas",
+    "CancelledError",
+    "sample_flow_streaming",
+]
+

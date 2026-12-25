@@ -32,6 +32,8 @@ DEFAULT_MODEL_SCAN_DIRS = [
 
 @dataclass
 class BlockWeightStat:
+    """Spectral and RMS energy statistics for a single cross-attention block."""
+
     block_idx: int
     name: str
     k_rms: float
@@ -42,6 +44,8 @@ class BlockWeightStat:
 
 @dataclass
 class CheckpointForensics:
+    """Comprehensive architecture, metadata, and recommendation report for a checkpoint."""
+
     path: str
     filename: str
     size_gb: float
@@ -71,6 +75,7 @@ class CheckpointForensics:
     warnings: list[str] = field(default_factory=list)
 
     def format_report(self) -> str:
+        """Render the checkpoint forensics findings as a formatted multi-line report."""
         lines: list[str] = [
             f"════════════════════════════════════════════════════════════════════",
             f"CHECKPOINT FORENSICS: {self.filename} ({self.size_gb:.2f} GB)",
@@ -678,6 +683,17 @@ def _cli() -> None:
         for r in reports:
             print(r.format_report())
             print()
+
+
+__all__ = [
+    "DEFAULT_MODEL_SCAN_DIRS",
+    "BlockWeightStat",
+    "CheckpointForensics",
+    "read_safetensors_header",
+    "profile_cross_attn_blocks_from_file",
+    "profile_cross_attn_blocks_from_pipe",
+    "inspect_checkpoint",
+]
 
 
 if __name__ == "__main__":

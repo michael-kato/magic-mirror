@@ -31,6 +31,7 @@ class InfernoLegendBar(QWidget):
         self.setFixedHeight(16)
 
     def paintEvent(self, _event: Any) -> None:
+        """Render the horizontal Inferno color gradient bar."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = self.rect().adjusted(0, 2, 0, -2)
@@ -78,6 +79,7 @@ class XRayHeatmapWidget(QWidget):
         xray_result: ConceptXRayResult | None,
         head_scales: dict[tuple[int, int], float],
     ) -> None:
+        """Load a ``ConceptXRayResult`` and head scale overrides and resize the heatmap grid."""
         self.xray_result = xray_result
         self.head_scales = head_scales
         if xray_result is not None:
@@ -91,6 +93,7 @@ class XRayHeatmapWidget(QWidget):
         self.update()
 
     def set_brush_scale(self, scale: float) -> None:
+        """Set the target scale factor applied when left-clicking or dragging heatmap cells."""
         self.brush_scale = max(0.0, min(1.0, float(scale)))
 
     def _cell_rect(self, li: int, hi: int) -> QRectF:
@@ -131,6 +134,7 @@ class XRayHeatmapWidget(QWidget):
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Begin painting head scales on left or right mouse press."""
         if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             self._drag_button = event.button()
             self._last_painted_cell = None
@@ -138,6 +142,7 @@ class XRayHeatmapWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Update hover highlight, continue brush strokes, and show cell tooltips."""
         pos = event.position()
         hit = self._hit_test(pos)
         if hit != self._hover_cell:
@@ -164,16 +169,19 @@ class XRayHeatmapWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """End any active brush drag stroke."""
         self._drag_button = None
         self._last_painted_cell = None
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event: Any) -> None:
+        """Clear the hovered cell highlight when the cursor leaves the widget."""
         self._hover_cell = None
         self.update()
         super().leaveEvent(event)
 
     def paintEvent(self, _event: Any) -> None:
+        """Render the layer-by-head X-Ray heatmap grid and sculpted head overlays."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(self.rect(), QColor("#0d1018"))
@@ -285,6 +293,7 @@ class MaskCanvasWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
     def set_image(self, img: Image.Image | None) -> None:
+        """Set or clear the base reference image and reset the inpaint mask."""
         if img is None:
             self.base_pil = None
             self.mask_pil = None
@@ -297,6 +306,7 @@ class MaskCanvasWidget(QWidget):
         self.mask_changed.emit()
 
     def clear_mask(self) -> None:
+        """Reset all painted mask strokes back to unmasked."""
         if self.base_pil is not None:
             self.mask_pil = Image.new("L", self.base_pil.size, 0)
         else:
@@ -306,15 +316,18 @@ class MaskCanvasWidget(QWidget):
         self.mask_changed.emit()
 
     def has_mask_strokes(self) -> bool:
+        """Return True if at least one non-zero mask pixel has been painted."""
         if self.mask_pil is None or not self._mask_dirty:
             return False
         extrema = self.mask_pil.getextrema()
         return bool(extrema and extrema[1] > 0)
 
     def get_image_pil(self) -> Image.Image | None:
+        """Return a copy of the loaded base reference image, or None."""
         return self.base_pil.copy() if self.base_pil is not None else None
 
     def get_mask_pil(self) -> Image.Image | None:
+        """Return a copy of the painted inpaint mask when non-empty, or None."""
         if self.mask_pil is None or not self.has_mask_strokes():
             return None
         return self.mask_pil.copy()
@@ -343,6 +356,7 @@ class MaskCanvasWidget(QWidget):
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Start a mask paint or erase stroke when painting is enabled."""
         if self.paint_enabled and self.base_pil is not None:
             if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
                 pt = self._widget_to_image(event.position())
@@ -354,6 +368,7 @@ class MaskCanvasWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Continue stamping the active mask stroke along mouse movement."""
         if self._drawing and self.paint_enabled and self._last_img_pt is not None:
             pt = self._widget_to_image(event.position())
             if pt is not None:
@@ -362,6 +377,7 @@ class MaskCanvasWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """Finish the active mask stroke and emit ``mask_changed``."""
         if self._drawing:
             self._drawing = False
             self._last_img_pt = None
@@ -369,6 +385,7 @@ class MaskCanvasWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event: Any) -> None:
+        """Render the base image tinted with any painted inpaint mask overlay."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -412,3 +429,11 @@ class MaskCanvasWidget(QWidget):
             p.setPen(QPen(QColor("#7c6cff"), 1.5, Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(self._display_rect)
+
+
+__all__ = [
+    "InfernoLegendBar",
+    "XRayHeatmapWidget",
+    "MaskCanvasWidget",
+]
+

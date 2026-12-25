@@ -296,6 +296,7 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
 
 
 def get_family_presets(family: str) -> dict[str, Any]:
+    """Return recommended prompt and sampling presets for the given model family."""
     fam = (family or "custom").lower()
     if fam in MODEL_PRESETS:
         return MODEL_PRESETS[fam]
@@ -368,6 +369,8 @@ NEGATIVE_PROBES: list[tuple[str, str]] = [
 
 @dataclass
 class PhraseScore:
+    """Normalized cross-attention activation score for a single probe phrase."""
+
     phrase: str
     category: str
     score: float         # 0..100 normalized effectiveness score
@@ -378,6 +381,8 @@ class PhraseScore:
 
 @dataclass
 class ModelActivationReport:
+    """Aggregated prompt-probe activation results and recommendations for a model."""
+
     model_id: str
     family: str
     is_video: bool
@@ -728,3 +733,23 @@ def probe_model_text_activations(
     if use_cache and cache_key:
         _PROBE_CACHE[cache_key] = report
     return report
+
+
+__all__ = [
+    "COSMOS_OFFICIAL_NEG",
+    "WAN_MOTION_NEG",
+    "COSMOS_IMAGE_DEFAULT_NEG",
+    "SDXL_DEFAULT_NEG",
+    "KREA2_DEFAULT_NEG",
+    "GENERIC_DEFAULT_NEG",
+    "MODEL_PRESETS",
+    "get_family_presets",
+    "STYLE_PROBES",
+    "POSITIVE_PROBES_IMAGE",
+    "POSITIVE_PROBES_VIDEO",
+    "NEGATIVE_PROBES",
+    "PhraseScore",
+    "ModelActivationReport",
+    "probe_model_text_activations",
+]
+

@@ -1,3 +1,4 @@
+"""Interactive 3D QPainter embedding space, concept galaxy, and attention-layer canvas."""
 from __future__ import annotations
 
 import math
@@ -228,30 +229,37 @@ class Embedding3DCanvas(QWidget):
                 self._anim_timer.stop()
 
     def pause_timers(self) -> None:
+        """Stop animation and camera-settle timers while the canvas is hidden or inactive."""
         self._anim_timer.stop()
         self._settle_timer.stop()
 
     def resume_timers(self) -> None:
+        """Resume animation timers if the canvas is visible and requires motion."""
         self._sync_anim_timer()
 
     def set_auto_rotate(self, enabled: bool) -> None:
+        """Enable or disable slow automatic camera yaw rotation."""
         self.auto_rotate = bool(enabled)
         self._sync_anim_timer()
 
     def set_generating(self, active: bool) -> None:
+        """Toggle pulse animation feedback while a generation job is running."""
         self.is_generating = bool(active)
         self._sync_anim_timer()
 
     def set_search_text(self, text: str) -> None:
+        """Highlight concept nodes matching the given search text."""
         self.search_text = text.strip()
         self._sync_anim_timer()
         self.update()
 
     def showEvent(self, event: Any) -> None:
+        """Synchronize animation timers when the widget becomes visible."""
         super().showEvent(event)
         self._sync_anim_timer()
 
     def hideEvent(self, event: Any) -> None:
+        """Pause timers when the widget is hidden to avoid background CPU work."""
         self.pause_timers()
         super().hideEvent(event)
 
@@ -270,6 +278,7 @@ class Embedding3DCanvas(QWidget):
             self.update()
 
     def reset_camera(self) -> None:
+        """Reset camera yaw, pitch, zoom distance, and pan to defaults for the active view mode."""
         if self.view_mode == "layers":
             self.yaw = -0.58
             self.pitch = 0.34
@@ -289,6 +298,7 @@ class Embedding3DCanvas(QWidget):
             self._settle_timer.start()
 
     def set_view_mode(self, mode: str) -> None:
+        """Switch between embedding, neighborhood, and layers 3D visualization modes."""
         if mode == "galaxy":
             mode = "embedding"
         if mode not in ("embedding", "neighborhood", "layers"):
@@ -307,6 +317,7 @@ class Embedding3DCanvas(QWidget):
         erased_words: set[str],
         atlas: EmbeddingAtlas | None = None,
     ) -> None:
+        """Update the 3D scene with decoded dictionary, X-Ray, galaxy, sculpt, and atlas data."""
         self.dict_res = dict_res
         self.xray_res = xray_res
         self.galaxy = galaxy
@@ -320,6 +331,7 @@ class Embedding3DCanvas(QWidget):
         self.update()
 
     def set_atlas(self, atlas: EmbeddingAtlas | None) -> None:
+        """Set or clear the active 3D embedding atlas and reset neighborhood state."""
         self.atlas = atlas
         self.probe_info = None
         if atlas is not None:
@@ -331,6 +343,7 @@ class Embedding3DCanvas(QWidget):
         self.update()
 
     def set_heatmap_query_result(self, res: dict[str, Any]) -> None:
+        """Apply a semantic query heatmap and neighborhood projection to the 3D scene."""
         self.active_query = str(res.get("query", "") or "")
         self.heatmap_values = res.get("heat")
         self.nbr_indices = res.get("nbr_indices")
@@ -341,6 +354,7 @@ class Embedding3DCanvas(QWidget):
             self._settle_timer.start()
 
     def set_snippet(self, key: str, tier: str, pil_img: Image.Image) -> None:
+        """Store a resolved concept image snippet and repaint the canvas."""
         kl = key.strip().lower()
         self.snippets[kl] = (tier, _pil_to_qpixmap(pil_img), pil_img)
         self.resolving_keys.discard(kl)
@@ -348,12 +362,14 @@ class Embedding3DCanvas(QWidget):
         self.update()
 
     def clear_snippets(self) -> None:
+        """Remove all loaded image snippets and pending resolution markers."""
         self.snippets.clear()
         self.resolving_keys.clear()
         self._sync_anim_timer()
         self.update()
 
     def focus_word(self, word: str) -> None:
+        """Select a concept word node in the 3D view and emit its selection metadata."""
         wl = word.strip().lower()
         self.selected_key = ("word", wl)
         # Find matching info if currently visible
@@ -1084,6 +1100,7 @@ class Embedding3DCanvas(QWidget):
         return pix
 
     def paintEvent(self, _event: Any) -> None:
+        """Render the 3D embedding cloud, attention layers, snippets, and HUD overlays."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -1348,6 +1365,7 @@ class Embedding3DCanvas(QWidget):
         return None
 
     def mousePressEvent(self, event: Any) -> None:
+        """Begin orbiting or panning the 3D camera on mouse press."""
         pos = event.position()
         self._last_pos = pos
         self._dragging = True
@@ -1357,6 +1375,7 @@ class Embedding3DCanvas(QWidget):
         )
 
     def mouseMoveEvent(self, event: Any) -> None:
+        """Update camera orbit/pan during drags or update hovered node state."""
         pos = event.position()
         if self._dragging:
             dx = pos.x() - self._last_pos.x()
@@ -1385,6 +1404,7 @@ class Embedding3DCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event: Any) -> None:
+        """Finish a drag gesture, select a clicked node, or drop a 3D space probe."""
         pos = event.position()
         was_drag = self._drag_moved
         self._dragging = False
@@ -1420,11 +1440,21 @@ class Embedding3DCanvas(QWidget):
             self.update()
 
     def mouseDoubleClickEvent(self, _event: Any) -> None:
+        """Reset the 3D camera framing on double-click."""
         self.reset_camera()
 
     def wheelEvent(self, event: Any) -> None:
+        """Zoom the 3D camera in or out in response to mouse wheel scrolling."""
         delta = event.angleDelta().y()
         factor = 0.89 if delta > 0 else 1.12
         self.distance = max(1.15, min(7.0, self.distance * factor))
         self.update()
         self._settle_timer.start()
+
+
+__all__ = [
+    "CAT_COLORS",
+    "CAT_LABELS",
+    "Embedding3DCanvas",
+]
+
