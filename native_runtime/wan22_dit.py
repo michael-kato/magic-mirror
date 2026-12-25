@@ -131,13 +131,42 @@ class WanCrossAttention(nn.Module):
         self.norm_q = WanRMSNorm(dim, eps=eps)
         self.norm_k = WanRMSNorm(dim, eps=eps)
 
-    def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+    def project_kv(self, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        b_ctx, sc, _ = context.shape
+        n, d = self.num_heads, self.head_dim
+        k = self.norm_k(self.k(context)).view(b_ctx, sc, n, d).transpose(1, 2)
+        v = self.v(context).view(b_ctx, sc, n, d).transpose(1, 2)
+        return k, v
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        context: torch.Tensor | None = None,
+        cross_attn_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         b, s, _ = x.shape
-        sc = context.shape[1]
         n, d = self.num_heads, self.head_dim
         q = self.norm_q(self.q(x)).view(b, s, n, d).transpose(1, 2)
-        k = self.norm_k(self.k(context)).view(b, sc, n, d).transpose(1, 2)
-        v = self.v(context).view(b, sc, n, d).transpose(1, 2)
+        if cross_attn_kv is not None:
+            k, v = cross_attn_kv
+            if k.shape[0] != v.shape[0]:
+                raise ValueError(f"Precomputed cross-attention k/v batch sizes do not match: {k.shape[0]} vs {v.shape[0]}")
+            if k.shape[0] == 1 and b > 1:
+                k = k.expand(b, -1, -1, -1)
+                v = v.expand(b, -1, -1, -1)
+            elif k.shape[0] != b:
+                raise ValueError(f"Precomputed cross-attention batch size {k.shape[0]} does not match input batch size {b}")
+            if k.device != q.device or k.dtype != q.dtype:
+                k = k.to(device=q.device, dtype=q.dtype)
+            if v.device != q.device or v.dtype != q.dtype:
+                v = v.to(device=q.device, dtype=q.dtype)
+        else:
+            if context is None:
+                raise ValueError("Either context or cross_attn_kv must be provided to WanCrossAttention.forward")
+            k, v = self.project_kv(context)
+            if k.shape[0] == 1 and b > 1:
+                k = k.expand(b, -1, -1, -1)
+                v = v.expand(b, -1, -1, -1)
         out = F.scaled_dot_product_attention(q, k, v)
         out = out.transpose(1, 2).reshape(b, s, n * d)
         return self.o(out)
@@ -181,7 +210,8 @@ class Wan22Block(nn.Module):
         e: torch.Tensor,
         freqs_cos: torch.Tensor,
         freqs_sin: torch.Tensor,
-        context: torch.Tensor,
+        context: torch.Tensor | None = None,
+        cross_attn_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         x: (B, L, C)
@@ -209,7 +239,7 @@ class Wan22Block(nn.Module):
         del h, y
 
         # 2. Cross-attention
-        x = x + self.cross_attn(self.norm3(x).to(x.dtype), context)
+        x = x + self.cross_attn(self.norm3(x).to(x.dtype), context, cross_attn_kv=cross_attn_kv)
 
         # 3. Feed-forward
         h = (self.norm2(x) * (1.0 + sc1) + s1).to(x.dtype)
@@ -330,16 +360,44 @@ class Wan22TI2VDiT(nn.Module):
         self._rope_cache[key] = (cos_3d, sin_3d)
         return cos_3d, sin_3d
 
+    def prepare_cross_attn_kv(
+        self,
+        context: torch.Tensor,
+        *,
+        dtype: torch.dtype | None = None,
+        device: torch.device | None = None,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        """
+        Precompute per-block cross-attention `(k, v)` tensors once for a constant prompt tensor.
+        Returns an immutable tuple of `(k, v)` pairs shaped `(B_ctx, num_heads, S_txt, head_dim)`
+        ready for `F.scaled_dot_product_attention`. When all batch items in `context` are identical,
+        deduplicates to `B_ctx=1` so cache VRAM stays constant across batch size.
+        """
+        target_device = self.patch_embedding.weight.device if device is None else device
+        target_dtype = self.patch_embedding.weight.dtype if dtype is None else dtype
+        ctx_src = context
+        if ctx_src.shape[0] > 1 and torch.equal(ctx_src[1:], ctx_src[:1].expand_as(ctx_src[1:])):
+            ctx_src = ctx_src[:1]
+        ctx_in = ctx_src.to(device=target_device, dtype=target_dtype)
+        ctx = self.text_fc2(F.gelu(self.text_fc1(ctx_in), approximate="tanh"))
+        kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for blk in self.blocks:
+            kv_list.append(blk.cross_attn.project_kv(ctx))
+        del ctx, ctx_in
+        return tuple(kv_list)
+
     def forward(
         self,
         x_lat: torch.Tensor,
         timesteps: torch.Tensor,
-        context: torch.Tensor,
+        context: torch.Tensor | None = None,
+        cross_attn_kv: tuple[tuple[torch.Tensor, torch.Tensor], ...] | list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         """
         x_lat: (B, 48, T_lat, H_lat, W_lat)
         timesteps: (B,) or (B, T_lat) in [0, 1000]
-        context: (B, S_txt, 4096) UMT5-XXL embeddings
+        context: (B, S_txt, 4096) UMT5-XXL embeddings (optional when `cross_attn_kv` is provided)
+        cross_attn_kv: optional precomputed per-block `(k, v)` pairs from `prepare_cross_attn_kv`
         Returns velocity prediction of shape (B, 48, T_lat, H_lat, W_lat).
         """
         b, _, t_lat, h_lat, w_lat = x_lat.shape
@@ -361,8 +419,16 @@ class Wan22TI2VDiT(nn.Module):
             t_emb = self.time_fc2(F.silu(self.time_fc1(sin_t)))  # (B, dim)
             e_proj = self.time_proj(F.silu(t_emb)).view(b, 6, self.dim)
 
-        # 3. Text projection
-        ctx = self.text_fc2(F.gelu(self.text_fc1(context.to(device=x.device, dtype=x.dtype)), approximate="tanh"))
+        # 3. Text projection (skipped when precomputed cross-attention K/V are supplied)
+        ctx: torch.Tensor | None
+        if cross_attn_kv is not None:
+            if len(cross_attn_kv) != len(self.blocks):
+                raise ValueError(f"Expected cross_attn_kv length {len(self.blocks)}, got {len(cross_attn_kv)}")
+            ctx = None
+        else:
+            if context is None:
+                raise ValueError("Either context or cross_attn_kv must be provided to Wan22TI2VDiT.forward")
+            ctx = self.text_fc2(F.gelu(self.text_fc1(context.to(device=x.device, dtype=x.dtype)), approximate="tanh"))
 
         # 4. 3D RoPE
         freqs_cos, freqs_sin = self._get_rope_3d(ppf, pph, ppw, x.device)
@@ -370,7 +436,8 @@ class Wan22TI2VDiT(nn.Module):
         # 5. Transformer blocks (frequent AMD RDNA3 ring drain keeps Xorg/Cinnamon responsive)
         is_gpu_video = (x.device.type == "cuda") and (t_lat > 1)
         for bi, blk in enumerate(self.blocks):
-            x = blk(x, e_proj, freqs_cos, freqs_sin, ctx)
+            blk_kv = cross_attn_kv[bi] if cross_attn_kv is not None else None
+            x = blk(x, e_proj, freqs_cos, freqs_sin, ctx, cross_attn_kv=blk_kv)
             if is_gpu_video and ((bi + 1) % 3 == 0):
                 torch.cuda.synchronize()
                 time.sleep(0.003)
@@ -662,66 +729,84 @@ def sample_wan22_video_streaming(
     prev_sigma: float | None = None
     use_heun_like = sampler_name in ("res_multistep", "dpmpp_2m", "unipc")
 
+    pos_kv: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+    neg_kv: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+
     with MemoryWatchdogContext("wan22_video_sampling"):
-        for i in range(steps):
+        try:
             if cancel_event.is_set():
                 raise CancelledError("Cancelled by user")
-            if device.type == "cuda":
-                assert_memory_safe(f"wan22_step_{i}")
-
-            sig = float(sigmas[i])
-            sig_next = float(sigmas[i + 1])
-            dt = sig_next - sig  # negative (moving from 1.0 -> 0.0)
-
-            if has_i2v and first_frame_mask is not None and cond_f0 is not None:
-                x_in = ((1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x).to(dtype=dtype)
-                # Frame 0 timestep = 0.0, frames 1..t_lat-1 = sig * 1000.0
-                t_vec = torch.full((batch_size, t_lat), sig * 1000.0, device=device, dtype=torch.float32)
-                t_vec[:, 0] = 0.0
-            else:
-                x_in = x.to(dtype=dtype)
-                t_vec = torch.full((batch_size,), sig * 1000.0, device=device, dtype=torch.float32)
-
             with torch.inference_mode():
-                v_pos = dit(x_in, t_vec, cond_pos).float()
+                pos_kv = dit.prepare_cross_attn_kv(cond_pos, device=device)
+                if do_cfg:
+                    if cancel_event.is_set():
+                        raise CancelledError("Cancelled by user")
+                    neg_kv = dit.prepare_cross_attn_kv(cond_neg, device=device)
+            if device.type == "cuda":
+                assert_memory_safe("wan22_precompute_kv")
 
-            if do_cfg:
-                if half_step_cfg and i < steps - 1:
-                    x0_half = x - sig * v_pos
-                    if has_i2v and first_frame_mask is not None and cond_f0 is not None:
-                        x0_half = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x0_half
-                    emit_video_preview(x0_half.detach(), i + 0.5, "cfg½", width, height)
-
+            for i in range(steps):
                 if cancel_event.is_set():
                     raise CancelledError("Cancelled by user")
+                if device.type == "cuda":
+                    assert_memory_safe(f"wan22_step_{i}")
+
+                sig = float(sigmas[i])
+                sig_next = float(sigmas[i + 1])
+                dt = sig_next - sig  # negative (moving from 1.0 -> 0.0)
+
+                if has_i2v and first_frame_mask is not None and cond_f0 is not None:
+                    x_in = ((1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x).to(dtype=dtype)
+                    # Frame 0 timestep = 0.0, frames 1..t_lat-1 = sig * 1000.0
+                    t_vec = torch.full((batch_size, t_lat), sig * 1000.0, device=device, dtype=torch.float32)
+                    t_vec[:, 0] = 0.0
+                else:
+                    x_in = x.to(dtype=dtype)
+                    t_vec = torch.full((batch_size,), sig * 1000.0, device=device, dtype=torch.float32)
 
                 with torch.inference_mode():
-                    v_neg = dit(x_in, t_vec, cond_neg).float()
-                v_pred = v_neg + float(cfg) * (v_pos - v_neg)
-            else:
-                v_pred = v_pos
+                    v_pos = dit(x_in, t_vec, cross_attn_kv=pos_kv).float()
 
-            # Predicted clean x0 = x_t - sigma * v
-            x0_pred = x - sig * v_pred
+                if do_cfg:
+                    if half_step_cfg and i < steps - 1:
+                        x0_half = x - sig * v_pos
+                        if has_i2v and first_frame_mask is not None and cond_f0 is not None:
+                            x0_half = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x0_half
+                        emit_video_preview(x0_half.detach(), i + 0.5, "cfg½", width, height)
 
-            # Multistep 2nd-order flow update (Adams-Bashforth on velocity) or clean Euler
-            if use_heun_like and prev_v is not None and prev_sigma is not None and i < steps - 1:
-                h_prev = max(1e-5, prev_sigma - sig)
-                r = (-dt) / h_prev
-                v_eff = v_pred + 0.5 * r * (v_pred - prev_v)
-                x = x + dt * v_eff
-            else:
-                x = x + dt * v_pred
+                    if cancel_event.is_set():
+                        raise CancelledError("Cancelled by user")
 
-            if has_i2v and first_frame_mask is not None and cond_f0 is not None:
-                x = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x
-                x0_pred = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x0_pred
+                    with torch.inference_mode():
+                        v_neg = dit(x_in, t_vec, cross_attn_kv=neg_kv).float()
+                    v_pred = v_neg + float(cfg) * (v_pos - v_neg)
+                else:
+                    v_pred = v_pos
 
-            prev_v = v_pred
-            prev_sigma = sig
+                # Predicted clean x0 = x_t - sigma * v
+                x0_pred = x - sig * v_pred
 
-            if i < steps - 1:
-                emit_video_preview(x0_pred.detach(), i + 1, "x0", width, height)
+                # Multistep 2nd-order flow update (Adams-Bashforth on velocity) or clean Euler
+                if use_heun_like and prev_v is not None and prev_sigma is not None and i < steps - 1:
+                    h_prev = max(1e-5, prev_sigma - sig)
+                    r = (-dt) / h_prev
+                    v_eff = v_pred + 0.5 * r * (v_pred - prev_v)
+                    x = x + dt * v_eff
+                else:
+                    x = x + dt * v_pred
+
+                if has_i2v and first_frame_mask is not None and cond_f0 is not None:
+                    x = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x
+                    x0_pred = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x0_pred
+
+                prev_v = v_pred
+                prev_sigma = sig
+
+                if i < steps - 1:
+                    emit_video_preview(x0_pred.detach(), i + 1, "x0", width, height)
+        finally:
+            pos_kv = None
+            neg_kv = None
 
     if has_i2v and first_frame_mask is not None and cond_f0 is not None:
         x = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x

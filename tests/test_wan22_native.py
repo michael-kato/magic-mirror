@@ -1,8 +1,11 @@
 """Unit tests for native pure-PyTorch Wan 2.2 TI2V-5B GGUF, UMT5-XXL, and 48-ch Wan 2.2 VAE."""
 from __future__ import annotations
 
+import gc
 import struct
 import sys
+import threading
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +28,12 @@ from native_runtime.gguf_loader import (
     load_gguf_tensor_raw,
     read_gguf_header,
 )
+from native_runtime.sampler import CancelledError
 from native_runtime.wan22_dit import (
     Wan22TI2VDiT,
     build_wan22_sigmas,
     detect_wan22_ti2v_arch,
+    sample_wan22_video_streaming,
 )
 from native_runtime.wan22_vae import (
     Wan22LatentFormat,
@@ -250,3 +255,309 @@ def test_flat_models_root_discovers_wan22_gguf_and_companions(tmp_path: Path, mo
     assert m["default_vae"] == str(flat_root / "wan2.2_vae.safetensors")
     assert [te["name"] for te in assets["text_encoders"]] == ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"]
     assert [v["name"] for v in assets["vaes"]] == ["wan2.2_vae.safetensors"]
+
+
+def _make_toy_wan22_dit(*, quantized: bool = False, seed: int = 1234) -> Wan22TI2VDiT:
+    """Build a small deterministic Wan22TI2VDiT with either F32 or Q8_0 GGUFLinear weights."""
+    gen = torch.Generator().manual_seed(seed)
+    dit = Wan22TI2VDiT(
+        in_channels=48,
+        out_channels=48,
+        dim=96,
+        ffn_dim=192,
+        num_heads=4,
+        num_layers=2,
+        text_dim=64,
+        freq_dim=32,
+        patch_size=(1, 2, 2),
+    ).eval()
+    for m in dit.modules():
+        if isinstance(m, GGUFLinear):
+            w = torch.randn((m.out_features, m.in_features), generator=gen, dtype=torch.float32) * 0.02
+            if quantized:
+                # Pack as Q8_0 (blocks of 32 along in_features)
+                flat = w.view(-1, 32)
+                amax = flat.abs().amax(dim=-1, keepdim=True)
+                scale = (amax / 127.0).clamp(min=1e-6).to(torch.float16)
+                q = torch.clamp(torch.round(flat / scale.float()), -127, 127).to(torch.int8)
+                qw = q.view(m.out_features, m.in_features)
+                qs = scale.view(m.out_features, m.in_features // 32)
+                m.set_gguf_weight(qw, qs, GGML_TYPE_Q8_0, torch.float32)
+            else:
+                m.set_gguf_weight(w, None, GGML_TYPE_F32, torch.float32)
+            if m.bias is not None:
+                b = torch.randn((m.out_features,), generator=gen, dtype=torch.float32) * 0.01
+                m.set_bias(b, torch.float32)
+    return dit
+
+
+def test_wan22_precomputed_kv_equivalence_t2v_i2v_and_batch_broadcast() -> None:
+    dit = _make_toy_wan22_dit(quantized=True, seed=7)
+    before_attrs = set(dit.__dict__.keys())
+
+    x1 = torch.randn(1, 48, 3, 4, 6, dtype=torch.float32)
+    ctx1 = torch.randn(1, 8, 64, dtype=torch.float32)
+
+    with torch.inference_mode():
+        kv1 = dit.prepare_cross_attn_kv(ctx1)
+        assert isinstance(kv1, tuple)
+        assert len(kv1) == len(dit.blocks)
+        for k, v in kv1:
+            assert k.shape == (1, dit.num_heads, 8, dit.head_dim)
+            assert v.shape == (1, dit.num_heads, 8, dit.head_dim)
+
+        # Ensure no long-lived KV state is stored on the model instance
+        assert set(dit.__dict__.keys()) == before_attrs
+
+        # T2V uniform timestep (B=1)
+        t_t2v = torch.tensor([500.0])
+        ref_t2v = dit(x1, t_t2v, ctx1)
+        cached_t2v = dit(x1, t_t2v, cross_attn_kv=kv1)
+        assert torch.allclose(cached_t2v, ref_t2v, atol=1e-5, rtol=1e-5)
+
+        # I2V per-frame timestep (B=1, T_lat=3)
+        t_i2v = torch.tensor([[0.0, 500.0, 500.0]])
+        ref_i2v = dit(x1, t_i2v, ctx1)
+        cached_i2v = dit(x1, t_i2v, cross_attn_kv=kv1)
+        assert torch.allclose(cached_i2v, ref_i2v, atol=1e-5, rtol=1e-5)
+
+        # Batch broadcasting: repeated identical prompt across B=2 deduplicates to B_ctx=1
+        x2 = torch.randn(2, 48, 3, 4, 6, dtype=torch.float32)
+        ctx_shared = ctx1.repeat(2, 1, 1)
+        kv_shared = dit.prepare_cross_attn_kv(ctx_shared)
+        for k, v in kv_shared:
+            assert k.shape == (1, dit.num_heads, 8, dit.head_dim)
+            assert v.shape == (1, dit.num_heads, 8, dit.head_dim)
+
+        t2_t2v = torch.tensor([500.0, 500.0])
+        ref_shared = dit(x2, t2_t2v, ctx_shared)
+        cached_shared = dit(x2, t2_t2v, cross_attn_kv=kv_shared)
+        assert torch.allclose(cached_shared, ref_shared, atol=1e-5, rtol=1e-5)
+
+        # Distinct prompts across B=2 retain B_ctx=2
+        ctx_distinct = torch.cat([ctx1, torch.randn(1, 8, 64, dtype=torch.float32)], dim=0)
+        kv_distinct = dit.prepare_cross_attn_kv(ctx_distinct)
+        for k, v in kv_distinct:
+            assert k.shape == (2, dit.num_heads, 8, dit.head_dim)
+            assert v.shape == (2, dit.num_heads, 8, dit.head_dim)
+
+        t2_i2v = torch.tensor([[0.0, 500.0, 500.0], [0.0, 500.0, 500.0]])
+        ref_distinct = dit(x2, t2_i2v, ctx_distinct)
+        cached_distinct = dit(x2, t2_i2v, cross_attn_kv=kv_distinct)
+        assert torch.allclose(cached_distinct, ref_distinct, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "use_i2v", "sampler_name"),
+    [
+        (5.0, False, "euler"),
+        (1.0, False, "euler"),
+        (5.0, True, "euler"),
+        (5.0, False, "res_multistep"),
+    ],
+)
+def test_wan22_sampling_matches_uncached_reference(cfg: float, use_i2v: bool, sampler_name: str) -> None:
+    dit = _make_toy_wan22_dit(quantized=True, seed=19)
+    cond_pos = torch.randn(1, 6, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 6, 64, dtype=torch.float32)
+    cond_f0 = torch.randn(1, 48, 1, 16, 16, dtype=torch.float32) if use_i2v else None
+    cancel_event = threading.Event()
+    noop_preview = lambda *_args, **_kwargs: None
+
+    # Run optimized (cached KV) sampler
+    out_cached = sample_wan22_video_streaming(
+        dit=dit,
+        cond_pos=cond_pos,
+        cond_neg=cond_neg,
+        seeds=[42],
+        width=256,
+        height=256,
+        num_frames=5,
+        steps=3,
+        cfg=cfg,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=cancel_event,
+        emit_video_preview=noop_preview,
+        cond_frame0_lat_in=cond_f0,
+        sampler_name=sampler_name,
+    )
+
+    # Compare against uncached forward pass by routing forward calls without cross_attn_kv
+    orig_forward = dit.forward
+
+    def _uncached_forward(
+        x_lat: torch.Tensor,
+        timesteps: torch.Tensor,
+        context: torch.Tensor | None = None,
+        cross_attn_kv: Any = None,
+    ) -> torch.Tensor:
+        if cross_attn_kv is not None:
+            ctx = cond_pos if cross_attn_kv is pos_kv_ref[0] else cond_neg
+            return orig_forward(x_lat, timesteps, ctx, cross_attn_kv=None)
+        return orig_forward(x_lat, timesteps, context, cross_attn_kv=None)
+
+    pos_kv_ref: list[Any] = []
+    orig_prepare = dit.prepare_cross_attn_kv
+
+    def _capture_prepare(context: torch.Tensor, **kwargs: Any) -> Any:
+        kv = orig_prepare(context, **kwargs)
+        if not pos_kv_ref:
+            pos_kv_ref.append(kv)
+        return kv
+
+    dit.prepare_cross_attn_kv = _capture_prepare  # type: ignore[method-assign]
+    dit.forward = _uncached_forward  # type: ignore[method-assign]
+    try:
+        out_uncached = sample_wan22_video_streaming(
+            dit=dit,
+            cond_pos=cond_pos,
+            cond_neg=cond_neg,
+            seeds=[42],
+            width=256,
+            height=256,
+            num_frames=5,
+            steps=3,
+            cfg=cfg,
+            half_step_cfg=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            cancel_event=cancel_event,
+            emit_video_preview=noop_preview,
+            cond_frame0_lat_in=cond_f0,
+            sampler_name=sampler_name,
+        )
+    finally:
+        dit.prepare_cross_attn_kv = orig_prepare  # type: ignore[method-assign]
+        dit.forward = orig_forward  # type: ignore[method-assign]
+
+    assert torch.allclose(out_cached, out_uncached, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(("cfg", "expected_branches"), [(5.0, 2), (1.0, 1)])
+def test_wan22_sampling_gguf_linear_prompt_projection_runs_once_per_branch(
+    monkeypatch: pytest.MonkeyPatch,
+    cfg: float,
+    expected_branches: int,
+) -> None:
+    dit = _make_toy_wan22_dit(quantized=True, seed=31)
+    module_names = {mod: name for name, mod in dit.named_modules() if isinstance(mod, GGUFLinear)}
+    counts: dict[str, int] = {name: 0 for name in module_names.values()}
+
+    orig_linear_forward = GGUFLinear.forward
+
+    def _counted_forward(self: GGUFLinear, x: torch.Tensor) -> torch.Tensor:
+        name = module_names.get(self)
+        if name is not None:
+            counts[name] += 1
+        return orig_linear_forward(self, x)
+
+    monkeypatch.setattr(GGUFLinear, "forward", _counted_forward)
+
+    steps = 5
+    cond_pos = torch.randn(1, 6, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 6, 64, dtype=torch.float32)
+    cancel_event = threading.Event()
+
+    sample_wan22_video_streaming(
+        dit=dit,
+        cond_pos=cond_pos,
+        cond_neg=cond_neg,
+        seeds=[101],
+        width=256,
+        height=256,
+        num_frames=5,
+        steps=steps,
+        cfg=cfg,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=cancel_event,
+        emit_video_preview=lambda *_args, **_kwargs: None,
+    )
+
+    assert counts["text_fc1"] == expected_branches
+    assert counts["text_fc2"] == expected_branches
+    for bi in range(len(dit.blocks)):
+        assert counts[f"blocks.{bi}.cross_attn.k"] == expected_branches
+        assert counts[f"blocks.{bi}.cross_attn.v"] == expected_branches
+        # Query and output projections still run every step per branch
+        assert counts[f"blocks.{bi}.cross_attn.q"] == steps * expected_branches
+        assert counts[f"blocks.{bi}.cross_attn.o"] == steps * expected_branches
+
+
+def test_wan22_sampling_releases_precomputed_kv_on_cancel_and_completion() -> None:
+    dit = _make_toy_wan22_dit(quantized=False, seed=55)
+    cond_pos = torch.randn(1, 6, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 6, 64, dtype=torch.float32)
+
+    def _run_and_collect_weakrefs(*, cancel_on_step: bool) -> list[weakref.ReferenceType[torch.Tensor]]:
+        weak_tensors: list[weakref.ReferenceType[torch.Tensor]] = []
+        orig_prepare = dit.prepare_cross_attn_kv
+
+        def _tracking_prepare(context: torch.Tensor, **kwargs: Any) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+            kv = orig_prepare(context, **kwargs)
+            for k, v in kv:
+                weak_tensors.append(weakref.ref(k))
+                weak_tensors.append(weakref.ref(v))
+            return kv
+
+        cancel_event = threading.Event()
+
+        def _preview(_lat: torch.Tensor, step_num: float, _stage: str, _w: int, _h: int) -> None:
+            if cancel_on_step and step_num >= 0.5:
+                cancel_event.set()
+
+        dit.prepare_cross_attn_kv = _tracking_prepare  # type: ignore[method-assign]
+        try:
+            if cancel_on_step:
+                with pytest.raises(CancelledError):
+                    sample_wan22_video_streaming(
+                        dit=dit,
+                        cond_pos=cond_pos,
+                        cond_neg=cond_neg,
+                        seeds=[7],
+                        width=256,
+                        height=256,
+                        num_frames=5,
+                        steps=4,
+                        cfg=5.0,
+                        half_step_cfg=True,
+                        device=torch.device("cpu"),
+                        dtype=torch.float32,
+                        cancel_event=cancel_event,
+                        emit_video_preview=_preview,
+                    )
+            else:
+                sample_wan22_video_streaming(
+                    dit=dit,
+                    cond_pos=cond_pos,
+                    cond_neg=cond_neg,
+                    seeds=[7],
+                    width=256,
+                    height=256,
+                    num_frames=5,
+                    steps=2,
+                    cfg=5.0,
+                    half_step_cfg=False,
+                    device=torch.device("cpu"),
+                    dtype=torch.float32,
+                    cancel_event=cancel_event,
+                    emit_video_preview=_preview,
+                )
+        finally:
+            dit.prepare_cross_attn_kv = orig_prepare  # type: ignore[method-assign]
+        return weak_tensors
+
+    # 1. Mid-run cancellation drops all precomputed KV tensors
+    cancel_refs = _run_and_collect_weakrefs(cancel_on_step=True)
+    assert len(cancel_refs) == 2 * len(dit.blocks) * 2  # pos + neg branches, k + v per block
+    gc.collect()
+    assert all(ref() is None for ref in cancel_refs)
+
+    # 2. Normal completion also drops all precomputed KV tensors
+    done_refs = _run_and_collect_weakrefs(cancel_on_step=False)
+    assert len(done_refs) == 2 * len(dit.blocks) * 2
+    gc.collect()
+    assert all(ref() is None for ref in done_refs)
