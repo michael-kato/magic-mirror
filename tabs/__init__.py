@@ -26,7 +26,7 @@ from .model_insights import ModelInsightsDrawer
 from .model_viewer_tab import ModelViewerTab
 from .sculpt_tab import SculptTab
 from .video_tab import VideoGenTab
-from .widgets import InfernoLegendBar, MaskCanvasWidget, XRayHeatmapWidget
+from .widgets import EmptyStateOverlay, InfernoLegendBar, MaskCanvasWidget, XRayHeatmapWidget
 
 
 @dataclass
@@ -56,6 +56,7 @@ __all__ = [
     "SystemGuardDialog",
     "ModelHubDialog",
     "ModelInsightsDrawer",
+    "EmptyStateOverlay",
     "MaskCanvasWidget",
     "InfernoLegendBar",
     "XRayHeatmapWidget",

@@ -19,11 +19,92 @@ from PySide6.QtGui import (
     QPixmap,
     QResizeEvent,
 )
-from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
 
 from xray import ConceptXRayResult
 
 from .common import _INFERNO, pil_to_qpixmap
+
+
+class EmptyStateOverlay(QFrame):
+    """Reusable dark-studio empty-state card with badge, heading, body, hint, and primary action button."""
+
+    action_clicked = Signal()
+
+    def __init__(
+        self,
+        badge: str,
+        title: str,
+        body: str,
+        action_text: str,
+        *,
+        hint: str = "",
+        action_object_name: str = "PrimaryBtn",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("EmptyStateOverlay")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 20, 20, 20)
+        outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.card = QFrame(self)
+        self.card.setObjectName("EmptyStateCard")
+        self.card.setMaximumWidth(440)
+        self.card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+
+        card_lay = QVBoxLayout(self.card)
+        card_lay.setContentsMargins(24, 22, 24, 22)
+        card_lay.setSpacing(10)
+        card_lay.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_badge = QLabel(badge)
+        self.lbl_badge.setObjectName("EmptyStateBadge")
+        self.lbl_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        card_lay.addWidget(self.lbl_badge, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setObjectName("EmptyStateTitle")
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_title.setWordWrap(True)
+        card_lay.addWidget(self.lbl_title)
+
+        self.lbl_body = QLabel(body)
+        self.lbl_body.setObjectName("EmptyStateBody")
+        self.lbl_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_body.setWordWrap(True)
+        card_lay.addWidget(self.lbl_body)
+
+        self.btn_action = QPushButton(action_text)
+        self.btn_action.setObjectName(action_object_name)
+        self.btn_action.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_action.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.btn_action.clicked.connect(self.action_clicked.emit)
+        card_lay.addSpacing(4)
+        card_lay.addWidget(self.btn_action, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_hint = QLabel(hint)
+        self.lbl_hint.setObjectName("EmptyStateHint")
+        self.lbl_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setVisible(bool(hint))
+        card_lay.addWidget(self.lbl_hint)
+
+        outer.addWidget(self.card, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def set_action_enabled(self, enabled: bool) -> None:
+        self.btn_action.setEnabled(bool(enabled))
 
 
 class InfernoLegendBar(QWidget):

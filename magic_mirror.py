@@ -542,7 +542,7 @@ class MagicMirrorWindow(QMainWindow):
         self._assets_ready = False
         self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
         self._busy = False
-        self._pending_auto_scan = False
+        self._pending_post_load_cb: Callable[[], None] | None = None
         self._pending_select_model_path: str = ""
         self._guard_dialog: SystemGuardDialog | None = None
         self._model_hub_dialog: ModelHubDialog | None = None
@@ -1296,8 +1296,38 @@ class MagicMirrorWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _cancel_active(self) -> None:
+        self._pending_post_load_cb = None
         self._worker.snippet_cancel.set()
         self.engine.cancel()
+
+    def _run_background_auto_scan(self) -> None:
+        if self._busy or getattr(self.engine, "pipe", None) is None:
+            return
+        if self._preflight_or_notify("scan_3d", is_background=True):
+            self._set_busy(True)
+            self.sig_scan_3d.emit()
+
+    def _ensure_model_loaded(self, operation: str, on_ready_cb: Callable[[], None]) -> bool:
+        """Ensure a model is loaded before running a Model Viewer action.
+
+        Returns True when a model is already loaded. Otherwise auto-loads the selected
+        model from Image Gen / Video Gen and queues `on_ready_cb` as the single pending
+        post-load callback, or displays the inline RecoveryBanner if no model is selected.
+        """
+        if getattr(self.engine, "pipe", None) is not None:
+            return True
+        mid = self.image_tab.selected_model_id() or self.video_tab.selected_model_id()
+        if not mid:
+            self._pending_post_load_cb = None
+            info = map_exception_to_recovery("Load a model first.", operation=operation)
+            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab("image_gen"))
+            return False
+        self._start_load_model(mid, "auto", None, None, post_load_cb=on_ready_cb)
+        return False
+
+    @property
+    def _pending_auto_scan(self) -> bool:
+        return self._pending_post_load_cb is not None
 
     def _start_load_model(
         self,
@@ -1306,9 +1336,12 @@ class MagicMirrorWindow(QMainWindow):
         te: Any,
         vae: Any,
         allow_online: bool = False,
+        *,
+        post_load_cb: Callable[[], None] | None = None,
     ) -> None:
         if self._busy:
             return
+        self._pending_post_load_cb = None
         hosted = is_hosted_model_id(mid)
         effective_online = bool(allow_online or hosted)
         self._last_operation = "load_model"
@@ -1319,8 +1352,12 @@ class MagicMirrorWindow(QMainWindow):
         )
         self._dismiss_recovery_banner()
         if not hosted and not self._preflight_or_notify("load_model", model_path=mid):
+            self._pending_post_load_cb = None
             return
-        self._pending_auto_scan = not hosted
+        if post_load_cb is not None:
+            self._pending_post_load_cb = post_load_cb
+        elif not hosted:
+            self._pending_post_load_cb = self._run_background_auto_scan
         self._set_busy(True)
         self.sig_load.emit(mid, offload, te, vae, effective_online)
 
@@ -1380,13 +1417,7 @@ class MagicMirrorWindow(QMainWindow):
         self._last_operation = "scan_3d"
         self._last_retry_cb = self._start_scan_3d
         self._dismiss_recovery_banner()
-        if getattr(self.engine, "pipe", None) is None:
-            mid = self.image_tab.selected_model_id() or self.video_tab.selected_model_id()
-            if not mid:
-                info = map_exception_to_recovery("Load a model first.", operation="scan_3d")
-                self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab("image_gen"))
-                return
-            self._start_load_model(mid, "auto", None, None)
+        if not self._ensure_model_loaded("scan_3d", self._start_scan_3d):
             return
         if not self._preflight_or_notify("scan_3d"):
             return
@@ -1396,20 +1427,23 @@ class MagicMirrorWindow(QMainWindow):
     def _start_search_heatmap(self, query: str, heat_mode: str) -> None:
         if self._busy:
             return
-        if getattr(self.engine, "pipe", None) is None:
-            info = map_exception_to_recovery("Load a model first.", operation="search_heatmap")
-            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab("image_gen"))
-            return
         self._last_operation = "search_heatmap"
         self._last_retry_cb = lambda q=query, m=heat_mode: self._start_search_heatmap(q, m)
         self._dismiss_recovery_banner()
+        if not self._ensure_model_loaded("search_heatmap", self._last_retry_cb):
+            return
         if not self._preflight_or_notify("scan_3d"):
             return
         self._set_busy(True)
         self.sig_search_heatmap.emit(query, heat_mode)
 
     def _start_scan_xray_2d(self, word: str, baseline: str) -> None:
-        if self._busy or getattr(self.engine, "pipe", None) is None:
+        if self._busy:
+            return
+        self._last_operation = "scan_xray_2d"
+        self._last_retry_cb = lambda w=word, b=baseline: self._start_scan_xray_2d(w, b)
+        self._dismiss_recovery_banner()
+        if not self._ensure_model_loaded("scan_xray_2d", self._last_retry_cb):
             return
         if not self._preflight_or_notify("scan_3d"):
             return
@@ -1417,7 +1451,12 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_scan_xray_2d.emit(word, baseline)
 
     def _start_decode_dictionary(self, mode: str) -> None:
-        if self._busy or getattr(self.engine, "pipe", None) is None:
+        if self._busy:
+            return
+        self._last_operation = "decode_dictionary"
+        self._last_retry_cb = lambda m=mode: self._start_decode_dictionary(m)
+        self._dismiss_recovery_banner()
+        if not self._ensure_model_loaded("decode_dictionary", self._last_retry_cb):
             return
         if not self._preflight_or_notify("scan_3d"):
             return
@@ -1539,11 +1578,10 @@ class MagicMirrorWindow(QMainWindow):
     @Slot()
     def _on_busy_done(self) -> None:
         self._set_busy(False)
-        if self._pending_auto_scan and getattr(self.engine, "pipe", None) is not None:
-            self._pending_auto_scan = False
-            if self._preflight_or_notify("scan_3d", is_background=True):
-                self._set_busy(True)
-                self.sig_scan_3d.emit()
+        cb = self._pending_post_load_cb
+        self._pending_post_load_cb = None
+        if cb is not None and getattr(self.engine, "pipe", None) is not None:
+            cb()
 
     @Slot(str, object)
     def _on_stream_ev(self, target_tab: str, ev: dict[str, Any]) -> None:
@@ -1622,6 +1660,7 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(object)
     def _on_error(self, err: Any) -> None:
+        self._pending_post_load_cb = None
         if isinstance(err, RecoveryInfo):
             info = err
         else:
