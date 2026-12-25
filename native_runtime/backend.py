@@ -893,6 +893,52 @@ class NativeLocalPipelineFacade:
         self._cond_cache[text] = ctx
         return ctx
 
+    @torch.inference_mode()
+    def encode_prompts_cached(self, texts: list[str]) -> list[torch.Tensor]:
+        """Batch-encode uncached prompts on CPU RAM (UMT5-XXL) and return cached tensors in request order."""
+        if not texts:
+            return []
+        if not self.is_video_model:
+            return [self.encode_prompt_cached(t) for t in texts]
+
+        resolved: dict[str, torch.Tensor] = {}
+        missing: list[str] = []
+        seen_missing: set[str] = set()
+        for t in texts:
+            if t in resolved or t in seen_missing:
+                continue
+            cached = self._cond_cache.get(t)
+            if cached is not None:
+                resolved[t] = cached
+            else:
+                seen_missing.add(t)
+                missing.append(t)
+
+        if missing:
+            if isinstance(self.text_encoder, UMT5XXLEncoder):
+                active_list = self.text_encoder.encode_prompt_batch(
+                    missing,
+                    max_len=512,
+                    device=torch.device("cpu"),
+                    dtype=self.dtype,
+                )
+                encoded_list: list[torch.Tensor] = []
+                for active in active_list:
+                    ctx = active.unsqueeze(0)
+                    if ctx.shape[1] < 512:
+                        ctx = torch.nn.functional.pad(ctx, (0, 0, 0, 512 - ctx.shape[1]))
+                    encoded_list.append(ctx.detach().cpu())
+            else:
+                encoded_list = [torch.zeros((1, 512, 4096), dtype=self.dtype) for _ in missing]
+
+            if len(self._cond_cache) + len(missing) > 64:
+                self._cond_cache.clear()
+            for t, ctx in zip(missing, encoded_list):
+                self._cond_cache[t] = ctx
+                resolved[t] = ctx
+
+        return [resolved[t] for t in texts]
+
     def tokenize_words(self, text: str) -> list[str]:
         toks = self.text_encoder.t5_tokenizer.tokenize(text)
         out = [t.replace("▁", "").strip() for t in toks]
@@ -1947,11 +1993,25 @@ def _run_wan22_video_stream(
     last_emit_t = t_start
 
     # 1) Encode prompts via UMT5-XXL on CPU RAM (0 GB VRAM!)
-    if len(set(prompts)) == 1:
-        pos_cpu = facade.encode_prompt_cached(prompts[0]).repeat(batch_size, 1, 1)
+    neg_prompt = req.negative_prompt.strip()
+    distinct_prompts = list(dict.fromkeys(prompts))
+    encode_batch = getattr(facade, "encode_prompts_cached", None)
+    if callable(encode_batch):
+        to_encode = list(distinct_prompts)
+        if neg_prompt not in distinct_prompts:
+            to_encode.append(neg_prompt)
+        encoded_map = dict(zip(to_encode, encode_batch(to_encode)))
+        if len(distinct_prompts) == 1:
+            pos_cpu = encoded_map[distinct_prompts[0]].repeat(batch_size, 1, 1)
+        else:
+            pos_cpu = torch.cat([encoded_map[p] for p in prompts], dim=0)
+        neg_cpu = encoded_map[neg_prompt].repeat(batch_size, 1, 1)
     else:
-        pos_cpu = torch.cat([facade.encode_prompt_cached(p) for p in prompts], dim=0)
-    neg_cpu = facade.encode_prompt_cached(req.negative_prompt.strip()).repeat(batch_size, 1, 1)
+        if len(distinct_prompts) == 1:
+            pos_cpu = facade.encode_prompt_cached(distinct_prompts[0]).repeat(batch_size, 1, 1)
+        else:
+            pos_cpu = torch.cat([facade.encode_prompt_cached(p) for p in prompts], dim=0)
+        neg_cpu = facade.encode_prompt_cached(neg_prompt).repeat(batch_size, 1, 1)
 
     # 2) Optional I2V frame-0 encoding via 48-ch Wan22VAE
     cond_frame0_lat_in: torch.Tensor | None = None

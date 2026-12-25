@@ -25,7 +25,7 @@ from native_runtime.gguf_loader import (
     load_gguf_tensor_raw,
     read_gguf_header,
 )
-from native_runtime.umt5 import FP8Linear, T5LayerNorm
+from native_runtime.umt5 import FP8Linear, T5LayerNorm, UMT5Attention, UMT5Stack, UMT5XXLEncoder
 from native_runtime.wan22_dit import (
     Wan22Block,
     Wan22Head,
@@ -779,4 +779,346 @@ def test_wan22_video_stream_full_vae_live_preview_and_dit_restore(
     assert out_steps == 0
     assert cancel_emitted == []
     assert cancel_facade.moves == ["dit", "vae", "dit"]
+
+
+class _TinyWordTokenizer:
+    """Deterministic lightweight tokenizer matching _SPieceTokenizerAdapter interface."""
+
+    def __init__(self, vocab_size: int = 128) -> None:
+        self.vocab_size = vocab_size
+        self.eos_token_id = 1
+        self.pad_token_id = 0
+
+    def encode_ids(self, text: str, max_len: int = 512) -> list[int]:
+        words = [w for w in text.strip().split() if w]
+        ids = [2 + (sum(ord(ch) * (i + 1) for i, ch in enumerate(w)) % (self.vocab_size - 2)) for w in words]
+        if len(ids) >= max_len:
+            ids = ids[: max_len - 1]
+        ids.append(self.eos_token_id)
+        return ids
+
+    def tokenize(self, text: str) -> list[str]:
+        return [w for w in text.strip().split() if w]
+
+
+def _make_toy_umt5_encoder(
+    *,
+    d_model: int = 32,
+    d_ff: int = 64,
+    num_heads: int = 4,
+    num_layers: int = 2,
+    dtype: torch.dtype = torch.float32,
+    seed: int = 77,
+) -> UMT5XXLEncoder:
+    torch.manual_seed(seed)
+    enc = UMT5XXLEncoder(
+        d_model=d_model,
+        inner_dim=d_model,
+        d_ff=d_ff,
+        num_heads=num_heads,
+        num_layers=num_layers,
+        vocab_size=128,
+        sp_processor=None,
+    )
+    enc.tokenizer = _TinyWordTokenizer(vocab_size=128)  # type: ignore[assignment]
+    with torch.no_grad():
+        torch.nn.init.normal_(enc.shared.weight, mean=0.0, std=0.1)
+        for mod in enc.modules():
+            if isinstance(mod, FP8Linear):
+                w = torch.randn(mod.out_features, mod.in_features, dtype=torch.float32) * 0.05
+                mod.weight = torch.nn.Parameter(w.to(torch.float8_e4m3fn), requires_grad=False)
+                mod.register_buffer("scale_weight", torch.tensor(0.25, dtype=torch.float32), persistent=False)
+        enc.shared.weight.data = enc.shared.weight.data.to(dtype=dtype)
+        for p in enc.parameters():
+            if p.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+                p.data = p.data.to(dtype=dtype)
+    enc.eval()
+    return enc
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("input_dtype", "atol"),
+    [
+        (torch.float32, 1e-5),
+        (torch.bfloat16, 2e-2),
+        (torch.float16, 1e-2),
+    ],
+)
+@pytest.mark.parametrize(
+    "scale_kind",
+    ["none", "scalar_0d", "scalar_1d", "scalar_2d", "per_out_channel", "per_in_channel", "full"],
+)
+def test_umt5_fp8_linear_scaling_shapes_and_no_weight_mutation(
+    weight_dtype: torch.dtype,
+    input_dtype: torch.dtype,
+    atol: float,
+    scale_kind: str,
+) -> None:
+    torch.manual_seed(123)
+    in_features, out_features = 16, 12
+    lin = FP8Linear(in_features, out_features)
+    base_w = (torch.randn(out_features, in_features, dtype=torch.float32) * 0.5).to(weight_dtype)
+    lin.weight = torch.nn.Parameter(base_w.clone(), requires_grad=False)
+    weight_snapshot = lin.weight.detach().clone()
+
+    scale: torch.Tensor | None
+    if scale_kind == "none":
+        scale = None
+    elif scale_kind == "scalar_0d":
+        scale = torch.tensor(0.35, dtype=torch.float32)
+    elif scale_kind == "scalar_1d":
+        scale = torch.tensor([0.35], dtype=torch.float32)
+    elif scale_kind == "scalar_2d":
+        scale = torch.tensor([[0.35]], dtype=torch.float32)
+    elif scale_kind == "per_out_channel":
+        scale = torch.linspace(0.1, 0.9, out_features, dtype=torch.float32).view(out_features, 1)
+    elif scale_kind == "per_in_channel":
+        scale = torch.linspace(0.1, 0.9, in_features, dtype=torch.float32).view(1, in_features)
+    else:
+        scale = torch.rand(out_features, in_features, dtype=torch.float32) * 0.5 + 0.1
+
+    lin.register_buffer("scale_weight", scale, persistent=False)
+    x = torch.randn(2, 5, in_features, dtype=input_dtype)
+
+    out = lin(x)
+    ref_w = weight_snapshot.to(dtype=input_dtype)
+    if scale is not None:
+        ref_w = ref_w * scale.to(dtype=input_dtype)
+    ref = torch.nn.functional.linear(x, ref_w)
+
+    assert out.shape == (2, 5, out_features)
+    assert out.dtype == input_dtype
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out.float(), ref.float(), atol=atol, rtol=1e-2)
+    # Guardrail: self.weight must never be mutated in place
+    assert torch.equal(lin.weight.data, weight_snapshot)
+
+
+def test_umt5_fp8_linear_avoids_second_bf16_weight_allocation() -> None:
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _WeightAllocCounter(TorchDispatchMode):
+        def __init__(self, min_bytes: int, excluded_ptrs: set[int]) -> None:
+            super().__init__()
+            self.min_bytes = min_bytes
+            self.excluded_ptrs = excluded_ptrs
+            self.storage_ptrs: set[int] = set()
+
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.dtype == torch.bfloat16:
+                if out.numel() * out.element_size() >= self.min_bytes:
+                    ptr = out.untyped_storage().data_ptr()
+                    if ptr not in self.excluded_ptrs:
+                        self.storage_ptrs.add(ptr)
+            return out
+
+    lin = FP8Linear(256, 256)
+    lin.weight = torch.nn.Parameter(
+        (torch.randn(256, 256, dtype=torch.float32) * 0.1).to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    x = torch.randn(2, 8, 256, dtype=torch.bfloat16)
+    weight_bytes = 256 * 256 * 2  # 131,072 bytes for one BF16 weight matrix
+
+    for scale in (
+        torch.tensor(0.25, dtype=torch.float32),
+        torch.linspace(0.1, 0.5, 256, dtype=torch.float32).view(256, 1),
+        (torch.rand(256, 256, dtype=torch.float32) * 0.25).to(torch.bfloat16),
+    ):
+        lin.register_buffer("scale_weight", scale, persistent=False)
+        excluded = {
+            lin.weight.untyped_storage().data_ptr(),
+            scale.untyped_storage().data_ptr(),
+            x.untyped_storage().data_ptr(),
+        }
+        counter = _WeightAllocCounter(min_bytes=weight_bytes, excluded_ptrs=excluded)
+        with torch.inference_mode(), counter:
+            _ = lin(x)
+        assert len(counter.storage_ptrs) == 1, (
+            f"Expected 1 BF16 weight allocation for scale shape {tuple(scale.shape)}, got {len(counter.storage_ptrs)}"
+        )
+
+
+def test_umt5_stack_computes_relative_position_buckets_once_per_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(321)
+    stack = UMT5Stack(num_layers=4, d_model=16, inner_dim=16, d_ff=32, num_heads=4).eval()
+    for mod in stack.modules():
+        if isinstance(mod, FP8Linear):
+            torch.nn.init.normal_(mod.weight, mean=0.0, std=0.05)
+    stack.to(dtype=torch.float32)
+
+    x = torch.randn(2, 9, 16, dtype=torch.float32)
+
+    # Reference: run each block independently with position_buckets=None
+    with torch.inference_mode():
+        ref = x
+        for blk in stack.block:
+            ref = blk(ref, mask=None, position_buckets=None)
+        ref = stack.final_layer_norm(ref)
+
+    calls = 0
+    orig_bucket = UMT5Attention._relative_position_bucket
+
+    def spy_bucket(rel_pos: torch.Tensor, num_buckets: int = 32, max_distance: int = 128) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return orig_bucket(rel_pos, num_buckets=num_buckets, max_distance=max_distance)
+
+    monkeypatch.setattr(UMT5Attention, "_relative_position_bucket", staticmethod(spy_bucket))
+    with torch.inference_mode():
+        out = stack(x, attention_mask=None)
+
+    assert calls == 1, f"Expected _relative_position_bucket to run once across 4 layers, got {calls}"
+    assert torch.allclose(out, ref, atol=1e-6)
+
+
+def test_native_facade_encode_prompts_cached_batches_misses_and_preserves_order() -> None:
+    enc = _make_toy_umt5_encoder(d_model=32, d_ff=64, num_heads=4, num_layers=2, dtype=torch.bfloat16, seed=88)
+    facade = backend.NativeLocalPipelineFacade.__new__(backend.NativeLocalPipelineFacade)
+    facade.text_encoder = enc
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.bfloat16
+    facade.is_video_model = True
+    facade.is_wan22_video = True
+    facade._cond_cache = {}
+
+    stack_batch_sizes: list[int] = []
+    orig_fwd = enc.encoder.forward
+
+    def spy_fwd(x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        stack_batch_sizes.append(int(x.shape[0]))
+        return orig_fwd(x, attention_mask=attention_mask)
+
+    enc.encoder.forward = spy_fwd  # type: ignore[method-assign]
+
+    # 1) Cold batch with duplicate prompt deduplicates misses into 1 stack pass of size 2
+    first = facade.encode_prompts_cached(["sunlit ocean reef", "blurry artifacts", "sunlit ocean reef"])
+    assert stack_batch_sizes == [2]
+    assert len(first) == 3
+    assert first[0] is first[2]
+    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts", "sunlit ocean reef"], first):
+        assert tensor.shape == (1, 512, 32)
+        assert tensor.device.type == "cpu"
+        assert tensor.dtype == torch.bfloat16
+        active_len = len(enc.tokenizer.encode_ids(text, max_len=512))  # type: ignore[union-attr]
+        assert torch.equal(tensor[:, active_len:, :], torch.zeros_like(tensor[:, active_len:, :]))
+
+    # Compare numerical equivalence with single-prompt encode_prompt
+    enc.encoder.forward = orig_fwd  # type: ignore[method-assign]
+    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts"], first[:2]):
+        ref = enc.encode_prompt(text, max_len=512, device=torch.device("cpu"), dtype=torch.bfloat16)
+        assert torch.allclose(tensor.float(), ref.float(), atol=2e-2, rtol=0.0)
+
+    # 2) Mixed cache hit + cache miss batches only the single miss
+    enc.encoder.forward = spy_fwd  # type: ignore[method-assign]
+    mixed = facade.encode_prompts_cached(["blurry artifacts", "glowing lantern night", "sunlit ocean reef"])
+    assert stack_batch_sizes == [2, 1]
+    assert mixed[0] is first[1]
+    assert mixed[2] is first[0]
+    assert mixed[1].shape == (1, 512, 32)
+
+    # 3) All cached -> 0 stack passes
+    warm = facade.encode_prompts_cached(["sunlit ocean reef", "glowing lantern night"])
+    assert stack_batch_sizes == [2, 1]
+    assert warm[0] is first[0]
+    assert warm[1] is mixed[1]
+
+
+def test_wan22_video_stream_batches_cold_prompt_pair_in_single_umt5_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    enc = _make_toy_umt5_encoder(d_model=16, d_ff=32, num_heads=4, num_layers=2, dtype=torch.float32, seed=99)
+
+    class _FakeVAE:
+        def decode(self, z: torch.Tensor) -> torch.Tensor:
+            b, _c, t_lat, h_lat, w_lat = z.shape
+            return torch.zeros((b, 3, t_lat, h_lat * 2, w_lat * 2), dtype=torch.float32)
+
+    facade = backend.NativeLocalPipelineFacade.__new__(backend.NativeLocalPipelineFacade)
+    facade.text_encoder = enc
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.float32
+    facade.is_video_model = True
+    facade.is_wan22_video = True
+    facade.cpu_decode_default = False
+    facade.latent_fmt = Wan22LatentFormat()
+    facade.dit = Wan22TI2VDiT(
+        in_channels=48,
+        out_channels=48,
+        dim=32,
+        ffn_dim=64,
+        num_heads=4,
+        num_layers=1,
+        text_dim=16,
+        freq_dim=16,
+        patch_size=(1, 2, 2),
+    )
+    facade.vae = _FakeVAE()
+    facade._cond_cache = {}
+    facade._move_only = lambda _active: None  # type: ignore[method-assign]
+
+    captured: dict[str, torch.Tensor] = {}
+
+    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
+        captured["cond_pos"] = kwargs["cond_pos"].detach().clone()
+        captured["cond_neg"] = kwargs["cond_neg"].detach().clone()
+        b = int(kwargs["cond_pos"].shape[0])
+        return torch.zeros((b, 48, 2, 4, 4), dtype=torch.float32)
+
+    monkeypatch.setattr(backend, "sample_wan22_video_streaming", _fake_sampler)
+
+    stack_batch_sizes: list[int] = []
+    orig_fwd = enc.encoder.forward
+
+    def spy_fwd(x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        stack_batch_sizes.append(int(x.shape[0]))
+        return orig_fwd(x, attention_mask=attention_mask)
+
+    enc.encoder.forward = spy_fwd  # type: ignore[method-assign]
+
+    req = SimpleNamespace(
+        run_id="wan22_batch_prompt_test",
+        steps=2,
+        num_frames=5,
+        guidance_scale=5.0,
+        negative_prompt="  blurry static artifacts  ",
+        half_step_cfg=False,
+        preview_decoder="vae",
+        scheduler="euler",
+    )
+
+    final_vids, steps = backend._run_wan22_video_stream(
+        facade=facade,
+        caps={},
+        req=req,
+        prompts=["a glowing underwater coral reef", "a glowing underwater coral reef"],
+        labels=["clip1", "clip2"],
+        seeds=[101, 102],
+        width=256,
+        height=256,
+        input_pil=None,
+        cancel_event=threading.Event(),
+        emit=lambda _ev: None,
+    )
+
+    assert steps == 2
+    assert len(final_vids) == 2
+    # Cold positive + negative prompt pair executes a single UMT5Stack.forward pass of batch size 2
+    assert stack_batch_sizes == [2], f"Expected 1 UMT5Stack.forward pass of batch 2, got {stack_batch_sizes}"
+    assert captured["cond_pos"].shape == (2, 512, 16)
+    assert captured["cond_neg"].shape == (2, 512, 16)
+
+    enc.encoder.forward = orig_fwd  # type: ignore[method-assign]
+    ref_pos = enc.encode_prompt("a glowing underwater coral reef", max_len=512, device=torch.device("cpu"), dtype=torch.float32)
+    ref_neg = enc.encode_prompt("blurry static artifacts", max_len=512, device=torch.device("cpu"), dtype=torch.float32)
+    assert torch.allclose(captured["cond_pos"], ref_pos.repeat(2, 1, 1), atol=1e-4)
+    assert torch.allclose(captured["cond_neg"], ref_neg.repeat(2, 1, 1), atol=1e-4)
+
 
