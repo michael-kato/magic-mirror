@@ -651,8 +651,8 @@ def sample_wan22_video_streaming(
     Returns final denoised 5D latent `(B, 48, T_lat, H//16, W//16)` in Wan22 normalized space.
     """
     # Wan 2.2 TI2V-5B uses 16x VAE spatial compression * 2x patch_size = 32px spatial alignment!
-    width = max(256, (int(width) // 32) * 32)
-    height = max(256, (int(height) // 32) * 32)
+    width = max(32, (int(width) // 32) * 32)
+    height = max(32, (int(height) // 32) * 32)
     batch_size = len(seeds)
     t_lat = max(1, 1 + (max(1, int(num_frames)) - 1) // 4)
     lh, lw = height // 16, width // 16

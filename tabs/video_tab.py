@@ -191,7 +191,7 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_fr = QLabel("Frames")
         lbl_fr.setObjectName("MutedText")
         self.spin_frames = QSpinBox()
-        self.spin_frames.setRange(5, 81)
+        self.spin_frames.setRange(1, 81)
         self.spin_frames.setSingleStep(4)
         self.spin_frames.setValue(25)
         self.spin_frames.setFixedWidth(64)
@@ -206,9 +206,28 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_res = QLabel("Resolution")
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
-        for w, h in ((1280, 704), (832, 480), (960, 544), (1024, 576), (704, 480), (704, 416), (640, 384), (512, 512), (480, 640), (384, 640)):
+        for w, h in (
+            (128, 128),
+            (128, 192),
+            (192, 128),
+            (256, 160),
+            (256, 256),
+            (1280, 704),
+            (832, 480),
+            (960, 544),
+            (1024, 576),
+            (704, 480),
+            (704, 416),
+            (640, 384),
+            (512, 512),
+            (480, 640),
+            (384, 640),
+        ):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
-        self.combo_res.setCurrentIndex(1)  # default 832 × 480
+        for i in range(self.combo_res.count()):
+            if self.combo_res.itemData(i) == (832, 480):
+                self.combo_res.setCurrentIndex(i)  # default 832 × 480
+                break
         self.combo_res.setToolTip(
             "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride)."
         )
@@ -406,14 +425,37 @@ class VideoGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode on GPU-less devices."""
+        """Auto-select Tiny CPU decode and tiny video defaults on GPU-less devices unless saved overrides exist."""
         if not status.get("cpu_decode_default"):
             return
-        idx = self.combo_decoder.findData("tiny_cpu")
-        if idx >= 0:
-            self.combo_decoder.blockSignals(True)
-            self.combo_decoder.setCurrentIndex(idx)
-            self.combo_decoder.blockSignals(False)
+        mid = str(status.get("model_id") or self.selected_model_id() or "")
+        saved_raw = self._model_settings.get(mid) if mid else None
+        saved = saved_raw if isinstance(saved_raw, dict) else {}
+
+        if "decoder" not in saved:
+            idx = self.combo_decoder.findData("tiny_cpu")
+            if idx >= 0:
+                self.combo_decoder.blockSignals(True)
+                self.combo_decoder.setCurrentIndex(idx)
+                self.combo_decoder.blockSignals(False)
+
+        if "width" not in saved and "height" not in saved:
+            for i in range(self.combo_res.count()):
+                if self.combo_res.itemData(i) == (128, 192):
+                    self.combo_res.blockSignals(True)
+                    self.combo_res.setCurrentIndex(i)
+                    self.combo_res.blockSignals(False)
+                    break
+
+        if "num_frames" not in saved and "frames" not in saved:
+            self.spin_frames.blockSignals(True)
+            self.spin_frames.setValue(1)
+            self.spin_frames.blockSignals(False)
+
+        if "steps" not in saved:
+            self.spin_steps.blockSignals(True)
+            self.spin_steps.setValue(6)
+            self.spin_steps.blockSignals(False)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
         prev_mid = self.selected_model_id()

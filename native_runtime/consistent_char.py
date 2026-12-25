@@ -158,8 +158,8 @@ def run_consistent_cosmos_panels(
     n_panels = len(panel_prompts)
     if n_panels == 0:
         return []
-    width = max(256, (int(width) // 16) * 16)
-    height = max(256, (int(height) // 16) * 16)
+    width = max(16, (int(width) // 16) * 16)
+    height = max(16, (int(height) // 16) * 16)
     steps = max(4, min(60, int(steps)))
     cfg = float(cfg)
     consistency = max(0.0, min(1.0, float(consistency)))
@@ -334,11 +334,25 @@ def run_consistent_cosmos_panels(
             if step_done < steps:
                 _emit_step(denoised_step, step_done, "consistent" if use_share else "layout")
 
-    # 4) Final crisp 2D WanVAE decode (1 panel at a time for minimal VRAM!)
+    # 4) Final decode: Tiny CPU decoder on GPU-less hosts (or when full VAE is absent), else crisp 2D WanVAE
+    use_tiny_cpu = bool(getattr(facade, "cpu_decode_default", False)) or getattr(facade, "vae", None) is None
+    if use_tiny_cpu:
+        cpu_dec = getattr(facade, "cpu_decoder", None)
+        if cpu_dec is None:
+            from .tiny_cpu_decode import TieredTinyCPUDecoder
+
+            cpu_dec = TieredTinyCPUDecoder(family="wan21", tae_path=getattr(facade, "tae_path", None), lazy_tae=False)
+        final_pils: list[Image.Image] = []
+        for x_i in xs:
+            pils_i, _ = cpu_dec.decode_final(x_i.detach(), width=width, height=height, normalized=True)
+            final_pils.extend(pils_i)
+        del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
+        return final_pils
+
     final_lats_out = [facade.latent_fmt.process_out(x_i).detach().cpu() for x_i in xs]
     del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
     facade._move_only("vae")
-    final_pils: list[Image.Image] = []
+    final_pils = []
     with torch.inference_mode():
         for z_out in final_lats_out:
             dec = facade.vae.decode_2d(z_out.squeeze(2).to(device=device, dtype=dtype))
