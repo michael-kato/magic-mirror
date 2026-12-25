@@ -153,7 +153,7 @@ class TAEW21Decoder(nn.Module):
     @torch.inference_mode()
     def decode_to_pils(self, z: torch.Tensor) -> list[Image.Image]:
         arr = self.decode_to_uint8_gpu(z).cpu().numpy()
-        return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+        return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
 
     @torch.inference_mode()
     def decode_video(self, z_5d: torch.Tensor) -> torch.Tensor:
@@ -200,7 +200,7 @@ class TAEW21Decoder(nn.Module):
     def decode_video_to_pils(self, z_5d: torch.Tensor) -> list[list[Image.Image]]:
         """Decode (B, 16, T_lat, H, W) -> list[batch][frame] of PIL RGB images."""
         arr = self.decode_video_to_uint8_gpu(z_5d).cpu().numpy()
-        return [[Image.fromarray(arr[bi, fi], mode="RGB") for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
+        return [[Image.fromarray(arr[bi, fi]) for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
 
 
 def find_taew21_path(vae_dirs: list[Path]) -> str | None:

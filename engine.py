@@ -374,10 +374,10 @@ def _frame_to_pil(frame: Any) -> Image.Image:
             arr = arr * 255.0
         arr = np.clip(np.round(arr), 0, 255).astype(np.uint8)
     if arr.ndim == 2:
-        return Image.fromarray(arr, mode="L").convert("RGB")
+        return Image.fromarray(arr).convert("RGB")
     if arr.shape[-1] == 1:
-        return Image.fromarray(arr[:, :, 0], mode="L").convert("RGB")
-    return Image.fromarray(arr[:, :, :3], mode="RGB")
+        return Image.fromarray(arr[:, :, 0]).convert("RGB")
+    return Image.fromarray(arr[:, :, :3])
 
 
 def _normalize_video_frames(frames: Any) -> list[list[Image.Image]]:

@@ -89,7 +89,7 @@ def _ext_image_to_uint8_gpu(tensor: torch.Tensor) -> torch.Tensor:
 
 def _ext_image_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
     arr = _ext_image_to_uint8_gpu(tensor).cpu().numpy()
-    return [Image.fromarray(frame, mode="RGB") for frame in arr]
+    return [Image.fromarray(frame) for frame in arr]
 
 
 _RGB_MAT_CACHE: dict[tuple[str, str, int], tuple[torch.Tensor, torch.Tensor | None]] = {}
@@ -181,7 +181,7 @@ def _latent_rgb_preview(
     arr = _latent_rgb_preview_uint8_gpu(
         latents, width, height, latent_fmt=latent_fmt, max_preview_side=max_preview_side
     ).cpu().numpy()
-    return [Image.fromarray(f, mode="RGB") for f in arr]
+    return [Image.fromarray(f) for f in arr]
 
 
 class ExternalPipelineFacade:

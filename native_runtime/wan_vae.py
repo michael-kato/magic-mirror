@@ -125,7 +125,7 @@ def latent_to_rgb_pils(
 ) -> list[Image.Image]:
     """Ultra-fast (<0.4 ms) true-color Wan21 16-ch latent preview."""
     arr = latent_to_rgb_uint8_gpu(latents, target_w, target_h, max_preview_side=max_preview_side).cpu().numpy()
-    return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+    return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
 
 
 class CausalConv3d(nn.Conv3d):

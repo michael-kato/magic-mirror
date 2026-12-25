@@ -744,13 +744,13 @@ class SnippetResolver:
             # Decode with fast TAEW2.1 (6-20ms!) or 2D WanVAE / LatentRGB fallback
             if facade.tae is not None:
                 u8 = facade.tae.decode_to_uint8_gpu(last_x0.to(device=device, dtype=dtype)).cpu().numpy()
-                pils = [Image.fromarray(u8[i], mode="RGB") for i in range(b)]
+                pils = [Image.fromarray(u8[i]) for i in range(b)]
             elif tier == "crisp" and facade.vae is not None:
                 facade._move_only("vae")
                 z_out = facade.latent_fmt.process_out(last_x0).to(device=device, dtype=dtype)
                 dec = facade.vae.decode_2d(z_out.squeeze(2))
                 arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-                pils = [Image.fromarray(arr[i], mode="RGB") for i in range(b)]
+                pils = [Image.fromarray(arr[i]) for i in range(b)]
                 facade._move_only("dit")
             else:
                 pils = latent_to_rgb_pils(last_x0, side, side, max_preview_side=256)

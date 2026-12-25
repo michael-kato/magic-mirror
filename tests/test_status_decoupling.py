@@ -92,6 +92,7 @@ def test_engine_get_status_non_blocking_by_default_and_caches_cuda_vram(
         "family",
         "active_offload",
         "taesd_loaded",
+        "cpu_decode_default",
         "loading",
         "generating",
         "status_message",
@@ -100,6 +101,7 @@ def test_engine_get_status_non_blocking_by_default_and_caches_cuda_vram(
         "capabilities",
     }
     assert set(st_default.keys()) == expected_keys
+    assert st_default["cpu_decode_default"] is False
 
     # Explicit worker-thread CUDA query updates atomic cached VRAM tuple
     calls: list[int] = []

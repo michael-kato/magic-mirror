@@ -323,7 +323,7 @@ class MicroCPUColorDecoder:
         enhance: bool,
         post_sharpen: bool = True,
     ) -> Image.Image:
-        im = Image.fromarray(np.ascontiguousarray(u8_hwc), mode="RGB")
+        im = Image.fromarray(np.ascontiguousarray(u8_hwc))
         h0, w0 = u8_hwc.shape[0], u8_hwc.shape[1]
         if w0 != target_w or h0 != target_h:
             resample = Image.Resampling.BICUBIC if enhance else Image.Resampling.BILINEAR
@@ -790,7 +790,7 @@ class TinyCPUTAEDecoder:
             tw = int(width) if width is not None and width > 0 else int(arr.shape[2])
             th = int(height) if height is not None and height > 0 else int(arr.shape[1])
             resized = [
-                np.asarray(Image.fromarray(arr[i], mode="RGB").resize((tw, th), Image.Resampling.BICUBIC), dtype=np.uint8)
+                np.asarray(Image.fromarray(arr[i]).resize((tw, th), Image.Resampling.BICUBIC), dtype=np.uint8)
                 for i in range(arr.shape[0])
             ]
             return np.stack(resized, axis=0)
@@ -805,7 +805,7 @@ class TinyCPUTAEDecoder:
         normalized: bool = True,
     ) -> list[Image.Image]:
         arr = self.decode_image_u8(latents, width=width, height=height, normalized=normalized)
-        return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+        return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
 
     def decode_video_pils(
         self,
@@ -846,7 +846,7 @@ class TinyCPUTAEDecoder:
         for bi in range(arr.shape[0]):
             frames: list[Image.Image] = []
             for fi in range(arr.shape[1]):
-                im = Image.fromarray(arr[bi, fi], mode="RGB")
+                im = Image.fromarray(arr[bi, fi])
                 if (width and im.width != width) or (height and im.height != height):
                     im = im.resize((width or im.width, height or im.height), Image.Resampling.BICUBIC)
                 frames.append(im)

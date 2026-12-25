@@ -394,7 +394,7 @@ class MaskCanvasWidget(QWidget):
             m_arr = (np.asarray(self.mask_pil, dtype=np.float32) / 255.0)[..., None]
             tint = np.array([152.0, 128.0, 255.0], dtype=np.float32)
             comp = np.clip(base_arr * (1.0 - 0.55 * m_arr) + tint * (0.55 * m_arr), 0, 255).astype(np.uint8)
-            vis = Image.fromarray(comp, mode="RGB")
+            vis = Image.fromarray(comp)
 
         pix = pil_to_qpixmap(vis)
         inner = rect.adjusted(4, 4, -4, -4)

@@ -1024,7 +1024,7 @@ def load_native_local_model(
 def _vae_video_to_pils(dec: torch.Tensor) -> list[list[Image.Image]]:
     # dec: (B, 3, T, H, W) in [-1, 1] -> list[batch][frame]
     arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 4, 1).cpu().numpy()
-    return [[Image.fromarray(arr[bi, fi], mode="RGB") for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
+    return [[Image.fromarray(arr[bi, fi]) for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
 
 
 def _vae_tensor_to_uint8_gpu(dec: torch.Tensor) -> torch.Tensor:
@@ -1035,7 +1035,7 @@ def _vae_tensor_to_uint8_gpu(dec: torch.Tensor) -> torch.Tensor:
 
 def _vae_tensor_to_pils(dec: torch.Tensor) -> list[Image.Image]:
     arr = _vae_tensor_to_uint8_gpu(dec).cpu().numpy()
-    return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+    return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
 
 
 class _AsyncFramePresenter:
@@ -1103,7 +1103,7 @@ class _AsyncFramePresenter:
                 if isinstance(payload, torch.Tensor):
                     arr = payload.cpu().numpy() if payload.device.type != "cpu" else payload.numpy()
                     # Image.fromarray copies pixel bytes into Pillow's own buffer, so payload can be recycled safely
-                    pils = [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+                    pils = [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
                     if is_pooled:
                         self._release_pinned(payload)
                         is_pooled = False
@@ -1287,7 +1287,7 @@ class _AsyncVideoFramePresenter:
                     arr = payload.numpy()
                     # Image.fromarray copies pixel bytes into Pillow's own buffer, so payload can be recycled safely
                     vids = [
-                        [Image.fromarray(arr[bi, fi], mode="RGB") for fi in range(arr.shape[1])]
+                        [Image.fromarray(arr[bi, fi]) for fi in range(arr.shape[1])]
                         for bi in range(arr.shape[0])
                     ]
                     if is_pooled:
