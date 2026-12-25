@@ -1048,7 +1048,7 @@ def generate_nano_image(
 
 def run_sandbox_benchmark() -> dict[str, Any]:
     """Run deterministic pure-CPU decode and end-to-end image generation benchmarks."""
-    has_numpy = "numpy" in sys.modules
+    has_numpy = sys.modules.get("numpy") is not None
     if not has_numpy:
         try:
             import numpy as _np  # noqa: F401
@@ -1056,7 +1056,7 @@ def run_sandbox_benchmark() -> dict[str, Any]:
         except ImportError:
             has_numpy = False
 
-    has_torch = "torch" in sys.modules
+    has_torch = sys.modules.get("torch") is not None
     if not has_torch:
         try:
             import torch as _torch  # noqa: F401

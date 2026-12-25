@@ -101,16 +101,17 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `tabs/guard_dialog.py` | System Guard & Diagnostics dialog opened from the global top-bar Guard pill. |
 | `tabs/model_hub_dialog.py` | Model Hub & Downloader dialog providing curated free no-sign-up downloads, hosting site links, and background download progress. |
 
-### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (14 Modules)
+### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (15 Modules)
 
 | Module | Responsibility |
 | --- | --- |
-| `native_runtime/__init__.py` | Public runtime exports (`NativeLocalPipelineFacade`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`). |
+| `native_runtime/__init__.py` | Lazy public runtime exports (`NativeLocalPipelineFacade`, `StreamDispatchRequest`, `NanoFlowPipeline`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`). |
 | `native_runtime/backend.py` | Local checkpoint discovery/classification, `NativeLocalPipelineFacade`, model loading, and streaming execution for Cosmos Image and Wan models. |
 | `native_runtime/consistent_char.py` | Zero-training consistent-character and comic panel sampler for `CosmosImageDiT` via position-free Shared Self-Attention KV Injection. |
 | `native_runtime/cosmos_dit.py` | Standalone pure-PyTorch Cosmos Image DiT (`MiniTrainDIT` + `LLMAdapter`) auto-detecting 2B and 2.9B `.safetensors` checkpoints. |
 | `native_runtime/gguf_loader.py` | Pure-PyTorch GGUF v3 reader and compact quantized Linear layers (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`) with in-place on-the-fly dequantization. |
 | `native_runtime/liteca.py` | LiteCa low-rank AdaLN gate feature caching + online Test-Time Correction (TTC) for Cosmos DiT. |
+| `native_runtime/nano_flow.py` | Zero-dependency pure-Python + Pillow flow-matching image generator (`NanoFlowPipeline`, `NanoTensor`) and sandbox benchmark. |
 | `native_runtime/qwen3.py` | Offline pure-PyTorch Qwen3-0.6B text encoder and bundled Qwen2.5/T5 tokenizers for Cosmos DiT. |
 | `native_runtime/sampler.py` | Pure-PyTorch Flow-Matching (`CONST`) sampler (`euler`, `euler_a`, `dpmpp_2m`, `er_sde`, `ddim`) with lossless CFG half-step live previews. |
 | `native_runtime/taew21.py` | Pure-PyTorch Tiny AutoEncoder for Wan 2.1 (`taew2_1.safetensors` / TAEHV) with `T=1` single-image fast path and GPU uint8 video decoding. |
@@ -120,7 +121,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `native_runtime/wan22_vae.py` | Pure-PyTorch Wan 2.2 48-channel 3D Causal VAE (`wan2.2_vae.safetensors`) with 2×2 spatial patchify/unpatchify. |
 | `native_runtime/wan_vae.py` | Pure-PyTorch Wan 2.1 / Qwen-Image 16-channel 3D Causal VAE and latent helper utilities. |
 
-### `tests/` — Automated Test Suite (39 Modules)
+### `tests/` — Automated Test Suite (40 Modules)
 
 | Module | Coverage |
 | --- | --- |
@@ -145,6 +146,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `tests/test_local_discovery.py` | Local checkpoint discovery, header caching, and headless Qt model list population. |
 | `tests/test_model_forensics.py` | Live pipeline weight profiling gating on `profile_weights`. |
 | `tests/test_model_viewer_empty_states.py` | Model Viewer empty-state overlays, on-canvas Demo Preview pill, and auto-load behavior. |
+| `tests/test_nano_flow_sandbox.py` | Zero-dependency Python/Pillow `NanoFlowPipeline` and NumPy-free `tiny_cpu_decode` sandbox verification. |
 | `tests/test_native_inpainting.py` | Native latent-space inpainting compositing and model capability gating. |
 | `tests/test_offline_env.py` | Offline environment handling and removal of deprecated `TRANSFORMERS_OFFLINE` variable. |
 | `tests/test_prompt_probe_batch_encoding.py` | Batched phrase encoding across Wan 2.2, Cosmos Image, and Diffusers. |
