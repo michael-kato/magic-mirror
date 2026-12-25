@@ -104,8 +104,24 @@ def _baseline_discover(model_dirs: list[Path], te_dirs: list[Path], vae_dirs: li
                     return str(f)
         return str(files[0]) if files else None
 
+    def _orig_read_safetensors_keys(path: Path) -> set[str]:
+        if path.suffix.lower() != ".safetensors" or not path.is_file():
+            return set()
+        try:
+            with open(path, "rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                if hdr_len > 64 * 1024 * 1024:
+                    return set()
+                hdr = json.loads(f.read(hdr_len))
+            if not isinstance(hdr, dict):
+                return set()
+            hdr.pop("__metadata__", None)
+            return set(hdr.keys())
+        except Exception:
+            return set()
+
     def _orig_detect(p: Path) -> str | None:
-        keys = backend._read_safetensors_keys(p)
+        keys = _orig_read_safetensors_keys(p)
         if not keys:
             return None
         if not any(k.endswith("x_embedder.proj.1.weight") for k in keys):

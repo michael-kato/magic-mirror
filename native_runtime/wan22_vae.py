@@ -18,7 +18,6 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
 from safetensors.torch import load_file as safetensors_load_file
 
 from resource_guard import assert_memory_safe, assert_ram_for_file
@@ -129,36 +128,6 @@ class Wan22LatentFormat:
             mean = mean.squeeze(2)
             std = std.squeeze(2)
         return latent * std + mean
-
-
-def latent_to_rgb_48ch_pils(
-    latents: torch.Tensor,
-    width: int,
-    height: int,
-    max_preview_side: int = 320,
-) -> list[Image.Image]:
-    """Ultra-fast (<0.5 ms) true-color Wan 2.2 48-channel latent preview."""
-    x = latents.detach()
-    if x.ndim == 5:
-        x = x[:, :, 0]
-    xf = x.float()
-    dev_key = str(xf.device)
-    cached = _RGB48_CACHE.get(dev_key)
-    if cached is None:
-        mat = torch.tensor(WAN22_LATENT_RGB_48CH, device=xf.device, dtype=torch.float32)
-        bias = torch.tensor(WAN22_LATENT_RGB_BIAS, device=xf.device, dtype=torch.float32).view(1, 3, 1, 1)
-        cached = (mat, bias)
-        _RGB48_CACHE[dev_key] = cached
-    mat, bias = cached
-    rgb = torch.einsum("bchw,cd->bdhw", xf, mat) + bias
-    rgb = ((rgb + 1.0) * 0.5).clamp_(0.0, 1.0)
-    scale = min(1.0, float(max_preview_side) / max(1.0, float(max(width, height))))
-    pw = max(64, int(round(width * scale)))
-    ph = max(64, int(round(height * scale)))
-    if rgb.shape[-2] != ph or rgb.shape[-1] != pw:
-        rgb = F.interpolate(rgb, size=(ph, pw), mode="bilinear", align_corners=False)
-    arr = rgb.mul_(255.0).round_().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-    return [Image.fromarray(f, mode="RGB") for f in arr]
 
 
 def latent_video_to_rgb_48ch_u8_gpu(
@@ -527,7 +496,6 @@ class Wan22VAE(nn.Module):
         patch_size: int = 2,
     ) -> None:
         super().__init__()
-        self.z_dim = z_dim
         self.patch_size = patch_size
         self.encoder = Wan22Encoder3d(
             dim=dim,

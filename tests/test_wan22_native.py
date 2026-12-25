@@ -32,7 +32,6 @@ from native_runtime.wan22_dit import (
 )
 from native_runtime.wan22_vae import (
     Wan22LatentFormat,
-    latent_to_rgb_48ch_pils,
     latent_video_to_rgb_48ch_u8_gpu,
     patchify_5d,
     unpatchify_5d,
@@ -195,10 +194,6 @@ def test_wan22_vae_helpers_and_sigmas() -> None:
     z_in = fmt.process_in(z)
     z_out = fmt.process_out(z_in)
     assert torch.allclose(z, z_out, atol=1e-5)
-
-    pils = latent_to_rgb_48ch_pils(z_in, 192, 128)
-    assert len(pils) == 1
-    assert pils[0].size == (192, 128)
 
     u8 = latent_video_to_rgb_48ch_u8_gpu(z_in, 192, 128)
     assert u8.shape == (1, 3, 128, 192, 3)

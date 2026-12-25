@@ -177,23 +177,6 @@ def flush_arch_cache() -> None:
         _save_arch_cache_locked()
 
 
-def _read_safetensors_keys(path: Path) -> set[str]:
-    if path.suffix.lower() != ".safetensors" or not path.is_file():
-        return set()
-    try:
-        with open(path, "rb") as f:
-            hdr_len = struct.unpack("<Q", f.read(8))[0]
-            if hdr_len > 64 * 1024 * 1024:
-                return set()
-            hdr = json.loads(f.read(hdr_len))
-        if not isinstance(hdr, dict):
-            return set()
-        hdr.pop("__metadata__", None)
-        return set(hdr.keys())
-    except Exception:
-        return set()
-
-
 def _inspect_safetensors_arch(path: Path) -> str | None:
     """Inspect a safetensors header directly for the three native Cosmos key suffixes."""
     try:
@@ -652,7 +635,6 @@ class NativeLocalPipelineFacade:
         device: torch.device,
         dtype: torch.dtype,
         tae: TAEW21Decoder | None = None,
-        tae_path: str | None = None,
     ) -> None:
         self.dit = dit
         self.transformer = dit  # xray.py & reverse_lens.py inspect .transformer cross-attention modules
@@ -666,7 +648,6 @@ class NativeLocalPipelineFacade:
         self.text_encoder = text_encoder
         self.vae = vae
         self.tae = tae
-        self.tae_path = tae_path
         self.is_wan22_video = meta.get("family") == "wan22_video"
         self.latent_fmt: Wan21LatentFormat | Wan22LatentFormat = (
             Wan22LatentFormat() if self.is_wan22_video else Wan21LatentFormat()
@@ -677,9 +658,7 @@ class NativeLocalPipelineFacade:
         self.vae_path = vae_path
         self.device = device
         self.dtype = dtype
-        self.is_ext_local = False
         self.is_native_local = True
-        self.slow_text_encoder = True
         self.scheduler = None
         self._cond_cache: dict[str, torch.Tensor] = {}
 
@@ -794,11 +773,6 @@ class NativeLocalPipelineFacade:
             self._cond_cache.clear()
         self._cond_cache[text] = ctx
         return ctx
-
-    def tokenize_words(self, text: str) -> list[str]:
-        toks = self.text_encoder.t5_tokenizer.tokenize(text)
-        out = [t.replace("▁", "").strip() for t in toks]
-        return [t for t in out if t]
 
     @torch.inference_mode()
     def encode_concept_batch(self, words: list[str], device: torch.device | None = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -948,7 +922,7 @@ def load_native_local_model(
                 tae = None
                 tae_path = None
 
-    facade = NativeLocalPipelineFacade(dit, te, vae, meta, str(te_path) if te_path else None, str(v_path), device, dtype, tae=tae, tae_path=tae_path)
+    facade = NativeLocalPipelineFacade(dit, te, vae, meta, str(te_path) if te_path else None, str(v_path), device, dtype, tae=tae)
     # Optional driver-agnostic torch.compile (set MAGIC_MIRROR_COMPILE=1 to fuse norms/RoPE/AdaLN via Triton)
     if device.type == "cuda" and os.environ.get("MAGIC_MIRROR_COMPILE", "0") == "1" and hasattr(dit, "enable_compile"):
         try:
@@ -1298,11 +1272,11 @@ def run_native_stream(
     """Run pure-PyTorch Cosmos Image, Cosmos-Predict2 Video2World, or Wan 2.2 TI2V-5B with live streaming."""
     if facade.is_wan22_video:
         return _run_wan22_video_stream(
-            facade, caps, req, prompts, labels, seeds, width, height, input_pil, cancel_event, emit
+            facade, req, prompts, seeds, width, height, input_pil, cancel_event, emit
         )
     if facade.is_video_model:
         return _run_cosmos_video_stream(
-            facade, caps, req, prompts, labels, seeds, width, height, input_pil, cancel_event, emit
+            facade, req, prompts, seeds, width, height, input_pil, cancel_event, emit
         )
     width = max(256, (width // 16) * 16)
     height = max(256, (height // 16) * 16)
@@ -1400,7 +1374,7 @@ def run_native_stream(
         }
         presenter.submit_pils(pils, ev)
 
-    def _emit_crisp_stage(lat_tensor: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
+    def _emit_crisp_stage(lat_tensor: torch.Tensor, step_num: float, stage_label: str) -> None:
         """Ultra-fast live neural decode: TAEW2.1 (6-48ms) when present, else 2D WanVAE (63-150ms)!"""
         nonlocal last_emit_t
         if cancel_event.is_set():
@@ -1481,10 +1455,8 @@ def run_native_stream(
 
 def _run_cosmos_video_stream(
     facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
     req: Any,
     prompts: list[str],
-    labels: list[str],
     seeds: list[int],
     width: int,
     height: int,
@@ -1660,10 +1632,8 @@ def _run_cosmos_video_stream(
 
 def _run_wan22_video_stream(
     facade: NativeLocalPipelineFacade,
-    caps: dict[str, Any],
     req: Any,
     prompts: list[str],
-    labels: list[str],
     seeds: list[int],
     width: int,
     height: int,

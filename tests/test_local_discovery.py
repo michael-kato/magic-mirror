@@ -38,9 +38,26 @@ def _write_safetensors(path: Path, keys: list[str], *, metadata: dict[str, str] 
         fh.write(b"\x00" * max(payload_bytes, offset))
 
 
+def _read_safetensors_keys(path: Path) -> set[str]:
+    if path.suffix.lower() != ".safetensors" or not path.is_file():
+        return set()
+    try:
+        with open(path, "rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            if hdr_len > 64 * 1024 * 1024:
+                return set()
+            hdr = json.loads(f.read(hdr_len))
+        if not isinstance(hdr, dict):
+            return set()
+        hdr.pop("__metadata__", None)
+        return set(hdr.keys())
+    except Exception:
+        return set()
+
+
 def _orig_detect_native_arch(model_path: str) -> str | None:
     """Reference implementation matching the pre-optimization _detect_native_arch."""
-    keys = backend._read_safetensors_keys(Path(model_path))
+    keys = _read_safetensors_keys(Path(model_path))
     if not keys:
         return None
     if not any(k.endswith("x_embedder.proj.1.weight") for k in keys):

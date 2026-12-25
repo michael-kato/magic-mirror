@@ -109,19 +109,13 @@ def test_decode_video_to_uint8_gpu_exact_parity(t_lat: int, expected_t_out: int)
     z = torch.randn(2, 16, t_lat, 4, 4, dtype=torch.float32)
 
     u8 = dec.decode_video_to_uint8_gpu(z)
-    pils = dec.decode_video_to_pils(z)
+    rgb = dec.decode_video(z)
+    expected = rgb.mul(255.0).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous()
 
     assert u8.dtype == torch.uint8
     assert u8.is_contiguous()
     assert u8.shape == (2, expected_t_out, 32, 32, 3)
-    assert len(pils) == 2
-    assert all(len(v) == expected_t_out for v in pils)
-
-    u8_np = u8.numpy()
-    for bi in range(2):
-        for fi in range(expected_t_out):
-            pil_np = np.asarray(pils[bi][fi])
-            np.testing.assert_array_equal(u8_np[bi, fi], pil_np)
+    np.testing.assert_array_equal(u8.numpy(), expected.numpy())
 
 
 def test_decode_video_to_uint8_gpu_4d_input_parity() -> None:
@@ -130,12 +124,13 @@ def test_decode_video_to_uint8_gpu_4d_input_parity() -> None:
     z_4d = torch.randn(1, 16, 4, 4, dtype=torch.float32)
 
     u8 = dec.decode_video_to_uint8_gpu(z_4d)
-    pils = dec.decode_video_to_pils(z_4d)
+    rgb = dec.decode_video(z_4d)
+    expected = rgb.mul(255.0).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous()
 
     assert u8.shape == (1, 1, 32, 32, 3)
     assert u8.dtype == torch.uint8
     assert u8.is_contiguous()
-    np.testing.assert_array_equal(u8[0, 0].numpy(), np.asarray(pils[0][0]))
+    np.testing.assert_array_equal(u8.numpy(), expected.numpy())
 
 
 # ---------------------------------------------------------------------------
@@ -381,9 +376,6 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
             fake_tensors.append(ft)
             return ft
 
-        def decode_video_to_pils(self, z_5d: torch.Tensor) -> list[list[Image.Image]]:
-            raise AssertionError("Synchronous decode_video_to_pils must not be called!")
-
     class _FakeCudaTensorInput(torch.Tensor):
         """Tensor whose .to(device=cuda) stays on CPU while preserving requested dtype."""
 
@@ -423,10 +415,8 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
         mock_guard.return_value.check_preflight.return_value = SimpleNamespace(allowed=True, reason="", suggestion="")
         final_videos, done_steps = _run_cosmos_video_stream(
             facade=facade,  # type: ignore[arg-type]
-            caps={},
             req=req,
             prompts=["a test prompt"],
-            labels=["a"],
             seeds=[123],
             width=256,
             height=256,
@@ -481,10 +471,8 @@ def test_run_cosmos_video_stream_cancellation_flushes_cleanly_and_emits_no_stale
     ):
         final_videos, done_steps = _run_cosmos_video_stream(
             facade=facade,  # type: ignore[arg-type]
-            caps={},
             req=req,
             prompts=["a test prompt"],
-            labels=["a"],
             seeds=[123],
             width=256,
             height=256,
@@ -530,10 +518,8 @@ def test_run_cosmos_video_stream_final_wanvae_output_bit_exact() -> None:
     ):
         actual_videos, done_steps = _run_cosmos_video_stream(
             facade=facade,  # type: ignore[arg-type]
-            caps={},
             req=_make_req(steps=2, num_frames=9),
             prompts=["prompt"],
-            labels=["p"],
             seeds=[7],
             width=256,
             height=256,

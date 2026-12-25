@@ -196,12 +196,6 @@ class TAEW21Decoder(nn.Module):
         rgb = self.decode_video(z_5d)  # (B, T_out, 3, H, W)
         return rgb.mul_(255.0).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous()
 
-    @torch.inference_mode()
-    def decode_video_to_pils(self, z_5d: torch.Tensor) -> list[list[Image.Image]]:
-        """Decode (B, 16, T_lat, H, W) -> list[batch][frame] of PIL RGB images."""
-        arr = self.decode_video_to_uint8_gpu(z_5d).cpu().numpy()
-        return [[Image.fromarray(arr[bi, fi], mode="RGB") for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
-
 
 def find_taew21_path(vae_dirs: list[Path]) -> str | None:
     """Auto-discover local taew2_1.safetensors / lighttaew2_1.safetensors in local VAE dirs."""

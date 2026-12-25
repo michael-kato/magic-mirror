@@ -98,10 +98,6 @@ class CosmosPredict2VideoDiT(nn.Module):
         self._compile_enabled = True
         self._compiled_segments.clear()
 
-    def disable_compile(self) -> None:
-        self._compile_enabled = False
-        self._compiled_segments.clear()
-
     def _run_block_range(
         self,
         start: int,

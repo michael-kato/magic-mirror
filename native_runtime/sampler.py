@@ -13,7 +13,6 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from resource_guard import MemoryWatchdogContext, emergency_release_memory
 
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
@@ -77,7 +76,7 @@ def sample_flow_streaming(
     dtype: torch.dtype,
     cancel_event: Any,
     emit_preview: Callable[[torch.Tensor, float, str, int, int], None],
-    emit_crisp_stage: Callable[[torch.Tensor, float, str, int, int], None] | None = None,
+    emit_crisp_stage: Callable[[torch.Tensor, float, str], None] | None = None,
     has_fast_tae: bool = False,
     use_teacache: bool = False,
     base_latent_in: torch.Tensor | None = None,
@@ -284,7 +283,7 @@ def sample_flow_streaming(
                         target = denoised if use_x0 else x
                         if emit_crisp_stage is not None and max(width, height) >= 512:
                             tag = "tae" if has_fast_tae else "vae"
-                            emit_crisp_stage(denoised, step_done, tag, width, height)
+                            emit_crisp_stage(denoised, step_done, tag)
                             crisp_reached = True
                         elif not crisp_reached:
                             lbl = "x0" if use_x0 else "xt"

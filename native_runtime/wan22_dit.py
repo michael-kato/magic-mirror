@@ -66,7 +66,6 @@ class WanFP32LayerNorm(nn.Module):
         super().__init__()
         self.dim = dim
         self.eps = eps
-        self.affine = affine
         if affine:
             self.weight: nn.Parameter | None = nn.Parameter(torch.ones(dim, dtype=torch.float32), requires_grad=False)
             self.bias: nn.Parameter | None = nn.Parameter(torch.zeros(dim, dtype=torch.float32), requires_grad=False)
@@ -267,7 +266,6 @@ class Wan22TI2VDiT(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.dim = dim
-        self.ffn_dim = ffn_dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.num_layers = num_layers

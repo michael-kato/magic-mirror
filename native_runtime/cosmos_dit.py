@@ -168,9 +168,6 @@ class DiTAttention(nn.Module):
         w_qkv = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0).detach().contiguous()
         self.register_buffer("_qkv_fused", w_qkv, persistent=False)
 
-    def invalidate_fused_qkv(self) -> None:
-        self.register_buffer("_qkv_fused", None, persistent=False)
-
     def forward(
         self,
         x: torch.Tensor,
@@ -618,10 +615,6 @@ class CosmosImageDiT(nn.Module):
         self._compile_mode = mode
         self._compile_dynamic = dynamic
         self._compile_enabled = True
-        self._compiled_segments.clear()
-
-    def disable_compile(self) -> None:
-        self._compile_enabled = False
         self._compiled_segments.clear()
 
     def _run_block_range(
