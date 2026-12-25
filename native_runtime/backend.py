@@ -50,7 +50,7 @@ from .tiny_cpu_decode import (
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
 from .wan22_dit import Wan22TI2VDiT, detect_wan22_ti2v_arch, load_wan22_ti2v_dit, sample_wan22_video_streaming
 from .wan22_vae import Wan22LatentFormat, Wan22VAE, find_wan22_vae_path, latent_video_to_rgb_48ch_u8_gpu, load_wan22_vae
-from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_pils, load_wan_vae
+from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_uint8_gpu, load_wan_vae
 
 # Model data folders (reads .safetensors weights directly; add extra roots via MAGIC_MIRROR_MODEL_ROOTS)
 _APP_DIR = Path(__file__).resolve().parent.parent
@@ -1771,7 +1771,7 @@ def run_native_stream(
                 return
 
         # "latent_rgb" or fallback when "taesd" has no facade.tae
-        pils = latent_to_rgb_pils(lat_tensor, cw, ch, max_preview_side=256)
+        u8_gpu = latent_to_rgb_uint8_gpu(lat_tensor, cw, ch, max_preview_side=256)
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
@@ -1786,7 +1786,7 @@ def run_native_stream(
             "step_ms": step_ms,
             "is_video": False,
         }
-        presenter.submit_pils(pils, ev_rgb)
+        presenter.submit_gpu_uint8(u8_gpu, ev_rgb)
 
     def _emit_preview(lat_tensor: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
         _decode_and_emit(lat_tensor, step_num, stage_label, cw, ch, crisp=False)
