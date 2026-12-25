@@ -35,6 +35,7 @@ import threading
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
@@ -84,6 +85,7 @@ from reverse_lens import (
     compute_3d_galaxy_layout,
     decode_model_dictionary,
 )
+from native_runtime.backend import _get_facade_cpu_decoder, _resolve_native_cpu_decode
 from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
 from native_runtime.sampler import CancelledError
 from tabs import (
@@ -375,6 +377,8 @@ class MirrorWorker(QObject):
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
                 raise RuntimeError("Load a native Cosmos Image model first.")
+            preview_decoder = kw.get("preview_decoder")
+            run_meta: dict[str, Any] = {}
             final_pils = run_consistent_cosmos_panels(
                 pipe,
                 config=ConsistentPanelConfig(
@@ -392,17 +396,25 @@ class MirrorWorker(QObject):
                     run_id=str(kw.get("run_id", "comic")),
                 ),
                 reference_pil=kw.get("reference_pil"),
+                preview_decoder=preview_decoder,
+                result_meta=run_meta,
                 cancel_event=self.engine._cancel_event,
                 emit=lambda ev: self.comic_ev.emit(ev),
             )
             if final_pils and not self.engine._cancel_event.is_set():
+                if "decoder" in run_meta:
+                    final_decoder = str(run_meta["decoder"])
+                elif _resolve_native_cpu_decode(pipe, SimpleNamespace(preview_decoder=preview_decoder)):
+                    final_decoder = _get_facade_cpu_decoder(pipe, family="wan21").active_tier_name
+                else:
+                    final_decoder = "vae"
                 self.comic_ev.emit({
                     "type": "step",
                     "run_id": str(kw.get("run_id", "comic")),
                     "step": int(kw.get("steps", 16)),
                     "total_steps": int(kw.get("steps", 16)),
                     "stage": "final",
-                    "decoder": "vae",
+                    "decoder": final_decoder,
                     "step_ms": 0,
                     "pil_images": final_pils,
                 })
