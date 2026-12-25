@@ -521,6 +521,16 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_paint_mask.setObjectName("ChipBtn")
         self.btn_paint_mask.setCheckable(True)
         self.btn_paint_mask.toggled.connect(self._on_paint_mask_toggled)
+        self.btn_mask_undo = QPushButton("Undo")
+        self.btn_mask_undo.setObjectName("GhostBtn")
+        self.btn_mask_undo.setToolTip("Undo last mask stroke (Ctrl+Z)")
+        self.btn_mask_undo.setEnabled(False)
+        self.btn_mask_undo.clicked.connect(self._on_mask_undo)
+        self.btn_mask_redo = QPushButton("Redo")
+        self.btn_mask_redo.setObjectName("GhostBtn")
+        self.btn_mask_redo.setToolTip("Redo mask stroke")
+        self.btn_mask_redo.setEnabled(False)
+        self.btn_mask_redo.clicked.connect(self._on_mask_redo)
         self.btn_clear_mask = QPushButton("Clear Mask")
         self.btn_clear_mask.setObjectName("GhostBtn")
         self.btn_clear_mask.clicked.connect(self._on_clear_mask)
@@ -528,10 +538,13 @@ class ImageGenTab(BaseWorkspaceTab):
         mp_hdr.addStretch(1)
         mp_hdr.addWidget(self.btn_mask_clear_img)
         mp_hdr.addWidget(self.btn_paint_mask)
+        mp_hdr.addWidget(self.btn_mask_undo)
+        mp_hdr.addWidget(self.btn_mask_redo)
         mp_hdr.addWidget(self.btn_clear_mask)
         mp_lay.addLayout(mp_hdr)
 
         self.mask_canvas = MaskCanvasWidget()
+        self.mask_canvas.history_changed.connect(self._sync_mask_history_buttons)
         mp_lay.addWidget(self.mask_canvas)
 
         mp_sliders = QHBoxLayout()
@@ -760,9 +773,16 @@ class ImageGenTab(BaseWorkspaceTab):
             act.triggered.connect(lambda _c=False, name=label.split()[0], d=cfg: self._apply_preset(name, d))
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
 
+    def _has_rendered_tiles(self) -> bool:
+        return bool(self._history) or any(getattr(t, "_pix", None) is not None for t in self.tiles)
+
+    def prepare_for_generation(self, grid: int, ab_mode: bool = False) -> None:
+        """Rebuild tiles right after Safety Guard preflight passes."""
+        self._rebuild_tiles(grid, ab_mode=ab_mode)
+
     def _apply_preset(self, name: str, cfg: dict[str, Any]) -> None:
         self._apply_settings_dict(cfg)
-        if not self._busy:
+        if not self._busy and not self._has_rendered_tiles():
             self._rebuild_tiles(self._grid)
         self.toast_requested.emit(f"Preset: {name}")
 
@@ -930,7 +950,6 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_pick_input_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
-            self._on_clear_input_image()
             return
         img, err = safe_open_image(path, convert_rgb=True)
         if err is not None or img is None:
@@ -950,8 +969,42 @@ class ImageGenTab(BaseWorkspaceTab):
         self.mask_canvas.paint_enabled = checked
         self.mask_canvas.update()
 
+    def _sync_mask_history_buttons(self) -> None:
+        self.btn_mask_undo.setEnabled(self.mask_canvas.can_undo())
+        self.btn_mask_redo.setEnabled(self.mask_canvas.can_redo())
+
+    def _on_mask_undo(self) -> None:
+        if self.mask_canvas.undo():
+            self._sync_mask_history_buttons()
+
+    def _on_mask_redo(self) -> None:
+        if self.mask_canvas.redo():
+            self._sync_mask_history_buttons()
+
+    def try_undo_mask(self) -> bool:
+        """Undo one mask stroke when the mask canvas is active and has undo history."""
+        if self.mask_panel.isVisible() and self.mask_canvas.can_undo():
+            if self.mask_canvas.undo():
+                self._sync_mask_history_buttons()
+                self.toast_requested.emit("Undid mask edit")
+                return True
+        return False
+
     def _on_clear_mask(self) -> None:
-        self.mask_canvas.clear_mask()
+        if not self.mask_canvas.clear_mask(record_undo=True):
+            return
+        self._sync_mask_history_buttons()
+        done = {"restored": False}
+
+        def _undo_clear() -> None:
+            if done["restored"]:
+                return
+            done["restored"] = True
+            if self.mask_canvas.undo():
+                self._sync_mask_history_buttons()
+                self.toast_requested.emit("Restored inpainting mask")
+
+        self.undo_action_requested.emit("Cleared inpainting mask", _undo_clear, False)
 
     def _on_mask_brush_changed(self, val: int) -> None:
         self.mask_canvas.brush_radius = int(val)
@@ -1074,7 +1127,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_grid_changed(self, grid: int) -> None:
         self._grid = max(1, min(8, int(grid)))
         self.lbl_grid_count.setText(f"{self._grid}×{self._grid} = {self._grid * self._grid}")
-        if not self._busy:
+        if not self._busy and not self._has_rendered_tiles():
             self._rebuild_tiles(self._grid)
 
     def _on_tile_context_action(self, idx: int, action: str) -> None:
@@ -1086,10 +1139,32 @@ class ImageGenTab(BaseWorkspaceTab):
             QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
             self.toast_requested.emit("Copied image to clipboard")
         elif action == TILE_ACTION_INPUT and im is not None:
+            had_prev = self._input_pil is not None or self.mask_canvas.base_pil is not None or self.mask_canvas.has_mask_strokes()
+            prev_input = self._input_pil.copy() if self._input_pil is not None else None
+            prev_label = self.lbl_input_img.text()
+            prev_canvas = self.mask_canvas.snapshot_state() if had_prev else None
             self._input_pil = im.copy()
             self.mask_canvas.set_image(self._input_pil)
             self.lbl_input_img.setText(f"Tile {idx + 1}")
-            self.toast_requested.emit(f"Using tile {idx + 1} as img2img input")
+            if had_prev and prev_canvas is not None:
+                def _undo_input_replace(
+                    p_in: Image.Image | None = prev_input,
+                    p_lbl: str = prev_label,
+                    p_state: dict[str, Any] = prev_canvas,
+                ) -> None:
+                    self._input_pil = p_in.copy() if p_in is not None else None
+                    self.mask_canvas.restore_state(p_state)
+                    self.lbl_input_img.setText(p_lbl)
+                    self._sync_mask_history_buttons()
+                    self.toast_requested.emit("Restored previous input image and mask")
+
+                self.undo_action_requested.emit(
+                    f"Using tile {idx + 1} as img2img input",
+                    _undo_input_replace,
+                    True,
+                )
+            else:
+                self.toast_requested.emit(f"Using tile {idx + 1} as img2img input")
         elif action == TILE_ACTION_SEND_VIDEO and im is not None:
             self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {idx + 1}")
         elif action == TILE_ACTION_COMPARE:
@@ -1149,7 +1224,6 @@ class ImageGenTab(BaseWorkspaceTab):
         if not self.edit_prompt.text().strip() and self._input_pil is None:
             self.edit_prompt.setFocus()
             return
-        self._rebuild_tiles(self._grid, ab_mode=False)
         self.generate_requested.emit(self._build_req_kwargs())
 
     def _on_compare_clicked(self) -> None:
@@ -1158,7 +1232,6 @@ class ImageGenTab(BaseWorkspaceTab):
         if not self.edit_prompt.text().strip():
             self.edit_prompt.setFocus()
             return
-        self._rebuild_tiles(1, ab_mode=True)
         self.compare_requested.emit(self._build_req_kwargs(grid_override=1))
 
     def _on_live_mode_toggled(self, checked: bool) -> None:

@@ -150,6 +150,7 @@ class ComicTab(BaseWorkspaceTab):
 
         self._busy = False
         self._panel_edits: list[QLineEdit] = []
+        self._cached_panel_prompts: list[str] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
         self._ref_pil: Image.Image | None = None
@@ -423,8 +424,16 @@ class ComicTab(BaseWorkspaceTab):
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
 
-    def _rebuild_panel_slots(self, count: int) -> None:
-        old_texts = [e.text() for e in self._panel_edits]
+    def _sync_cached_panel_prompts(self) -> None:
+        for i, e in enumerate(self._panel_edits):
+            txt = e.text()
+            if i < len(self._cached_panel_prompts):
+                self._cached_panel_prompts[i] = txt
+            else:
+                self._cached_panel_prompts.append(txt)
+
+    def _rebuild_panel_slots(self, count: int, preserve_tiles: bool = True) -> None:
+        self._sync_cached_panel_prompts()
         while self.panel_prompt_lay.count():
             item = self.panel_prompt_lay.takeAt(0)
             w = item.widget()
@@ -442,7 +451,7 @@ class ComicTab(BaseWorkspaceTab):
             tag = "Panel 1 (Anchor)" if (i == 0 and self._ref_pil is None) else f"Panel {i + 1}"
             lbl = QLabel(tag)
             lbl.setObjectName("MutedText")
-            ed = QLineEdit(old_texts[i] if i < len(old_texts) else "")
+            ed = QLineEdit(self._cached_panel_prompts[i] if i < len(self._cached_panel_prompts) else "")
             ed.setPlaceholderText(f"Scene, pose, expression & camera for panel {i + 1}…")
             ed.returnPressed.connect(self._on_generate_clicked)
             rl.addWidget(lbl)
@@ -451,7 +460,7 @@ class ComicTab(BaseWorkspaceTab):
             self._panel_edits.append(ed)
         self.panel_prompt_lay.addStretch(1)
 
-        # Rebuild preview tiles
+        # Rebuild preview tiles (preserving any existing rendered panel images)
         while self.grid_lay.count():
             item = self.grid_lay.takeAt(0)
             if item.widget():
@@ -462,6 +471,8 @@ class ComicTab(BaseWorkspaceTab):
             tile = PictureTile(i, placeholder=f"Panel {i + 1}")
             tile.clicked.connect(self._on_tile_clicked)
             tile.context_action.connect(self._on_tile_context)
+            if preserve_tiles and i < len(self._final_pils):
+                tile.set_content(self._final_pils[i], f"Panel {i + 1}", fast_scale=False, morph=False)
             self.grid_lay.addWidget(tile, i // cols, i % cols)
             self._tiles.append(tile)
         self._selected_panel = 0
@@ -470,7 +481,7 @@ class ComicTab(BaseWorkspaceTab):
 
     def _on_panel_count_changed(self) -> None:
         n = int(self.combo_count.currentData() or 4)
-        self._rebuild_panel_slots(n)
+        self._rebuild_panel_slots(n, preserve_tiles=True)
 
     def _show_story_presets_menu(self) -> None:
         menu = QMenu(self)
@@ -480,6 +491,15 @@ class ComicTab(BaseWorkspaceTab):
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
 
     def _apply_story_preset(self, name: str, cfg: dict[str, Any], silent: bool = False) -> None:
+        self._sync_cached_panel_prompts()
+        prev_char = self.edit_char.text()
+        prev_panels = [e.text() for e in self._panel_edits]
+        prev_cached = list(self._cached_panel_prompts)
+        prev_count = int(self.combo_count.currentData() or len(self._panel_edits) or 4)
+        prev_style = self.combo_style.currentData()
+        prev_cons = int(self.slider_cons.value())
+        has_custom = bool(prev_char.strip() or any(p.strip() for p in prev_panels))
+
         panels = list(cfg.get("panels") or [])
         n = len(panels)
         self.combo_count.blockSignals(True)
@@ -488,12 +508,13 @@ class ComicTab(BaseWorkspaceTab):
                 self.combo_count.setCurrentIndex(i)
                 break
         self.combo_count.blockSignals(False)
-        self._rebuild_panel_slots(n)
+        self._rebuild_panel_slots(n, preserve_tiles=True)
 
         self.edit_char.setText(str(cfg.get("character", "")))
         for i, txt in enumerate(panels):
             if i < len(self._panel_edits):
                 self._panel_edits[i].setText(str(txt))
+        self._sync_cached_panel_prompts()
         st = str(cfg.get("style", "concat_rope"))
         for i in range(self.combo_style.count()):
             if self.combo_style.itemData(i) == st:
@@ -502,7 +523,39 @@ class ComicTab(BaseWorkspaceTab):
         if "consistency" in cfg:
             self.slider_cons.setValue(int(round(float(cfg["consistency"]) * 100)))
         if not silent:
-            self.toast_requested.emit(f"Loaded preset: {name}")
+            msg = f"Loaded preset: {name}"
+            if has_custom:
+                def _undo_story_preset(
+                    p_char: str = prev_char,
+                    p_panels: list[str] = prev_panels,
+                    p_cached: list[str] = prev_cached,
+                    p_count: int = prev_count,
+                    p_style: Any = prev_style,
+                    p_cons: int = prev_cons,
+                ) -> None:
+                    self._cached_panel_prompts = list(p_cached)
+                    self.combo_count.blockSignals(True)
+                    for i in range(self.combo_count.count()):
+                        if int(self.combo_count.itemData(i)) == p_count:
+                            self.combo_count.setCurrentIndex(i)
+                            break
+                    self.combo_count.blockSignals(False)
+                    self._rebuild_panel_slots(p_count, preserve_tiles=True)
+                    self.edit_char.setText(p_char)
+                    for i, txt in enumerate(p_panels):
+                        if i < len(self._panel_edits):
+                            self._panel_edits[i].setText(txt)
+                    self._sync_cached_panel_prompts()
+                    for i in range(self.combo_style.count()):
+                        if self.combo_style.itemData(i) == p_style:
+                            self.combo_style.setCurrentIndex(i)
+                            break
+                    self.slider_cons.setValue(p_cons)
+                    self.toast_requested.emit("Restored previous comic prompts")
+
+                self.undo_action_requested.emit(msg, _undo_story_preset, True)
+            else:
+                self.toast_requested.emit(msg)
 
     # ------------------------------------------------------------------
     # Reference Locking, Events & Exports
@@ -586,11 +639,16 @@ class ComicTab(BaseWorkspaceTab):
             "style": str(self.combo_style.currentData() or "concat_rope"),
             "reference_pil": self._ref_pil,
         }
+        self.generate_comic_requested.emit(kw)
+
+    def begin_generation(self, panel_count: int | None = None) -> None:
+        """Clear previous panel outputs only after Safety Guard preflight passes."""
         self._final_pils = []
         self.btn_save_page.setEnabled(False)
         self.btn_lock_sel.setEnabled(False)
         self.btn_to_vid.setEnabled(False)
-        self.generate_comic_requested.emit(kw)
+        if panel_count is not None and panel_count != len(self._tiles):
+            self._rebuild_panel_slots(panel_count, preserve_tiles=False)
 
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy

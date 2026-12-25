@@ -266,13 +266,18 @@ class XRayHeatmapWidget(QWidget):
 class MaskCanvasWidget(QWidget):
     """Displays a loaded reference image and supports painting a white inpaint mask (L-click paint, R-click erase)."""
 
+    MAX_UNDO_STEPS = 30
+
     mask_changed = Signal()
+    history_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.base_pil: Image.Image | None = None
         self.mask_pil: Image.Image | None = None  # L mode, 0 = keep, 255 = inpaint
         self._mask_dirty: bool = False
+        self._undo_stack: list[Image.Image] = []
+        self._redo_stack: list[Image.Image] = []
         self.paint_enabled: bool = False
         self.brush_radius: int = 24
         self._drawing: bool = False
@@ -284,6 +289,79 @@ class MaskCanvasWidget(QWidget):
         self.setMaximumHeight(150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
+    def _mask_has_nonzero(self, mask: Image.Image | None) -> bool:
+        if mask is None:
+            return False
+        extrema = mask.getextrema()
+        return bool(extrema and extrema[1] > 0)
+
+    def push_undo_snapshot(self) -> None:
+        if self.mask_pil is None:
+            return
+        self._undo_stack.append(self.mask_pil.copy())
+        if len(self._undo_stack) > self.MAX_UNDO_STEPS:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self.history_changed.emit()
+
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack) and self.base_pil is not None
+
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack) and self.base_pil is not None
+
+    def undo(self) -> bool:
+        if not self.can_undo() or self.mask_pil is None:
+            return False
+        self._redo_stack.append(self.mask_pil.copy())
+        if len(self._redo_stack) > self.MAX_UNDO_STEPS:
+            self._redo_stack.pop(0)
+        self.mask_pil = self._undo_stack.pop()
+        self._mask_dirty = self._mask_has_nonzero(self.mask_pil)
+        self.update()
+        self.mask_changed.emit()
+        self.history_changed.emit()
+        return True
+
+    def redo(self) -> bool:
+        if not self.can_redo() or self.mask_pil is None:
+            return False
+        self._undo_stack.append(self.mask_pil.copy())
+        if len(self._undo_stack) > self.MAX_UNDO_STEPS:
+            self._undo_stack.pop(0)
+        self.mask_pil = self._redo_stack.pop()
+        self._mask_dirty = self._mask_has_nonzero(self.mask_pil)
+        self.update()
+        self.mask_changed.emit()
+        self.history_changed.emit()
+        return True
+
+    def snapshot_state(self) -> dict[str, Any]:
+        return {
+            "base_pil": self.base_pil.copy() if self.base_pil is not None else None,
+            "mask_pil": self.mask_pil.copy() if self.mask_pil is not None else None,
+            "undo_stack": [m.copy() for m in self._undo_stack],
+            "redo_stack": [m.copy() for m in self._redo_stack],
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        base = state.get("base_pil")
+        mask = state.get("mask_pil")
+        self.base_pil = base.copy().convert("RGB") if base is not None else None
+        if self.base_pil is None:
+            self.mask_pil = None
+            self._mask_dirty = False
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+        else:
+            self.mask_pil = mask.copy().convert("L") if mask is not None else Image.new("L", self.base_pil.size, 0)
+            self._mask_dirty = self._mask_has_nonzero(self.mask_pil)
+            self._undo_stack = [m.copy() for m in (state.get("undo_stack") or [])][-self.MAX_UNDO_STEPS:]
+            self._redo_stack = [m.copy() for m in (state.get("redo_stack") or [])][-self.MAX_UNDO_STEPS:]
+        self.update()
+        self.mask_changed.emit()
+        self.history_changed.emit()
+
     def set_image(self, img: Image.Image | None) -> None:
         if img is None:
             self.base_pil = None
@@ -293,10 +371,16 @@ class MaskCanvasWidget(QWidget):
             self.base_pil = img.convert("RGB")
             self.mask_pil = Image.new("L", self.base_pil.size, 0)
             self._mask_dirty = False
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self.update()
         self.mask_changed.emit()
+        self.history_changed.emit()
 
-    def clear_mask(self) -> None:
+    def clear_mask(self, record_undo: bool = True) -> bool:
+        had_strokes = self.has_mask_strokes()
+        if record_undo and had_strokes:
+            self.push_undo_snapshot()
         if self.base_pil is not None:
             self.mask_pil = Image.new("L", self.base_pil.size, 0)
         else:
@@ -304,12 +388,13 @@ class MaskCanvasWidget(QWidget):
         self._mask_dirty = False
         self.update()
         self.mask_changed.emit()
+        self.history_changed.emit()
+        return had_strokes
 
     def has_mask_strokes(self) -> bool:
         if self.mask_pil is None or not self._mask_dirty:
             return False
-        extrema = self.mask_pil.getextrema()
-        return bool(extrema and extrema[1] > 0)
+        return self._mask_has_nonzero(self.mask_pil)
 
     def get_image_pil(self) -> Image.Image | None:
         return self.base_pil.copy() if self.base_pil is not None else None
@@ -347,6 +432,7 @@ class MaskCanvasWidget(QWidget):
             if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
                 pt = self._widget_to_image(event.position())
                 if pt is not None:
+                    self.push_undo_snapshot()
                     self._drawing = True
                     self._draw_value = 255 if event.button() == Qt.MouseButton.LeftButton else 0
                     self._last_img_pt = pt

@@ -1,6 +1,7 @@
 """Dedicated Negative Sculpt / LoRA workspace tab."""
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -37,11 +38,13 @@ class SculptTab(BaseWorkspaceTab):
     load_lora_requested = Signal(str)
     compare_in_image_requested = Signal()
     sculpt_changed = Signal()
+    sculpt_snapshot_requested = Signal(object, object, str, bool)  # (prev_rules, prev_head_scales, toast_msg, show_undo_toast)
 
     def __init__(self, engine: Any, parent: Any = None) -> None:
         super().__init__(parent)
         self.engine = engine
         self._busy = False
+        self._last_cleared_rules_count = 0
         self._build_ui()
         self.refresh_view()
 
@@ -134,11 +137,15 @@ class SculptTab(BaseWorkspaceTab):
         h_hdr = QHBoxLayout()
         h_lbl = QLabel("Faded Attention Heads (From 3D Layers)")
         h_lbl.setObjectName("SectionTitle")
+        self.btn_restore_head = QPushButton("Restore Selected")
+        self.btn_restore_head.setObjectName("GhostBtn")
+        self.btn_restore_head.clicked.connect(self._on_restore_selected_head)
         self.btn_reset_heads = QPushButton("Restore All Heads")
         self.btn_reset_heads.setObjectName("GhostBtn")
         self.btn_reset_heads.clicked.connect(self._on_reset_heads)
         h_hdr.addWidget(h_lbl)
         h_hdr.addStretch(1)
+        h_hdr.addWidget(self.btn_restore_head)
         h_hdr.addWidget(self.btn_reset_heads)
         hl.addLayout(h_hdr)
 
@@ -207,7 +214,16 @@ class SculptTab(BaseWorkspaceTab):
 
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
-        for b in (self.btn_add, self.btn_remove_rule, self.btn_clear_rules, self.btn_rebuild, self.btn_save, self.btn_load):
+        for b in (
+            self.btn_add,
+            self.btn_remove_rule,
+            self.btn_clear_rules,
+            self.btn_restore_head,
+            self.btn_reset_heads,
+            self.btn_rebuild,
+            self.btn_save,
+            self.btn_load,
+        ):
             b.setEnabled(not busy)
 
     def refresh_view(self) -> None:
@@ -215,10 +231,16 @@ class SculptTab(BaseWorkspaceTab):
         sc = self.engine.sculptor
         self.list_rules.clear()
         if not sc.rules:
-            it = QListWidgetItem("No suppression rules yet — add one above or click Erase in Model Viewer.")
+            if self._last_cleared_rules_count > 0:
+                n = self._last_cleared_rules_count
+                empty_txt = f"No suppression rules yet — click Undo above to restore {n} rule{'s' if n != 1 else ''}"
+            else:
+                empty_txt = "No suppression rules yet — add one above or click Erase in Model Viewer."
+            it = QListWidgetItem(empty_txt)
             it.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_rules.addItem(it)
         else:
+            self._last_cleared_rules_count = 0
             for idx, r in enumerate(sc.rules):
                 name = r.label or r.erase or "carved SVD axis"
                 extra = f" → {r.target}" if r.target else " (neutral)"
@@ -234,7 +256,9 @@ class SculptTab(BaseWorkspaceTab):
             self.list_heads.addItem(it)
         else:
             for (li, hi), val in sorted(sc.head_scales.items()):
-                self.list_heads.addItem(QListWidgetItem(f"Layer {li + 1} · Head #{hi + 1}   →  {int(val * 100)}% strength"))
+                item = QListWidgetItem(f"Layer {li + 1} · Head #{hi + 1}   →  {int(val * 100)}% strength")
+                item.setData(Qt.ItemDataRole.UserRole, (li, hi))
+                self.list_heads.addItem(item)
 
         pct = int(round(sc.global_lora_scale * 100))
         self.slider_scale.blockSignals(True)
@@ -252,6 +276,13 @@ class SculptTab(BaseWorkspaceTab):
             return
         self.rebuild_requested.emit()
 
+    def _snapshot_sculpt_state(self) -> tuple[list[Any], dict[tuple[int, int], float]]:
+        sc = self.engine.sculptor
+        return (
+            [copy.deepcopy(r) for r in sc.rules],
+            dict(sc.head_scales),
+        )
+
     def _on_add_rule(self) -> None:
         if not self._has_loaded_model():
             self._emit_model_required("rebuild_lora")
@@ -260,6 +291,7 @@ class SculptTab(BaseWorkspaceTab):
         if not erase:
             self.edit_erase.setFocus()
             return
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
         rule = SuppressionRule(
             erase=erase,
             target=self.edit_target.text().strip(),
@@ -270,9 +302,11 @@ class SculptTab(BaseWorkspaceTab):
             label=erase,
         )
         self.engine.sculptor.rules.append(rule)
+        self._last_cleared_rules_count = 0
         self.edit_erase.clear()
         self.edit_target.clear()
         self.refresh_view()
+        self.sculpt_snapshot_requested.emit(prev_rules, prev_heads, f"Added suppression rule “{erase[:24]}”", True)
         self.sculpt_changed.emit()
         self.rebuild_requested.emit()
 
@@ -283,24 +317,60 @@ class SculptTab(BaseWorkspaceTab):
         idx = item.data(Qt.ItemDataRole.UserRole)
         if idx is None or not (0 <= idx < len(self.engine.sculptor.rules)):
             return
-        self.engine.sculptor.rules.pop(idx)
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
+        removed = self.engine.sculptor.rules.pop(idx)
+        name = (removed.label or removed.erase or "rule")[:24]
         self.refresh_view()
+        self.sculpt_snapshot_requested.emit(prev_rules, prev_heads, f"Removed suppression rule “{name}”", True)
         self.sculpt_changed.emit()
         self.rebuild_requested.emit()
 
     def _on_clear_rules(self) -> None:
         if not self.engine.sculptor.rules:
             return
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
+        count = len(prev_rules)
+        self._last_cleared_rules_count = count
         self.engine.sculptor.rules.clear()
         self.refresh_view()
+        msg = f"Cleared {count} suppression rule{'s' if count != 1 else ''}"
+        self.sculpt_snapshot_requested.emit(prev_rules, prev_heads, msg, True)
         self.sculpt_changed.emit()
         self.rebuild_requested.emit()
+
+    def _on_restore_selected_head(self) -> None:
+        item = self.list_heads.currentItem()
+        if item is None:
+            return
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(key, tuple) or len(key) != 2:
+            return
+        li, hi = int(key[0]), int(key[1])
+        if (li, hi) not in self.engine.sculptor.head_scales:
+            return
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
+        if hasattr(self.engine.sculptor, "set_head_scale"):
+            self.engine.sculptor.set_head_scale(li, hi, 1.0)
+        else:
+            self.engine.sculptor.head_scales.pop((li, hi), None)
+        self.refresh_view()
+        self.sculpt_snapshot_requested.emit(
+            prev_rules,
+            prev_heads,
+            f"Restored Layer {li + 1} · Head #{hi + 1}",
+            True,
+        )
+        self.sculpt_changed.emit()
 
     def _on_reset_heads(self) -> None:
         if not self.engine.sculptor.head_scales:
             return
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
+        count = len(prev_heads)
         self.engine.sculptor.reset_head_scales()
         self.refresh_view()
+        msg = f"Restored {count} faded attention head{'s' if count != 1 else ''}"
+        self.sculpt_snapshot_requested.emit(prev_rules, prev_heads, msg, True)
         self.sculpt_changed.emit()
 
     def _on_scale_changed(self, val: int) -> None:

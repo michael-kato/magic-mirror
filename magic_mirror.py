@@ -27,6 +27,7 @@ from logging_utils import (
 configure_logging_env()
 configure_logging()
 
+import copy
 import json
 import random
 import sys
@@ -76,6 +77,7 @@ from native_runtime.consistent_char import run_consistent_cosmos_panels
 from native_runtime.sampler import CancelledError
 from tabs import (
     MAGIC_MIRROR_STYLE,
+    ActionToastBar,
     BaseWorkspaceTab,
     ComicTab,
     ImageGenTab,
@@ -514,6 +516,9 @@ class MagicMirrorWindow(QMainWindow):
         self._active_tab_idx: int = -1
         self._last_retry_cb: Callable[[], None] | None = None
         self._last_operation: str = ""
+        self._undo_stack: list[dict[str, Any]] = []
+        self._toast_action_cb: Callable[[], None] | None = None
+        self._last_exported_sculpt_sig: tuple[Any, ...] | None = None
 
         # Single background GPU worker thread shared across all tabs
         self._thread = QThread(self)
@@ -546,7 +551,7 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.dict_done.connect(self._on_dict_done)
         self._worker.snippet_ready.connect(self._on_snippet_ready)
         self._worker.lora_rebuilt.connect(self._on_lora_rebuilt)
-        self._worker.lora_saved.connect(lambda p: QMessageBox.information(self, "Magic Mirror", f"Saved Negative LoRA:\n{p}"))
+        self._worker.lora_saved.connect(self._on_lora_saved)
         self._worker.lora_loaded.connect(self._on_lora_loaded)
         self._worker.video_exported.connect(lambda p: self._show_toast(f"Saved video: {Path(p).name}"))
         self._worker.comic_ev.connect(self._on_comic_ev)
@@ -683,6 +688,8 @@ class MagicMirrorWindow(QMainWindow):
         self._tab_specs.append(spec)
         self._tab_by_id[spec.tab_id] = spec.widget
         spec.widget.recovery_requested.connect(self._on_tab_recovery_requested)
+        if hasattr(spec.widget, "undo_action_requested"):
+            spec.widget.undo_action_requested.connect(self._on_tab_undo_action_requested)
         self.tabs.addTab(spec.widget, spec.title)
 
     def switch_to_tab(self, tab_id: str) -> None:
@@ -733,6 +740,7 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.carve_axis_requested.connect(self._on_carve_axis)
         self.viewer_tab.shrink_head_requested.connect(self._on_shrink_head)
         self.viewer_tab.restore_head_requested.connect(self._on_restore_head)
+        self.viewer_tab.sculpt_snapshot_requested.connect(self._on_sculpt_snapshot_recorded)
         self.viewer_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
         self.viewer_tab.toast_requested.connect(self._show_toast)
 
@@ -741,6 +749,7 @@ class MagicMirrorWindow(QMainWindow):
         self.sculpt_tab.save_lora_requested.connect(self._start_save_lora)
         self.sculpt_tab.load_lora_requested.connect(self._start_load_lora)
         self.sculpt_tab.compare_in_image_requested.connect(self._handoff_compare_in_image)
+        self.sculpt_tab.sculpt_snapshot_requested.connect(self._on_sculpt_snapshot_recorded)
         self.sculpt_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
 
     # ------------------------------------------------------------------
@@ -748,30 +757,61 @@ class MagicMirrorWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _setup_toast(self) -> None:
-        self._toast = QLabel("", self)
-        self._toast.setObjectName("ToastPill")
-        self._toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._toast.setWordWrap(True)
+        self._toast = ActionToastBar(self)
+        self._toast.action_clicked.connect(self._on_toast_action_clicked)
         self._toast.hide()
+        self._toast_action_cb = None
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
-        self._toast_timer.timeout.connect(self._toast.hide)
+        self._toast_timer.timeout.connect(self._hide_toast)
+
+    def _hide_toast(self) -> None:
+        self._toast_action_cb = None
+        if hasattr(self, "_toast"):
+            self._toast.hide()
+
+    def _on_toast_action_clicked(self) -> None:
+        if self._busy:
+            return
+        cb = self._toast_action_cb
+        self._toast_timer.stop()
+        self._hide_toast()
+        if cb is not None:
+            cb()
 
     def _position_toast(self) -> None:
         max_w = max(240, self.width() - 80)
         self._toast.setMaximumWidth(max_w)
-        self._toast.adjustSize()
-        target_w = min(self._toast.sizeHint().width(), max_w)
+        hint = self._toast.sizeHint()
+        target_w = min(hint.width(), max_w)
         target_h = (
             self._toast.heightForWidth(target_w)
             if self._toast.hasHeightForWidth()
-            else self._toast.sizeHint().height()
+            else hint.height()
         )
         self._toast.resize(target_w, max(target_h, self._toast.minimumSizeHint().height()))
         self._toast.move(max(0, (self.width() - self._toast.width()) // 2), 54)
 
-    def _show_toast(self, message: str, duration_ms: int = 1800) -> None:
-        self._toast.setText(message)
+    def _show_toast(
+        self,
+        message: str,
+        duration_ms: int | None = None,
+        *,
+        undo_cb: Callable[[], None] | None = None,
+        action_label: str = "Undo",
+        shortcut_hint: str = "Ctrl+Z",
+    ) -> None:
+        if duration_ms is None:
+            duration_ms = 6000 if undo_cb is not None else 1800
+        self._toast_action_cb = undo_cb
+        if hasattr(self._toast, "configure"):
+            self._toast.configure(
+                message,
+                action_label=(action_label if undo_cb is not None else None),
+                shortcut_hint=(shortcut_hint if undo_cb is not None else None),
+            )
+        else:
+            self._toast.setText(message)
         self._position_toast()
         self._toast.raise_()
         self._toast.show()
@@ -812,7 +852,7 @@ class MagicMirrorWindow(QMainWindow):
         bind("Ctrl+Return", self._shortcut_generate)
         bind("Ctrl+R", self._shortcut_next_seed)
         bind("Ctrl+D", self._shortcut_compare)
-        bind("Ctrl+Z", self._on_undo_sculpt, skip_if_typing=True)
+        bind("Ctrl+Z", self._on_ctrl_z, skip_if_typing=True)
         bind("Ctrl+S", self._shortcut_save)
         bind("Ctrl+F", self._shortcut_find)
         bind("Escape", self._on_escape)
@@ -1097,6 +1137,8 @@ class MagicMirrorWindow(QMainWindow):
             spatial_stride=spatial_stride,
         ):
             return
+        if tab_id == "image_gen":
+            self.image_tab.prepare_for_generation(int(kw.get("grid", 1)), ab_mode=False)
         self._set_busy(True)
         self.sig_generate.emit(tab_id, kw)
 
@@ -1113,6 +1155,7 @@ class MagicMirrorWindow(QMainWindow):
             grid=1,
         ):
             return
+        self.image_tab.prepare_for_generation(1, ab_mode=True)
         self._set_busy(True)
         self.sig_compare.emit(kw)
 
@@ -1240,6 +1283,7 @@ class MagicMirrorWindow(QMainWindow):
             grid=2,
         ):
             return
+        self.comic_tab.begin_generation(len(kw.get("panel_prompts") or []))
         self._set_busy(True)
         self.sig_generate_comic.emit(kw)
 
@@ -1351,8 +1395,14 @@ class MagicMirrorWindow(QMainWindow):
         self.sculpt_tab.refresh_view()
         self._set_status_text(f"Negative LoRA updated · {summary.get('active_rules', 0)} rules")
 
+    @Slot(str)
+    def _on_lora_saved(self, path: str) -> None:
+        self._last_exported_sculpt_sig = self._current_sculpt_signature()
+        QMessageBox.information(self, "Magic Mirror", f"Saved Negative LoRA:\n{path}")
+
     @Slot(object)
     def _on_lora_loaded(self, info: dict[str, Any]) -> None:
+        self._last_exported_sculpt_sig = self._current_sculpt_signature()
         self.sculpt_tab.refresh_view()
         self._show_toast(f"Loaded Negative LoRA ({info.get('loaded_modules', 0)} layers)")
 
@@ -1410,44 +1460,222 @@ class MagicMirrorWindow(QMainWindow):
         self.sculpt_tab.refresh_view()
         self.viewer_tab.sync_sculpt_state(self.engine.sculptor.head_scales, self._erased_word_set())
 
+    def _get_undo_stack(self) -> list[dict[str, Any]]:
+        if not hasattr(self, "_undo_stack"):
+            self._undo_stack = []
+        return self._undo_stack
+
+    def _current_sculpt_signature(self) -> tuple[Any, ...]:
+        sc = self.engine.sculptor
+        rules_sig = tuple(
+            (
+                getattr(r, "erase", ""),
+                getattr(r, "target", ""),
+                getattr(r, "preserve", ""),
+                round(float(getattr(r, "strength", 1.0)), 4),
+                int(getattr(r, "rank", 8)),
+                bool(getattr(r, "enabled", True)),
+                getattr(r, "label", ""),
+                tuple(getattr(r, "target_layers", None) or ()),
+            )
+            for r in sc.rules
+        )
+        heads_sig = tuple((k, round(float(v), 4)) for k, v in sorted(sc.head_scales.items()))
+        return (rules_sig, heads_sig)
+
+    def _has_unexported_sculpt_changes(self) -> bool:
+        sc = self.engine.sculptor
+        if not sc.rules and not sc.head_scales:
+            return False
+        exported_sig = getattr(self, "_last_exported_sculpt_sig", None)
+        return self._current_sculpt_signature() != exported_sig
+
+    def _push_undo_entry(
+        self,
+        description: str,
+        restore_cb: Callable[[], None],
+        *,
+        show_toast: bool = True,
+    ) -> None:
+        stack = self._get_undo_stack()
+        entry: dict[str, Any] = {
+            "description": description,
+            "restore": restore_cb,
+            "consumed": False,
+        }
+        stack.append(entry)
+        if len(stack) > 50:
+            stack.pop(0)
+        if show_toast:
+            def _undo_this(e: dict[str, Any] = entry) -> None:
+                if self._busy or e.get("consumed"):
+                    return
+                e["consumed"] = True
+                if e in stack:
+                    stack.remove(e)
+                e["restore"]()
+
+            self._show_toast(description, duration_ms=6000, undo_cb=_undo_this)
+
+    def _on_tab_undo_action_requested(
+        self,
+        message: str,
+        undo_cb: Any,
+        push_to_window_stack: bool = True,
+    ) -> None:
+        if not callable(undo_cb):
+            self._show_toast(message)
+            return
+        if push_to_window_stack:
+            self._push_undo_entry(message, undo_cb, show_toast=True)
+        else:
+            self._show_toast(message, duration_ms=6000, undo_cb=undo_cb)
+
+    def _snapshot_sculpt_state(self) -> tuple[list[Any], dict[tuple[int, int], float]]:
+        sc = self.engine.sculptor
+        return (
+            [copy.deepcopy(r) for r in sc.rules],
+            dict(sc.head_scales),
+        )
+
+    def _restore_sculpt_snapshot(
+        self,
+        snap_rules: list[Any],
+        snap_heads: dict[tuple[int, int], float],
+        toast_msg: str,
+    ) -> None:
+        sc = self.engine.sculptor
+        old_rules_sig = self._current_sculpt_signature()[0]
+        sc.rules[:] = [copy.deepcopy(r) for r in snap_rules]
+        sc.head_scales.clear()
+        sc.head_scales.update(snap_heads)
+        new_rules_sig = self._current_sculpt_signature()[0]
+        if hasattr(self.sculpt_tab, "_last_cleared_rules_count"):
+            self.sculpt_tab._last_cleared_rules_count = 0
+        self._sync_sculpt_across_tabs()
+        self._show_toast(toast_msg)
+        if old_rules_sig != new_rules_sig:
+            self._start_rebuild_lora()
+
+    def _on_sculpt_snapshot_recorded(
+        self,
+        prev_rules: list[Any],
+        prev_heads: dict[tuple[int, int], float],
+        toast_msg: str,
+        show_undo_toast: bool = True,
+    ) -> None:
+        rules_copy = [copy.deepcopy(r) for r in prev_rules]
+        heads_copy = dict(prev_heads)
+        restore_msg = f"Undid: {toast_msg}"
+        self._push_undo_entry(
+            toast_msg,
+            lambda r=rules_copy, h=heads_copy, m=restore_msg: self._restore_sculpt_snapshot(r, h, m),
+            show_toast=show_undo_toast,
+        )
+
     def _on_erase_word(self, word: str) -> None:
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
         self.engine.sculptor.rules.append(
             SuppressionRule(erase=word, strength=1.0, rank=8, enabled=True, label=word)
         )
         self._sync_sculpt_across_tabs()
-        self._show_toast(f"Erased “{word}”  (Ctrl+Z to undo)")
+        self._on_sculpt_snapshot_recorded(prev_rules, prev_heads, f"Erased “{word}”", True)
         self._start_rebuild_lora()
 
     def _on_carve_axis(self, layer_idx: int, _head_idx: int, label: str, vec: list[float]) -> None:
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
         self.engine.sculptor.rules.append(
             SuppressionRule(erase="", axis_vector=vec, target_layers=[layer_idx], strength=1.0, rank=8, enabled=True, label=label)
         )
         self._sync_sculpt_across_tabs()
-        self._show_toast(f"Carved axis: {label[:26]}  (Ctrl+Z to undo)")
+        self._on_sculpt_snapshot_recorded(prev_rules, prev_heads, f"Carved axis: {label[:26]}", True)
         self._start_rebuild_lora()
 
     def _on_shrink_head(self, li: int, hi: int, scale: float) -> None:
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
         self.engine.sculptor.set_head_scale(li, hi, scale)
         self._sync_sculpt_across_tabs()
+        self._on_sculpt_snapshot_recorded(
+            prev_rules,
+            prev_heads,
+            f"Faded Layer {li + 1} · Head #{hi + 1} to {int(round(scale * 100))}%",
+            True,
+        )
 
     def _on_restore_head(self, li: int, hi: int) -> None:
+        if (li, hi) not in self.engine.sculptor.head_scales:
+            return
+        prev_rules, prev_heads = self._snapshot_sculpt_state()
         self.engine.sculptor.set_head_scale(li, hi, 1.0)
         self._sync_sculpt_across_tabs()
+        self._on_sculpt_snapshot_recorded(
+            prev_rules,
+            prev_heads,
+            f"Restored Layer {li + 1} · Head #{hi + 1}",
+            True,
+        )
+
+    def _on_ctrl_z(self) -> None:
+        if self._busy:
+            return
+        cur = self.tabs.currentWidget() if hasattr(self, "tabs") else None
+        if cur is self.image_tab:
+            try_mask = getattr(self.image_tab, "try_undo_mask", None)
+            if callable(try_mask) and try_mask():
+                return
+        self._on_undo_sculpt()
 
     def _on_undo_sculpt(self) -> None:
         if self._busy:
             return
+        stack = self._get_undo_stack()
+        while stack:
+            entry = stack.pop()
+            if entry.get("consumed"):
+                continue
+            entry["consumed"] = True
+            if hasattr(self, "_toast_timer"):
+                self._toast_timer.stop()
+            if hasattr(self, "_toast"):
+                self._hide_toast()
+            entry["restore"]()
+            return
+        # Fallback for direct-seeded rules (never wipes head_scales when rules is empty)
         if self.engine.sculptor.rules:
             removed = self.engine.sculptor.rules.pop()
             self._sync_sculpt_across_tabs()
             self._show_toast(f"Restored “{(removed.label or removed.erase)[:24]}”")
             self._start_rebuild_lora()
-        elif self.engine.sculptor.head_scales:
-            self.engine.sculptor.reset_head_scales()
-            self._sync_sculpt_across_tabs()
-            self._show_toast("Restored all faded heads")
 
     def closeEvent(self, event: Any) -> None:
+        if self._has_unexported_sculpt_changes():
+            sc = self.engine.sculptor
+            parts: list[str] = []
+            if sc.rules:
+                parts.append(f"{len(sc.rules)} suppression rule{'s' if len(sc.rules) != 1 else ''}")
+            if sc.head_scales:
+                parts.append(f"{len(sc.head_scales)} faded attention head{'s' if len(sc.head_scales) != 1 else ''}")
+            summary = " and ".join(parts)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Unsaved Negative Sculpt Changes")
+            box.setText(f"You have {summary} that have not been exported.")
+            box.setInformativeText("Export your Negative LoRA before closing, or discard these changes?")
+            btn_export = box.addButton("Export .safetensors…", QMessageBox.ButtonRole.AcceptRole)
+            btn_discard = box.addButton("Discard & Close", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_export:
+                event.ignore()
+                self.switch_to_tab("sculpt")
+                self.sculpt_tab._on_save_clicked()
+                return
+            if clicked != btn_discard:
+                event.ignore()
+                return
+
         register_ui_error_callback(None)
         self.guard.stop_polling()
         self.image_tab.stop_timers()

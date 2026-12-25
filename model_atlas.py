@@ -502,9 +502,10 @@ def query_embedding_atlas(
 # Fast Progressive Image Snippet Resolver (Disk + Memory Cached)
 # ---------------------------------------------------------------------------
 
-def snippet_cache_dir_for_model(model_key: str) -> Path:
+def snippet_cache_dir_for_model(model_key: str, create: bool = True) -> Path:
     d = SNIPPET_CACHE_DIR / _safe_hash(model_key or "default")
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 

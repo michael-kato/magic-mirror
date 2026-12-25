@@ -633,6 +633,19 @@ class VideoGenTab(BaseWorkspaceTab):
         menu.exec(self.btn_motion_presets.mapToGlobal(self.btn_motion_presets.rect().bottomLeft()))
 
     def _apply_motion_preset(self, name: str, cfg: dict[str, Any]) -> None:
+        prev_prompt = self.edit_prompt.text()
+        prev_neg = self.edit_neg.text()
+        has_custom = bool(prev_prompt.strip() or prev_neg.strip())
+        prev_state = (
+            prev_prompt,
+            prev_neg,
+            self._last_auto_neg,
+            int(self.spin_frames.value()),
+            int(self.spin_fps.value()),
+            int(self.spin_steps.value()),
+            float(self.spin_cfg.value()),
+            bool(self.chk_teacache.isChecked()),
+        )
         if cfg.get("prompt"):
             self.edit_prompt.setText(str(cfg["prompt"]))
         if cfg.get("negative"):
@@ -648,7 +661,24 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_cfg.setValue(float(cfg["cfg"]))
         if "teacache" in cfg:
             self.chk_teacache.setChecked(bool(cfg["teacache"]))
-        self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
+
+        msg = f"Motion preset: {name.split('(')[0].strip()}"
+        if has_custom:
+            def _undo_motion_preset(st: tuple[Any, ...] = prev_state) -> None:
+                p_prompt, p_neg, p_auto, p_frames, p_fps, p_steps, p_cfg, p_tea = st
+                self.edit_prompt.setText(p_prompt)
+                self.edit_neg.setText(p_neg)
+                self._last_auto_neg = p_auto
+                self.spin_frames.setValue(p_frames)
+                self.spin_fps.setValue(p_fps)
+                self.spin_steps.setValue(p_steps)
+                self.spin_cfg.setValue(p_cfg)
+                self.chk_teacache.setChecked(p_tea)
+                self.toast_requested.emit("Restored previous video prompt")
+
+            self.undo_action_requested.emit(msg, _undo_motion_preset, True)
+        else:
+            self.toast_requested.emit(msg)
 
     def _on_browse_model(self) -> None:
         models_dir = Path.home() / "models"

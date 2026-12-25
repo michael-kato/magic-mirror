@@ -3,6 +3,8 @@ Model Viewer Tab — Full-Viewport 3D Embedding Word-Search Heatmap & Resolving 
 """
 from __future__ import annotations
 
+import copy
+from pathlib import Path
 from typing import Any
 
 from PIL import Image
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -32,7 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from brain3d import CAT_LABELS, Embedding3DCanvas, _friendly_layer_label
-from model_atlas import EmbeddingAtlas, clear_snippet_cache
+from model_atlas import SNIPPET_CACHE_DIR, EmbeddingAtlas, clear_snippet_cache, snippet_cache_dir_for_model
 from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictionaryResult
 from xray import ConceptXRayResult
 
@@ -63,6 +66,7 @@ class ModelViewerTab(BaseWorkspaceTab):
     carve_axis_requested = Signal(int, int, str, object)
     shrink_head_requested = Signal(int, int, float)
     restore_head_requested = Signal(int, int)
+    sculpt_snapshot_requested = Signal(object, object, str, bool)  # (prev_rules, prev_head_scales, toast_msg, show_undo_toast)
     sculpt_changed = Signal()
     toast_requested = Signal(str)
 
@@ -1106,7 +1110,38 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.canvas.focus_word(str(word))
 
     def _on_clear_model_snippets(self) -> None:
-        mid = str(getattr(self.engine, "model_id", "") or "")
+        mid = str(getattr(self.engine, "model_id", "") or "").strip()
+        if mid:
+            target = snippet_cache_dir_for_model(mid, create=False)
+            count = len(list(target.rglob("*.png"))) if target.exists() else 0
+            model_label = Path(mid).name or mid
+            title = "Clear Cached 3D Snippets"
+            count_note = f" ({count} PNG file{'s' if count != 1 else ''})" if count > 0 else ""
+            prompt = (
+                f"Delete cached 3D image snippets for the loaded model “{model_label}”{count_note}?\n\n"
+                "This permanently removes cached PNG files from disk for this model only."
+            )
+        else:
+            target = SNIPPET_CACHE_DIR
+            count = len(list(target.rglob("*.png"))) if target.exists() else 0
+            title = "Clear All Cached 3D Snippets"
+            count_note = f" ({count} PNG file{'s' if count != 1 else ''})" if count > 0 else ""
+            prompt = (
+                "No model is currently loaded.\n\n"
+                f"Delete ALL cached 3D image snippets across EVERY cached model in {target}{count_note}?\n\n"
+                "This permanently removes all cached PNG files from disk."
+            )
+
+        reply = QMessageBox.question(
+            self,
+            title,
+            prompt,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
         n = clear_snippet_cache(mid if mid else None)
         self.canvas.clear_snippets()
         self._show_preview_image(None, "Cleared")
@@ -1152,18 +1187,31 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.toast_requested.emit("Run Scan X-Ray first to find hot concept heads")
             return
         sc = self.engine.sculptor
+        prev_rules = [copy.deepcopy(r) for r in sc.rules]
+        prev_heads = dict(sc.head_scales)
         pct = float(self.spin_auto_pct.value())
         target = self.slider_brush_scale.value() / 100.0
         count = sc.auto_shrink_hot_regions(self._xray_res, top_percent=pct, target_scale=target)
         if getattr(self.engine, "pipe", None) is not None and not sc._handles:
             sc.attach(self.engine.pipe)
+        msg = f"Auto-shrunk top {count} hot heads to scale {target:.2f}"
+        if count > 0:
+            self.sculpt_snapshot_requested.emit(prev_rules, prev_heads, msg, True)
+        else:
+            self.toast_requested.emit(msg)
         self.sculpt_changed.emit()
-        self.toast_requested.emit(f"Auto-shrunk top {count} hot heads to scale {target:.2f}")
 
     def _on_reset_regions_clicked(self) -> None:
-        self.engine.sculptor.reset_head_scales()
+        sc = self.engine.sculptor
+        if not sc.head_scales:
+            return
+        prev_rules = [copy.deepcopy(r) for r in sc.rules]
+        prev_heads = dict(sc.head_scales)
+        count = len(prev_heads)
+        sc.reset_head_scales()
+        msg = f"Reset {count} X-Ray region scale{'s' if count != 1 else ''} back to 1.00"
+        self.sculpt_snapshot_requested.emit(prev_rules, prev_heads, msg, True)
         self.sculpt_changed.emit()
-        self.toast_requested.emit("Reset all X-Ray region scales back to 1.00")
 
     def _update_shrunk_summary(self) -> None:
         sc = self.engine.sculptor

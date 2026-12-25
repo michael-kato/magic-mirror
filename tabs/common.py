@@ -379,13 +379,36 @@ QPushButton:disabled {
     border-color: #e0526b;
 }
 #ToastPill {
-    background-color: rgba(20, 26, 44, 240);
-    border: 1px solid #46e0cd;
-    border-radius: 14px;
-    padding: 6px 16px;
+    background-color: rgba(20, 26, 44, 244);
+    border: 1px solid #2f8580;
+    border-radius: 18px;
+}
+#ToastLabel {
+    background: transparent;
+    border: none;
     font-size: 12px;
     font-weight: 600;
     color: #e9fffb;
+}
+#ToastUndoBtn {
+    background-color: #14b8a6;
+    border: none;
+    border-radius: 11px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #00201c;
+}
+#ToastUndoBtn:hover:enabled {
+    background-color: #2dd4bf;
+    color: #001a17;
+}
+#ToastHint {
+    background: transparent;
+    border: none;
+    font-size: 11px;
+    font-weight: 600;
+    color: #93a0bd;
 }
 #PresetPill {
     background-color: #141a2b;
@@ -1011,12 +1034,108 @@ class PictureTile(QFrame):
             self.context_action.emit(self.index, TILE_ACTION_COMPARE)
 
 
+class ActionToastBar(QFrame):
+    """Floating top-center toast pill supporting an optional inline Undo button and shortcut hint."""
+
+    action_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ToastPill")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 6, 16, 6)
+        lay.setSpacing(10)
+
+        self.label = QLabel("", self)
+        self.label.setObjectName("ToastLabel")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setWordWrap(True)
+        self.label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+
+        self.btn_action = QPushButton("Undo", self)
+        self.btn_action.setObjectName("ToastUndoBtn")
+        self.btn_action.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_action.setVisible(False)
+        self.btn_action.clicked.connect(self.action_clicked.emit)
+
+        self.lbl_hint = QLabel("Ctrl+Z", self)
+        self.lbl_hint.setObjectName("ToastHint")
+        self.lbl_hint.setVisible(False)
+
+        lay.addWidget(self.label, 1)
+        lay.addWidget(self.btn_action)
+        lay.addWidget(self.lbl_hint)
+        self._lay = lay
+
+    def wordWrap(self) -> bool:
+        return self.label.wordWrap()
+
+    def setWordWrap(self, on: bool) -> None:
+        self.label.setWordWrap(on)
+
+    def text(self) -> str:
+        return self.label.text()
+
+    def setText(self, message: str) -> None:
+        self.label.setText(message)
+
+    def configure(
+        self,
+        message: str,
+        *,
+        action_label: str | None = None,
+        shortcut_hint: str | None = None,
+    ) -> None:
+        self.label.setText(message)
+        has_action = bool(action_label)
+        self.btn_action.setText(str(action_label or "Undo"))
+        self.btn_action.setVisible(has_action)
+        show_hint = bool(has_action and shortcut_hint)
+        self.lbl_hint.setText(str(shortcut_hint or ""))
+        self.lbl_hint.setVisible(show_hint)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def _extras_width(self) -> int:
+        m = self._lay.contentsMargins()
+        extra = m.left() + m.right() + 4
+        spacing = self._lay.spacing()
+        if self.btn_action.isVisibleTo(self):
+            extra += self.btn_action.sizeHint().width() + spacing
+        if self.lbl_hint.isVisibleTo(self):
+            extra += self.lbl_hint.sizeHint().width() + spacing
+        return extra
+
+    def sizeHint(self) -> QSize:
+        m = self._lay.contentsMargins()
+        fm = self.label.fontMetrics()
+        text_w = fm.horizontalAdvance(self.label.text()) + 6
+        w = text_w + self._extras_width()
+        h_label = max(fm.height(), self.label.sizeHint().height())
+        h_btn = self.btn_action.sizeHint().height() if self.btn_action.isVisibleTo(self) else 0
+        h = max(h_label, h_btn) + m.top() + m.bottom()
+        return QSize(max(80, w), max(30, h))
+
+    def heightForWidth(self, width: int) -> int:
+        m = self._lay.contentsMargins()
+        avail_label_w = max(60, width - self._extras_width())
+        label_h = (
+            self.label.heightForWidth(avail_label_w)
+            if self.label.hasHeightForWidth()
+            else self.label.sizeHint().height()
+        )
+        btn_h = self.btn_action.sizeHint().height() if self.btn_action.isVisibleTo(self) else 0
+        return max(30, max(label_h, btn_h) + m.top() + m.bottom())
+
+
 class BaseWorkspaceTab(QWidget):
     """Base interface for all Magic Mirror top-level workspace tabs (including future extensions)."""
 
     tab_id: str = "base"
     tab_title: str = "Workspace"
     recovery_requested = Signal(object, object)  # (RecoveryInfo, retry_cb_or_None)
+    undo_action_requested = Signal(str, object, bool)  # (toast_message, undo_cb, push_to_window_stack)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
