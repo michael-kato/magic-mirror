@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -35,12 +36,14 @@ from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
 from .common import (
+    DEFAULT_TILE_MENU_ACTIONS,
     TILE_ACTION_COMPARE,
     TILE_ACTION_COPY,
     TILE_ACTION_INPUT,
     TILE_ACTION_SAVE,
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
+    ImageLightboxDialog,
     PictureTile,
     blend_attention,
     is_video_model_meta,
@@ -49,7 +52,7 @@ from .common import (
     safe_save_image,
 )
 from .model_insights import ModelInsightsDrawer
-from .widgets import MaskCanvasWidget
+from .widgets import MaskCanvasWidget, MaskEditorDialog
 
 
 class ImageGenTab(BaseWorkspaceTab):
@@ -101,6 +104,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._active_labels: list[str] = []
         self._active_seeds: list[int] = []
         self._ab_mode = False
+        self._ab_images: list[Image.Image | None] = [None, None]
         self._history: list[dict[str, Any]] = []
         self._step_idx = -1
         self._token_maps: list[dict[str, Any]] = []
@@ -517,6 +521,10 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_mask_clear_img = QPushButton("Clear Input")
         self.btn_mask_clear_img.setObjectName("GhostBtn")
         self.btn_mask_clear_img.clicked.connect(self._on_clear_input_image)
+        self.btn_expand_mask = QPushButton("Expand Mask Studio")
+        self.btn_expand_mask.setObjectName("TealBtn")
+        self.btn_expand_mask.setToolTip("Open full-size Inpainting Mask Studio modal")
+        self.btn_expand_mask.clicked.connect(self._open_mask_studio)
         self.btn_paint_mask = QPushButton("Paint Mask")
         self.btn_paint_mask.setObjectName("ChipBtn")
         self.btn_paint_mask.setCheckable(True)
@@ -527,6 +535,7 @@ class ImageGenTab(BaseWorkspaceTab):
         mp_hdr.addWidget(mp_title)
         mp_hdr.addStretch(1)
         mp_hdr.addWidget(self.btn_mask_clear_img)
+        mp_hdr.addWidget(self.btn_expand_mask)
         mp_hdr.addWidget(self.btn_paint_mask)
         mp_hdr.addWidget(self.btn_clear_mask)
         mp_lay.addLayout(mp_hdr)
@@ -665,6 +674,10 @@ class ImageGenTab(BaseWorkspaceTab):
         self.edit_prompt.setFocus()
 
     def get_current_pil(self) -> Image.Image | None:
+        if self._ab_mode:
+            if 0 <= self._selected_tile < len(self._ab_images):
+                return self._ab_images[self._selected_tile]
+            return None
         if not self._history or not (0 <= self._step_idx < len(self._history)):
             return None
         imgs = self._history[self._step_idx].get("pil_images") or []
@@ -720,6 +733,9 @@ class ImageGenTab(BaseWorkspaceTab):
         cap = "Original" if side == "base" else "Sculpted"
         imgs = ev.get("pil_images") or []
         if imgs and idx < len(self.tiles):
+            while len(self._ab_images) <= idx:
+                self._ab_images.append(None)
+            self._ab_images[idx] = imgs[0]
             self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
 
     def trigger_generate(self) -> None:
@@ -947,8 +963,23 @@ class ImageGenTab(BaseWorkspaceTab):
         self.lbl_input_img.setText("None")
 
     def _on_paint_mask_toggled(self, checked: bool) -> None:
-        self.mask_canvas.paint_enabled = checked
-        self.mask_canvas.update()
+        self.mask_canvas.set_paint_enabled(checked)
+
+    def _open_mask_studio(self) -> None:
+        if self.mask_canvas.base_pil is None:
+            self.toast_requested.emit("Load an input image first to open Mask Studio")
+            return
+        dlg = MaskEditorDialog(
+            self.mask_canvas.base_pil,
+            mask_pil=self.mask_canvas.get_mask_pil(),
+            brush_radius=self.slider_mask_brush.value(),
+            strength=self.slider_strength.value(),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.mask_canvas.set_mask_pil(dlg.get_mask_pil())
+            self.slider_mask_brush.setValue(dlg.get_brush_radius())
+            self.slider_strength.setValue(dlg.get_strength())
 
     def _on_clear_mask(self) -> None:
         self.mask_canvas.clear_mask()
@@ -956,6 +987,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_mask_brush_changed(self, val: int) -> None:
         self.mask_canvas.brush_radius = int(val)
         self.lbl_mask_brush.setText(f"Mask Brush: {val}px")
+        self.mask_canvas.update()
 
     def _toggle_mask_panel(self, checked: bool) -> None:
         self.mask_panel.setVisible(checked)
@@ -982,6 +1014,11 @@ class ImageGenTab(BaseWorkspaceTab):
     def _toggle_drawer(self, checked: bool) -> None:
         self.drawer.setVisible(checked)
         self.btn_more.setText("More Settings ▴" if checked else "More Settings ▾")
+        if not checked:
+            if self.btn_inpaint_mask.isChecked():
+                self.btn_inpaint_mask.setChecked(False)
+            else:
+                self.mask_panel.setVisible(False)
 
     # ------------------------------------------------------------------
     # Sliders & Grid
@@ -1048,23 +1085,91 @@ class ImageGenTab(BaseWorkspaceTab):
                 w.deleteLater()
         self.tiles = []
         self._ab_mode = ab_mode
+        self._ab_images = [None, None]
         if ab_mode:
             for idx, cap in enumerate(("Original", "Sculpted")):
-                t = PictureTile(idx, placeholder=f"{cap} — waiting…")
+                t = PictureTile(
+                    idx,
+                    placeholder=f"{cap} — waiting…",
+                    menu_actions=DEFAULT_TILE_MENU_ACTIONS,
+                )
                 t.clicked.connect(self._on_tile_clicked)
+                t.double_clicked.connect(self._open_lightbox)
+                t.context_action.connect(self._on_tile_context_action)
+                t.set_selected(idx == 0)
                 self.tile_grid.addWidget(t, 0, idx)
                 self.tiles.append(t)
+            self._selected_tile = 0
             return
         for i in range(grid * grid):
-            t = PictureTile(i, placeholder="Your live image will stream here")
+            t = PictureTile(
+                i,
+                placeholder="Your live image will stream here",
+                menu_actions=DEFAULT_TILE_MENU_ACTIONS,
+            )
             t.clicked.connect(self._on_tile_clicked)
-            t.double_clicked.connect(lambda _idx: self.save_png())
+            t.double_clicked.connect(self._open_lightbox)
             t.context_action.connect(self._on_tile_context_action)
             t.set_selected(i == 0)
             r, c = divmod(i, grid)
             self.tile_grid.addWidget(t, r, c)
             self.tiles.append(t)
         self._selected_tile = 0
+
+    def _tile_label(self, idx: int) -> str:
+        if self._ab_mode:
+            return "Original" if idx == 0 else "Sculpted"
+        if 0 <= idx < len(self._active_labels) and self._active_labels[idx]:
+            return str(self._active_labels[idx])
+        return f"Tile {idx + 1}"
+
+    def _open_lightbox(self, idx: int) -> None:
+        self._on_tile_clicked(idx)
+        items: list[tuple[Image.Image, str]] = []
+        start_pos = 0
+        if self._ab_mode:
+            if not (0 <= idx < len(self._ab_images)) or self._ab_images[idx] is None:
+                return
+            for i, im in enumerate(self._ab_images):
+                if im is not None:
+                    if i == idx:
+                        start_pos = len(items)
+                    items.append((im, "Original" if i == 0 else "Sculpted"))
+        else:
+            if not self._history or not (0 <= self._step_idx < len(self._history)):
+                return
+            imgs = self._history[self._step_idx].get("pil_images") or []
+            if not (0 <= idx < len(imgs)):
+                return
+            for i, im in enumerate(imgs):
+                if im is not None:
+                    if i == idx:
+                        start_pos = len(items)
+                    items.append((im, self._tile_label(i)))
+        if not items:
+            return
+        dlg = ImageLightboxDialog(
+            items,
+            start_index=start_pos,
+            on_save=lambda _i, im: self._save_pil_image(im),
+            on_copy=lambda _i, im: self._copy_pil_image(im),
+            on_send_video=lambda _i, im, cap: self.send_frame_to_video_requested.emit(im.copy(), cap),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _copy_pil_image(self, im: Image.Image) -> None:
+        QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
+        self.toast_requested.emit("Copied image to clipboard")
+
+    def _save_pil_image(self, im: Image.Image) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save Picture", "magic_mirror.png", "PNG Image (*.png)")
+        if path:
+            err = safe_save_image(im, path)
+            if err is not None:
+                self.recovery_requested.emit(err, lambda img=im: self._save_pil_image(img))
+                return
+            self.toast_requested.emit(f"Saved {Path(path).name}")
 
     def _on_tile_clicked(self, idx: int) -> None:
         self._selected_tile = idx
@@ -1080,18 +1185,19 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_tile_context_action(self, idx: int, action: str) -> None:
         self._on_tile_clicked(idx)
         im = self.get_current_pil()
+        lbl = self._tile_label(idx)
         if action == TILE_ACTION_SAVE:
             self.save_png()
         elif action == TILE_ACTION_COPY and im is not None:
-            QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
-            self.toast_requested.emit("Copied image to clipboard")
+            self._copy_pil_image(im)
         elif action == TILE_ACTION_INPUT and im is not None:
             self._input_pil = im.copy()
             self.mask_canvas.set_image(self._input_pil)
-            self.lbl_input_img.setText(f"Tile {idx + 1}")
-            self.toast_requested.emit(f"Using tile {idx + 1} as img2img input")
+            self.lbl_input_img.setText(lbl)
+            self.toast_requested.emit(f"Using {lbl} as img2img input")
         elif action == TILE_ACTION_SEND_VIDEO and im is not None:
-            self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {idx + 1}")
+            vid_lbl = lbl if self._ab_mode else f"Image Tile {idx + 1}"
+            self.send_frame_to_video_requested.emit(im.copy(), vid_lbl)
         elif action == TILE_ACTION_COMPARE:
             self._on_compare_clicked()
 
@@ -1316,16 +1422,11 @@ class ImageGenTab(BaseWorkspaceTab):
         if im is None:
             self.toast_requested.emit("Generate an image first to send as a Video start frame")
             return
-        self.send_frame_to_video_requested.emit(im.copy(), f"Image Tile {self._selected_tile + 1}")
+        lbl = self._tile_label(self._selected_tile) if self._ab_mode else f"Image Tile {self._selected_tile + 1}"
+        self.send_frame_to_video_requested.emit(im.copy(), lbl)
 
     def save_png(self) -> None:
         im = self.get_current_pil()
         if im is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Picture", "magic_mirror.png", "PNG Image (*.png)")
-        if path:
-            err = safe_save_image(im, path)
-            if err is not None:
-                self.recovery_requested.emit(err, self.save_png)
-                return
-            self.toast_requested.emit(f"Saved {Path(path).name}")
+        self._save_pil_image(im)

@@ -1,7 +1,7 @@
 """Shared dark-studio theme, PictureTile widget, and base class for Magic Mirror workspace tabs."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 import weakref
@@ -9,14 +9,20 @@ import weakref
 import numpy as np
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QVBoxLayout,
     QWidget,
 )
 from shiboken6 import isValid
@@ -30,12 +36,24 @@ TILE_ACTION_COPY = "copy"
 TILE_ACTION_INPUT = "input"
 TILE_ACTION_SEND_VIDEO = "send_video"
 TILE_ACTION_COMPARE = "compare"
+TILE_ACTION_INSPECT = "inspect"
+TILE_ACTION_SAVE_MP4 = "save_mp4"
 TILE_ACTIONS: tuple[str, ...] = (
     TILE_ACTION_SAVE,
     TILE_ACTION_COPY,
     TILE_ACTION_INPUT,
     TILE_ACTION_SEND_VIDEO,
     TILE_ACTION_COMPARE,
+)
+
+TileMenuAction = tuple[str, str] | None
+DEFAULT_TILE_MENU_ACTIONS: tuple[TileMenuAction, ...] = (
+    ("Save PNG…   (Ctrl+S)", TILE_ACTION_SAVE),
+    ("Copy Image", TILE_ACTION_COPY),
+    ("Use as Input Image", TILE_ACTION_INPUT),
+    ("Send to Video Start Frame (I2V)", TILE_ACTION_SEND_VIDEO),
+    None,
+    ("Compare vs Original   (Ctrl+D)", TILE_ACTION_COMPARE),
 )
 
 
@@ -781,7 +799,13 @@ class PictureTile(QFrame):
     double_clicked = Signal(int)
     context_action = Signal(int, str)  # (tile_idx, action_name)
 
-    def __init__(self, index: int, placeholder: str = "Your picture or video will stream here", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        index: int,
+        placeholder: str = "Your picture or video will stream here",
+        parent: QWidget | None = None,
+        menu_actions: Sequence[TileMenuAction] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.index = index
         self.setObjectName("TileFrame")
@@ -801,7 +825,14 @@ class PictureTile(QFrame):
         self._placeholder: str = placeholder
         self._fast_scale: bool = False
         self._progress: float = 0.0
+        self._menu_actions: tuple[TileMenuAction, ...] = (
+            tuple(DEFAULT_TILE_MENU_ACTIONS) if menu_actions is None else tuple(menu_actions)
+        )
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_menu_actions(self, menu_actions: Sequence[TileMenuAction]) -> None:
+        """Configure the right-click context menu entries for this tile."""
+        self._menu_actions = tuple(menu_actions)
 
     def _invalidate_scale_cache(self) -> None:
         self._scaled_pix = None
@@ -988,27 +1019,301 @@ class PictureTile(QFrame):
         self.double_clicked.emit(self.index)
 
     def contextMenuEvent(self, event: Any) -> None:
-        if self._pix is None:
+        if self._pix is None or not self._menu_actions:
             return
         self.clicked.emit(self.index)
         menu = QMenu(self)
-        act_save = menu.addAction("Save PNG…   (Ctrl+S)")
-        act_copy = menu.addAction("Copy Image")
-        act_input = menu.addAction("Use as Input Image")
-        act_to_vid = menu.addAction("Send to Video Start Frame (I2V)")
-        menu.addSeparator()
-        act_cmp = menu.addAction("Compare vs Original   (Ctrl+D)")
+        action_map: dict[Any, str] = {}
+        for entry in self._menu_actions:
+            if entry is None:
+                menu.addSeparator()
+            else:
+                label, action_id = entry
+                act = menu.addAction(label)
+                action_map[act] = action_id
         chosen = menu.exec(event.globalPos())
-        if chosen == act_save:
-            self.context_action.emit(self.index, TILE_ACTION_SAVE)
-        elif chosen == act_copy:
-            self.context_action.emit(self.index, TILE_ACTION_COPY)
-        elif chosen == act_input:
-            self.context_action.emit(self.index, TILE_ACTION_INPUT)
-        elif chosen == act_to_vid:
-            self.context_action.emit(self.index, TILE_ACTION_SEND_VIDEO)
-        elif chosen == act_cmp:
-            self.context_action.emit(self.index, TILE_ACTION_COMPARE)
+        if chosen in action_map:
+            self.context_action.emit(self.index, action_map[chosen])
+
+
+class ImageLightboxDialog(QDialog):
+    """Full-size dark-studio lightbox viewer with Fit/100% zoom, arrow navigation, and export actions."""
+
+    def __init__(
+        self,
+        items: Sequence[tuple[Image.Image, str]],
+        start_index: int = 0,
+        *,
+        on_save: Callable[[int, Image.Image], None] | None = None,
+        on_copy: Callable[[int, Image.Image], None] | None = None,
+        on_send_video: Callable[[int, Image.Image, str], None] | None = None,
+        send_video_label: str = "Send to Video (I2V)",
+        show_send_video: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._items: list[tuple[Image.Image, str]] = [(im, cap) for im, cap in items if im is not None]
+        self._index: int = max(0, min(start_index, len(self._items) - 1)) if self._items else 0
+        self._zoom_mode: str = "fit"
+        self._on_save = on_save
+        self._on_copy = on_copy
+        self._on_send_video = on_send_video
+        self._current_pixmap: QPixmap | None = None
+
+        self.setWindowTitle("Image Inspector")
+        self.setModal(True)
+        self.setMinimumSize(640, 480)
+        self.resize(960, 720)
+        self.setStyleSheet(MAGIC_MIRROR_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(10)
+
+        # Header bar
+        header = QFrame()
+        header.setObjectName("TopBar")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(12, 8, 12, 8)
+        hl.setSpacing(8)
+
+        self.lbl_title = QLabel("")
+        self.lbl_title.setObjectName("CardTitle")
+        self.lbl_meta = QLabel("")
+        self.lbl_meta.setObjectName("CardSub")
+
+        self.btn_prev = QPushButton("◀")
+        self.btn_prev.setObjectName("GhostBtn")
+        self.btn_prev.setFixedWidth(34)
+        self.btn_prev.setToolTip("Previous image (Left Arrow)")
+        self.btn_prev.clicked.connect(self.show_prev)
+
+        self.lbl_counter = QLabel("")
+        self.lbl_counter.setObjectName("MutedText")
+
+        self.btn_next = QPushButton("▶")
+        self.btn_next.setObjectName("GhostBtn")
+        self.btn_next.setFixedWidth(34)
+        self.btn_next.setToolTip("Next image (Right Arrow)")
+        self.btn_next.clicked.connect(self.show_next)
+
+        self.btn_zoom_fit = QPushButton("Fit")
+        self.btn_zoom_fit.setObjectName("SegBtn")
+        self.btn_zoom_fit.setCheckable(True)
+        self.btn_zoom_fit.setChecked(True)
+
+        self.btn_zoom_100 = QPushButton("100%")
+        self.btn_zoom_100.setObjectName("SegBtn")
+        self.btn_zoom_100.setCheckable(True)
+
+        self._zoom_group = QButtonGroup(self)
+        self._zoom_group.setExclusive(True)
+        self._zoom_group.addButton(self.btn_zoom_fit, 0)
+        self._zoom_group.addButton(self.btn_zoom_100, 1)
+        self.btn_zoom_fit.clicked.connect(lambda: self.set_zoom_mode("fit"))
+        self.btn_zoom_100.clicked.connect(lambda: self.set_zoom_mode("100%"))
+
+        self.btn_close_top = QPushButton("✕")
+        self.btn_close_top.setObjectName("GhostBtn")
+        self.btn_close_top.setFixedWidth(32)
+        self.btn_close_top.setToolTip("Close (Esc)")
+        self.btn_close_top.clicked.connect(self.reject)
+
+        hl.addWidget(self.lbl_title)
+        hl.addWidget(self.lbl_meta)
+        hl.addStretch(1)
+        hl.addWidget(self.btn_prev)
+        hl.addWidget(self.lbl_counter)
+        hl.addWidget(self.btn_next)
+        hl.addSpacing(8)
+        hl.addWidget(self.btn_zoom_fit)
+        hl.addWidget(self.btn_zoom_100)
+        hl.addSpacing(6)
+        hl.addWidget(self.btn_close_top)
+        root.addWidget(header)
+
+        # Scrollable image viewport
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("MetaCard")
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+
+        self.lbl_image = QLabel()
+        self.lbl_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_image.setStyleSheet("background-color: #070912;")
+        self.scroll_area.setWidget(self.lbl_image)
+        root.addWidget(self.scroll_area, 1)
+
+        # Footer action bar
+        footer = QFrame()
+        footer.setObjectName("BottomBar")
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(12, 8, 12, 8)
+        fl.setSpacing(8)
+
+        self.btn_save = QPushButton("Save PNG…")
+        self.btn_save.setObjectName("PrimaryBtn")
+        self.btn_save.clicked.connect(self._handle_save)
+
+        self.btn_copy = QPushButton("Copy Image")
+        self.btn_copy.setObjectName("GhostBtn")
+        self.btn_copy.clicked.connect(self._handle_copy)
+
+        self.btn_send_video = QPushButton(send_video_label)
+        self.btn_send_video.setObjectName("TealBtn")
+        self.btn_send_video.clicked.connect(self._handle_send_video)
+        self.btn_send_video.setVisible(bool(show_send_video and on_send_video is not None))
+
+        hint = QLabel("← / → navigate  ·  Esc close")
+        hint.setObjectName("MutedText")
+
+        self.btn_close = QPushButton("Close")
+        self.btn_close.setObjectName("GhostBtn")
+        self.btn_close.clicked.connect(self.reject)
+
+        fl.addWidget(self.btn_save)
+        fl.addWidget(self.btn_copy)
+        fl.addWidget(self.btn_send_video)
+        fl.addStretch(1)
+        fl.addWidget(hint)
+        fl.addSpacing(8)
+        fl.addWidget(self.btn_close)
+        root.addWidget(footer)
+
+        multi = len(self._items) > 1
+        self.btn_prev.setVisible(multi)
+        self.lbl_counter.setVisible(multi)
+        self.btn_next.setVisible(multi)
+
+        self._refresh_view()
+
+    @property
+    def current_index(self) -> int:
+        return self._index
+
+    @property
+    def zoom_mode(self) -> str:
+        return self._zoom_mode
+
+    def current_image(self) -> Image.Image | None:
+        if 0 <= self._index < len(self._items):
+            return self._items[self._index][0]
+        return None
+
+    def current_caption(self) -> str:
+        if 0 <= self._index < len(self._items):
+            return self._items[self._index][1]
+        return ""
+
+    def set_current_index(self, idx: int) -> None:
+        if not self._items:
+            return
+        self._index = idx % len(self._items)
+        self._refresh_view()
+
+    def show_prev(self) -> None:
+        if len(self._items) > 1:
+            self.set_current_index(self._index - 1)
+
+    def show_next(self) -> None:
+        if len(self._items) > 1:
+            self.set_current_index(self._index + 1)
+
+    def set_zoom_mode(self, mode: str) -> None:
+        self._zoom_mode = "100%" if mode == "100%" else "fit"
+        self.btn_zoom_fit.setChecked(self._zoom_mode == "fit")
+        self.btn_zoom_100.setChecked(self._zoom_mode == "100%")
+        self._apply_zoom()
+
+    def _refresh_view(self) -> None:
+        if not self._items:
+            self._current_pixmap = None
+            self.lbl_title.setText("No Image")
+            self.lbl_meta.setText("")
+            self.lbl_counter.setText("")
+            self.lbl_image.clear()
+            return
+        img, cap = self._items[self._index]
+        self._current_pixmap = pil_to_qpixmap(img)
+        w, h = img.size
+        title = cap or f"Image {self._index + 1}"
+        self.lbl_title.setText(title)
+        self.lbl_meta.setText(f"{w} × {h}")
+        self.setWindowTitle(f"{title} ({w} × {h}) — Magic Mirror")
+        if len(self._items) > 1:
+            self.lbl_counter.setText(f"{self._index + 1} / {len(self._items)}")
+        self._apply_zoom()
+
+    def _apply_zoom(self) -> None:
+        if self._current_pixmap is None or self._current_pixmap.isNull():
+            return
+        if self._zoom_mode == "100%":
+            self.scroll_area.setWidgetResizable(False)
+            self.lbl_image.setPixmap(self._current_pixmap)
+            self.lbl_image.resize(self._current_pixmap.size())
+        else:
+            self.scroll_area.setWidgetResizable(True)
+            vp = self.scroll_area.viewport().size()
+            target = QSize(max(64, vp.width() - 16), max(64, vp.height() - 16))
+            scaled = self._current_pixmap.scaled(
+                target,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.lbl_image.setPixmap(scaled)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if self._zoom_mode == "fit":
+            self._apply_zoom()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if self._zoom_mode == "fit":
+            self._apply_zoom()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        if key == Qt.Key.Key_Left:
+            self.show_prev()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Right:
+            self.show_next()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape:
+            self.reject()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _handle_save(self) -> None:
+        img = self.current_image()
+        if img is None:
+            return
+        if self._on_save is not None:
+            self._on_save(self._index, img)
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save PNG", "magic_mirror.png", "PNG Image (*.png)")
+        if path:
+            safe_save_image(img, path)
+
+    def _handle_copy(self) -> None:
+        img = self.current_image()
+        if img is None:
+            return
+        if self._on_copy is not None:
+            self._on_copy(self._index, img)
+            return
+        QApplication.clipboard().setPixmap(pil_to_qpixmap(img))
+
+    def _handle_send_video(self) -> None:
+        img = self.current_image()
+        if img is None or self._on_send_video is None:
+            return
+        self._on_send_video(self._index, img, self.current_caption())
 
 
 class BaseWorkspaceTab(QWidget):

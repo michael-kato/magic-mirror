@@ -38,7 +38,9 @@ from .common import (
     TILE_ACTION_SAVE,
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
+    ImageLightboxDialog,
     PictureTile,
+    TileMenuAction,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
@@ -459,8 +461,13 @@ class ComicTab(BaseWorkspaceTab):
         self._tiles.clear()
         cols = 2 if count <= 4 else 3
         for i in range(count):
-            tile = PictureTile(i, placeholder=f"Panel {i + 1}")
+            tile = PictureTile(
+                i,
+                placeholder=f"Panel {i + 1}",
+                menu_actions=self._TILE_MENU_ACTIONS,
+            )
             tile.clicked.connect(self._on_tile_clicked)
+            tile.double_clicked.connect(self._open_lightbox)
             tile.context_action.connect(self._on_tile_context)
             self.grid_lay.addWidget(tile, i // cols, i % cols)
             self._tiles.append(tile)
@@ -626,10 +633,40 @@ class ComicTab(BaseWorkspaceTab):
                 self.btn_to_vid.setEnabled(True)
                 self.lbl_status.setText(f"Done — {len(imgs)} consistent panels ready! Click any panel to lock as Ref or animate in Video I2V.")
 
+    _TILE_MENU_ACTIONS: tuple[TileMenuAction, ...] = (
+        ("Save Panel PNG…", TILE_ACTION_SAVE),
+        ("Copy Panel Image", TILE_ACTION_COPY),
+        ("Lock Character Reference (Blend Mode)", TILE_ACTION_INPUT),
+        ("Send to Video Start Frame (I2V)", TILE_ACTION_SEND_VIDEO),
+        None,
+        ("Compare Panel vs Original", TILE_ACTION_COMPARE),
+    )
+
     def _on_tile_clicked(self, idx: int) -> None:
         self._selected_panel = idx
         for i, t in enumerate(self._tiles):
             t.set_selected(i == idx)
+
+    def _open_lightbox(self, idx: int) -> None:
+        self._on_tile_clicked(idx)
+        if not (0 <= idx < len(self._final_pils)):
+            return
+        items = [(im, f"Panel {i + 1}") for i, im in enumerate(self._final_pils)]
+        dlg = ImageLightboxDialog(
+            items,
+            start_index=idx,
+            on_save=lambda i, _im: self._save_panel(i),
+            on_copy=lambda i, im: (
+                QApplication.clipboard().setPixmap(pil_to_qpixmap(im)),
+                self.toast_requested.emit(f"Copied Panel {i + 1} to clipboard"),
+            ),
+            on_send_video=lambda i, im, _cap: (
+                self.send_frame_to_video_requested.emit(im.copy(), f"Comic Panel {i + 1}"),
+                self.toast_requested.emit(f"Sent Panel {i + 1} to Video Start Frame (I2V)"),
+            ),
+            parent=self,
+        )
+        dlg.exec()
 
     def _save_panel(self, idx: int) -> None:
         if not (0 <= idx < len(self._final_pils)):

@@ -11,6 +11,7 @@ from PIL import Image
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -33,7 +34,21 @@ from engine import MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
-from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap, safe_open_image
+from .common import (
+    TILE_ACTION_COPY,
+    TILE_ACTION_INPUT,
+    TILE_ACTION_INSPECT,
+    TILE_ACTION_SAVE,
+    TILE_ACTION_SAVE_MP4,
+    BaseWorkspaceTab,
+    ImageLightboxDialog,
+    PictureTile,
+    TileMenuAction,
+    is_video_model_meta,
+    pil_to_qpixmap,
+    safe_open_image,
+    safe_save_image,
+)
 from .model_insights import ModelInsightsDrawer
 
 
@@ -42,6 +57,15 @@ class VideoGenTab(BaseWorkspaceTab):
 
     tab_id = "video_gen"
     tab_title = "Video Generation"
+
+    _TILE_MENU_ACTIONS: tuple[TileMenuAction, ...] = (
+        ("Inspect Current Frame", TILE_ACTION_INSPECT),
+        ("Save Current Frame PNG…", TILE_ACTION_SAVE),
+        ("Copy Current Frame", TILE_ACTION_COPY),
+        ("Use Frame as Start Frame", TILE_ACTION_INPUT),
+        None,
+        ("Save MP4…   (Ctrl+S)", TILE_ACTION_SAVE_MP4),
+    )
 
     load_model_requested = Signal(str, str, object, object, bool)  # (model_id, offload, te, vae, allow_online)
     generate_requested = Signal(object)                          # req_kwargs dict
@@ -294,7 +318,13 @@ class VideoGenTab(BaseWorkspaceTab):
         self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.workspace_splitter.setHandleWidth(6)
 
-        self.tile = PictureTile(0, placeholder="Your live video frames will stream & loop here")
+        self.tile = PictureTile(
+            0,
+            placeholder="Your live video frames will stream & loop here",
+            menu_actions=self._TILE_MENU_ACTIONS,
+        )
+        self.tile.double_clicked.connect(self._open_lightbox)
+        self.tile.context_action.connect(self._on_tile_context_action)
 
         self.insights_drawer = ModelInsightsDrawer()
         self.insights_drawer.setVisible(False)
@@ -899,6 +929,92 @@ class VideoGenTab(BaseWorkspaceTab):
         self.slider_step.setValue(nxt)
         self.slider_step.blockSignals(False)
         self._render_step(nxt)
+
+    def get_current_frame_pil(self) -> Image.Image | None:
+        if not (0 <= self._step_idx < len(self._history)):
+            return None
+        rec = self._history[self._step_idx]
+        vids = rec.get("pil_videos") or []
+        if vids and vids[0]:
+            frames = vids[0]
+            fi = min(self._vid_frame_idx, len(frames) - 1)
+            return frames[fi]
+        imgs = rec.get("pil_images") or []
+        if imgs:
+            return imgs[0]
+        return None
+
+    def _save_frame_pil(self, im: Image.Image, frame_num: int | None = None) -> None:
+        suffix = f"_frame_{frame_num}" if frame_num is not None else "_frame"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Video Frame PNG", f"magic_mirror{suffix}.png", "PNG Image (*.png)"
+        )
+        if not path:
+            return
+        err = safe_save_image(im, path)
+        if err is not None:
+            self.recovery_requested.emit(err, lambda img=im, fn=frame_num: self._save_frame_pil(img, fn))
+            return
+        self.toast_requested.emit(f"Saved {Path(path).name}")
+
+    def _save_current_frame_png(self) -> None:
+        im = self.get_current_frame_pil()
+        if im is None:
+            return
+        self._save_frame_pil(im, self._vid_frame_idx + 1)
+
+    def _open_lightbox(self, _idx: int = 0) -> None:
+        if not (0 <= self._step_idx < len(self._history)):
+            return
+        rec = self._history[self._step_idx]
+        vids = rec.get("pil_videos") or []
+        items: list[tuple[Image.Image, str]] = []
+        start_idx = 0
+        if vids and vids[0]:
+            frames = list(vids[0])
+            n_f = len(frames)
+            items = [(f, f"Frame {i + 1}/{n_f}") for i, f in enumerate(frames)]
+            start_idx = min(self._vid_frame_idx, max(0, n_f - 1))
+        else:
+            imgs = rec.get("pil_images") or []
+            if imgs:
+                items = [(imgs[0], "Video Frame")]
+        if not items:
+            return
+        dlg = ImageLightboxDialog(
+            items,
+            start_index=start_idx,
+            on_save=lambda i, im: self._save_frame_pil(im, i + 1),
+            on_copy=lambda i, im: (
+                QApplication.clipboard().setPixmap(pil_to_qpixmap(im)),
+                self.toast_requested.emit(f"Copied Frame {i + 1} to clipboard"),
+            ),
+            on_send_video=lambda i, im, _cap: (
+                self.set_start_frame(im, f"Video Frame {i + 1}"),
+                self.toast_requested.emit(f"Using Frame {i + 1} as Video Start Frame"),
+            ),
+            send_video_label="Use as Start Frame",
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_tile_context_action(self, _idx: int, action: str) -> None:
+        if action == TILE_ACTION_INSPECT:
+            self._open_lightbox(0)
+        elif action == TILE_ACTION_SAVE:
+            self._save_current_frame_png()
+        elif action == TILE_ACTION_COPY:
+            im = self.get_current_frame_pil()
+            if im is not None:
+                QApplication.clipboard().setPixmap(pil_to_qpixmap(im))
+                self.toast_requested.emit(f"Copied Frame {self._vid_frame_idx + 1} to clipboard")
+        elif action == TILE_ACTION_INPUT:
+            im = self.get_current_frame_pil()
+            if im is not None:
+                self.set_start_frame(im, f"Video Frame {self._vid_frame_idx + 1}")
+                self.toast_requested.emit(f"Using Frame {self._vid_frame_idx + 1} as Video Start Frame")
+        elif action == TILE_ACTION_SAVE_MP4:
+            self._export_video("mp4")
 
     def _export_video(self, fmt: str) -> None:
         if not self._active_run_id:
