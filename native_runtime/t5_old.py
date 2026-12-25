@@ -121,7 +121,7 @@ class T5Attention(nn.Module):
         k_scaled = k * (self.head_dim**0.5)
         out = F.scaled_dot_product_attention(q, k_scaled, v, attn_mask=attn_bias)
         out = out.transpose(1, 2).reshape(b, s, self.num_heads * self.head_dim)
-        return self.o(out), past_bias
+        return self.o(out), attn_bias
 
 
 class T5LayerSelfAttention(nn.Module):
@@ -161,13 +161,13 @@ class T5Stack(nn.Module):
 
     def forward(self, x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
         mask: torch.Tensor | None = None
-        if attention_mask is not None:
+        if attention_mask is not None and not bool(attention_mask.bool().all()):
             b, s = attention_mask.shape
-            m = (1.0 - attention_mask.to(dtype=x.dtype)).view(b, 1, 1, s).expand(b, 1, s, s)
-            mask = m.masked_fill(m.bool(), -1e9)
+            mask = torch.zeros((b, 1, 1, s), device=x.device, dtype=x.dtype)
+            mask.masked_fill_(~attention_mask.to(device=x.device, dtype=torch.bool).view(b, 1, 1, s), -1e9)
         past_bias = None
-        for blk in self.block:
-            x, past_bias = blk(x, mask, past_bias)
+        for idx, blk in enumerate(self.block):
+            x, past_bias = blk(x, mask if idx == 0 else None, past_bias)
         return self.final_layer_norm(x)
 
 
@@ -183,20 +183,24 @@ class OldT5XXLEncoder(nn.Module):
     @torch.inference_mode()
     def encode_prompt(self, text: str, max_len: int = 512, device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         dev = device or torch.device("cpu")
+        if max_len <= 0:
+            return torch.zeros((1, 0, self.shared.embedding_dim), device=dev, dtype=dtype)
         toks = self.tokenizer(
             text,
-            padding="max_length",
+            padding=False,
             max_length=max_len,
             truncation=True,
             return_tensors="pt",
         )
         ids = toks["input_ids"].to(dev)
-        attn_mask = toks["attention_mask"].to(dev)
+        s = ids.shape[1]
+        if s == 0:
+            return torch.zeros((1, max_len, self.shared.embedding_dim), device=dev, dtype=dtype)
         x = self.shared(ids).to(device=dev, dtype=dtype)
         x = torch.nan_to_num(x)
-        out = self.encoder(x, attention_mask=attn_mask)
-        # Cosmos zeroes out masked padding positions
-        out = out * attn_mask.unsqueeze(-1).to(dtype=out.dtype)
+        out = self.encoder(x, attention_mask=None)
+        if s < max_len:
+            out = F.pad(out, (0, 0, 0, max_len - s))
         return out
 
 
