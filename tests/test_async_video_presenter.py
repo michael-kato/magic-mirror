@@ -16,10 +16,16 @@ import torch
 from PIL import Image
 
 from native_runtime import backend as backend_mod
-from native_runtime.backend import _AsyncVideoFramePresenter, _run_cosmos_video_stream
+from native_runtime.backend import (
+    _AsyncFramePresenter,
+    _AsyncVideoFramePresenter,
+    _run_cosmos_video_stream,
+    _run_wan22_video_stream,
+)
 from native_runtime.cosmos_video import CosmosPredict2VideoDiT
 from native_runtime.sampler import CancelledError
 from native_runtime.taew21 import TAEW21Decoder
+from native_runtime.wan22_dit import Wan22TI2VDiT
 
 
 # ---------------------------------------------------------------------------
@@ -548,3 +554,370 @@ def test_run_cosmos_video_stream_final_wanvae_output_bit_exact() -> None:
         assert len(bv) == len(av)
         for bi, ai in zip(bv, av):
             np.testing.assert_array_equal(np.asarray(bi), np.asarray(ai))
+
+
+# ---------------------------------------------------------------------------
+# 4. _AsyncFramePresenter FIFO, byte-bounded pool, copy_ cleanup, cancel tests
+# ---------------------------------------------------------------------------
+
+
+def test_async_frame_presenter_fifo_pil_images_and_byte_bounded_pool() -> None:
+    emitted: list[dict[str, Any]] = []
+    event_log: list[tuple[str, int]] = []
+    alloc_log: list[tuple[int, ...]] = []
+    created_bufs: list[_FakePinnedBuffer] = []
+
+    def _fake_empty(shape: tuple[int, ...], *, dtype: Any = None, pin_memory: bool = False) -> _FakePinnedBuffer:
+        assert dtype == torch.uint8
+        assert pin_memory is True
+        buf = _FakePinnedBuffer(shape, alloc_log=alloc_log)
+        created_bufs.append(buf)
+        return buf
+
+    presenter = _AsyncFramePresenter(emit_fn=emitted.append)
+    # Cap pool bytes to hold at most 2 buffers of shape (1, 8, 8, 3) = 192 bytes each
+    single_buf_bytes = 1 * 8 * 8 * 3
+    presenter._MAX_POOL_BYTES = 2 * single_buf_bytes
+
+    main_tid = threading.get_ident()
+    with (
+        patch.object(backend_mod.torch, "empty", side_effect=_fake_empty),
+        patch.object(backend_mod.torch.cuda, "Event", side_effect=lambda: _FakeCudaEvent(event_log)),
+    ):
+        shapes = [
+            (1, 8, 8, 3),
+            (1, 8, 12, 3),
+            (1, 8, 16, 3),
+        ]
+        for idx, shp in enumerate(shapes):
+            raw = torch.full(shp, 30 + idx * 40, dtype=torch.uint8)
+            presenter.submit_gpu_uint8(_FakeCudaTensor(raw), {"type": "step", "step": idx + 1})  # type: ignore[arg-type]
+            deadline = time.perf_counter() + 2.0
+            while len(emitted) < idx + 1 and time.perf_counter() < deadline:
+                time.sleep(0.005)
+            with presenter._pool_lock:
+                assert presenter._pool_bytes <= presenter._MAX_POOL_BYTES
+                assert len(presenter._pinned_pool) <= presenter._MAX_POOL_SHAPES
+
+        # Repeated submissions of the last shape should reuse the pooled buffer without new allocations
+        before_allocs = len(alloc_log)
+        for rep in range(3):
+            raw = torch.full(shapes[-1], 180 + rep, dtype=torch.uint8)
+            presenter.submit_gpu_uint8(_FakeCudaTensor(raw), {"type": "step", "step": 10 + rep})  # type: ignore[arg-type]
+            deadline = time.perf_counter() + 2.0
+            while len(emitted) < 3 + rep + 1 and time.perf_counter() < deadline:
+                time.sleep(0.005)
+        assert len(alloc_log) == before_allocs
+
+    presenter.flush()
+
+    assert [ev["step"] for ev in emitted] == [1, 2, 3, 10, 11, 12]
+    for ev in emitted:
+        assert "pil_images" in ev and "pil_videos" not in ev
+        assert len(ev["pil_images"]) == 1
+    assert np.asarray(emitted[0]["pil_images"][0])[0, 0, 0] == 30
+    assert np.asarray(emitted[-1]["pil_images"][0])[0, 0, 0] == 182
+    assert len(presenter._pinned_pool) == 0
+    assert presenter._pool_bytes == 0
+    assert all(all(nb is True for nb in b.copy_calls) for b in created_bufs)
+    rec_tids = [tid for kind, tid in event_log if kind == "record"]
+    sync_tids = [tid for kind, tid in event_log if kind == "synchronize"]
+    assert len(rec_tids) == 6 and len(sync_tids) == 6
+    assert all(tid == main_tid for tid in rec_tids)
+    assert all(tid != main_tid for tid in sync_tids)
+
+
+def test_async_frame_presenter_copy_failure_releases_pinned_buffer() -> None:
+    emitted: list[dict[str, Any]] = []
+    alloc_log: list[tuple[int, ...]] = []
+    fail_once = {"flag": True}
+
+    class _FailingOncePinnedBuffer(_FakePinnedBuffer):
+        def copy_(self, src: Any, non_blocking: bool = False) -> "_FailingOncePinnedBuffer":  # type: ignore[override]
+            if fail_once["flag"]:
+                fail_once["flag"] = False
+                raise RuntimeError("simulated D2H copy failure")
+            super().copy_(src, non_blocking=non_blocking)
+            return self
+
+    def _fake_empty(shape: tuple[int, ...], *, dtype: Any = None, pin_memory: bool = False) -> _FailingOncePinnedBuffer:
+        return _FailingOncePinnedBuffer(shape, alloc_log=alloc_log)
+
+    presenter = _AsyncFramePresenter(emit_fn=emitted.append)
+    shape = (1, 8, 8, 3)
+
+    with (
+        patch.object(backend_mod.torch, "empty", side_effect=_fake_empty),
+        patch.object(backend_mod.torch.cuda, "Event", side_effect=lambda: _FakeCudaEvent([])),
+    ):
+        with pytest.raises(RuntimeError, match="simulated D2H copy failure"):
+            presenter.submit_gpu_uint8(
+                _FakeCudaTensor(torch.full(shape, 77, dtype=torch.uint8)),  # type: ignore[arg-type]
+                {"type": "step", "step": 1},
+            )
+        # Failed copy_ must have returned the pinned buffer to the pool immediately
+        with presenter._pool_lock:
+            assert len(presenter._pinned_pool.get(shape, [])) == 1
+            assert presenter._pool_bytes == 1 * 8 * 8 * 3
+
+        # Next submission of the same shape reuses the released buffer without allocating another
+        presenter.submit_gpu_uint8(
+            _FakeCudaTensor(torch.full(shape, 99, dtype=torch.uint8)),  # type: ignore[arg-type]
+            {"type": "step", "step": 2},
+        )
+        presenter.flush()
+
+    assert len(alloc_log) == 1
+    assert [ev["step"] for ev in emitted] == [2]
+    assert np.asarray(emitted[0]["pil_images"][0])[0, 0, 0] == 99
+    assert len(presenter._pinned_pool) == 0
+
+
+def test_async_frame_presenter_cancel_event_short_circuits() -> None:
+    emitted: list[dict[str, Any]] = []
+    cancel_event = threading.Event()
+    step1_entered = threading.Event()
+    release_step1 = threading.Event()
+    alloc_log: list[tuple[int, ...]] = []
+
+    def _emit_fn(ev: dict[str, Any]) -> None:
+        if ev["step"] == 1:
+            step1_entered.set()
+            release_step1.wait(timeout=5.0)
+        emitted.append(ev)
+
+    presenter = _AsyncFramePresenter(emit_fn=_emit_fn, cancel_event=cancel_event)
+    shape = (1, 8, 8, 3)
+    with (
+        patch.object(backend_mod.torch, "empty", side_effect=lambda s, **kw: _FakePinnedBuffer(s, alloc_log=alloc_log)),
+        patch.object(backend_mod.torch.cuda, "Event", side_effect=lambda: _FakeCudaEvent([])),
+    ):
+        presenter.submit_gpu_uint8(_FakeCudaTensor(torch.full(shape, 1, dtype=torch.uint8)), {"step": 1})  # type: ignore[arg-type]
+        assert step1_entered.wait(timeout=2.0)
+        presenter.submit_gpu_uint8(_FakeCudaTensor(torch.full(shape, 2, dtype=torch.uint8)), {"step": 2})  # type: ignore[arg-type]
+        cancel_event.set()
+        allocs_before_post_cancel = len(alloc_log)
+        presenter.submit_gpu_uint8(_FakeCudaTensor(torch.full(shape, 3, dtype=torch.uint8)), {"step": 3})  # type: ignore[arg-type]
+        assert len(alloc_log) == allocs_before_post_cancel
+        release_step1.set()
+        presenter.flush(drop_pending=True)
+
+    assert [ev["step"] for ev in emitted] == [1]
+    assert len(presenter._pinned_pool) == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. _run_wan22_video_stream cancellation, VAE parity, and explicit offload
+# ---------------------------------------------------------------------------
+
+
+class _DummyWan22DiT(Wan22TI2VDiT):
+    """Minimal subclass satisfying isinstance(facade.dit, Wan22TI2VDiT)."""
+
+    def __init__(self) -> None:
+        torch.nn.Module.__init__(self)
+
+
+class _DummyWan22VAE:
+    def __init__(self) -> None:
+        self.to_calls: list[Any] = []
+
+    def to(self, *args: Any, **kwargs: Any) -> "_DummyWan22VAE":
+        self.to_calls.append(args[0] if args else kwargs.get("device"))
+        return self
+
+    def encode(self, img_t: torch.Tensor) -> torch.Tensor:
+        b, _c, t_l, h, w = img_t.shape
+        return torch.zeros((b, 48, t_l, max(1, h // 16), max(1, w // 16)), dtype=torch.float32)
+
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        # Deterministic decode: (B, 48, T_lat, H, W) -> (B, 3, T_lat, 8H, 8W) in [-1, 1]
+        b, _c, t_l, h, w = z.shape
+        out = torch.zeros((b, 3, t_l, h * 8, w * 8), dtype=torch.float32)
+        out[:, 0] = z[:, 0].clamp(-1.0, 1.0).repeat_interleave(8, dim=-2).repeat_interleave(8, dim=-1)
+        out[:, 1] = z[:, 1].clamp(-1.0, 1.0).repeat_interleave(8, dim=-2).repeat_interleave(8, dim=-1)
+        return out
+
+
+class _DummyWan22Facade:
+    def __init__(self, *, device: Any = None) -> None:
+        self.is_video_model = True
+        self.is_wan22_video = True
+        self.device = device if device is not None else torch.device("cpu")
+        self.dtype = torch.float32
+        self.dit = _DummyWan22DiT()
+        self.vae = _DummyWan22VAE()
+        self.tae = None
+        self.latent_fmt = _DummyLatentFmt()
+        self.move_only_calls: list[str] = []
+
+    def encode_prompt_cached(self, prompt: str) -> torch.Tensor:
+        return torch.zeros((1, 4, 8), dtype=torch.float32)
+
+    def _module_on_gpu(self, mod: Any) -> bool:
+        return self.device.type == "cuda"
+
+    def _move_only(self, name: str) -> None:
+        self.move_only_calls.append(name)
+
+
+def test_run_wan22_video_stream_cancellation_flushes_cleanly_and_emits_no_stale() -> None:
+    emitted: list[dict[str, Any]] = []
+    cancel_event = threading.Event()
+    gate = threading.Event()
+    step0_entered = threading.Event()
+
+    def _emit_fn(ev: dict[str, Any]) -> None:
+        if ev["step"] == 0:
+            step0_entered.set()
+            gate.wait(timeout=5.0)
+        emitted.append(ev)
+
+    facade = _DummyWan22Facade(device=torch.device("cpu"))
+
+    def _cancelling_sampler(**kwargs: Any) -> torch.Tensor:
+        emit_cb = kwargs["emit_video_preview"]
+        lat = torch.randn((1, 48, 2, 4, 4), dtype=torch.float32)
+        emit_cb(lat, 0, "noise", 64, 64)
+        assert step0_entered.wait(timeout=2.0)
+        emit_cb(lat, 0.5, "vid·½", 64, 64)
+        cancel_event.set()
+        gate.set()
+        raise CancelledError("Cancelled")
+
+    req = _make_req(steps=4, num_frames=9)
+    with (
+        patch.object(backend_mod, "protect_host_from_oom", return_value=True),
+        patch.object(backend_mod, "sample_wan22_video_streaming", side_effect=_cancelling_sampler),
+    ):
+        final_videos, done_steps = _run_wan22_video_stream(
+            facade=facade,  # type: ignore[arg-type]
+            caps={},
+            req=req,
+            prompts=["a test prompt"],
+            labels=["a"],
+            seeds=[123],
+            width=256,
+            height=256,
+            input_pil=None,
+            cancel_event=cancel_event,
+            emit=_emit_fn,
+        )
+
+    assert final_videos == []
+    assert done_steps == 0
+    assert all(ev["step"] != 0.5 for ev in emitted)
+
+
+def test_run_wan22_video_stream_final_vae_output_bit_exact() -> None:
+    torch.manual_seed(101)
+    final_latent = torch.randn((1, 48, 2, 4, 4), dtype=torch.float32)
+
+    facade = _DummyWan22Facade(device=torch.device("cpu"))
+    baseline_dec = facade.vae.decode(facade.latent_fmt.process_out(final_latent))
+    baseline_videos = backend_mod._vae_video_to_pils(baseline_dec)
+
+    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
+        emit_cb = kwargs["emit_video_preview"]
+        emit_cb(final_latent, 0, "noise", 64, 64)
+        emit_cb(final_latent, 1, "vid·rgb", 64, 64)
+        return final_latent.clone()
+
+    emitted: list[dict[str, Any]] = []
+    with (
+        patch.object(backend_mod, "protect_host_from_oom", return_value=True),
+        patch.object(backend_mod, "sample_wan22_video_streaming", side_effect=_fake_sampler),
+    ):
+        actual_videos, done_steps = _run_wan22_video_stream(
+            facade=facade,  # type: ignore[arg-type]
+            caps={},
+            req=_make_req(steps=2, num_frames=9),
+            prompts=["prompt"],
+            labels=["p"],
+            seeds=[7],
+            width=256,
+            height=256,
+            input_pil=None,
+            cancel_event=threading.Event(),
+            emit=emitted.append,
+        )
+
+    assert done_steps == 2
+    assert len(actual_videos) == len(baseline_videos)
+    for bv, av in zip(baseline_videos, actual_videos):
+        assert len(bv) == len(av)
+        for bi, ai in zip(bv, av):
+            np.testing.assert_array_equal(np.asarray(bi), np.asarray(ai))
+    assert len(emitted) >= 1
+    required_keys = {"type", "run_id", "step", "total_steps", "stage", "decoder", "elapsed_ms", "step_ms", "is_video", "pil_videos"}
+    for ev in emitted:
+        assert required_keys.issubset(ev.keys())
+        assert ev["decoder"] == "latent_rgb"
+        assert ev["is_video"] is True
+
+
+def test_run_wan22_video_stream_input_pil_explicit_offload_and_preflight() -> None:
+    class _FakeCudaTensorInput(torch.Tensor):
+        def to(self, *args: Any, **kwargs: Any) -> torch.Tensor:  # type: ignore[override]
+            kwargs.pop("device", None)
+            if args and isinstance(args[0], _FakeCudaDevice):
+                args = args[1:]
+            return super().to(*args, **kwargs)
+
+    facade = _DummyWan22Facade(device=_FakeCudaDevice())
+    dit_to_calls: list[Any] = []
+    facade.dit.to = lambda *a, **kw: (dit_to_calls.append(a[0] if a else kw.get("device")), facade.dit)[1]  # type: ignore[assignment]
+    facade.encode_prompt_cached = lambda p: torch.zeros((1, 4, 8), dtype=torch.float32).as_subclass(_FakeCudaTensorInput)  # type: ignore[assignment]
+
+    orig_from_numpy = backend_mod.torch.from_numpy
+
+    def _fake_from_numpy(arr: np.ndarray) -> torch.Tensor:
+        return orig_from_numpy(arr).as_subclass(_FakeCudaTensorInput)
+
+    captured_frame0: list[torch.Tensor | None] = []
+
+    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
+        captured_frame0.append(kwargs["cond_frame0_lat_in"])
+        return torch.zeros((1, 48, 2, 4, 4), dtype=torch.float32).as_subclass(_FakeCudaTensorInput)
+
+    with (
+        patch.object(backend_mod, "apply_safe_vram_ceiling") as mock_ceiling,
+        patch.object(backend_mod, "protect_host_from_oom", return_value=True),
+        patch.object(backend_mod, "ResourceGuard") as mock_guard,
+        patch.object(backend_mod, "sample_wan22_video_streaming", side_effect=_fake_sampler),
+        patch.object(backend_mod.torch, "from_numpy", side_effect=_fake_from_numpy),
+        patch.object(backend_mod.torch.cuda, "empty_cache"),
+    ):
+        mock_guard.return_value.check_preflight.return_value = SimpleNamespace(allowed=True, reason="", suggestion="")
+        final_videos, done_steps = _run_wan22_video_stream(
+            facade=facade,  # type: ignore[arg-type]
+            caps={},
+            req=_make_req(steps=2, num_frames=9),
+            prompts=["prompt"],
+            labels=["p"],
+            seeds=[7],
+            width=256,
+            height=256,
+            input_pil=Image.new("RGB", (64, 64), (100, 120, 140)),
+            cancel_event=threading.Event(),
+            emit=lambda _ev: None,
+        )
+
+    assert done_steps == 2
+    assert len(final_videos) == 1
+    assert captured_frame0[0] is not None
+    # Explicit VRAM preflight ceiling and spatial_stride=32
+    mock_ceiling.assert_called_once_with(0.78, reserve_gb=2.2)
+    mock_guard.return_value.check_preflight.assert_called_once_with(
+        "video_gen",
+        model_loaded=True,
+        width=256,
+        height=256,
+        num_frames=9,
+        is_video=True,
+        spatial_stride=32,
+    )
+    # Explicit DiT and VAE CPU offloads: once around input_pil encode, once around final 3D VAE decode
+    assert dit_to_calls == ["cpu", "cpu"]
+    assert facade.vae.to_calls == ["cpu", "cpu"]
+
