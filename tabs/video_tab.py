@@ -84,7 +84,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._vid_playing = False
         self._resume_vid_on_activate = False
         self._frame_pixmap_cache: OrderedDict[tuple[int, int], QPixmap] = OrderedDict()
-        self._max_frame_pixmap_cache = 64
+        self._max_frame_pixmap_cache = 96
 
         self._replay_timer = QTimer(self)
         self._replay_timer.setInterval(200)
@@ -295,6 +295,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.workspace_splitter.setHandleWidth(6)
 
         self.tile = PictureTile(0, placeholder="Your live video frames will stream & loop here")
+        self.tile.set_scale_cache_capacity(self._max_frame_pixmap_cache)
 
         self.insights_drawer = ModelInsightsDrawer()
         self.insights_drawer.setVisible(False)
@@ -551,6 +552,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self._stop_replay()
             self._stop_vid()
             self._frame_pixmap_cache.clear()
+            self._max_frame_pixmap_cache = 96
+            self.tile.clear_scale_cache()
+            self.tile.set_scale_cache_capacity(self._max_frame_pixmap_cache)
             self._active_run_id = ev["run_id"]
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
             self._history = []
@@ -778,6 +782,30 @@ class VideoGenTab(BaseWorkspaceTab):
         self.append_prompt(text)
         self.toast_requested.emit("Appended insight tags to prompt")
 
+    def _ensure_frame_cache_capacity(self, num_frames: int) -> None:
+        cap = max(96, int(num_frames))
+        if self._max_frame_pixmap_cache < cap:
+            self._max_frame_pixmap_cache = cap
+        self.tile.set_scale_cache_capacity(self._max_frame_pixmap_cache)
+
+    def _render_video_frame(self, idx: int, rec: dict[str, Any], frames: list[Image.Image]) -> None:
+        n_f = len(frames)
+        if n_f <= 0:
+            return
+        self._ensure_frame_cache_capacity(n_f)
+        fi = max(0, min(self._vid_frame_idx, n_f - 1))
+        caption = f"Frame {fi + 1}/{n_f}"
+        self.lbl_vid.setText(caption)
+        key = (idx, fi)
+        pix = self._frame_pixmap_cache.get(key)
+        if pix is None:
+            pix = pil_to_qpixmap(frames[fi])
+            self._cache_frame_pixmap(key, pix, min_capacity=n_f)
+        else:
+            self._frame_pixmap_cache.move_to_end(key)
+        is_live = str(rec.get("stage", "")) not in ("final",)
+        self.tile.set_pixmap(pix, caption, fast_scale=is_live, morph=False)
+
     def _render_step(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._history):
             return
@@ -799,17 +827,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self.slider_vid.blockSignals(True)
             self.slider_vid.setRange(0, max(0, n_f - 1))
             self.slider_vid.blockSignals(False)
-            fi = min(self._vid_frame_idx, max(0, n_f - 1))
-            self.lbl_vid.setText(f"Frame {fi + 1}/{n_f}")
-            key = (idx, fi)
-            pix = self._frame_pixmap_cache.get(key)
-            if pix is None:
-                pix = pil_to_qpixmap(frames[fi])
-                self._cache_frame_pixmap(key, pix)
-            else:
-                self._frame_pixmap_cache.move_to_end(key)
             self.tile.set_progress(prog)
-            self.tile.set_pixmap(pix, f"Frame {fi + 1}/{n_f}", fast_scale=is_live, morph=False)
+            self._render_video_frame(idx, rec, frames)
         else:
             imgs = rec.get("pil_images") or []
             if imgs:
@@ -823,7 +842,10 @@ class VideoGenTab(BaseWorkspaceTab):
                 self.tile.set_progress(prog)
                 self.tile.set_pixmap(pix, "", fast_scale=is_live, morph=False)
 
-    def _cache_frame_pixmap(self, key: tuple[int, int], pix: QPixmap) -> None:
+    def _cache_frame_pixmap(self, key: tuple[int, int], pix: QPixmap, *, min_capacity: int = 96) -> None:
+        cap = max(96, int(min_capacity))
+        if self._max_frame_pixmap_cache < cap:
+            self._max_frame_pixmap_cache = cap
         self._frame_pixmap_cache[key] = pix
         self._frame_pixmap_cache.move_to_end(key)
         while len(self._frame_pixmap_cache) > self._max_frame_pixmap_cache:
@@ -857,19 +879,27 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _on_vid_scrub(self, fi: int) -> None:
         self._vid_frame_idx = fi
-        self._render_step(self._step_idx)
+        if self._step_idx < 0 or self._step_idx >= len(self._history):
+            return
+        rec = self._history[self._step_idx]
+        vids = rec.get("pil_videos") or []
+        if not vids or not vids[0]:
+            return
+        self._render_video_frame(self._step_idx, rec, vids[0])
 
     def _on_vid_tick(self) -> None:
         if self._step_idx < 0 or self._step_idx >= len(self._history):
             return
-        vids = self._history[self._step_idx].get("pil_videos") or []
+        rec = self._history[self._step_idx]
+        vids = rec.get("pil_videos") or []
         if not vids or not vids[0]:
             return
-        self._vid_frame_idx = (self._vid_frame_idx + 1) % len(vids[0])
+        frames = vids[0]
+        self._vid_frame_idx = (self._vid_frame_idx + 1) % len(frames)
         self.slider_vid.blockSignals(True)
         self.slider_vid.setValue(self._vid_frame_idx)
         self.slider_vid.blockSignals(False)
-        self._render_step(self._step_idx)
+        self._render_video_frame(self._step_idx, rec, frames)
 
     def _on_step_scrub(self, idx: int) -> None:
         self._stop_replay()
