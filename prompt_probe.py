@@ -15,7 +15,12 @@ from typing import Any
 
 import torch
 
-from xray import CrossAttnLayerInfo, discover_cross_attn_layers, encode_text_embeddings
+from xray import (
+    CrossAttnLayerInfo,
+    discover_cross_attn_layers,
+    encode_text_embeddings,
+    encode_text_embeddings_batch,
+)
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
 
@@ -336,6 +341,61 @@ def _fast_encode_phrase(pipe: Any, text: str, device: torch.device) -> torch.Ten
 
 
 @torch.inference_mode()
+def _fast_encode_phrases(pipe: Any, texts: list[str], device: torch.device) -> dict[str, torch.Tensor]:
+    """
+    Batched equivalent of `_fast_encode_phrase`: deduplicates `texts` in deterministic order
+    and encodes them in batched passes across native Wan 2.2 UMT5-XXL, native Cosmos Image
+    (Qwen3 + LLMAdapter via `encode_concept_batch`), and Diffusers pipelines.
+    Returns `{phrase: (S_valid, C) float32 tensor on CPU}`.
+    """
+    unique_texts = list(dict.fromkeys(texts))
+    if not unique_texts:
+        return {}
+
+    if getattr(pipe, "is_native_local", False):
+        if getattr(pipe, "is_video_model", False):
+            te = getattr(pipe, "text_encoder", None)
+            if te is not None and hasattr(te, "encode_prompt_batch"):
+                batch_ctx = te.encode_prompt_batch(
+                    unique_texts,
+                    max_len=64,
+                    device=torch.device("cpu"),
+                    dtype=pipe.dtype,
+                    max_batch_size=32,
+                )
+                out: dict[str, torch.Tensor] = {}
+                for text, ctx_raw in zip(unique_texts, batch_ctx):
+                    ctx = ctx_raw.float().detach().cpu()
+                    if ctx.ndim == 3:
+                        ctx = ctx[0]
+                    norms = ctx.norm(dim=-1)
+                    valid = norms > 1e-4
+                    out[text] = ctx[valid] if valid.any() else ctx[:1]
+                return out
+            if te is not None and hasattr(te, "encode_prompt"):
+                return {text: _fast_encode_phrase(pipe, text, device) for text in unique_texts}
+            return {text: torch.zeros((1, 4096), dtype=torch.float32) for text in unique_texts}
+
+        # Cosmos Image native path: length-bucketed GPU batches with a single `_move_only("te")` call
+        if hasattr(pipe, "encode_concept_batch"):
+            mat, _mat_seq = pipe.encode_concept_batch(unique_texts, device=torch.device("cpu"))
+            mat = mat.float().detach().cpu()
+            return {text: mat[i : i + 1] for i, text in enumerate(unique_texts)}
+        return {text: _fast_encode_phrase(pipe, text, device) for text in unique_texts}
+
+    # Universal diffusers batched path with automatic fallback
+    batch_results = encode_text_embeddings_batch(pipe, unique_texts, device=device, max_batch_size=16)
+    out = {}
+    for text, (emb, _toks, valid_mask) in zip(unique_texts, batch_results):
+        ctx = emb.float().detach().cpu()[0]
+        if valid_mask and len(valid_mask) == ctx.shape[0] and any(valid_mask):
+            idx = [i for i, ok in enumerate(valid_mask) if ok]
+            ctx = ctx[idx]
+        out[text] = ctx
+    return out
+
+
+@torch.inference_mode()
 def _score_embeddings_against_layers(
     phrase_vecs: dict[str, torch.Tensor],
     base_vec: torch.Tensor,
@@ -531,24 +591,24 @@ def probe_model_text_activations(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pos_bank = POSITIVE_PROBES_VIDEO if is_video else POSITIVE_PROBES_IMAGE
 
-    if status_cb:
-        status_cb("Encoding text-activation probe bank…")
-
-    base_ctx = _fast_encode_phrase(pipe, "", device)
-    base_vec = base_ctx.mean(dim=0)
-
-    all_phrases: dict[str, torch.Tensor] = {}
     all_items = (
         [(p, lbl) for lbl, p in STYLE_PROBES]
         + list(pos_bank)
         + list(NEGATIVE_PROBES)
     )
-    total = len(all_items)
-    for idx, (phrase, _cat) in enumerate(all_items):
+    unique_phrases = list(dict.fromkeys(["", *(phrase for phrase, _cat in all_items)]))
+
+    if status_cb:
+        status_cb(f"Encoding text-activation probe bank ({len(unique_phrases)} phrases)…")
+
+    encoded = _fast_encode_phrases(pipe, unique_phrases, device)
+    base_ctx = encoded[""]
+    base_vec = base_ctx.mean(dim=0)
+
+    all_phrases: dict[str, torch.Tensor] = {}
+    for phrase, _cat in all_items:
         if phrase not in all_phrases:
-            if status_cb and (idx % 6 == 0):
-                status_cb(f"Probing text activations ({idx + 1}/{total})…")
-            all_phrases[phrase] = _fast_encode_phrase(pipe, phrase, device)
+            all_phrases[phrase] = encoded[phrase]
 
     if status_cb:
         status_cb("Scoring cross-attention W_k / W_v alignment across DiT layers…")

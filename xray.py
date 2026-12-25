@@ -94,6 +94,46 @@ def _extract_tokens(pipe: Any, text: str) -> tuple[list[str], list[bool]]:
         return words, [True] * len(words)
 
 
+def _extract_tokens_batch(pipe: Any, texts: list[str]) -> list[tuple[list[str], list[bool]]]:
+    if not texts:
+        return []
+    tokenizer = getattr(pipe, "tokenizer", None)
+    if tokenizer is None:
+        return [
+            (words, [True] * len(words))
+            for words in (t.split() or ["<empty>"] for t in texts)
+        ]
+    try:
+        enc = tokenizer(
+            texts,
+            padding="max_length",
+            max_length=min(getattr(tokenizer, "model_max_length", 77), 256),
+            truncation=True,
+            return_tensors="pt",
+        )
+        batch_ids = enc["input_ids"]
+        if batch_ids.ndim == 1:
+            batch_ids = batch_ids.unsqueeze(0)
+        if batch_ids.shape[0] != len(texts):
+            raise ValueError("Tokenizer batch output size mismatch")
+        special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+        results: list[tuple[list[str], list[bool]]] = []
+        for row in batch_ids:
+            ids = row.tolist()
+            raw_tokens = tokenizer.convert_ids_to_tokens(ids)
+            clean_tokens: list[str] = []
+            valid_mask: list[bool] = []
+            for tid, tok in zip(ids, raw_tokens):
+                tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
+                is_special = tid in special_ids or tok_str in ("", "<|endoftext|>", "<|startoftext|>", "<pad>", "</s>", "<s>")
+                clean_tokens.append(tok_str if tok_str else str(tok))
+                valid_mask.append(not is_special)
+            results.append((clean_tokens, valid_mask))
+        return results
+    except Exception:
+        return [_extract_tokens(pipe, t) for t in texts]
+
+
 @torch.inference_mode()
 def encode_text_embeddings(
     pipe: Any,
@@ -131,6 +171,76 @@ def encode_text_embeddings(
         tokens = tokens[:seq_len]
         valid_mask = valid_mask[:seq_len]
     return embeds.detach(), tokens, valid_mask
+
+
+@torch.inference_mode()
+def encode_text_embeddings_batch(
+    pipe: Any,
+    texts: list[str],
+    device: torch.device | str | None = None,
+    max_batch_size: int = 16,
+) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
+    """
+    Universally encode a list of text strings in bounded chunks across Diffusers pipelines,
+    inspecting `pipe.encode_prompt` once and falling back cleanly to `encode_text_embeddings`
+    if a custom pipeline rejects list prompts or raises a runtime error.
+    """
+    if not texts:
+        return []
+    if not hasattr(pipe, "encode_prompt"):
+        raise ValueError(f"{pipe.__class__.__name__} has no text encoder (encode_prompt).")
+
+    sig = inspect.signature(pipe.encode_prompt).parameters
+    base_kwargs: dict[str, Any] = {}
+    if "device" in sig and device is not None:
+        base_kwargs["device"] = torch.device(device)
+    if "num_images_per_prompt" in sig:
+        base_kwargs["num_images_per_prompt"] = 1
+    if "num_videos_per_prompt" in sig:
+        base_kwargs["num_videos_per_prompt"] = 1
+    if "do_classifier_free_guidance" in sig:
+        base_kwargs["do_classifier_free_guidance"] = False
+    if "max_sequence_length" in sig:
+        default_msl = sig["max_sequence_length"].default
+        if default_msl is inspect.Parameter.empty or default_msl is None:
+            default_msl = 256
+        base_kwargs["max_sequence_length"] = min(256, int(default_msl))
+
+    chunk_size = max(1, int(max_batch_size))
+    results: list[tuple[torch.Tensor, list[str], list[bool]]] = []
+    batched_ok = True
+
+    for start in range(0, len(texts), chunk_size):
+        chunk = texts[start : start + chunk_size]
+        if batched_ok:
+            try:
+                out = pipe.encode_prompt(prompt=chunk, **base_kwargs)
+                embeds = out[0] if isinstance(out, tuple) else out
+                if isinstance(embeds, torch.Tensor) and embeds.ndim == 2 and len(chunk) == 1:
+                    embeds = embeds.unsqueeze(0)
+                if not isinstance(embeds, torch.Tensor) or embeds.ndim != 3 or embeds.shape[0] != len(chunk):
+                    raise RuntimeError(
+                        f"Unexpected batched encode_prompt output shape for batch size {len(chunk)}"
+                    )
+                embeds = embeds.detach()
+                tok_batch = _extract_tokens_batch(pipe, chunk)
+                seq_len = embeds.shape[1]
+                for i, (tokens, valid_mask) in enumerate(tok_batch):
+                    if len(tokens) < seq_len:
+                        tokens = tokens + [""] * (seq_len - len(tokens))
+                        valid_mask = valid_mask + [False] * (seq_len - len(valid_mask))
+                    else:
+                        tokens = tokens[:seq_len]
+                        valid_mask = valid_mask[:seq_len]
+                    results.append((embeds[i : i + 1], tokens, valid_mask))
+                continue
+            except Exception:
+                batched_ok = False
+
+        for text in chunk:
+            results.append(encode_text_embeddings(pipe, text, device=device))
+
+    return results
 
 
 def discover_cross_attn_layers(pipe: Any, text_dim: int | None = None) -> list[CrossAttnLayerInfo]:

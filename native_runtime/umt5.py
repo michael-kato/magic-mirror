@@ -175,7 +175,8 @@ class UMT5Stack(nn.Module):
         if attention_mask is not None and not bool(attention_mask.bool().all()):
             b, s = attention_mask.shape
             mask = torch.zeros((b, 1, 1, s), device=x.device, dtype=x.dtype)
-            mask.masked_fill_(~attention_mask.to(device=x.device, dtype=torch.bool).view(b, 1, 1, s), -1e9)
+            mask_val = torch.finfo(x.dtype).min if x.dtype.is_floating_point else -1e9
+            mask.masked_fill_(~attention_mask.to(device=x.device, dtype=torch.bool).view(b, 1, 1, s), mask_val)
         for blk in self.block:
             x = blk(x, mask=mask)
         return self.final_layer_norm(x)
@@ -246,6 +247,56 @@ class UMT5XXLEncoder(nn.Module):
         if s < max_len:
             out = F.pad(out, (0, 0, 0, max_len - s))
         return out
+
+    @torch.inference_mode()
+    def encode_prompt_batch(
+        self,
+        texts: list[str],
+        max_len: int = 64,
+        device: torch.device | None = None,
+        dtype: torch.dtype = torch.bfloat16,
+        max_batch_size: int = 32,
+    ) -> list[torch.Tensor]:
+        """
+        Encode a batch of prompts -> list of `(s_i, d_model)` active-token embeddings on `device`
+        with `dtype`. Pads each chunk only to the chunk's max active length (capped at `max_len`),
+        passes a boolean `attention_mask` to prevent pad leakage in self-attention, and masks out
+        padded positions before returning per-phrase active slices.
+        """
+        if not texts:
+            return []
+        dev = device or torch.device("cpu")
+        if max_len <= 0:
+            return [torch.zeros((0, self.shared.embedding_dim), device=dev, dtype=dtype) for _ in texts]
+        if self.tokenizer is None:
+            raise RuntimeError("UMT5XXLEncoder has no SentencePiece tokenizer loaded.")
+
+        chunk_size = max(1, int(max_batch_size))
+        pad_id = self.tokenizer.pad_token_id
+        emb_dev = self.shared.weight.device
+        results: list[torch.Tensor] = []
+
+        for start in range(0, len(texts), chunk_size):
+            chunk = texts[start : start + chunk_size]
+            id_lists = [self.tokenizer.encode_ids(t, max_len=max_len) for t in chunk]
+            lengths = [len(ids) for ids in id_lists]
+            seq_len = max(lengths)
+
+            ids = torch.full((len(chunk), seq_len), pad_id, dtype=torch.long, device=emb_dev)
+            attention_mask = torch.zeros((len(chunk), seq_len), dtype=torch.bool, device=dev)
+            for i, id_list in enumerate(id_lists):
+                n_tok = len(id_list)
+                ids[i, :n_tok] = torch.tensor(id_list, dtype=torch.long, device=emb_dev)
+                attention_mask[i, :n_tok] = True
+
+            x = self.shared(ids).to(device=dev, dtype=dtype)
+            x = torch.nan_to_num(x)
+            out = self.encoder(x, attention_mask=attention_mask)
+            out = out * attention_mask.unsqueeze(-1).to(dtype=out.dtype)
+            for i, n_tok in enumerate(lengths):
+                results.append(out[i, :n_tok].contiguous())
+
+        return results
 
 
 def find_umt5_path(te_dirs: list[Path], scanned_files: list[Path] | None = None) -> str | None:
