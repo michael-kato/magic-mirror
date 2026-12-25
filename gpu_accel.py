@@ -36,7 +36,17 @@ def configure_torch_backends(torch_mod: Any = None) -> None:
     _TORCH_CONFIGURED = True
 
     try:
-        torch_mod.set_float32_matmul_precision("high")
+        matmul_backend = torch_mod.backends.cuda.matmul
+        use_fp32_precision = hasattr(matmul_backend, "fp32_precision")
+    except Exception:
+        matmul_backend = None
+        use_fp32_precision = False
+
+    try:
+        if use_fp32_precision:
+            matmul_backend.fp32_precision = "tf32"
+        else:
+            torch_mod.set_float32_matmul_precision("high")
     except Exception:
         pass
 
@@ -65,14 +75,16 @@ def configure_torch_backends(torch_mod: Any = None) -> None:
     else:
         # NVIDIA CUDA fast paths (Ampere / Ada / Blackwell Tensor Cores + cuDNN SDPA)
         try:
-            torch_mod.backends.cuda.matmul.allow_tf32 = True
-            torch_mod.backends.cudnn.allow_tf32 = True
+            if use_fp32_precision:
+                torch_mod.backends.cudnn.conv.fp32_precision = "tf32"
+            else:
+                torch_mod.backends.cuda.matmul.allow_tf32 = True
+                torch_mod.backends.cudnn.allow_tf32 = True
             torch_mod.backends.cudnn.benchmark = True
         except Exception:
             pass
         try:
-            if hasattr(torch_mod.backends.cuda, "enable_cudnn_sdp"):
-                torch_mod.backends.cuda.enable_cudnn_sdp(True)
+            torch_mod.backends.cuda.enable_cudnn_sdp(True)
         except Exception:
             pass
 
