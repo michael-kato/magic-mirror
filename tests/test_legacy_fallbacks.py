@@ -169,8 +169,10 @@ class TestViewerDiscoverLocalAssetsFallback(unittest.TestCase):
         cls.viewer_mod = _import_viewer_module()
 
     def _make_dummy_viewer(self, engine: Any) -> Any:
-        dummy = object.__new__(self.viewer_mod.MainWindow)
-        dummy.engine = engine
+        dummy = types.SimpleNamespace(engine=engine)
+        dummy._discover_local_assets = types.MethodType(
+            self.viewer_mod.MainWindow._discover_local_assets, dummy
+        )
         return dummy
 
     def test_uses_engine_list_local_assets_when_available(self) -> None:
