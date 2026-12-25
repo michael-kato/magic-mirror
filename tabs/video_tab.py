@@ -1,4 +1,4 @@
-"""Video Generation Tab — Dedicated temporal diffusion studio (Cosmos-Predict2, Wan 2.x, I2V/T2V)."""
+"""Video Generation Tab — Dedicated temporal diffusion studio (Wan 2.x, I2V/T2V)."""
 from __future__ import annotations
 
 import random
@@ -84,7 +84,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._vid_playing = False
         self._resume_vid_on_activate = False
         self._frame_pixmap_cache: OrderedDict[tuple[int, int], QPixmap] = OrderedDict()
-        self._max_frame_pixmap_cache = 64
+        self._max_frame_pixmap_cache = 96
 
         self._replay_timer = QTimer(self)
         self._replay_timer.setInterval(200)
@@ -216,7 +216,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_fps = QSpinBox()
         self.spin_fps.setAccessibleName("Video frames per second")
         self.spin_fps.setRange(6, 30)
-        self.spin_fps.setValue(16)
+        self.spin_fps.setValue(24)
         self.spin_fps.setFixedWidth(58)
         lbl_fps.setBuddy(self.spin_fps)
 
@@ -228,8 +228,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
         self.combo_res.setCurrentIndex(1)  # default 832 × 480
         self.combo_res.setToolTip(
-            "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride); "
-            "Cosmos 720p needs >=832×480 (13–17f) or 1024×576 (9f)."
+            "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride)."
         )
         self.combo_res.setFixedWidth(116)
         lbl_res.setBuddy(self.combo_res)
@@ -249,7 +248,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_cfg.setAccessibleName("Video guidance scale CFG")
         self.spin_cfg.setRange(0.0, 15.0)
         self.spin_cfg.setSingleStep(0.5)
-        self.spin_cfg.setValue(6.5)
+        self.spin_cfg.setValue(5.0)
         self.spin_cfg.setFixedWidth(66)
         lbl_cfg.setBuddy(self.spin_cfg)
 
@@ -258,13 +257,6 @@ class VideoGenTab(BaseWorkspaceTab):
         self.chk_half_step.setChecked(True)
         self.chk_half_step.setToolTip(
             "Lossless live preview: shows the positive-pass preview halfway through each full CFG step."
-        )
-        self.chk_teacache = QCheckBox("LiteCa Cache (Exp)")
-        self.chk_teacache.setAccessibleName("Enable experimental LiteCa video cache")
-        self.chk_teacache.setChecked(False)
-        self.chk_teacache.setToolTip(
-            "Experimental opt-in speed cache (OFF by default for maximum quality & motion fidelity). "
-            "Low-rank AdaLN gate caching + online TTC (~160 MB cache VRAM)."
         )
 
         vrow.addWidget(lbl_fr)
@@ -278,7 +270,6 @@ class VideoGenTab(BaseWorkspaceTab):
         vrow.addWidget(lbl_cfg)
         vrow.addWidget(self.spin_cfg)
         vrow.addWidget(self.chk_half_step)
-        vrow.addWidget(self.chk_teacache)
         vrow.addStretch(1)
         p_outer.addLayout(vrow)
 
@@ -323,6 +314,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.workspace_splitter.setHandleWidth(6)
 
         self.tile = PictureTile(0, placeholder="Your live video frames will stream & loop here")
+        self.tile.set_scale_cache_capacity(self._max_frame_pixmap_cache)
 
         self.insights_drawer = ModelInsightsDrawer()
         self.insights_drawer.setVisible(False)
@@ -429,11 +421,11 @@ class VideoGenTab(BaseWorkspaceTab):
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
 
-        self.combo_liteca_mode = QComboBox()
-        self.combo_liteca_mode.setAccessibleName("Video LiteCa caching mode")
-        self.combo_liteca_mode.addItem("LiteCa Balanced (K=2)", "balanced")
-        self.combo_liteca_mode.addItem("LiteCa Fast (K=2, 2× skip)", "fast")
-        self.combo_liteca_mode.setToolTip("Select LiteCa caching aggressiveness when LiteCa Cache is enabled.")
+        self.combo_decoder = QComboBox()
+        self.combo_decoder.setAccessibleName("Video preview decoder selector")
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", "latent_rgb")
+        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
+        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
 
         lbl_seed = QLabel("Seed")
         lbl_seed.setBuddy(self.spin_seed)
@@ -443,8 +435,8 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_te.setBuddy(self.combo_te)
         lbl_vae = QLabel("VAE")
         lbl_vae.setBuddy(self.combo_vae)
-        lbl_liteca = QLabel("LiteCa Mode")
-        lbl_liteca.setBuddy(self.combo_liteca_mode)
+        lbl_decoder = QLabel("Decoder")
+        lbl_decoder.setBuddy(self.combo_decoder)
 
         dl.addWidget(lbl_seed, 0, 0)
         dl.addWidget(self.spin_seed, 0, 1)
@@ -455,8 +447,8 @@ class VideoGenTab(BaseWorkspaceTab):
         dl.addWidget(self.combo_te, 1, 1, 1, 2)
         dl.addWidget(lbl_vae, 1, 3)
         dl.addWidget(self.combo_vae, 1, 4, 1, 2)
-        dl.addWidget(lbl_liteca, 2, 0)
-        dl.addWidget(self.combo_liteca_mode, 2, 1, 1, 2)
+        dl.addWidget(lbl_decoder, 2, 0)
+        dl.addWidget(self.combo_decoder, 2, 1, 1, 2)
         root.addWidget(self.drawer)
 
         tab_chain = (
@@ -478,7 +470,6 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps,
             self.spin_cfg,
             self.chk_half_step,
-            self.chk_teacache,
             self.btn_pick_i2v,
             self.btn_grab_img,
             self.btn_clear_i2v,
@@ -493,7 +484,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.combo_neg_preset,
             self.combo_te,
             self.combo_vae,
-            self.combo_liteca_mode,
+            self.combo_decoder,
         )
         for first, second in zip(tab_chain, tab_chain[1:]):
             self.setTabOrder(first, second)
@@ -501,6 +492,16 @@ class VideoGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Auto-select Tiny CPU decode on GPU-less devices."""
+        if not status.get("cpu_decode_default"):
+            return
+        idx = self.combo_decoder.findData("tiny_cpu")
+        if idx >= 0:
+            self.combo_decoder.blockSignals(True)
+            self.combo_decoder.setCurrentIndex(idx)
+            self.combo_decoder.blockSignals(False)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
         prev_mid = self.selected_model_id()
@@ -578,6 +579,13 @@ class VideoGenTab(BaseWorkspaceTab):
             return self.edit_custom_model.text().strip()
         return data
 
+    def select_model_by_id(self, model_id: str) -> bool:
+        idx = self.combo_model.findData(model_id)
+        if idx >= 0:
+            self.combo_model.setCurrentIndex(idx)
+            return True
+        return False
+
     def allow_online_download(self) -> bool:
         if not self.chk_online_presets.isChecked():
             return False
@@ -641,6 +649,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self._stop_replay()
             self._stop_vid()
             self._frame_pixmap_cache.clear()
+            self._max_frame_pixmap_cache = 96
+            self.tile.clear_scale_cache()
+            self.tile.set_scale_cache_capacity(self._max_frame_pixmap_cache)
             self._active_run_id = ev["run_id"]
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
             self._history = []
@@ -673,17 +684,15 @@ class VideoGenTab(BaseWorkspaceTab):
         self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
-        family = str(preset.get("family", "cosmos_video"))
+        family = str(preset.get("family", "wan"))
         fam_presets = get_family_presets(family)
         if preset:
             self.spin_frames.setValue(int(preset.get("default_frames", 25)))
-            self.spin_fps.setValue(int(preset.get("default_fps", 16)))
+            self.spin_fps.setValue(int(preset.get("default_fps", 24)))
             self.spin_steps.setValue(int(preset.get("default_steps", 24)))
-            self.spin_cfg.setValue(float(preset.get("default_cfg", 6.5)))
-            if "default_teacache" in preset:
-                self.chk_teacache.setChecked(bool(preset["default_teacache"]))
-            dw = int(preset.get("default_width", 640))
-            dh = int(preset.get("default_height", 384))
+            self.spin_cfg.setValue(float(preset.get("default_cfg", 5.0)))
+            dw = int(preset.get("default_width", 832))
+            dh = int(preset.get("default_height", 480))
             for i in range(self.combo_res.count()):
                 if self.combo_res.itemData(i) == (dw, dh):
                     self.combo_res.setCurrentIndex(i)
@@ -713,9 +722,9 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _show_motion_presets_menu(self) -> None:
         mid = self.selected_model_id()
-        family = str((self._preset_by_id.get(mid) or {}).get("family", "cosmos_video"))
+        family = str((self._preset_by_id.get(mid) or {}).get("family", "wan"))
         fam_presets = get_family_presets(family)
-        m_list = fam_presets.get("motion_presets") or get_family_presets("cosmos_video")["motion_presets"]
+        m_list = fam_presets.get("motion_presets") or get_family_presets("wan")["motion_presets"]
         menu = QMenu(self)
         for label, cfg in m_list:
             act = menu.addAction(label)
@@ -736,8 +745,6 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps.setValue(int(cfg["steps"]))
         if "cfg" in cfg:
             self.spin_cfg.setValue(float(cfg["cfg"]))
-        if "teacache" in cfg:
-            self.chk_teacache.setChecked(bool(cfg["teacache"]))
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
 
     def _on_browse_model(self) -> None:
@@ -782,7 +789,9 @@ class VideoGenTab(BaseWorkspaceTab):
         if not self.edit_prompt.text().strip() and self._input_pil is None:
             self.edit_prompt.setFocus()
             return
-        w, h = self.combo_res.currentData() or (640, 384)
+        w, h = self.combo_res.currentData() or (832, 480)
+        mid = self.selected_model_id()
+        preset = self._preset_by_id.get(mid) or {}
         kw = {
             "run_id": uuid.uuid4().hex[:10],
             "prompt": self.edit_prompt.text().strip(),
@@ -795,17 +804,17 @@ class VideoGenTab(BaseWorkspaceTab):
             "num_frames": int(self.spin_frames.value()),
             "fps": int(self.spin_fps.value()),
             "seed": int(self.spin_seed.value()),
-            "preview_decoder": "latent_rgb",
+            "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
             "preview_stage": "x0",
-            "scheduler": "res_multistep",
-            "model_id": self.selected_model_id(),
+            "scheduler": str(preset.get("default_scheduler") or "euler"),
+            "model_id": mid,
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self._input_pil,
             "capture_spatial_attn": False,
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
-            "teacache": bool(self.chk_teacache.isChecked()),
-            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
+            "teacache": False,
+            "liteca_mode": "off",
             "crisp_stages": True,
         }
         self.generate_requested.emit(kw)
@@ -868,6 +877,30 @@ class VideoGenTab(BaseWorkspaceTab):
         self.append_prompt(text)
         self.toast_requested.emit("Appended insight tags to prompt")
 
+    def _ensure_frame_cache_capacity(self, num_frames: int) -> None:
+        cap = max(96, int(num_frames))
+        if self._max_frame_pixmap_cache < cap:
+            self._max_frame_pixmap_cache = cap
+        self.tile.set_scale_cache_capacity(self._max_frame_pixmap_cache)
+
+    def _render_video_frame(self, idx: int, rec: dict[str, Any], frames: list[Image.Image]) -> None:
+        n_f = len(frames)
+        if n_f <= 0:
+            return
+        self._ensure_frame_cache_capacity(n_f)
+        fi = max(0, min(self._vid_frame_idx, n_f - 1))
+        caption = f"Frame {fi + 1}/{n_f}"
+        self.lbl_vid.setText(caption)
+        key = (idx, fi)
+        pix = self._frame_pixmap_cache.get(key)
+        if pix is None:
+            pix = pil_to_qpixmap(frames[fi])
+            self._cache_frame_pixmap(key, pix, min_capacity=n_f)
+        else:
+            self._frame_pixmap_cache.move_to_end(key)
+        is_live = str(rec.get("stage", "")) not in ("final",)
+        self.tile.set_pixmap(pix, caption, fast_scale=is_live, morph=False)
+
     def _render_step(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._history):
             return
@@ -889,17 +922,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self.slider_vid.blockSignals(True)
             self.slider_vid.setRange(0, max(0, n_f - 1))
             self.slider_vid.blockSignals(False)
-            fi = min(self._vid_frame_idx, max(0, n_f - 1))
-            self.lbl_vid.setText(f"Frame {fi + 1}/{n_f}")
-            key = (idx, fi)
-            pix = self._frame_pixmap_cache.get(key)
-            if pix is None:
-                pix = pil_to_qpixmap(frames[fi])
-                self._cache_frame_pixmap(key, pix)
-            else:
-                self._frame_pixmap_cache.move_to_end(key)
             self.tile.set_progress(prog)
-            self.tile.set_pixmap(pix, f"Frame {fi + 1}/{n_f}", fast_scale=is_live, morph=False)
+            self._render_video_frame(idx, rec, frames)
         else:
             imgs = rec.get("pil_images") or []
             if imgs:
@@ -913,7 +937,10 @@ class VideoGenTab(BaseWorkspaceTab):
                 self.tile.set_progress(prog)
                 self.tile.set_pixmap(pix, "", fast_scale=is_live, morph=False)
 
-    def _cache_frame_pixmap(self, key: tuple[int, int], pix: QPixmap) -> None:
+    def _cache_frame_pixmap(self, key: tuple[int, int], pix: QPixmap, *, min_capacity: int = 96) -> None:
+        cap = max(96, int(min_capacity))
+        if self._max_frame_pixmap_cache < cap:
+            self._max_frame_pixmap_cache = cap
         self._frame_pixmap_cache[key] = pix
         self._frame_pixmap_cache.move_to_end(key)
         while len(self._frame_pixmap_cache) > self._max_frame_pixmap_cache:
@@ -947,19 +974,27 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _on_vid_scrub(self, fi: int) -> None:
         self._vid_frame_idx = fi
-        self._render_step(self._step_idx)
+        if self._step_idx < 0 or self._step_idx >= len(self._history):
+            return
+        rec = self._history[self._step_idx]
+        vids = rec.get("pil_videos") or []
+        if not vids or not vids[0]:
+            return
+        self._render_video_frame(self._step_idx, rec, vids[0])
 
     def _on_vid_tick(self) -> None:
         if self._step_idx < 0 or self._step_idx >= len(self._history):
             return
-        vids = self._history[self._step_idx].get("pil_videos") or []
+        rec = self._history[self._step_idx]
+        vids = rec.get("pil_videos") or []
         if not vids or not vids[0]:
             return
-        self._vid_frame_idx = (self._vid_frame_idx + 1) % len(vids[0])
+        frames = vids[0]
+        self._vid_frame_idx = (self._vid_frame_idx + 1) % len(frames)
         self.slider_vid.blockSignals(True)
         self.slider_vid.setValue(self._vid_frame_idx)
         self.slider_vid.blockSignals(False)
-        self._render_step(self._step_idx)
+        self._render_video_frame(self._step_idx, rec, frames)
 
     def _on_step_scrub(self, idx: int) -> None:
         self._stop_replay()

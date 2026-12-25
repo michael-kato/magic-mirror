@@ -1,6 +1,6 @@
 """
 LiteCa: Low-Rank AdaLN Gate Feature Caching + Online Test-Time Correction (TTC)
-for Cosmos Image DiT and Cosmos-Predict2 Video2World DiT.
+for Cosmos Image DiT.
 
 Reference: "LiteCa: Memory-Efficient Feature Caching for Diffusion Acceleration"
 (arXiv:2612.06318 / github.com/samynhn/LiteCa).
@@ -29,8 +29,9 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 import torch
 
@@ -58,7 +59,7 @@ class LiteCaConfig:
         *,
         is_video: bool = False,
         rank: int | None = None,
-    ) -> "LiteCaConfig":
+    ) -> LiteCaConfig:
         m = str(mode or "balanced").strip().lower()
         if m in ("fast", "aggressive", "2x"):
             return cls(
@@ -230,9 +231,9 @@ class LiteCaSchedule:
         keep_gate_mean: bool = False,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> "LiteCaSchedule":
+    ) -> LiteCaSchedule:
         """
-        Precompute rank-K AdaLN gate SVD for a CosmosImageDiT or CosmosPredict2VideoDiT.
+        Precompute rank-K AdaLN gate SVD for a CosmosImageDiT.
         Evaluates only t_embedder + adaln_modulation_* linear layers (zero attention/MLP FLOPs).
         """
         t0 = time.perf_counter()
