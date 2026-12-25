@@ -94,8 +94,12 @@ class ModelViewerTab(BaseWorkspaceTab):
         lbl_view = QLabel("View")
         lbl_view.setObjectName("MutedText")
         self.btn_sub_3d = QPushButton("3D Atlas")
+        self.btn_sub_3d.setAccessibleName("Switch to 3D Atlas view")
         self.btn_sub_xray = QPushButton("2D Brain X-Ray")
+        self.btn_sub_xray.setAccessibleName("Switch to 2D Brain X-Ray view")
         self.btn_sub_dict = QPushButton("Model Dictionary")
+        self.btn_sub_dict.setAccessibleName("Switch to Model Dictionary view")
+        lbl_view.setBuddy(self.btn_sub_3d)
         self._subview_grp = QButtonGroup(self)
         self._subview_grp.setExclusive(True)
         for idx, b in enumerate((self.btn_sub_3d, self.btn_sub_xray, self.btn_sub_dict)):
@@ -131,8 +135,11 @@ class ModelViewerTab(BaseWorkspaceTab):
         row1.setSpacing(6)
 
         self.btn_mode_embed = QPushButton("Embedding Space")
+        self.btn_mode_embed.setAccessibleName("Show 3D embedding space mode")
         self.btn_mode_nbr = QPushButton("Neighborhood")
+        self.btn_mode_nbr.setAccessibleName("Show search-centered neighborhood mode")
         self.btn_mode_layers = QPushButton("3D Layers")
+        self.btn_mode_layers.setAccessibleName("Show 3D attention layers mode")
         self._mode_grp = QButtonGroup(self)
         self._mode_grp.setExclusive(True)
         for b in (self.btn_mode_embed, self.btn_mode_nbr, self.btn_mode_layers):
@@ -146,15 +153,18 @@ class ModelViewerTab(BaseWorkspaceTab):
 
         self.edit_search = QLineEdit()
         self.edit_search.setObjectName("Search3D")
+        self.edit_search.setAccessibleName("Word search heatmap query")
         self.edit_search.setPlaceholderText("Word search heatmap (e.g. ocean, volcano, neon, cyberpunk, watercolor)…")
         self.edit_search.textChanged.connect(self._on_search_typed)
         self.edit_search.returnPressed.connect(self._on_search_submit)
 
         self.btn_search = QPushButton("Heat Search")
         self.btn_search.setObjectName("PrimaryBtn")
+        self.btn_search.setAccessibleName("Run heatmap word search")
         self.btn_search.clicked.connect(self._on_search_submit)
 
         self.combo_heat_mode = QComboBox()
+        self.combo_heat_mode.setAccessibleName("Heatmap scoring mode")
         self.combo_heat_mode.addItem("Heat: Text + Weights", "combined")
         self.combo_heat_mode.addItem("Heat: Text Embeddings", "text")
         self.combo_heat_mode.addItem("Heat: Weight Energy", "weights")
@@ -163,6 +173,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
         self.btn_scan = QPushButton("Scan Model")
         self.btn_scan.setObjectName("TealBtn")
+        self.btn_scan.setAccessibleName("Scan loaded model embeddings and weights")
         self.btn_scan.setToolTip("Encode concept embeddings & measure denoiser weights for the loaded model")
         self.btn_scan.clicked.connect(self.scan_requested.emit)
 
@@ -181,11 +192,13 @@ class ModelViewerTab(BaseWorkspaceTab):
 
         self.btn_probe = QPushButton("◎ Probe Space")
         self.btn_probe.setObjectName("ChipBtn")
+        self.btn_probe.setAccessibleName("Toggle 3D embedding space probe mode")
         self.btn_probe.setCheckable(True)
         self.btn_probe.setToolTip("Click empty 3D space between words to interpolate embeddings and preview what lives there")
         self.btn_probe.toggled.connect(self._on_probe_toggled)
 
         self.chk_auto_resolve = QCheckBox("Auto-Resolve Visible Cards")
+        self.chk_auto_resolve.setAccessibleName("Auto-resolve visible 3D image cards")
         self.chk_auto_resolve.setChecked(False)
         self.chk_auto_resolve.setToolTip(
             "When enabled (and GPU headroom is healthy), automatically resolves visible heatmap nodes into 3D cards after orbiting"
@@ -193,27 +206,33 @@ class ModelViewerTab(BaseWorkspaceTab):
 
         self.btn_resolve_visible = QPushButton("Resolve Visible (4)")
         self.btn_resolve_visible.setObjectName("GhostBtn")
+        self.btn_resolve_visible.setAccessibleName("Resolve 4 hottest visible nodes")
         self.btn_resolve_visible.setToolTip("Generate fast visual glimpses for the 4 hottest unresolved nodes currently in view")
         self.btn_resolve_visible.clicked.connect(lambda: self._request_resolve_visible(limit=4, is_background=False))
 
         self.chk_billboards = QCheckBox("3D Image Cards")
+        self.chk_billboards.setAccessibleName("Show 3D image cards")
         self.chk_billboards.setChecked(True)
         self.chk_billboards.toggled.connect(self._on_billboards_toggled)
 
         self.chk_autorot = QCheckBox("Orbit")
+        self.chk_autorot.setAccessibleName("Auto-orbit 3D camera")
         self.chk_autorot.setChecked(True)
         self.chk_autorot.toggled.connect(self._on_autorot_toggled)
 
         lbl_csz = QLabel("Card Size")
         lbl_csz.setObjectName("MutedText")
         self.slider_card_sz = QSlider(Qt.Orientation.Horizontal)
+        self.slider_card_sz.setAccessibleName("3D image card size")
         self.slider_card_sz.setRange(60, 180)
         self.slider_card_sz.setValue(105)
         self.slider_card_sz.setFixedWidth(90)
         self.slider_card_sz.valueChanged.connect(self._on_card_size_changed)
+        lbl_csz.setBuddy(self.slider_card_sz)
 
         self.btn_reset_cam = QPushButton("↺ Reset View")
         self.btn_reset_cam.setObjectName("GhostBtn")
+        self.btn_reset_cam.setAccessibleName("Reset 3D camera view")
         self.btn_reset_cam.clicked.connect(lambda: self.canvas.reset_camera())
 
         self.lbl_atlas_stats = QLabel("Load a model and click Scan Model to map embeddings in 3D")
@@ -332,11 +351,13 @@ class ModelViewerTab(BaseWorkspaceTab):
         act1.setSpacing(6)
         self.btn_resolve_one = QPushButton("Preview Glimpse")
         self.btn_resolve_one.setObjectName("TealBtn")
+        self.btn_resolve_one.setAccessibleName("Preview glimpse for selected node")
         self.btn_resolve_one.setEnabled(False)
         self.btn_resolve_one.clicked.connect(lambda: self._resolve_selected("glimpse"))
 
         self.btn_refine_crisp = QPushButton("Refine Crisp")
         self.btn_refine_crisp.setObjectName("PrimaryBtn")
+        self.btn_refine_crisp.setAccessibleName("Refine crisp snippet for selected node")
         self.btn_refine_crisp.setEnabled(False)
         self.btn_refine_crisp.clicked.connect(lambda: self._resolve_selected("crisp"))
         act1.addWidget(self.btn_resolve_one, 1)
@@ -347,16 +368,19 @@ class ModelViewerTab(BaseWorkspaceTab):
         act2.setSpacing(6)
         self.btn_send_img = QPushButton("→ Image Gen")
         self.btn_send_img.setObjectName("GhostBtn")
+        self.btn_send_img.setAccessibleName("Send selected concept to Image Gen")
         self.btn_send_img.setEnabled(False)
         self.btn_send_img.clicked.connect(self._on_send_image)
 
         self.btn_send_vid = QPushButton("→ Video Gen")
         self.btn_send_vid.setObjectName("GhostBtn")
+        self.btn_send_vid.setAccessibleName("Send selected concept to Video Gen")
         self.btn_send_vid.setEnabled(False)
         self.btn_send_vid.clicked.connect(self._on_send_video)
 
         self.btn_erase = QPushButton("Erase")
         self.btn_erase.setObjectName("EraseBtn")
+        self.btn_erase.setAccessibleName("Erase selected concept from model")
         self.btn_erase.setEnabled(False)
         self.btn_erase.clicked.connect(self._on_erase_clicked)
         act2.addWidget(self.btn_send_img, 1)
@@ -369,10 +393,12 @@ class ModelViewerTab(BaseWorkspaceTab):
         head_row.setSpacing(6)
         self.btn_fade_head = QPushButton("Fade Head (20%)")
         self.btn_fade_head.setObjectName("GhostBtn")
+        self.btn_fade_head.setAccessibleName("Fade selected attention head by 20 percent")
         self.btn_fade_head.setVisible(False)
         self.btn_fade_head.clicked.connect(self._on_fade_head)
         self.btn_restore_head = QPushButton("Restore Head")
         self.btn_restore_head.setObjectName("GhostBtn")
+        self.btn_restore_head.setAccessibleName("Restore selected attention head")
         self.btn_restore_head.setVisible(False)
         self.btn_restore_head.clicked.connect(self._on_restore_head)
         head_row.addWidget(self.btn_fade_head, 1)
@@ -385,6 +411,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_nbr_title.setObjectName("SectionTitle")
         self.btn_clear_snips = QPushButton("Clear Cards")
         self.btn_clear_snips.setObjectName("GhostBtn")
+        self.btn_clear_snips.setAccessibleName("Clear cached 3D image snippet cards")
         self.btn_clear_snips.setToolTip("Clear cached image snippets for the current model")
         self.btn_clear_snips.clicked.connect(self._on_clear_model_snippets)
         nbr_hdr.addWidget(self.lbl_nbr_title)
@@ -393,6 +420,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         sl.addLayout(nbr_hdr)
 
         self.list_matches = QListWidget()
+        self.list_matches.setAccessibleName("Hottest concepts and nearest neighbors list")
+        self.lbl_nbr_title.setBuddy(self.list_matches)
         self.list_matches.itemClicked.connect(self._on_match_clicked)
         sl.addWidget(self.list_matches, 1)
 
@@ -405,6 +434,37 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.subview_stack.addWidget(self._build_subview_xray())
         self.subview_stack.addWidget(self._build_subview_model_dictionary())
         root.addWidget(self.subview_stack, 1)
+
+        tab_chain = (
+            self.btn_sub_3d,
+            self.btn_sub_xray,
+            self.btn_sub_dict,
+            self.btn_mode_embed,
+            self.btn_mode_nbr,
+            self.btn_mode_layers,
+            self.edit_search,
+            self.btn_search,
+            self.combo_heat_mode,
+            self.btn_scan,
+            self.btn_probe,
+            self.chk_auto_resolve,
+            self.btn_resolve_visible,
+            self.chk_billboards,
+            self.chk_autorot,
+            self.slider_card_sz,
+            self.btn_reset_cam,
+            self.btn_resolve_one,
+            self.btn_refine_crisp,
+            self.btn_send_img,
+            self.btn_send_vid,
+            self.btn_erase,
+            self.btn_fade_head,
+            self.btn_restore_head,
+            self.btn_clear_snips,
+            self.list_matches,
+        )
+        for first, second in zip(tab_chain, tab_chain[1:]):
+            self.setTabOrder(first, second)
 
     def _switch_subview(self, idx: int) -> None:
         if 0 <= idx < self.subview_stack.count():
@@ -424,20 +484,28 @@ class ModelViewerTab(BaseWorkspaceTab):
         form.setSpacing(6)
 
         self.edit_xray_word = QLineEdit()
+        self.edit_xray_word.setAccessibleName("X-Ray concept search word")
         self.edit_xray_word.setPlaceholderText("Concept to search (e.g. watermark, green, hat)")
         self.edit_xray_word.returnPressed.connect(self._on_scan_xray_clicked)
 
         self.edit_xray_base = QLineEdit()
+        self.edit_xray_base.setAccessibleName("X-Ray baseline comparison word")
         self.edit_xray_base.setPlaceholderText("Baseline word (blank = neutral/empty)")
 
         self.btn_xray_scan = QPushButton("Scan X-Ray")
         self.btn_xray_scan.setObjectName("PrimaryBtn")
+        self.btn_xray_scan.setAccessibleName("Scan 2D Brain X-Ray heatmap")
         self.btn_xray_scan.clicked.connect(self._on_scan_xray_clicked)
 
-        form.addWidget(QLabel("Concept"), 0, 0)
+        lbl_concept = QLabel("Concept")
+        lbl_concept.setBuddy(self.edit_xray_word)
+        lbl_baseline = QLabel("Baseline")
+        lbl_baseline.setBuddy(self.edit_xray_base)
+
+        form.addWidget(lbl_concept, 0, 0)
         form.addWidget(self.edit_xray_word, 0, 1)
         form.addWidget(self.btn_xray_scan, 0, 2)
-        form.addWidget(QLabel("Baseline"), 1, 0)
+        form.addWidget(lbl_baseline, 1, 0)
         form.addWidget(self.edit_xray_base, 1, 1, 1, 2)
         lay.addWidget(top_card)
 
@@ -489,20 +557,24 @@ class ModelViewerTab(BaseWorkspaceTab):
         row_brush = QHBoxLayout()
         self.lbl_brush_scale = QLabel("Brush Target Scale: 0.20")
         self.slider_brush_scale = QSlider(Qt.Orientation.Horizontal)
+        self.slider_brush_scale.setAccessibleName("X-Ray brush target scale")
         self.slider_brush_scale.setRange(0, 100)
         self.slider_brush_scale.setValue(20)
         self.slider_brush_scale.valueChanged.connect(self._on_brush_scale_changed)
+        self.lbl_brush_scale.setBuddy(self.slider_brush_scale)
         row_brush.addWidget(self.lbl_brush_scale)
         row_brush.addWidget(self.slider_brush_scale, 1)
         sb.addLayout(row_brush)
 
         row_mode = QHBoxLayout()
         self.combo_dampen_mode = QComboBox()
+        self.combo_dampen_mode.setAccessibleName("Region dampening mode")
         self.combo_dampen_mode.addItem("Smooth to Neighbors", "neighbors")
         self.combo_dampen_mode.addItem("Zero", "zero")
         self.combo_dampen_mode.currentIndexChanged.connect(self._on_dampen_settings_changed)
 
         self.chk_dampen_enabled = QCheckBox("Region Dampening")
+        self.chk_dampen_enabled.setAccessibleName("Enable region dampening")
         self.chk_dampen_enabled.setChecked(True)
         self.chk_dampen_enabled.toggled.connect(self._on_dampen_settings_changed)
 
@@ -512,6 +584,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
         row_auto = QHBoxLayout()
         self.spin_auto_pct = QSpinBox()
+        self.spin_auto_pct.setAccessibleName("Auto-shrink top percentage")
         self.spin_auto_pct.setRange(5, 50)
         self.spin_auto_pct.setValue(12)
         self.spin_auto_pct.setPrefix("Top ")
@@ -520,10 +593,12 @@ class ModelViewerTab(BaseWorkspaceTab):
 
         self.btn_auto_shrink = QPushButton("Auto-Shrink Top %")
         self.btn_auto_shrink.setObjectName("TealBtn")
+        self.btn_auto_shrink.setAccessibleName("Auto-shrink top percentage of regions")
         self.btn_auto_shrink.clicked.connect(self._on_auto_shrink_clicked)
 
         self.btn_reset_regions = QPushButton("Reset All")
         self.btn_reset_regions.setObjectName("GhostBtn")
+        self.btn_reset_regions.setAccessibleName("Reset all sculpted regions")
         self.btn_reset_regions.clicked.connect(self._on_reset_regions_clicked)
 
         row_auto.addWidget(self.spin_auto_pct)
@@ -541,6 +616,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         rl.addWidget(lbl_top)
 
         self.list_top_regions = QListWidget()
+        self.list_top_regions.setAccessibleName("Top 6 hottest X-Ray regions list")
+        lbl_top.setBuddy(self.list_top_regions)
         self.list_top_regions.itemClicked.connect(self._on_top_region_clicked)
         rl.addWidget(self.list_top_regions, 1)
 
@@ -550,6 +627,20 @@ class ModelViewerTab(BaseWorkspaceTab):
         splitter.addWidget(right_panel)
         splitter.setSizes([860, 440])
         lay.addWidget(splitter, 1)
+        xray_chain = (
+            self.edit_xray_word,
+            self.btn_xray_scan,
+            self.edit_xray_base,
+            self.slider_brush_scale,
+            self.combo_dampen_mode,
+            self.chk_dampen_enabled,
+            self.spin_auto_pct,
+            self.btn_auto_shrink,
+            self.btn_reset_regions,
+            self.list_top_regions,
+        )
+        for first, second in zip(xray_chain, xray_chain[1:]):
+            page.setTabOrder(first, second)
         return page
 
     def _build_subview_model_dictionary(self) -> QWidget:
@@ -576,14 +667,17 @@ class ModelViewerTab(BaseWorkspaceTab):
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
         self.combo_dict_mode = QComboBox()
+        self.combo_dict_mode.setAccessibleName("Model dictionary decoding mode")
         self.combo_dict_mode.addItem("Concept Atlas (Text Space)", "concept_atlas")
         self.combo_dict_mode.addItem("Native Token Vocab (Raw Tokens)", "raw_vocab")
 
         self.btn_dict_decode = QPushButton("Decode Model")
         self.btn_dict_decode.setObjectName("PrimaryBtn")
+        self.btn_dict_decode.setAccessibleName("Decode model attention weight dictionary")
         self.btn_dict_decode.clicked.connect(self._on_decode_dict_clicked)
 
         self.edit_dict_filter = QLineEdit()
+        self.edit_dict_filter.setAccessibleName("Filter dictionary heads or words")
         self.edit_dict_filter.setPlaceholderText("Filter heads or words (e.g. text, green, B12, watermark)...")
         self.edit_dict_filter.textChanged.connect(self._refresh_dict_list)
 
@@ -601,6 +695,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         splitter.setHandleWidth(7)
 
         self.list_dict_heads = QListWidget()
+        self.list_dict_heads.setAccessibleName("Decoded attention heads list")
         self.list_dict_heads.setMinimumWidth(340)
         self.list_dict_heads.currentRowChanged.connect(self._on_dict_head_selected)
 
@@ -613,6 +708,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_dict_selected.setWordWrap(True)
         self.btn_dict_shrink_head = QPushButton("Shrink Head")
         self.btn_dict_shrink_head.setObjectName("GhostBtn")
+        self.btn_dict_shrink_head.setAccessibleName("Shrink selected dictionary head")
         self.btn_dict_shrink_head.setEnabled(False)
         self.btn_dict_shrink_head.clicked.connect(self._on_dict_shrink_head_clicked)
         hdr_row.addWidget(self.lbl_dict_selected, 1)

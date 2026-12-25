@@ -62,36 +62,53 @@ class SculptTab(BaseWorkspaceTab):
         al.addWidget(hdr, 0, 0, 1, 6)
 
         self.edit_erase = QLineEdit()
+        self.edit_erase.setAccessibleName("Concepts to erase")
         self.edit_erase.setPlaceholderText("Concept(s) to erase (e.g. watermark, text, blurry, fog)")
         self.edit_target = QLineEdit()
+        self.edit_target.setAccessibleName("Smooth toward safe neighbor concept")
         self.edit_target.setPlaceholderText("Optional: smooth toward safe neighbor (leave blank for neutral)")
         self.edit_preserve = QLineEdit()
+        self.edit_preserve.setAccessibleName("Concepts to preserve")
         self.edit_preserve.setPlaceholderText("Optional: lock concepts in place (e.g. face, eyes, sunset)")
 
         self.spin_strength = QDoubleSpinBox()
+        self.spin_strength.setAccessibleName("Suppression rule strength")
         self.spin_strength.setRange(0.1, 1.5)
         self.spin_strength.setSingleStep(0.1)
         self.spin_strength.setValue(1.0)
 
         self.spin_rank = QSpinBox()
+        self.spin_rank.setAccessibleName("Suppression LoRA rank")
         self.spin_rank.setRange(2, 32)
         self.spin_rank.setValue(8)
 
         self.btn_add = QPushButton("Add & Apply Rule")
         self.btn_add.setObjectName("EraseBtn")
+        self.btn_add.setAccessibleName("Add and apply suppression rule")
         self.btn_add.clicked.connect(self._on_add_rule)
 
-        al.addWidget(QLabel("Erase"), 1, 0)
+        lbl_erase = QLabel("Erase")
+        lbl_erase.setBuddy(self.edit_erase)
+        lbl_strength = QLabel("Strength")
+        lbl_strength.setBuddy(self.spin_strength)
+        lbl_target = QLabel("Smooth Toward")
+        lbl_target.setBuddy(self.edit_target)
+        lbl_rank = QLabel("Rank")
+        lbl_rank.setBuddy(self.spin_rank)
+        lbl_preserve = QLabel("Preserve")
+        lbl_preserve.setBuddy(self.edit_preserve)
+
+        al.addWidget(lbl_erase, 1, 0)
         al.addWidget(self.edit_erase, 1, 1, 1, 3)
-        al.addWidget(QLabel("Strength"), 1, 4)
+        al.addWidget(lbl_strength, 1, 4)
         al.addWidget(self.spin_strength, 1, 5)
 
-        al.addWidget(QLabel("Smooth Toward"), 2, 0)
+        al.addWidget(lbl_target, 2, 0)
         al.addWidget(self.edit_target, 2, 1, 1, 3)
-        al.addWidget(QLabel("Rank"), 2, 4)
+        al.addWidget(lbl_rank, 2, 4)
         al.addWidget(self.spin_rank, 2, 5)
 
-        al.addWidget(QLabel("Preserve"), 3, 0)
+        al.addWidget(lbl_preserve, 3, 0)
         al.addWidget(self.edit_preserve, 3, 1, 1, 3)
         al.addWidget(self.btn_add, 3, 4, 1, 2)
         root.addWidget(add_card)
@@ -111,9 +128,11 @@ class SculptTab(BaseWorkspaceTab):
         r_lbl.setObjectName("SectionTitle")
         self.btn_remove_rule = QPushButton("Remove Selected")
         self.btn_remove_rule.setObjectName("GhostBtn")
+        self.btn_remove_rule.setAccessibleName("Remove selected suppression rule")
         self.btn_remove_rule.clicked.connect(self._on_remove_selected)
         self.btn_clear_rules = QPushButton("Clear All")
         self.btn_clear_rules.setObjectName("GhostBtn")
+        self.btn_clear_rules.setAccessibleName("Clear all suppression rules")
         self.btn_clear_rules.clicked.connect(self._on_clear_rules)
         r_hdr.addWidget(r_lbl)
         r_hdr.addStretch(1)
@@ -122,6 +141,8 @@ class SculptTab(BaseWorkspaceTab):
         rl.addLayout(r_hdr)
 
         self.list_rules = QListWidget()
+        self.list_rules.setAccessibleName("Active suppression rules list")
+        r_lbl.setBuddy(self.list_rules)
         rl.addWidget(self.list_rules, 1)
         mid.addWidget(rules_card, 3)
 
@@ -136,6 +157,7 @@ class SculptTab(BaseWorkspaceTab):
         h_lbl.setObjectName("SectionTitle")
         self.btn_reset_heads = QPushButton("Restore All Heads")
         self.btn_reset_heads.setObjectName("GhostBtn")
+        self.btn_reset_heads.setAccessibleName("Restore all faded attention heads")
         self.btn_reset_heads.clicked.connect(self._on_reset_heads)
         h_hdr.addWidget(h_lbl)
         h_hdr.addStretch(1)
@@ -143,6 +165,8 @@ class SculptTab(BaseWorkspaceTab):
         hl.addLayout(h_hdr)
 
         self.list_heads = QListWidget()
+        self.list_heads.setAccessibleName("Faded attention heads list")
+        h_lbl.setBuddy(self.list_heads)
         hl.addWidget(self.list_heads, 1)
         mid.addWidget(heads_card, 2)
 
@@ -159,24 +183,30 @@ class SculptTab(BaseWorkspaceTab):
         self.lbl_scale.setObjectName("MutedText")
         self.lbl_scale.setFixedWidth(168)
         self.slider_scale = QSlider(Qt.Orientation.Horizontal)
+        self.slider_scale.setAccessibleName("Global erase strength percentage")
         self.slider_scale.setRange(0, 150)
         self.slider_scale.setValue(100)
         self.slider_scale.valueChanged.connect(self._on_scale_changed)
+        self.lbl_scale.setBuddy(self.slider_scale)
 
         self.btn_rebuild = QPushButton("Rebuild LoRA")
         self.btn_rebuild.setObjectName("TealBtn")
+        self.btn_rebuild.setAccessibleName("Rebuild Negative LoRA")
         self.btn_rebuild.clicked.connect(self._on_rebuild_clicked)
 
         self.btn_save = QPushButton("Export .safetensors…")
         self.btn_save.setObjectName("PrimaryBtn")
+        self.btn_save.setAccessibleName("Export Negative LoRA safetensors")
         self.btn_save.clicked.connect(self._on_save_clicked)
 
         self.btn_load = QPushButton("Load .safetensors…")
         self.btn_load.setObjectName("GhostBtn")
+        self.btn_load.setAccessibleName("Load Negative LoRA safetensors")
         self.btn_load.clicked.connect(self._on_load_clicked)
 
         self.btn_compare = QPushButton("Compare A/B → Image Tab")
         self.btn_compare.setObjectName("GhostBtn")
+        self.btn_compare.setAccessibleName("Compare A/B in Image Tab")
         self.btn_compare.clicked.connect(self.compare_in_image_requested.emit)
 
         bl.addWidget(self.lbl_scale)
@@ -186,6 +216,27 @@ class SculptTab(BaseWorkspaceTab):
         bl.addWidget(self.btn_save)
         bl.addWidget(self.btn_compare)
         root.addWidget(bar)
+
+        tab_chain = (
+            self.edit_erase,
+            self.spin_strength,
+            self.edit_target,
+            self.spin_rank,
+            self.edit_preserve,
+            self.btn_add,
+            self.btn_remove_rule,
+            self.btn_clear_rules,
+            self.list_rules,
+            self.btn_reset_heads,
+            self.list_heads,
+            self.slider_scale,
+            self.btn_rebuild,
+            self.btn_load,
+            self.btn_save,
+            self.btn_compare,
+        )
+        for first, second in zip(tab_chain, tab_chain[1:]):
+            self.setTabOrder(first, second)
 
     def _has_loaded_model(self) -> bool:
         return getattr(self.engine, "pipe", None) is not None

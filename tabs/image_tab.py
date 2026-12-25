@@ -138,15 +138,19 @@ class ImageGenTab(BaseWorkspaceTab):
         mlbl = QLabel("Image Model")
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
+        self.combo_model.setAccessibleName("Image model selector")
         self.combo_model.setMinimumWidth(240)
         self.combo_model.currentIndexChanged.connect(self._on_model_changed)
+        mlbl.setBuddy(self.combo_model)
 
         self.edit_custom_model = QLineEdit()
+        self.edit_custom_model.setAccessibleName("Custom image model repository ID")
         self.edit_custom_model.setPlaceholderText("owner/repo-id (e.g. black-forest-labs/FLUX.1-schnell)")
         self.edit_custom_model.setVisible(False)
         self.edit_custom_model.setMinimumWidth(200)
 
         self.chk_online_presets = QCheckBox("Online Presets")
+        self.chk_online_presets.setAccessibleName("Enable online image model presets")
         self.chk_online_presets.setChecked(False)
         self.chk_online_presets.setToolTip(
             "Enable HuggingFace model presets and custom repo IDs (disabled by default to keep local-only privacy)"
@@ -155,24 +159,29 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
+        self.btn_load.setAccessibleName("Load selected image model")
         self.btn_load.clicked.connect(self._on_load_clicked)
         self.btn_browse = QPushButton("Browse…")
         self.btn_browse.setObjectName("GhostBtn")
+        self.btn_browse.setAccessibleName("Browse local image model file")
         self.btn_browse.clicked.connect(self._on_browse_model)
 
         self.btn_inpaint_mask = QPushButton("Inpaint Mask")
         self.btn_inpaint_mask.setObjectName("ChipBtn")
+        self.btn_inpaint_mask.setAccessibleName("Toggle inpaint mask painter")
         self.btn_inpaint_mask.setCheckable(True)
         self.btn_inpaint_mask.setToolTip("Toggle interactive inpainting mask painter")
         self.btn_inpaint_mask.toggled.connect(self._toggle_mask_panel)
 
         self.btn_more = QPushButton("More Settings ▾")
         self.btn_more.setObjectName("GhostBtn")
+        self.btn_more.setAccessibleName("Toggle more image settings drawer")
         self.btn_more.setCheckable(True)
         self.btn_more.toggled.connect(self._toggle_drawer)
 
         self.btn_insights = QPushButton("Model Insights")
         self.btn_insights.setObjectName("TealBtn")
+        self.btn_insights.setAccessibleName("Toggle model insights drawer")
         self.btn_insights.setCheckable(True)
         self.btn_insights.setToolTip("Toggle inline Model Insights drawer (checkpoint forensics & prompt probing)")
         self.btn_insights.toggled.connect(self._toggle_insights_drawer)
@@ -192,6 +201,7 @@ class ImageGenTab(BaseWorkspaceTab):
         pl = QHBoxLayout()
         pl.setSpacing(8)
         self.edit_prompt = QLineEdit()
+        self.edit_prompt.setAccessibleName("Image generation prompt")
         self.edit_prompt.setPlaceholderText("What do you want to see? (e.g. bioluminescent jellyfish, volcano, neon alley)")
         self.edit_prompt.returnPressed.connect(self._on_generate_clicked)
         self.edit_prompt.textEdited.connect(self._on_live_input_edited)
@@ -199,33 +209,40 @@ class ImageGenTab(BaseWorkspaceTab):
         grid_lbl = QLabel("Grid")
         grid_lbl.setObjectName("MutedText")
         self.spin_grid = QSpinBox()
+        self.spin_grid.setAccessibleName("Image grid size")
         self.spin_grid.setRange(1, 8)
         self.spin_grid.setValue(1)
         self.spin_grid.setFixedWidth(54)
         self.spin_grid.valueChanged.connect(self._on_grid_changed)
+        grid_lbl.setBuddy(self.spin_grid)
         self.lbl_grid_count = QLabel("1×1 = 1")
         self.lbl_grid_count.setObjectName("MutedText")
         self.lbl_grid_count.setFixedWidth(54)
 
         self.btn_gen = QPushButton("Generate")
         self.btn_gen.setObjectName("PrimaryBtn")
+        self.btn_gen.setAccessibleName("Generate image")
         self.btn_gen.setMinimumWidth(98)
         self.btn_gen.clicked.connect(self._on_generate_clicked)
 
         self.btn_live_mode = QPushButton("⚡ Live")
         self.btn_live_mode.setObjectName("ChipBtn")
+        self.btn_live_mode.setAccessibleName("Toggle live regeneration mode")
         self.btn_live_mode.setCheckable(True)
         self.btn_live_mode.toggled.connect(self._on_live_mode_toggled)
 
         self.btn_lock_seed = QPushButton("🔓 Seed")
         self.btn_lock_seed.setObjectName("ChipBtn")
+        self.btn_lock_seed.setAccessibleName("Lock image seed")
         self.btn_lock_seed.setCheckable(True)
         self.btn_lock_seed.toggled.connect(self._on_lock_seed_toggled)
 
         self.btn_next_seeds = QPushButton("New Random ↻")
+        self.btn_next_seeds.setAccessibleName("Generate with new random seeds")
         self.btn_next_seeds.clicked.connect(self._on_next_seeds)
 
         self.btn_compare = QPushButton("Compare A/B")
+        self.btn_compare.setAccessibleName("Compare original and sculpted image A/B")
         self.btn_compare.setToolTip("Side-by-side: Original vs Sculpted, same random seed (Ctrl+D)")
         self.btn_compare.clicked.connect(self._on_compare_clicked)
 
@@ -247,28 +264,35 @@ class ImageGenTab(BaseWorkspaceTab):
         self.lbl_steps_val.setObjectName("MutedText")
         self.lbl_steps_val.setFixedWidth(68)
         self.slider_steps = QSlider(Qt.Orientation.Horizontal)
+        self.slider_steps.setAccessibleName("Image inference steps slider")
         self.slider_steps.setRange(1, 60)
         self.slider_steps.setValue(24)
         self.slider_steps.valueChanged.connect(self._on_steps_slider_changed)
+        self.lbl_steps_val.setBuddy(self.slider_steps)
 
         self.lbl_cfg_val = QLabel("CFG: 4.5")
         self.lbl_cfg_val.setObjectName("MutedText")
         self.lbl_cfg_val.setFixedWidth(60)
         self.slider_cfg = QSlider(Qt.Orientation.Horizontal)
+        self.slider_cfg.setAccessibleName("Image guidance scale CFG slider")
         self.slider_cfg.setRange(0, 30)
         self.slider_cfg.setValue(9)
         self.slider_cfg.valueChanged.connect(self._on_cfg_slider_changed)
+        self.lbl_cfg_val.setBuddy(self.slider_cfg)
 
         self.lbl_size_val = QLabel("Size: 768")
         self.lbl_size_val.setObjectName("MutedText")
         self.lbl_size_val.setFixedWidth(64)
         self.slider_size = QSlider(Qt.Orientation.Horizontal)
+        self.slider_size.setAccessibleName("Image resolution preset slider")
         self.slider_size.setRange(0, 4)
         self.slider_size.setValue(3)
         self.slider_size.setFixedWidth(96)
         self.slider_size.valueChanged.connect(self._on_size_slider_changed)
+        self.lbl_size_val.setBuddy(self.slider_size)
 
         self.combo_fast_dec = QComboBox()
+        self.combo_fast_dec.setAccessibleName("Live preview decoder mode")
         self.combo_fast_dec.addItem("Fast RGB Stream", "latent_rgb")
         self.combo_fast_dec.addItem("Full VAE (Slower)", "vae")
         self.combo_fast_dec.setFixedWidth(142)
@@ -290,30 +314,37 @@ class ImageGenTab(BaseWorkspaceTab):
         rt_row = QHBoxLayout()
         rt_row.setSpacing(10)
         self.chk_half_step = QCheckBox("½-Step Preview")
+        self.chk_half_step.setAccessibleName("Enable half-step live image preview")
         self.chk_half_step.setChecked(True)
         self.chk_half_step.setToolTip(
             "Lossless live preview: shows the positive-pass preview halfway through each full CFG step "
             "(zero impact on final image quality)."
         )
         self.chk_teacache = QCheckBox("LiteCa Cache (Exp)")
+        self.chk_teacache.setAccessibleName("Enable experimental LiteCa image cache")
         self.chk_teacache.setChecked(False)
         self.chk_teacache.setToolTip(
             "Experimental opt-in speed cache (OFF by default for maximum quality & checkpoint fidelity). "
             "Uses low-rank AdaLN gate caching + online TTC on middle DiT blocks — lock a seed to A/B test."
         )
         self.chk_crisp_stages = QCheckBox("Live Crisp VAE")
+        self.chk_crisp_stages.setAccessibleName("Enable live crisp VAE decoding")
         self.chk_crisp_stages.setChecked(True)
         self.chk_morph = QCheckBox("Sub-steps")
+        self.chk_morph.setAccessibleName("Enable smooth sub-step morphing")
         self.chk_morph.setChecked(True)
 
         self.btn_save_model_cfg = QPushButton("Save for Model")
         self.btn_save_model_cfg.setObjectName("GhostBtn")
+        self.btn_save_model_cfg.setAccessibleName("Save settings for current model")
         self.btn_save_model_cfg.clicked.connect(self._on_save_for_model_clicked)
         self.btn_load_model_cfg = QPushButton("Load Saved")
         self.btn_load_model_cfg.setObjectName("GhostBtn")
+        self.btn_load_model_cfg.setAccessibleName("Load saved settings for current model")
         self.btn_load_model_cfg.clicked.connect(self._on_load_saved_model_cfg_clicked)
         self.btn_presets = QPushButton("Presets ▾")
         self.btn_presets.setObjectName("PresetPill")
+        self.btn_presets.setAccessibleName("Choose image workflow preset")
         self.btn_presets.clicked.connect(self._show_presets_menu)
 
         rt_row.addWidget(self.chk_half_step)
@@ -376,10 +407,12 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.btn_to_vid = QPushButton("→ Video I2V")
         self.btn_to_vid.setObjectName("GhostBtn")
+        self.btn_to_vid.setAccessibleName("Send selected image to Video I2V")
         self.btn_to_vid.clicked.connect(self._on_send_current_to_video)
 
         self.btn_save_img = QPushButton("Save PNG")
         self.btn_save_img.setObjectName("GhostBtn")
+        self.btn_save_img.setAccessibleName("Save selected image as PNG")
         self.btn_save_img.clicked.connect(self.save_png)
 
         wg_row.addWidget(wg_lbl)
@@ -393,8 +426,10 @@ class ImageGenTab(BaseWorkspaceTab):
         tl_row.setSpacing(8)
         self.btn_replay = QPushButton("▶ Replay")
         self.btn_replay.setObjectName("GhostBtn")
+        self.btn_replay.setAccessibleName("Replay image diffusion steps")
         self.btn_replay.clicked.connect(self.toggle_replay)
         self.slider_step = QSlider(Qt.Orientation.Horizontal)
+        self.slider_step.setAccessibleName("Image diffusion step scrubber")
         self.slider_step.setRange(0, 0)
         self.slider_step.valueChanged.connect(self._on_step_scrub)
         self.lbl_step = QLabel("Step 0/0")
@@ -415,31 +450,38 @@ class ImageGenTab(BaseWorkspaceTab):
         dl.setSpacing(8)
 
         self.spin_steps = QSpinBox()
+        self.spin_steps.setAccessibleName("Exact image inference steps")
         self.spin_steps.setRange(1, 80)
         self.spin_steps.setValue(24)
         self.spin_cfg = QDoubleSpinBox()
+        self.spin_cfg.setAccessibleName("Exact image guidance scale CFG")
         self.spin_cfg.setRange(0.0, 16.0)
         self.spin_cfg.setSingleStep(0.5)
         self.spin_cfg.setValue(4.5)
         self.spin_seed = QSpinBox()
+        self.spin_seed.setAccessibleName("Image generation seed")
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
 
         self.combo_res = QComboBox()
+        self.combo_res.setAccessibleName("Exact image resolution")
         for w, h in ((512, 512), (640, 384), (704, 480), (768, 768), (832, 480), (1024, 1024), (256, 256)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
 
         self.combo_stage = QComboBox()
+        self.combo_stage.setAccessibleName("Live preview stage")
         self.combo_stage.addItem("Predicted Image (smooth)", "x0")
         self.combo_stage.addItem("Raw Noise Clearing", "xt")
 
         self.combo_decoder = QComboBox()
+        self.combo_decoder.setAccessibleName("Image preview decoder")
         self.combo_decoder.addItem("Fast Preview (Latent RGB)", "latent_rgb")
         self.combo_decoder.addItem("Crisp Preview (TAESD)", "taesd")
         self.combo_decoder.addItem("Full VAE (Exact)", "vae")
 
         self.combo_sampler = QComboBox()
+        self.combo_sampler.setAccessibleName("Image diffusion sampler")
         self.combo_sampler.addItem("Euler · simple (Default)", "euler")
         self.combo_sampler.addItem("Euler a", "euler_a")
         self.combo_sampler.addItem("ER-SDE · simple", "er_sde")
@@ -447,59 +489,88 @@ class ImageGenTab(BaseWorkspaceTab):
         self.combo_sampler.addItem("DDIM", "ddim")
 
         self.combo_liteca_mode = QComboBox()
+        self.combo_liteca_mode.setAccessibleName("Image LiteCa caching mode")
         self.combo_liteca_mode.addItem("Balanced (K=2)", "balanced")
         self.combo_liteca_mode.addItem("Fast (K=2, 2× skip)", "fast")
         self.combo_liteca_mode.setToolTip("LiteCa caching aggressiveness when LiteCa Cache is enabled.")
 
         self.combo_te = QComboBox()
+        self.combo_te.setAccessibleName("Image text encoder selector")
         self.combo_te.addItem("Auto (match model)", None)
         for enc in self._local_assets.get("text_encoders") or []:
             self.combo_te.addItem(enc["name"], enc["path"])
 
         self.combo_vae = QComboBox()
+        self.combo_vae.setAccessibleName("Image VAE selector")
         self.combo_vae.addItem("Auto (match model)", None)
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
 
         self.edit_neg = QLineEdit()
+        self.edit_neg.setAccessibleName("Image negative prompt")
         self.edit_neg.setPlaceholderText("Negative prompt (auto-seeded per model family)")
         self.combo_neg_preset = QComboBox()
+        self.combo_neg_preset.setAccessibleName("Image negative prompt preset")
         self.combo_neg_preset.setFixedWidth(210)
         self.combo_neg_preset.currentIndexChanged.connect(self._on_neg_preset_selected)
 
         self.btn_pick_img = QPushButton("Input Image (img2img)…")
         self.btn_pick_img.setObjectName("GhostBtn")
+        self.btn_pick_img.setAccessibleName("Pick input image for img2img")
         self.btn_pick_img.clicked.connect(self._on_pick_input_image)
         self.lbl_input_img = QLabel("None")
         self.lbl_input_img.setObjectName("MutedText")
 
-        dl.addWidget(QLabel("Steps"), 0, 0)
+        lbl_steps = QLabel("Steps")
+        lbl_steps.setBuddy(self.spin_steps)
+        lbl_cfg = QLabel("CFG")
+        lbl_cfg.setBuddy(self.spin_cfg)
+        lbl_seed = QLabel("Seed")
+        lbl_seed.setBuddy(self.spin_seed)
+        lbl_exact_size = QLabel("Exact Size")
+        lbl_exact_size.setBuddy(self.combo_res)
+        lbl_live_view = QLabel("Live View")
+        lbl_live_view.setBuddy(self.combo_stage)
+        lbl_decoder = QLabel("Decoder")
+        lbl_decoder.setBuddy(self.combo_decoder)
+        lbl_sampler = QLabel("Sampler")
+        lbl_sampler.setBuddy(self.combo_sampler)
+        lbl_te = QLabel("Text Encoder")
+        lbl_te.setBuddy(self.combo_te)
+        lbl_vae = QLabel("VAE")
+        lbl_vae.setBuddy(self.combo_vae)
+        lbl_avoid = QLabel("Avoid")
+        lbl_avoid.setBuddy(self.edit_neg)
+        lbl_liteca = QLabel("LiteCa")
+        lbl_liteca.setBuddy(self.combo_liteca_mode)
+
+        dl.addWidget(lbl_steps, 0, 0)
         dl.addWidget(self.spin_steps, 0, 1)
-        dl.addWidget(QLabel("CFG"), 0, 2)
+        dl.addWidget(lbl_cfg, 0, 2)
         dl.addWidget(self.spin_cfg, 0, 3)
-        dl.addWidget(QLabel("Seed"), 0, 4)
+        dl.addWidget(lbl_seed, 0, 4)
         dl.addWidget(self.spin_seed, 0, 5)
-        dl.addWidget(QLabel("Exact Size"), 0, 6)
+        dl.addWidget(lbl_exact_size, 0, 6)
         dl.addWidget(self.combo_res, 0, 7)
 
-        dl.addWidget(QLabel("Live View"), 1, 0)
+        dl.addWidget(lbl_live_view, 1, 0)
         dl.addWidget(self.combo_stage, 1, 1)
-        dl.addWidget(QLabel("Decoder"), 1, 2)
+        dl.addWidget(lbl_decoder, 1, 2)
         dl.addWidget(self.combo_decoder, 1, 3)
-        dl.addWidget(QLabel("Sampler"), 1, 4)
+        dl.addWidget(lbl_sampler, 1, 4)
         dl.addWidget(self.combo_sampler, 1, 5)
         dl.addWidget(self.btn_pick_img, 1, 6)
         dl.addWidget(self.lbl_input_img, 1, 7)
 
-        dl.addWidget(QLabel("Text Encoder"), 2, 0)
+        dl.addWidget(lbl_te, 2, 0)
         dl.addWidget(self.combo_te, 2, 1, 1, 3)
-        dl.addWidget(QLabel("VAE"), 2, 4)
+        dl.addWidget(lbl_vae, 2, 4)
         dl.addWidget(self.combo_vae, 2, 5, 1, 3)
 
-        dl.addWidget(QLabel("Avoid"), 3, 0)
+        dl.addWidget(lbl_avoid, 3, 0)
         dl.addWidget(self.edit_neg, 3, 1, 1, 3)
         dl.addWidget(self.combo_neg_preset, 3, 4, 1, 2)
-        dl.addWidget(QLabel("LiteCa"), 3, 6)
+        dl.addWidget(lbl_liteca, 3, 6)
         dl.addWidget(self.combo_liteca_mode, 3, 7)
 
         # Collapsible Inpainting Mask Painter (collapsed by default)
@@ -539,24 +610,76 @@ class ImageGenTab(BaseWorkspaceTab):
         self.lbl_mask_brush = QLabel("Mask Brush: 24px")
         self.lbl_mask_brush.setObjectName("MutedText")
         self.slider_mask_brush = QSlider(Qt.Orientation.Horizontal)
+        self.slider_mask_brush.setAccessibleName("Inpaint mask brush size")
         self.slider_mask_brush.setRange(4, 80)
         self.slider_mask_brush.setValue(24)
         self.slider_mask_brush.valueChanged.connect(self._on_mask_brush_changed)
+        self.lbl_mask_brush.setBuddy(self.slider_mask_brush)
 
         self.lbl_strength = QLabel("Strength: 0.75")
         self.lbl_strength.setObjectName("MutedText")
         self.slider_strength = QSlider(Qt.Orientation.Horizontal)
+        self.slider_strength.setAccessibleName("Img2img and inpaint denoise strength")
         self.slider_strength.setRange(5, 100)
         self.slider_strength.setValue(75)
         self.slider_strength.valueChanged.connect(
             lambda v: self.lbl_strength.setText(f"Strength: {v / 100.0:.2f}")
         )
+        self.lbl_strength.setBuddy(self.slider_strength)
         mp_sliders.addWidget(self.lbl_mask_brush)
         mp_sliders.addWidget(self.slider_mask_brush, 1)
         mp_sliders.addSpacing(8)
         mp_sliders.addWidget(self.lbl_strength)
         mp_sliders.addWidget(self.slider_strength, 1)
         mp_lay.addLayout(mp_sliders)
+
+        tab_chain = (
+            self.combo_model,
+            self.edit_custom_model,
+            self.chk_online_presets,
+            self.btn_load,
+            self.btn_browse,
+            self.btn_inpaint_mask,
+            self.btn_more,
+            self.btn_insights,
+            self.edit_prompt,
+            self.spin_grid,
+            self.btn_gen,
+            self.btn_live_mode,
+            self.btn_lock_seed,
+            self.btn_next_seeds,
+            self.btn_compare,
+            self.slider_steps,
+            self.slider_cfg,
+            self.slider_size,
+            self.combo_fast_dec,
+            self.chk_half_step,
+            self.chk_teacache,
+            self.chk_crisp_stages,
+            self.chk_morph,
+            self.btn_save_model_cfg,
+            self.btn_load_model_cfg,
+            self.btn_presets,
+            self.btn_to_vid,
+            self.btn_save_img,
+            self.btn_replay,
+            self.slider_step,
+            self.spin_steps,
+            self.spin_cfg,
+            self.spin_seed,
+            self.combo_res,
+            self.combo_stage,
+            self.combo_decoder,
+            self.combo_sampler,
+            self.btn_pick_img,
+            self.combo_te,
+            self.combo_vae,
+            self.edit_neg,
+            self.combo_neg_preset,
+            self.combo_liteca_mode,
+        )
+        for first, second in zip(tab_chain, tab_chain[1:]):
+            self.setTabOrder(first, second)
 
         dl.addWidget(self.mask_panel, 4, 0, 1, 8)
 

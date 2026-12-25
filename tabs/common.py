@@ -39,200 +39,412 @@ TILE_ACTIONS: tuple[str, ...] = (
 )
 
 
-MAGIC_MIRROR_STYLE = """
-QWidget {
-    background-color: #090b12;
-    color: #e9eef8;
+BUTTON_ID_SELECTORS: tuple[str, ...] = (
+    "#PrimaryBtn",
+    "#TealBtn",
+    "#StopBtn",
+    "#EraseBtn",
+    "#GhostBtn",
+    "#SegBtn",
+    "#ChipBtn",
+    "#PresetPill",
+    "#GuardPillBtn",
+    "#BoosterChip",
+    "#ErrorRetryBtn",
+    "#ErrorCopyBtn",
+)
+
+THEME_TOKENS: dict[str, str] = {
+    # Surfaces
+    "surface_window": "#07090f",
+    "surface_base": "#090b12",
+    "surface_canvas": "#070912",
+    "surface_input": "#0b0e18",
+    "surface_tile": "#0c101b",
+    "surface_group": "#0d111c",
+    "surface_search": "#0d111e",
+    "surface_tab_idle": "#0f1320",
+    "surface_card": "#101420",
+    "surface_status": "#121828",
+    "surface_tab_hover": "#141a2b",
+    "surface_tooltip": "#151b2c",
+    "surface_list_hover": "#161c2e",
+    "surface_tab_selected": "#171e32",
+    "surface_menu_hover": "#1d2742",
+    "surface_list_selected": "#242e4f",
+    "surface_disabled": "#141926",
+    "surface_checkbox_disabled": "#121622",
+    "surface_checkbox_checked_disabled": "#2b2847",
+    "surface_scrollbar_track": "#0b0e18",
+    "surface_scrollbar_handle": "#2c354c",
+    "surface_scrollbar_handle_hover": "#47557a",
+    "surface_scrollbar_handle_disabled": "#1c2233",
+    # Borders
+    "border_subtle": "#1e2538",
+    "border_tab": "#1d253a",
+    "border_tile": "#1f273d",
+    "border_list": "#20283e",
+    "border_card": "#222b44",
+    "border_progress": "#222a40",
+    "border_input": "#232b42",
+    "border_status": "#242f4a",
+    "border_search": "#25304d",
+    "border_menu": "#2b3654",
+    "border_combo_popup": "#2b3556",
+    "border_tooltip": "#334066",
+    "border_tab_selected": "#36446e",
+    "border_checkbox": "#394461",
+    "border_disabled": "#232b40",
+    "border_checkbox_checked_disabled": "#3e3a66",
+    # Text
+    "text_bright": "#ffffff",
+    "text_brand": "#f3f6ff",
+    "text_card_title": "#f0f4ff",
+    "text_input": "#eef2fc",
+    "text_primary": "#e9eef8",
+    "text_checkbox": "#dbe2f2",
+    "text_section": "#d6e0f8",
+    "text_card_sub": "#93a0bd",
+    "text_tab_idle": "#8f9dbd",
+    "text_muted": "#8492b0",
+    "text_disabled": "#8d99b5",
+    # Accents & Focus
+    "accent_purple": "#5d4ce6",
+    "accent_purple_bright": "#7c6cff",
+    "accent_purple_border": "#8a7dff",
+    "accent_purple_hover_border": "#6f62ff",
+    "accent_purple_selection": "#5b4fe0",
+    "accent_teal": "#46e0cd",
+    "accent_teal_soft": "#9debe0",
+    "accent_teal_bright": "#e9fffb",
+    "focus_ring": "#46e0cd",
+    "focus_ring_bright": "#8cf5e8",
+    # Base QPushButton
+    "btn_bg": "#171d2f",
+    "btn_border": "#27314c",
+    "btn_fg": "#e4eaf8",
+    "btn_hover_bg": "#1e263e",
+    "btn_hover_border": "#6f62ff",
+    # #PrimaryBtn (WCAG AA >= 4.5:1)
+    "primary_bg": "#5d4ce6",
+    "primary_border": "#8a7dff",
+    "primary_fg": "#ffffff",
+    "primary_hover_bg": "#6a59ef",
+    "primary_hover_border": "#a296ff",
+    # #TealBtn
+    "teal_bg": "#133237",
+    "teal_border": "#2f8580",
+    "teal_fg": "#68f0df",
+    "teal_hover_bg": "#1a434a",
+    "teal_hover_border": "#46e0cd",
+    # #StopBtn (WCAG AA >= 4.5:1)
+    "stop_bg": "#c43345",
+    "stop_border": "#ef6575",
+    "stop_fg": "#ffffff",
+    "stop_hover_bg": "#ad2839",
+    "stop_hover_border": "#f4828f",
+    # #EraseBtn (WCAG AA >= 4.5:1)
+    "erase_bg": "#a82f45",
+    "erase_border": "#e0526b",
+    "erase_fg": "#fff2f4",
+    "erase_hover_bg": "#be3750",
+    "erase_hover_border": "#f07288",
+    # #GhostBtn
+    "ghost_bg": "#121727",
+    "ghost_border": "#242e48",
+    "ghost_fg": "#cdd6ec",
+    "ghost_hover_bg": "#1a2238",
+    "ghost_hover_border": "#46e0cd",
+    # #SegBtn
+    "seg_bg": "#111625",
+    "seg_border": "#222c46",
+    "seg_fg": "#9ba8c6",
+    "seg_checked_bg": "#252f52",
+    "seg_checked_border": "#7c6cff",
+    "seg_checked_fg": "#ffffff",
+    # #ChipBtn
+    "chip_bg": "#141a2b",
+    "chip_border": "#25304d",
+    "chip_fg": "#c5d0ec",
+    "chip_checked_bg": "#5b4fe0",
+    "chip_checked_border": "#8c82ff",
+    "chip_checked_fg": "#ffffff",
+    # #PresetPill
+    "preset_bg": "#141a2b",
+    "preset_border": "#26314f",
+    "preset_fg": "#c5d1ef",
+    "preset_hover_bg": "#1d263e",
+    "preset_hover_border": "#46e0cd",
+    "preset_hover_fg": "#ffffff",
+    # #GuardPillBtn
+    "guard_bg": "#141c2e",
+    "guard_border": "#2f8580",
+    "guard_fg": "#9debe0",
+    "guard_hover_bg": "#1a263e",
+    "guard_hover_border": "#46e0cd",
+    "guard_hover_fg": "#e9fffb",
+    # #BoosterChip
+    "booster_bg": "#141a2b",
+    "booster_border": "#25304d",
+    "booster_fg": "#c5d0ec",
+    "booster_hover_bg": "#1b243b",
+    "booster_hover_border": "#46e0cd",
+    "booster_hover_fg": "#ffffff",
+    # #ErrorRetryBtn & #ErrorCopyBtn & Error Banner
+    "error_status_bg": "#36131c",
+    "error_status_border": "#ce023c",
+    "error_status_fg": "#ffdad6",
+    "error_banner_bg": "#271018",
+    "error_banner_border": "#b81d48",
+    "error_banner_icon": "#ffb3b6",
+    "error_banner_title": "#ffdad6",
+    "error_banner_body": "#ccc3d8",
+    "error_retry_bg": "#6d28d9",
+    "error_retry_border": "#9162ff",
+    "error_retry_fg": "#ede0ff",
+    "error_retry_hover_bg": "#5b21b6",
+    "error_retry_hover_border": "#a78bfa",
+    "error_retry_hover_fg": "#ffffff",
+    "error_copy_bg": "#171b26",
+    "error_copy_border": "#4a4455",
+    "error_copy_fg": "#ccc3d8",
+    "error_copy_hover_bg": "#232838",
+    "error_copy_hover_border": "#6f6680",
+    "error_copy_hover_fg": "#dfe2f2",
+    "error_ghost_hover_bg": "#1b1f2b",
+    # #RemovedPill
+    "removed_bg": "#2a1721",
+    "removed_border": "#6e2b40",
+    "removed_fg": "#ffb8c6",
+    "removed_hover_bg": "#3d1d2b",
+    "removed_hover_border": "#e0526b",
+    # Slider & Splitter
+    "slider_groove": "#1e263c",
+    "slider_handle": "#46e0cd",
+    "slider_subpage": "#5d4ce6",
+    "slider_groove_disabled": "#161b2a",
+    "slider_handle_disabled": "#4f5a75",
+    "splitter_handle": "#192033",
+}
+
+
+def build_magic_mirror_style(tokens: dict[str, str] | None = None) -> str:
+    """Build the dark-studio Qt Style Sheet from centralized color tokens."""
+    t = {**THEME_TOKENS, **(tokens or {})}
+    disabled_btn_selectors = ",\n".join(
+        [
+            "QPushButton:disabled",
+            *[f"{sel}:disabled" for sel in BUTTON_ID_SELECTORS],
+            "#SegBtn:checked:disabled",
+            "#ChipBtn:checked:disabled",
+            "#ErrorHelpBtn:disabled",
+            "#ErrorDismissBtn:disabled",
+            "#RemovedPill:disabled",
+        ]
+    )
+    focus_btn_selectors = ",\n".join(
+        [
+            "QPushButton:focus",
+            *[f"{sel}:focus" for sel in BUTTON_ID_SELECTORS],
+            "#ErrorHelpBtn:focus",
+            "#ErrorDismissBtn:focus",
+        ]
+    )
+    return f"""
+QWidget {{
+    background-color: {t["surface_base"]};
+    color: {t["text_primary"]};
     font-family: "Inter", "Segoe UI", "Cantarell", sans-serif;
     font-size: 13px;
-}
-QMainWindow {
-    background-color: #07090f;
-}
-#BrandLabel {
+}}
+QMainWindow {{
+    background-color: {t["surface_window"]};
+}}
+#BrandLabel {{
     font-size: 14px;
     font-weight: 800;
     letter-spacing: 1.8px;
-    color: #f3f6ff;
-}
-#TopBar, #PromptBar, #BottomBar, #SettingsDrawer, #SidePanel, #SectionCard, #InsightsDrawer {
-    background-color: #101420;
-    border: 1px solid #1e2538;
+    color: {t["text_brand"]};
+}}
+#TopBar, #PromptBar, #BottomBar, #SettingsDrawer, #SidePanel, #SectionCard, #InsightsDrawer {{
+    background-color: {t["surface_card"]};
+    border: 1px solid {t["border_subtle"]};
     border-radius: 12px;
-}
-#MetaCard {
-    background-color: #0b0e18;
-    border: 1px solid #222b44;
+}}
+#MetaCard {{
+    background-color: {t["surface_input"]};
+    border: 1px solid {t["border_card"]};
     border-radius: 8px;
-}
-QGroupBox {
-    background-color: #0d111c;
-    border: 1px solid #1e2538;
+}}
+QGroupBox {{
+    background-color: {t["surface_group"]};
+    border: 1px solid {t["border_subtle"]};
     border-radius: 10px;
     margin-top: 10px;
     padding: 12px 10px 10px 10px;
     font-weight: 600;
-    color: #d6e0f8;
-}
-QGroupBox::title {
+    color: {t["text_section"]};
+}}
+QGroupBox::title {{
     subcontrol-origin: margin;
     left: 10px;
     padding: 0 6px;
-}
-#GuardPillBtn {
-    background-color: #141c2e;
-    border: 1px solid #2f8580;
+}}
+#GuardPillBtn {{
+    background-color: {t["guard_bg"]};
+    border: 1px solid {t["guard_border"]};
     border-radius: 12px;
     padding: 4px 12px;
     font-size: 11px;
     font-weight: 600;
-    color: #9debe0;
-}
-#GuardPillBtn:hover {
-    background-color: #1a263e;
-    border-color: #46e0cd;
-    color: #e9fffb;
-}
-#BoosterChip {
-    background-color: #141a2b;
-    border: 1px solid #25304d;
+    color: {t["guard_fg"]};
+}}
+#GuardPillBtn:hover:enabled {{
+    background-color: {t["guard_hover_bg"]};
+    border-color: {t["guard_hover_border"]};
+    color: {t["guard_hover_fg"]};
+}}
+#BoosterChip {{
+    background-color: {t["booster_bg"]};
+    border: 1px solid {t["booster_border"]};
     border-radius: 12px;
     padding: 4px 10px;
     font-size: 11px;
-    color: #c5d0ec;
+    color: {t["booster_fg"]};
     text-align: left;
-}
-#BoosterChip:hover:enabled {
-    border-color: #46e0cd;
-    color: #ffffff;
-    background-color: #1b243b;
-}
-#Canvas3DFrame {
-    background-color: #070912;
-    border: 1px solid #222b44;
+}}
+#BoosterChip:hover:enabled {{
+    border-color: {t["booster_hover_border"]};
+    color: {t["booster_hover_fg"]};
+    background-color: {t["booster_hover_bg"]};
+}}
+#Canvas3DFrame {{
+    background-color: {t["surface_canvas"]};
+    border: 1px solid {t["border_card"]};
     border-radius: 14px;
-}
-#InspectorCard {
+}}
+#InspectorCard {{
     background-color: rgba(14, 18, 30, 235);
-    border-top: 1px solid #222b44;
+    border-top: 1px solid {t["border_card"]};
     border-bottom-left-radius: 13px;
     border-bottom-right-radius: 13px;
-}
-#CardTitle {
+}}
+#CardTitle {{
     font-size: 13px;
     font-weight: 600;
-    color: #f0f4ff;
+    color: {t["text_card_title"]};
     background: transparent;
-}
-#CardSub {
+}}
+#CardSub {{
     font-size: 11px;
-    color: #93a0bd;
+    color: {t["text_card_sub"]};
     background: transparent;
-}
-#SectionTitle {
+}}
+#SectionTitle {{
     font-size: 12px;
     font-weight: 700;
-    color: #d6e0f8;
+    color: {t["text_section"]};
     background: transparent;
-}
-#TileFrame {
-    background-color: #0c101b;
-    border: 1px solid #1f273d;
+}}
+#TileFrame {{
+    background-color: {t["surface_tile"]};
+    border: 1px solid {t["border_tile"]};
     border-radius: 12px;
-}
-#TileFrame[selected="true"] {
-    border: 2px solid #7c6cff;
-}
-#StatusPill {
-    background-color: #121828;
-    border: 1px solid #242f4a;
+}}
+#TileFrame[selected="true"] {{
+    border: 2px solid {t["accent_purple_bright"]};
+}}
+#StatusPill {{
+    background-color: {t["surface_status"]};
+    border: 1px solid {t["border_status"]};
     border-radius: 11px;
     padding: 4px 11px;
     font-size: 11px;
-    color: #9debe0;
-}
-#StatusPill[error="true"] {
-    background-color: #36131c;
-    border: 1px solid #ce023c;
-    color: #ffdad6;
+    color: {t["accent_teal_soft"]};
+}}
+#StatusPill[error="true"] {{
+    background-color: {t["error_status_bg"]};
+    border: 1px solid {t["error_status_border"]};
+    color: {t["error_status_fg"]};
     font-weight: 600;
-}
-#ErrorBanner {
-    background-color: #271018;
-    border: 1px solid #b81d48;
+}}
+#ErrorBanner {{
+    background-color: {t["error_banner_bg"]};
+    border: 1px solid {t["error_banner_border"]};
     border-radius: 10px;
-}
-#ErrorBannerIcon {
-    color: #ffb3b6;
+}}
+#ErrorBannerIcon {{
+    color: {t["error_banner_icon"]};
     font-size: 15px;
     font-weight: 700;
     background: transparent;
-}
-#ErrorBannerTitle {
-    color: #ffdad6;
+}}
+#ErrorBannerTitle {{
+    color: {t["error_banner_title"]};
     font-size: 13px;
     font-weight: 700;
     background: transparent;
-}
-#ErrorBannerBody {
-    color: #ccc3d8;
+}}
+#ErrorBannerBody {{
+    color: {t["error_banner_body"]};
     font-size: 12px;
     background: transparent;
-}
-#ErrorRetryBtn {
-    background-color: #7c3aed;
-    border: 1px solid #9162ff;
+}}
+#ErrorRetryBtn {{
+    background-color: {t["error_retry_bg"]};
+    border: 1px solid {t["error_retry_border"]};
     border-radius: 8px;
     padding: 4px 12px;
-    color: #ede0ff;
+    color: {t["error_retry_fg"]};
     font-size: 12px;
     font-weight: 600;
-}
-#ErrorRetryBtn:hover:enabled {
-    background-color: #6d28d9;
-    border-color: #a78bfa;
-}
-#ErrorCopyBtn {
-    background-color: #171b26;
-    border: 1px solid #4a4455;
+}}
+#ErrorRetryBtn:hover:enabled {{
+    background-color: {t["error_retry_hover_bg"]};
+    border-color: {t["error_retry_hover_border"]};
+    color: {t["error_retry_hover_fg"]};
+}}
+#ErrorCopyBtn {{
+    background-color: {t["error_copy_bg"]};
+    border: 1px solid {t["error_copy_border"]};
     border-radius: 8px;
     padding: 4px 10px;
-    color: #ccc3d8;
+    color: {t["error_copy_fg"]};
     font-size: 12px;
     font-weight: 500;
-}
-#ErrorCopyBtn:hover:enabled {
-    background-color: #232838;
-    color: #dfe2f2;
-    border-color: #6f6680;
-}
-#ErrorHelpBtn, #ErrorDismissBtn {
+}}
+#ErrorCopyBtn:hover:enabled {{
+    background-color: {t["error_copy_hover_bg"]};
+    color: {t["error_copy_hover_fg"]};
+    border-color: {t["error_copy_hover_border"]};
+}}
+#ErrorHelpBtn, #ErrorDismissBtn {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 8px;
     padding: 4px 8px;
-    color: #ccc3d8;
+    color: {t["error_copy_fg"]};
     font-size: 12px;
     font-weight: 500;
-}
-#ErrorHelpBtn:hover:enabled, #ErrorDismissBtn:hover:enabled {
-    background-color: #1b1f2b;
-    color: #dfe2f2;
-}
-#MutedText {
-    color: #8492b0;
+}}
+#ErrorHelpBtn:hover:enabled, #ErrorDismissBtn:hover:enabled {{
+    background-color: {t["error_ghost_hover_bg"]};
+    color: {t["error_copy_hover_fg"]};
+}}
+#MutedText {{
+    color: {t["text_muted"]};
     font-size: 11px;
     background: transparent;
-}
-QTabWidget#MainTabs::pane {
+}}
+QTabWidget#MainTabs::pane {{
     border: none;
     background: transparent;
     margin-top: 4px;
-}
-QTabWidget#MainTabs > QTabBar::tab {
-    background-color: #0f1320;
-    color: #8f9dbd;
-    border: 1px solid #1d253a;
+}}
+QTabWidget#MainTabs > QTabBar::tab {{
+    background-color: {t["surface_tab_idle"]};
+    color: {t["text_tab_idle"]};
+    border: 1px solid {t["border_tab"]};
     border-bottom: none;
     border-top-left-radius: 10px;
     border-top-right-radius: 10px;
@@ -240,251 +452,373 @@ QTabWidget#MainTabs > QTabBar::tab {
     margin-right: 4px;
     font-size: 13px;
     font-weight: 600;
-}
-QTabWidget#MainTabs > QTabBar::tab:selected {
-    background-color: #171e32;
-    color: #ffffff;
-    border-color: #36446e;
-    border-top: 2px solid #46e0cd;
-}
-QTabWidget#MainTabs > QTabBar::tab:hover:!selected {
-    background-color: #141a2b;
-    color: #d6e0f8;
-}
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
-    background-color: #0b0e18;
-    border: 1px solid #232b42;
+}}
+QTabWidget#MainTabs > QTabBar::tab:selected {{
+    background-color: {t["surface_tab_selected"]};
+    color: {t["text_bright"]};
+    border-color: {t["border_tab_selected"]};
+    border-top: 2px solid {t["accent_teal"]};
+}}
+QTabWidget#MainTabs > QTabBar::tab:hover:!selected {{
+    background-color: {t["surface_tab_hover"]};
+    color: {t["text_section"]};
+}}
+QTabWidget#MainTabs > QTabBar::tab:focus {{
+    border: 2px solid {t["focus_ring"]};
+    color: {t["text_bright"]};
+}}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {{
+    background-color: {t["surface_input"]};
+    border: 1px solid {t["border_input"]};
     border-radius: 9px;
     padding: 6px 10px;
-    color: #eef2fc;
-    selection-background-color: #7c6cff;
-}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: #7c6cff;
-}
-#Search3D {
-    background-color: #0d111e;
-    border: 1px solid #25304d;
+    color: {t["text_input"]};
+    selection-background-color: {t["accent_purple_bright"]};
+}}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {{
+    border: 2px solid {t["focus_ring"]};
+}}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled {{
+    background-color: {t["surface_disabled"]};
+    border-color: {t["border_disabled"]};
+    color: {t["text_disabled"]};
+}}
+#Search3D {{
+    background-color: {t["surface_search"]};
+    border: 1px solid {t["border_search"]};
     border-radius: 14px;
     padding: 5px 12px;
     font-size: 12px;
-}
-QComboBox::drop-down {
+}}
+#Search3D:focus {{
+    border: 2px solid {t["focus_ring"]};
+}}
+QComboBox::drop-down {{
     border: none;
     width: 20px;
-}
-QComboBox QAbstractItemView {
-    background-color: #121728;
-    color: #eef2fc;
-    border: 1px solid #2b3556;
-    selection-background-color: #5b4fe0;
-}
-QPushButton {
-    background-color: #171d2f;
-    border: 1px solid #27314c;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {t["surface_status"]};
+    color: {t["text_input"]};
+    border: 1px solid {t["border_combo_popup"]};
+    selection-background-color: {t["accent_purple_selection"]};
+}}
+QPushButton {{
+    background-color: {t["btn_bg"]};
+    border: 1px solid {t["btn_border"]};
     border-radius: 9px;
     padding: 6px 13px;
-    color: #e4eaf8;
+    color: {t["btn_fg"]};
     font-weight: 500;
-}
-QPushButton:hover:enabled {
-    border-color: #6f62ff;
-    background-color: #1e263e;
-}
-QPushButton:disabled {
-    opacity: 0.45;
-    color: #69748f;
-}
-#PrimaryBtn {
-    background-color: #7262ff;
-    border: 1px solid #8a7dff;
-    color: #ffffff;
+}}
+QPushButton:hover:enabled {{
+    border-color: {t["btn_hover_border"]};
+    background-color: {t["btn_hover_bg"]};
+}}
+#PrimaryBtn {{
+    background-color: {t["primary_bg"]};
+    border: 1px solid {t["primary_border"]};
+    color: {t["primary_fg"]};
     font-weight: 700;
     padding: 7px 18px;
-}
-#PrimaryBtn:hover:enabled {
-    background-color: #8476ff;
-}
-#TealBtn {
-    background-color: #133237;
-    border: 1px solid #2f8580;
-    color: #68f0df;
+}}
+#PrimaryBtn:hover:enabled {{
+    background-color: {t["primary_hover_bg"]};
+    border-color: {t["primary_hover_border"]};
+}}
+#TealBtn {{
+    background-color: {t["teal_bg"]};
+    border: 1px solid {t["teal_border"]};
+    color: {t["teal_fg"]};
     font-weight: 600;
     padding: 6px 13px;
-}
-#TealBtn:hover:enabled {
-    background-color: #1a434a;
-    border-color: #46e0cd;
-}
-#StopBtn {
-    background-color: #d94a5a;
-    border: 1px solid #ef6575;
-    color: #ffffff;
+}}
+#TealBtn:hover:enabled {{
+    background-color: {t["teal_hover_bg"]};
+    border-color: {t["teal_hover_border"]};
+}}
+#StopBtn {{
+    background-color: {t["stop_bg"]};
+    border: 1px solid {t["stop_border"]};
+    color: {t["stop_fg"]};
     font-weight: 700;
     padding: 7px 18px;
-}
-#EraseBtn {
-    background-color: #b83a50;
-    border: 1px solid #e0526b;
-    color: #fff2f4;
+}}
+#StopBtn:hover:enabled {{
+    background-color: {t["stop_hover_bg"]};
+    border-color: {t["stop_hover_border"]};
+}}
+#EraseBtn {{
+    background-color: {t["erase_bg"]};
+    border: 1px solid {t["erase_border"]};
+    color: {t["erase_fg"]};
     font-weight: 600;
     padding: 6px 14px;
-}
-#EraseBtn:hover:enabled {
-    background-color: #cf455e;
-}
-#GhostBtn {
-    background-color: #121727;
-    border: 1px solid #242e48;
-    color: #cdd6ec;
+}}
+#EraseBtn:hover:enabled {{
+    background-color: {t["erase_hover_bg"]};
+    border-color: {t["erase_hover_border"]};
+}}
+#GhostBtn {{
+    background-color: {t["ghost_bg"]};
+    border: 1px solid {t["ghost_border"]};
+    color: {t["ghost_fg"]};
     padding: 5px 11px;
     font-size: 12px;
-}
-#SegBtn {
-    background-color: #111625;
-    border: 1px solid #222c46;
-    color: #9ba8c6;
+}}
+#GhostBtn:hover:enabled {{
+    background-color: {t["ghost_hover_bg"]};
+    border-color: {t["ghost_hover_border"]};
+}}
+#SegBtn {{
+    background-color: {t["seg_bg"]};
+    border: 1px solid {t["seg_border"]};
+    color: {t["seg_fg"]};
     padding: 5px 12px;
     font-size: 12px;
     font-weight: 600;
-}
-#SegBtn:checked {
-    background-color: #252f52;
-    border-color: #7c6cff;
-    color: #ffffff;
-}
-#ChipBtn {
-    background-color: #141a2b;
-    border: 1px solid #25304d;
+}}
+#SegBtn:checked {{
+    background-color: {t["seg_checked_bg"]};
+    border-color: {t["seg_checked_border"]};
+    color: {t["seg_checked_fg"]};
+}}
+#ChipBtn {{
+    background-color: {t["chip_bg"]};
+    border: 1px solid {t["chip_border"]};
     border-radius: 12px;
     padding: 3px 10px;
     font-size: 11px;
-    color: #c5d0ec;
-}
-#ChipBtn:checked {
-    background-color: #5b4fe0;
-    border-color: #8c82ff;
-    color: #ffffff;
-}
-#RemovedPill {
-    background-color: #2a1721;
-    border: 1px solid #6e2b40;
+    color: {t["chip_fg"]};
+}}
+#ChipBtn:checked {{
+    background-color: {t["chip_checked_bg"]};
+    border-color: {t["chip_checked_border"]};
+    color: {t["chip_checked_fg"]};
+}}
+#RemovedPill {{
+    background-color: {t["removed_bg"]};
+    border: 1px solid {t["removed_border"]};
     border-radius: 12px;
     padding: 3px 10px;
     font-size: 11px;
-    color: #ffb8c6;
-}
-#RemovedPill:hover {
-    background-color: #3d1d2b;
-    border-color: #e0526b;
-}
-#ToastPill {
+    color: {t["removed_fg"]};
+}}
+#RemovedPill:hover:enabled {{
+    background-color: {t["removed_hover_bg"]};
+    border-color: {t["removed_hover_border"]};
+}}
+#ToastPill {{
     background-color: rgba(20, 26, 44, 240);
-    border: 1px solid #46e0cd;
+    border: 1px solid {t["accent_teal"]};
     border-radius: 14px;
     padding: 6px 16px;
     font-size: 12px;
     font-weight: 600;
-    color: #e9fffb;
-}
-#PresetPill {
-    background-color: #141a2b;
-    border: 1px solid #26314f;
+    color: {t["accent_teal_bright"]};
+}}
+#PresetPill {{
+    background-color: {t["preset_bg"]};
+    border: 1px solid {t["preset_border"]};
     border-radius: 9px;
     padding: 4px 10px;
     font-size: 11px;
     font-weight: 600;
-    color: #c5d1ef;
-}
-#PresetPill:hover:enabled {
-    border-color: #46e0cd;
-    color: #ffffff;
-    background-color: #1d263e;
-}
-QListWidget {
-    background-color: #0b0e18;
-    border: 1px solid #20283e;
+    color: {t["preset_fg"]};
+}}
+#PresetPill:hover:enabled {{
+    border-color: {t["preset_hover_border"]};
+    color: {t["preset_hover_fg"]};
+    background-color: {t["preset_hover_bg"]};
+}}
+{disabled_btn_selectors} {{
+    background-color: {t["surface_disabled"]};
+    border: 1px solid {t["border_disabled"]};
+    color: {t["text_disabled"]};
+}}
+{focus_btn_selectors} {{
+    border: 2px solid {t["focus_ring"]};
+}}
+QCheckBox {{
+    spacing: 6px;
+    color: {t["text_checkbox"]};
+    background: transparent;
+}}
+QCheckBox:disabled {{
+    color: {t["text_disabled"]};
+}}
+QCheckBox:focus {{
+    color: {t["text_bright"]};
+}}
+QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid {t["border_checkbox"]};
+    background-color: {t["surface_input"]};
+}}
+QCheckBox::indicator:hover:enabled {{
+    border-color: {t["accent_teal"]};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {t["accent_purple"]};
+    border-color: {t["accent_purple_border"]};
+}}
+QCheckBox::indicator:focus {{
+    border: 2px solid {t["focus_ring"]};
+}}
+QCheckBox::indicator:disabled {{
+    background-color: {t["surface_checkbox_disabled"]};
+    border-color: {t["border_disabled"]};
+}}
+QCheckBox::indicator:checked:disabled {{
+    background-color: {t["surface_checkbox_checked_disabled"]};
+    border-color: {t["border_checkbox_checked_disabled"]};
+}}
+QListWidget {{
+    background-color: {t["surface_input"]};
+    border: 1px solid {t["border_list"]};
     border-radius: 9px;
     padding: 4px;
-    outline: none;
-}
-QListWidget::item {
+}}
+QListWidget:focus {{
+    border: 2px solid {t["focus_ring"]};
+}}
+QListWidget::item {{
     border-radius: 6px;
     padding: 5px 8px;
-}
-QListWidget::item:selected {
-    background-color: #242e4f;
-    color: #ffffff;
-}
-QListWidget::item:hover:!selected {
-    background-color: #161c2e;
-}
-QProgressBar {
-    background-color: #0b0e18;
-    border: 1px solid #222a40;
+}}
+QListWidget::item:selected {{
+    background-color: {t["surface_list_selected"]};
+    color: {t["text_bright"]};
+}}
+QListWidget::item:hover:!selected {{
+    background-color: {t["surface_list_hover"]};
+}}
+QProgressBar {{
+    background-color: {t["surface_input"]};
+    border: 1px solid {t["border_progress"]};
     border-radius: 5px;
     height: 8px;
     text-align: center;
-}
-QProgressBar::chunk {
-    background-color: #46e0cd;
+}}
+QProgressBar::chunk {{
+    background-color: {t["accent_teal"]};
     border-radius: 4px;
-}
-QSlider::groove:horizontal {
+}}
+QSlider:focus {{
+    border: 1px solid {t["focus_ring"]};
+    border-radius: 6px;
+}}
+QSlider::groove:horizontal {{
     height: 4px;
-    background: #1e263c;
+    background: {t["slider_groove"]};
     border-radius: 2px;
-}
-QSlider::handle:horizontal {
+}}
+QSlider::groove:horizontal:disabled {{
+    background: {t["slider_groove_disabled"]};
+}}
+QSlider::handle:horizontal {{
     width: 14px;
     height: 14px;
     margin: -5px 0;
     border-radius: 7px;
-    background: #46e0cd;
-}
-QSlider::sub-page:horizontal {
-    background: #7262ff;
+    background: {t["slider_handle"]};
+}}
+QSlider::handle:horizontal:focus {{
+    border: 2px solid {t["focus_ring_bright"]};
+    background: {t["focus_ring"]};
+}}
+QSlider::handle:horizontal:disabled {{
+    background: {t["slider_handle_disabled"]};
+}}
+QSlider::sub-page:horizontal {{
+    background: {t["slider_subpage"]};
     border-radius: 2px;
-}
-QScrollArea {
+}}
+QScrollArea {{
     border: none;
     background: transparent;
-}
-QMenu {
-    background-color: #101420;
-    color: #e9eef8;
-    border: 1px solid #2b3654;
+}}
+QScrollBar:vertical {{
+    background: {t["surface_scrollbar_track"]};
+    width: 8px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:vertical {{
+    background: {t["surface_scrollbar_handle"]};
+    min-height: 24px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {t["surface_scrollbar_handle_hover"]};
+}}
+QScrollBar::handle:vertical:disabled {{
+    background: {t["surface_scrollbar_handle_disabled"]};
+}}
+QScrollBar:horizontal {{
+    background: {t["surface_scrollbar_track"]};
+    height: 8px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {t["surface_scrollbar_handle"]};
+    min-width: 24px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {t["surface_scrollbar_handle_hover"]};
+}}
+QScrollBar::handle:horizontal:disabled {{
+    background: {t["surface_scrollbar_handle_disabled"]};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    height: 0px;
+    width: 0px;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: none;
+}}
+QMenu {{
+    background-color: {t["surface_card"]};
+    color: {t["text_primary"]};
+    border: 1px solid {t["border_menu"]};
     border-radius: 8px;
     padding: 4px;
-}
-QMenu::item {
+}}
+QMenu::item {{
     padding: 6px 16px;
     border-radius: 5px;
-}
-QMenu::item:selected {
-    background-color: #1d2742;
-    color: #46e0cd;
-}
-QMenu::separator {
+}}
+QMenu::item:selected {{
+    background-color: {t["surface_menu_hover"]};
+    color: {t["accent_teal"]};
+}}
+QMenu::separator {{
     height: 1px;
-    background: #222b44;
+    background: {t["border_card"]};
     margin: 4px 8px;
-}
-QSplitter::handle {
-    background-color: #192033;
+}}
+QSplitter::handle {{
+    background-color: {t["splitter_handle"]};
     border-radius: 3px;
-}
-QSplitter::handle:hover {
-    background-color: #6f62ff;
-}
-QToolTip {
-    background-color: #151b2c;
-    color: #e9eef8;
-    border: 1px solid #334066;
+}}
+QSplitter::handle:hover {{
+    background-color: {t["accent_purple_hover_border"]};
+}}
+QToolTip {{
+    background-color: {t["surface_tooltip"]};
+    color: {t["text_primary"]};
+    border: 1px solid {t["border_tooltip"]};
     border-radius: 6px;
     padding: 5px 8px;
-}
+}}
 """
+
+
+MAGIC_MIRROR_STYLE: str = build_magic_mirror_style()
 
 
 def _build_inferno_lut() -> np.ndarray:
@@ -667,21 +1001,25 @@ class RecoveryBanner(QFrame):
 
         self.btn_retry = QPushButton("↻ Retry")
         self.btn_retry.setObjectName("ErrorRetryBtn")
+        self.btn_retry.setAccessibleName("Retry failed operation")
         self.btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_retry.clicked.connect(self._on_retry_clicked)
 
         self.btn_copy = QPushButton("Copy Details")
         self.btn_copy.setObjectName("ErrorCopyBtn")
+        self.btn_copy.setAccessibleName("Copy error details to clipboard")
         self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy.clicked.connect(self._on_copy_clicked)
 
         self.btn_help = QPushButton("Help")
         self.btn_help.setObjectName("ErrorHelpBtn")
+        self.btn_help.setAccessibleName("Open troubleshooting help")
         self.btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_help.clicked.connect(self._on_help_clicked)
 
         self.btn_dismiss = QPushButton("✕")
         self.btn_dismiss.setObjectName("ErrorDismissBtn")
+        self.btn_dismiss.setAccessibleName("Dismiss error banner")
         self.btn_dismiss.setToolTip("Dismiss error banner")
         self.btn_dismiss.setFixedWidth(28)
         self.btn_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
