@@ -22,7 +22,6 @@ from collections.abc import Callable, Iterator, Sequence
 
 _QUIET_LOG_ENV: dict[str, str] = {
     "HF_HUB_OFFLINE": "1",
-    "TRANSFORMERS_OFFLINE": "1",
     "HF_HUB_DISABLE_TELEMETRY": "1",
     "HF_HUB_DISABLE_PROGRESS_BARS": "1",
     "DO_NOT_TRACK": "1",
