@@ -559,7 +559,6 @@ class VideoGenTab(BaseWorkspaceTab):
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self._input_pil,
-            "emit_pil": True,
             "capture_spatial_attn": False,
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
             "teacache": bool(self.chk_teacache.isChecked()),

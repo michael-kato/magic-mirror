@@ -380,7 +380,6 @@ def run_external_stream(
     mask_pil: Image.Image | None,
     cancel_event: Any,
     emit: Callable[[dict[str, Any]], None],
-    encode_data_url_fn: Callable[[Image.Image, str, int], str],
 ) -> tuple[list[Image.Image], int]:
     """Execute external-backend sampling at native target resolution with full CFG and live step previews."""
     _sd, sample, cs, mm, _utils, _root = _ensure_external_imported()
@@ -476,11 +475,8 @@ def run_external_stream(
                 "elapsed_ms": int((now - t_start) * 1000),
                 "step_ms": step_ms,
                 "is_video": False,
+                "pil_images": pils,
             }
-            if req.emit_pil:
-                ev["pil_images"] = pils
-            else:
-                ev["images"] = [encode_data_url_fn(im, "JPEG", 84) for im in pils]
             emit(ev)
         except Exception:
             log_warning("preview decode failed")
