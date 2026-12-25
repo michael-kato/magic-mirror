@@ -1,6 +1,7 @@
 """Tests for shared export service, PNG metadata round-trips, batch grid export, and report actions."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import sys
@@ -15,7 +16,7 @@ from PIL import Image
 
 
 def _install_optional_ml_stubs() -> None:
-    if "torch" not in sys.modules:
+    if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
         torch_stub = types.ModuleType("torch")
         torch_stub.cuda = types.SimpleNamespace(
             is_available=lambda: False,
@@ -40,6 +41,8 @@ def _install_optional_ml_stubs() -> None:
 
         class _NNStub(types.ModuleType):
             def __getattr__(self, name: str) -> Any:
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
                 return object
 
         nn_stub = _NNStub("torch.nn")
@@ -52,13 +55,18 @@ def _install_optional_ml_stubs() -> None:
 
     class _AnyAttrModule(types.ModuleType):
         def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
             return object
 
     for mod_name in ("diffusers", "transformers", "accelerate", "huggingface_hub"):
-        if mod_name not in sys.modules:
+        if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
             sys.modules[mod_name] = _AnyAttrModule(mod_name)
 
-    if getattr(sys.modules.get("torch"), "__version__", "") == "0.0-stub":
+    if getattr(sys.modules.get("torch"), "__version__", "") == "0.0-stub" or (
+        "safetensors" not in sys.modules
+        and importlib.util.find_spec("safetensors") is None
+    ):
         st_stub = _AnyAttrModule("safetensors")
         st_torch_stub = _AnyAttrModule("safetensors.torch")
         st_torch_stub.load_file = lambda *_a, **_kw: {}

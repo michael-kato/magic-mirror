@@ -1,6 +1,7 @@
 """Shared dark-studio theme, PictureTile widget, and base class for Magic Mirror workspace tabs."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -532,7 +533,7 @@ def is_video_model_meta(meta: dict[str, Any]) -> bool:
     if meta.get("modality") == "image":
         return False
     blob = " ".join(str(meta.get(k, "")).lower() for k in ("id", "name", "family"))
-    return any(tok in blob for tok in ("cosmos", "video", "wan", "t2v", "i2v", "ti2v"))
+    return any(tok in blob for tok in ("video", "wan", "t2v", "i2v", "ti2v"))
 
 
 class _SharedMorphClock:
@@ -801,10 +802,8 @@ class PictureTile(QFrame):
         self.setMinimumSize(140, 140)
         self._pix: QPixmap | None = None
         self._prev_pix: QPixmap | None = None
-        self._scaled_pix: QPixmap | None = None
-        self._scaled_pix_key: tuple[int, int, int, Qt.TransformationMode] | None = None
-        self._scaled_prev_pix: QPixmap | None = None
-        self._scaled_prev_pix_key: tuple[int, int, int, Qt.TransformationMode] | None = None
+        self._scale_cache: OrderedDict[tuple[int, int, int, Qt.TransformationMode], QPixmap] = OrderedDict()
+        self._max_scale_cache: int = 4
         self._morph_t: float = 1.0
         self._morph_suppressed: bool = False
         self._morph_destroyed_hooked: bool = False
@@ -814,11 +813,16 @@ class PictureTile(QFrame):
         self._progress: float = 0.0
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+    def set_scale_cache_capacity(self, capacity: int) -> None:
+        self._max_scale_cache = max(1, int(capacity))
+        while len(self._scale_cache) > self._max_scale_cache:
+            self._scale_cache.popitem(last=False)
+
+    def clear_scale_cache(self) -> None:
+        self._scale_cache.clear()
+
     def _invalidate_scale_cache(self) -> None:
-        self._scaled_pix = None
-        self._scaled_pix_key = None
-        self._scaled_prev_pix = None
-        self._scaled_prev_pix_key = None
+        self.clear_scale_cache()
 
     def _get_scaled_pixmap(
         self,
@@ -828,19 +832,17 @@ class PictureTile(QFrame):
         *,
         is_prev: bool = False,
     ) -> QPixmap:
+        del is_prev
         key = (pix.cacheKey(), size.width(), size.height(), mode)
-        if is_prev:
-            if self._scaled_prev_pix is not None and self._scaled_prev_pix_key == key:
-                return self._scaled_prev_pix
-            scaled = pix.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, mode)
-            self._scaled_prev_pix = scaled
-            self._scaled_prev_pix_key = key
-            return scaled
-        if self._scaled_pix is not None and self._scaled_pix_key == key:
-            return self._scaled_pix
+        cached = self._scale_cache.get(key)
+        if cached is not None:
+            self._scale_cache.move_to_end(key)
+            return cached
         scaled = pix.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, mode)
-        self._scaled_pix = scaled
-        self._scaled_pix_key = key
+        self._scale_cache[key] = scaled
+        self._scale_cache.move_to_end(key)
+        while len(self._scale_cache) > self._max_scale_cache:
+            self._scale_cache.popitem(last=False)
         return scaled
 
     def _is_morph_suppressed(self) -> bool:
@@ -865,7 +867,10 @@ class PictureTile(QFrame):
             get_shared_morph_clock().register(self)
 
     def set_progress(self, frac: float) -> None:
-        self._progress = max(0.0, min(1.0, float(frac)))
+        clamped = max(0.0, min(1.0, float(frac)))
+        if clamped == self._progress:
+            return
+        self._progress = clamped
         self.update()
 
     def _on_morph_tick(self) -> None:
@@ -873,8 +878,6 @@ class PictureTile(QFrame):
         if self._morph_t >= 1.0:
             get_shared_morph_clock().unregister(self)
             self._prev_pix = None
-            self._scaled_prev_pix = None
-            self._scaled_prev_pix_key = None
         self.update()
 
     def set_selected(self, sel: bool) -> None:
@@ -903,11 +906,7 @@ class PictureTile(QFrame):
 
         if morph and self._pix is not None and not pix.isNull():
             self._prev_pix = self._pix
-            self._scaled_prev_pix = self._scaled_pix
-            self._scaled_prev_pix_key = self._scaled_pix_key
             self._pix = pix
-            self._scaled_pix = None
-            self._scaled_pix_key = None
             self._morph_t = 0.20
             if not self._is_morph_suppressed():
                 clock.register(self)
@@ -918,7 +917,6 @@ class PictureTile(QFrame):
             clock.unregister(self)
             self._prev_pix = None
             self._pix = pix
-            self._invalidate_scale_cache()
             self._morph_t = 1.0
             self.update()
 
