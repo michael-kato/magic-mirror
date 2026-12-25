@@ -264,7 +264,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.lbl_size_val = QLabel("Size: 768")
         self.lbl_size_val.setObjectName("MutedText")
-        self.lbl_size_val.setFixedWidth(64)
+        self.lbl_size_val.setMinimumWidth(64)
         self.slider_size = QSlider(Qt.Orientation.Horizontal)
         self.slider_size.setRange(0, 4)
         self.slider_size.setValue(3)
@@ -274,8 +274,9 @@ class ImageGenTab(BaseWorkspaceTab):
         self.combo_fast_dec = QComboBox()
         self.combo_fast_dec.addItem("Fast RGB Stream", "latent_rgb")
         self.combo_fast_dec.addItem("Tiny CPU (No GPU)", "tiny_cpu")
+        self.combo_fast_dec.addItem("Crisp Preview (TAESD)", "taesd")
         self.combo_fast_dec.addItem("Full VAE (Slower)", "vae")
-        self.combo_fast_dec.setFixedWidth(148)
+        self.combo_fast_dec.setMinimumWidth(148)
         self.combo_fast_dec.currentIndexChanged.connect(self._on_fast_dec_changed)
 
         sl_row.addWidget(self.lbl_steps_val)
@@ -465,8 +466,12 @@ class ImageGenTab(BaseWorkspaceTab):
         self.spin_seed.setSpecialValueText("Random")
 
         self.combo_res = QComboBox()
-        for w, h in ((512, 512), (640, 384), (704, 480), (768, 768), (832, 480), (1024, 1024), (256, 256)):
+        for w, h in ((512, 512), (640, 640), (640, 384), (704, 480), (768, 768), (832, 480), (1024, 1024), (256, 256)):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
+        for i in range(self.combo_res.count()):
+            if self.combo_res.itemData(i) == (768, 768):
+                self.combo_res.setCurrentIndex(i)
+                break
 
         self.combo_stage = QComboBox()
         self.combo_stage.addItem("Predicted Image (smooth)", "x0")
@@ -599,6 +604,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
         dl.addWidget(self.mask_panel, 4, 0, 1, 8)
 
+        self.combo_res.currentIndexChanged.connect(self._on_res_combo_changed)
         self.combo_decoder.currentIndexChanged.connect(self._on_drawer_dec_changed)
         self.spin_steps.valueChanged.connect(self._on_steps_spin_changed)
         self.spin_cfg.valueChanged.connect(self._on_cfg_spin_changed)
@@ -861,16 +867,22 @@ class ImageGenTab(BaseWorkspaceTab):
 
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (w, h):
+                self.combo_res.blockSignals(True)
                 self.combo_res.setCurrentIndex(i)
+                self.combo_res.blockSignals(False)
                 break
         nearest = min(range(len(self._SIZE_STEPS)), key=lambda i: abs(self._SIZE_STEPS[i] - max(w, h)))
+        self.slider_size.blockSignals(True)
         self.slider_size.setValue(nearest)
-        self.lbl_size_val.setText(f"Size: {max(w, h)}")
+        self.slider_size.blockSignals(False)
+        self.lbl_size_val.setText(f"Size: {w}" if w == h else f"Size: {w}×{h}")
 
         for combo in (self.combo_decoder, self.combo_fast_dec):
             for i in range(combo.count()):
                 if combo.itemData(i) == dec:
+                    combo.blockSignals(True)
                     combo.setCurrentIndex(i)
+                    combo.blockSignals(False)
                     break
         for i in range(self.combo_stage.count()):
             if self.combo_stage.itemData(i) == stage:
@@ -1095,6 +1107,17 @@ class ImageGenTab(BaseWorkspaceTab):
                 self.combo_res.setCurrentIndex(i)
                 self.combo_res.blockSignals(False)
                 break
+
+    def _on_res_combo_changed(self, _idx: int) -> None:
+        data = self.combo_res.currentData()
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        w, h = int(data[0]), int(data[1])
+        self.lbl_size_val.setText(f"Size: {w}" if w == h else f"Size: {w}×{h}")
+        nearest = min(range(len(self._SIZE_STEPS)), key=lambda i: abs(self._SIZE_STEPS[i] - max(w, h)))
+        self.slider_size.blockSignals(True)
+        self.slider_size.setValue(nearest)
+        self.slider_size.blockSignals(False)
 
     def _on_fast_dec_changed(self, _idx: int) -> None:
         val = self.combo_fast_dec.currentData()

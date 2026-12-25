@@ -282,12 +282,12 @@ def sample_flow_streaming(
                     if step_done < steps:
                         use_x0 = preview_stage == "x0"
                         target = denoised if use_x0 else x
+                        lbl = "x0" if use_x0 else "xt"
                         if emit_crisp_stage is not None and max(width, height) >= 512:
                             tag = "tae" if has_fast_tae else "vae"
-                            emit_crisp_stage(denoised, step_done, tag, width, height)
+                            emit_crisp_stage(target, step_done, f"{tag}·{lbl}", width, height)
                             crisp_reached = True
                         elif not crisp_reached:
-                            lbl = "x0" if use_x0 else "xt"
                             emit_preview(target, step_done, lbl, width, height)
                         if step_delay_ms > 0:
                             time.sleep(min(2.0, step_delay_ms / 1000.0))
