@@ -1385,9 +1385,6 @@ class DiffusionEngine:
                     emit({"type": "status", "message": self.status_message, "status": self.get_status()})
                     return
 
-                if self.sculptor._attached_pipe is not self.pipe:
-                    self.sculptor.attach(self.pipe)
-
                 self.status_message = f"Visualizing “{display_prompt[:48]}”..."
                 t_start = time.perf_counter()
 
@@ -1418,6 +1415,7 @@ class DiffusionEngine:
                 if req.bypass_sculptor:
                     self.sculptor.lora_enabled = False
                     self.sculptor.dampen_enabled = False
+                self.sculptor.attach(self.pipe)
 
                 try:
                     token_maps: list[dict[str, Any]] | None = None
@@ -1576,6 +1574,7 @@ class DiffusionEngine:
                     if req.bypass_sculptor:
                         self.sculptor.lora_enabled = prev_lora_enabled
                         self.sculptor.dampen_enabled = prev_dampen_enabled
+                        self.sculptor.attach(self.pipe)
                     self.generating = False
                     model_label = Path(self.model_id).name if self.model_id else "Local"
                     self.status_message = f"Ready — {model_label} ({self.capabilities.get('arch', 'Local')})"
@@ -1755,16 +1754,7 @@ class DiffusionEngine:
             self.status_message = f"Visualizing “{display_prompt[:48]}”..."
             self._apply_scheduler(active_pipe, req.scheduler)
 
-            # Ensure NegativeLoRASculptor hooks are attached to the active denoiser
             denoiser = getattr(active_pipe, "transformer", None) or getattr(active_pipe, "unet", None)
-            attached_pipe = self.sculptor._attached_pipe
-            attached_denoiser = (
-                (getattr(attached_pipe, "transformer", None) or getattr(attached_pipe, "unet", None))
-                if attached_pipe is not None
-                else None
-            )
-            if attached_pipe is None or (denoiser is not None and denoiser is not attached_denoiser):
-                self.sculptor.attach(active_pipe)
 
             t_start = time.perf_counter()
             last_step_t = t_start
@@ -1981,6 +1971,7 @@ class DiffusionEngine:
             if req.bypass_sculptor:
                 self.sculptor.lora_enabled = False
                 self.sculptor.dampen_enabled = False
+            self.sculptor.attach(active_pipe)
 
             try:
                 token_maps: list[dict[str, Any]] | None = None
@@ -2119,6 +2110,7 @@ class DiffusionEngine:
                 if req.bypass_sculptor:
                     self.sculptor.lora_enabled = prev_lora_enabled
                     self.sculptor.dampen_enabled = prev_dampen_enabled
+                    self.sculptor.attach(active_pipe)
                 if hook_handle is not None:
                     hook_handle.remove()
                 scheduler.step = orig_scheduler_step
