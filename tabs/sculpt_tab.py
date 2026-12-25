@@ -258,7 +258,16 @@ class SculptTab(BaseWorkspaceTab):
 
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
-        for b in (self.btn_add, self.btn_remove_rule, self.btn_clear_rules, self.btn_rebuild, self.btn_save, self.btn_load):
+        for b in (
+            self.btn_add,
+            self.btn_remove_rule,
+            self.btn_clear_rules,
+            self.btn_reset_heads,
+            self.btn_rebuild,
+            self.btn_save,
+            self.btn_load,
+            self.btn_compare,
+        ):
             b.setEnabled(not busy)
 
     def refresh_view(self) -> None:
@@ -348,7 +357,7 @@ class SculptTab(BaseWorkspaceTab):
         self.rebuild_requested.emit()
 
     def _on_reset_heads(self) -> None:
-        if not self.engine.sculptor.head_scales:
+        if self._busy or not self.engine.sculptor.head_scales:
             return
         self.engine.sculptor.reset_head_scales()
         self.refresh_view()

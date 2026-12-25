@@ -1617,7 +1617,7 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(object)
     def _on_lora_loaded(self, info: dict[str, Any]) -> None:
-        self.sculpt_tab.refresh_view()
+        self._sync_sculpt_across_tabs()
         self._show_toast(f"Loaded Negative LoRA ({info.get('loaded_modules', 0)} layers)")
 
     @Slot(object)
@@ -1680,6 +1680,8 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.sync_sculpt_state(self.engine.sculptor.head_scales, self._erased_word_set())
 
     def _on_erase_word(self, word: str) -> None:
+        if self._busy:
+            return
         self.engine.sculptor.rules.append(
             SuppressionRule(erase=word, strength=1.0, rank=8, enabled=True, label=word)
         )
@@ -1688,6 +1690,8 @@ class MagicMirrorWindow(QMainWindow):
         self._start_rebuild_lora()
 
     def _on_carve_axis(self, layer_idx: int, _head_idx: int, label: str, vec: list[float]) -> None:
+        if self._busy:
+            return
         self.engine.sculptor.rules.append(
             SuppressionRule(erase="", axis_vector=vec, target_layers=[layer_idx], strength=1.0, rank=8, enabled=True, label=label)
         )
