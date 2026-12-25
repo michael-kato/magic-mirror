@@ -23,12 +23,6 @@ from model_forensics import CheckpointForensics, inspect_checkpoint
 # Per-Model-Family Negative Presets & Realistic Motion Defaults
 # ---------------------------------------------------------------------------
 
-COSMOS_OFFICIAL_NEG = (
-    "The video captures a series of frames showing ugly scenes, static with no motion, "
-    "motion blur, over-saturation, shaky footage, low resolution, grainy texture, "
-    "pixelation, blurry, jittery, distorted, deformed hands, extra limbs, artifacts."
-)
-
 WAN_MOTION_NEG = (
     "static, frozen frame, blurry, motion blur, overexposed, jittery, flickering, "
     "morphing face, distorted limbs, extra fingers, bad anatomy, low quality, worst quality, "
@@ -58,129 +52,16 @@ GENERIC_DEFAULT_NEG = (
 
 
 PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
-    "cosmos_video": {
-        "prompt_style": "Natural descriptive prose (1–3 sentences describing physical motion, subject, lighting & camera).",
-        "default_negative": COSMOS_OFFICIAL_NEG,
-        "recommended_video_defaults": {
-            "steps": 24,
-            "cfg": 6.5,
-            "frames": 25,
-            "fps": 16,
-            "width": 640,
-            "height": 384,
-            "teacache": False,
-            "half_step_cfg": True,
-        },
-        "negative_presets": [
-            ("Realistic Character Motion (Recommended)", COSMOS_OFFICIAL_NEG),
-            (
-                "Anti-Freeze & Natural Gait",
-                "static image, frozen pose, no movement, stiff limbs, sliding feet, morphing face, "
-                "blurry, low resolution, jittery, flickering, distorted anatomy, artifacts.",
-            ),
-            (
-                "Clean & Sharp (Minimal)",
-                "static with no motion, blurry, motion blur, distorted, jittery, low resolution, artifacts.",
-            ),
-            (
-                "Stylized / Anime Guard",
-                "static, frozen silhouette, muddy blur, color bleeding, rainbow fringe, flickering, "
-                "distorted anatomy, melting face, low resolution, artifacts.",
-            ),
-        ],
-        "motion_presets": [
-            (
-                "Realistic Walk Forward (25f · 24st · CFG 6.5)",
-                {
-                    "prompt": (
-                        "A realistic 35mm daylight video of the subject walking naturally forward toward the camera. "
-                        "Steady human stride with natural weight shift, swinging arms, and subtle hair and clothing movement, "
-                        "crisp focus, steady camera."
-                    ),
-                    "negative": COSMOS_OFFICIAL_NEG,
-                    "steps": 24,
-                    "cfg": 6.5,
-                    "frames": 25,
-                    "fps": 16,
-                    "teacache": False,
-                },
-            ),
-            (
-                "Turn Head, Smile & Wave (25f · 24st · CFG 6.5)",
-                {
-                    "prompt": (
-                        "A crisp realistic video of the person turning their head gently toward the camera, "
-                        "breaking into a warm natural smile and raising one hand in a relaxed wave. "
-                        "Smooth lifelike facial motion, natural blinking, steady handheld camera."
-                    ),
-                    "negative": COSMOS_OFFICIAL_NEG,
-                    "steps": 24,
-                    "cfg": 6.5,
-                    "frames": 25,
-                    "fps": 16,
-                    "teacache": False,
-                },
-            ),
-            (
-                "Subtle Breathing & Breeze Idle (21f · 22st · CFG 6.0)",
-                {
-                    "prompt": (
-                        "A sharp cinematic close-up video with natural subtle life: gentle breathing, soft eye blinks, "
-                        "slight shift in posture, and light breeze moving strands of hair and fabric. "
-                        "Steady tripod camera, crisp skin and fabric detail."
-                    ),
-                    "negative": COSMOS_OFFICIAL_NEG,
-                    "steps": 22,
-                    "cfg": 6.0,
-                    "frames": 21,
-                    "fps": 16,
-                    "teacache": False,
-                },
-            ),
-            (
-                "Dynamic Turn & Step Action (33f · 26st · CFG 6.5)",
-                {
-                    "prompt": (
-                        "A smooth, fluid 35mm action video where the character pivots their shoulders, "
-                        "shifts their weight onto their front foot, and steps dynamically across the frame "
-                        "as clothing and hair follow through with realistic momentum. Crisp focus."
-                    ),
-                    "negative": COSMOS_OFFICIAL_NEG,
-                    "steps": 26,
-                    "cfg": 6.5,
-                    "frames": 33,
-                    "fps": 16,
-                    "teacache": False,
-                },
-            ),
-            (
-                "Slow Cinematic Push-In (25f · 24st · CFG 6.0)",
-                {
-                    "prompt": (
-                        "A cinematic slow dolly-in camera movement smoothly pushing closer toward the subject "
-                        "while they subtly shift stance and look around naturally. Smooth parallax in the background, "
-                        "natural daylight, crisp 35mm film clarity."
-                    ),
-                    "negative": COSMOS_OFFICIAL_NEG,
-                    "steps": 24,
-                    "cfg": 6.0,
-                    "frames": 25,
-                    "fps": 16,
-                    "teacache": False,
-                },
-            ),
-        ],
-    },
     "wan": {
         "prompt_style": "Descriptive motion sentences combining subject appearance, action verbs, and camera framing.",
         "default_negative": WAN_MOTION_NEG,
         "recommended_video_defaults": {
             "steps": 24,
-            "cfg": 5.5,
+            "cfg": 5.0,
             "frames": 25,
-            "fps": 16,
-            "width": 640,
-            "height": 384,
+            "fps": 24,
+            "width": 832,
+            "height": 480,
             "teacache": False,
             "half_step_cfg": True,
         },
@@ -198,7 +79,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "motion_presets": [
             (
-                "Natural Character Walk (25f · 24st · CFG 5.5)",
+                "Natural Character Walk (25f · 24st · CFG 5.0)",
                 {
                     "prompt": (
                         "The character walks forward smoothly with natural arm swing and fluid body weight shift, "
@@ -206,14 +87,13 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
                     ),
                     "negative": WAN_MOTION_NEG,
                     "steps": 24,
-                    "cfg": 5.5,
+                    "cfg": 5.0,
                     "frames": 25,
-                    "fps": 16,
-                    "teacache": False,
+                    "fps": 24,
                 },
             ),
             (
-                "Expressive Turn & Gesture (25f · 24st · CFG 5.5)",
+                "Expressive Turn & Gesture (25f · 24st · CFG 5.0)",
                 {
                     "prompt": (
                         "The character turns toward the camera with a lively expression, raises one hand in a smooth gesture, "
@@ -221,10 +101,39 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
                     ),
                     "negative": WAN_MOTION_NEG,
                     "steps": 24,
-                    "cfg": 5.5,
+                    "cfg": 5.0,
                     "frames": 25,
-                    "fps": 16,
-                    "teacache": False,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Subtle Breathing & Breeze Idle (21f · 22st · CFG 5.0)",
+                {
+                    "prompt": (
+                        "A sharp cinematic close-up video with natural subtle life: gentle breathing, soft eye blinks, "
+                        "slight shift in posture, and light breeze moving strands of hair and fabric. "
+                        "Steady tripod camera, crisp skin and fabric detail."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 22,
+                    "cfg": 5.0,
+                    "frames": 21,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Slow Cinematic Push-In (25f · 24st · CFG 5.0)",
+                {
+                    "prompt": (
+                        "A cinematic slow dolly-in camera movement smoothly pushing closer toward the subject "
+                        "while they subtly shift stance and look around naturally. Smooth parallax in the background, "
+                        "natural daylight, crisp 35mm film clarity."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 24,
+                    "cfg": 5.0,
+                    "frames": 25,
+                    "fps": 24,
                 },
             ),
         ],
@@ -304,8 +213,6 @@ def get_family_presets(family: str) -> dict[str, Any]:
         return PROMPT_FAMILY_PRESETS[fam]
     if "anima" in fam or "cosmos_image" in fam:
         return PROMPT_FAMILY_PRESETS["cosmos_image"]
-    if "cosmos" in fam:
-        return PROMPT_FAMILY_PRESETS["cosmos_video"]
     if "wan" in fam:
         return PROMPT_FAMILY_PRESETS["wan"]
     if "krea" in fam:
@@ -404,7 +311,7 @@ def _fast_encode_phrase(pipe: Any, text: str, device: torch.device) -> torch.Ten
     Encode a short probe phrase -> (S_valid, C) float32 tensor on CPU, stripping trailing
     zero/pad tokens so activation scores measure real token signal rather than padding dilution.
     """
-    # Fast path for NativeLocalPipelineFacade with OldT5-XXL: max_len=64 is bit-exact for
+    # Fast path for NativeLocalPipelineFacade with UMT5-XXL: max_len=64 is bit-exact for
     # <=64-token phrases and ~12x faster than max_len=512 on CPU!
     if getattr(pipe, "is_native_local", False):
         if getattr(pipe, "is_video_model", False):
@@ -414,7 +321,7 @@ def _fast_encode_phrase(pipe: Any, text: str, device: torch.device) -> torch.Ten
                 norms = ctx.norm(dim=-1)
                 valid = norms > 1e-4
                 return ctx[valid] if valid.any() else ctx[:1]
-            return torch.zeros((1, 1024), dtype=torch.float32)
+            return torch.zeros((1, 4096), dtype=torch.float32)
         # Cosmos Image native path (Qwen3 + LLMAdapter on GPU -> very fast!)
         (ctx_b,) = pipe.encode_prompt(text, device=torch.device("cpu"))
         ctx = ctx_b.float()[0]
@@ -605,10 +512,10 @@ def probe_model_text_activations(
     if use_cache and cache_key in _PROBE_CACHE:
         return _PROBE_CACHE[cache_key]
 
-    is_video = bool(getattr(pipe, "is_video_model", False) or family in ("cosmos_video", "wan"))
+    is_video = bool(getattr(pipe, "is_video_model", False) or "wan" in (family or "").lower())
     presets = get_family_presets(family)
 
-    # Check if text encoder is even present (e.g. Cosmos without OldT5-XXL)
+    # Check if text encoder is even present
     if getattr(pipe, "is_native_local", False) and getattr(pipe, "text_encoder", None) is None:
         rep = ModelActivationReport(
             model_id=model_id,
@@ -619,7 +526,7 @@ def probe_model_text_activations(
             recommended_negative=presets["default_negative"],
             summary_text=(
                 "⚠ No text encoder is loaded for this model, so prompts cannot be probed.\n"
-                "Drop oldt5_xxl_fp8_e4m3fn_scaled.safetensors into text_encoders/ and reload."
+                "Select or install a compatible text encoder (e.g. UMT5-XXL for Wan 2.2 or Qwen3 for Cosmos Image) and reload."
             ),
         )
         return rep

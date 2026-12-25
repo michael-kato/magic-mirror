@@ -25,8 +25,13 @@ from native_runtime.gguf_loader import (
     load_gguf_tensor_raw,
     read_gguf_header,
 )
+from native_runtime.umt5 import FP8Linear, T5LayerNorm
 from native_runtime.wan22_dit import (
+    Wan22Block,
+    Wan22Head,
     Wan22TI2VDiT,
+    _apply_per_frame_gate_residual,
+    _apply_per_frame_shift_scale,
     build_wan22_sigmas,
     detect_wan22_ti2v_arch,
 )
@@ -133,11 +138,46 @@ def test_gguf_q8_0_roundtrip_and_linear(tmp_path: Path) -> None:
 
     lin = GGUFLinear(64, 16, bias=True)
     lin.set_gguf_weight(qw, qs, qt, torch.float32)
+    assert lin.qscale is not None
+    assert lin.qscale.dtype == torch.float32
     lin.set_bias(dequantize_gguf_tensor(bd, bs, bt, dtype=torch.float32), torch.float32)
     x = torch.randn(2, 5, 64, dtype=torch.float32)
     y = lin(x)
     y_ref = torch.nn.functional.linear(x, w_rec, torch.from_numpy(b.astype(np.float32)))
     assert torch.allclose(y, y_ref, atol=1e-4)
+
+    # Verify target_dtype=bfloat16 stores qscale in bfloat16 and preserves exact parity
+    lin_bf16 = GGUFLinear(64, 16, bias=True)
+    lin_bf16.set_gguf_weight(qw, qs, qt, torch.bfloat16)
+    assert lin_bf16.qscale is not None
+    assert lin_bf16.qscale.dtype == torch.bfloat16
+    lin_bf16.set_bias(dequantize_gguf_tensor(bd, bs, bt, dtype=torch.bfloat16), torch.bfloat16)
+    w_bf16_ref = (
+        qw.reshape(16, 2, 32).to(dtype=torch.bfloat16)
+        * qs.to(dtype=torch.bfloat16).unsqueeze(-1)
+    ).reshape(16, 64)
+    w_bf16 = dequantize_gguf_tensor(lin_bf16.qweight, lin_bf16.qscale, qt, dtype=torch.bfloat16)
+    assert torch.equal(w_bf16, w_bf16_ref)
+
+    # Fallback casting when activation x.dtype differs from stored qscale.dtype
+    y_fallback = lin_bf16(x)  # x is float32 while qscale is bfloat16
+    w_fallback_ref = (
+        qw.reshape(16, 2, 32).to(dtype=torch.float32)
+        * lin_bf16.qscale.to(dtype=torch.float32).unsqueeze(-1)
+    ).reshape(16, 64)
+    y_fallback_ref = torch.nn.functional.linear(x, w_fallback_ref, lin_bf16.bias.to(dtype=torch.float32))
+    assert y_fallback.dtype == torch.float32
+    assert torch.allclose(y_fallback, y_fallback_ref, atol=1e-4)
+
+    # Edge cases: caller buffer is not mutated when data.dtype == dtype, and autograd works with scale.requires_grad
+    data_f32 = qw.to(torch.float32)
+    data_f32_orig = data_f32.clone()
+    scale_grad = qs.to(torch.float32).requires_grad_(True)
+    w_edge = dequantize_gguf_tensor(data_f32, scale_grad, GGML_TYPE_Q8_0, dtype=torch.float32)
+    assert torch.equal(data_f32, data_f32_orig)
+    assert w_edge.requires_grad
+    w_edge.sum().backward()
+    assert scale_grad.grad is not None
 
 
 def test_gguf_q4_0_dequantize() -> None:
@@ -147,6 +187,40 @@ def test_gguf_q4_0_dequantize() -> None:
     out = dequantize_gguf_tensor(packed, scale, GGML_TYPE_Q4_0, dtype=torch.float32)
     expected = torch.tensor([((i - 8) * 0.5) for i in range(16)] + [((15 - i - 8) * 0.5) for i in range(16)])
     assert torch.allclose(out[0], expected, atol=1e-3)
+
+    # Exact bit-for-bit parity against reference unpack across dtypes + GGUFLinear qscale dtype & fallback
+    torch.manual_seed(7)
+    packed_rand = torch.randint(0, 256, (8, 32), dtype=torch.uint8)
+    scale_rand = torch.randn(8, 2, dtype=torch.float16) * 0.25
+    p = packed_rand.reshape(8, 2, 16)
+    lo = (p & 0x0F).to(torch.int8) - 8
+    hi = ((p >> 4) & 0x0F).to(torch.int8) - 8
+    q_int8 = torch.cat([lo, hi], dim=-1)
+
+    for target_dtype in (torch.bfloat16, torch.float32):
+        lin = GGUFLinear(64, 8, bias=False)
+        lin.set_gguf_weight(packed_rand, scale_rand, GGML_TYPE_Q4_0, target_dtype)
+        assert lin.qscale is not None
+        assert lin.qscale.dtype == target_dtype
+
+        w_got = dequantize_gguf_tensor(lin.qweight, lin.qscale, GGML_TYPE_Q4_0, dtype=target_dtype)
+        w_ref = (q_int8.to(dtype=target_dtype) * scale_rand.to(dtype=target_dtype).unsqueeze(-1)).reshape(8, 64)
+        assert torch.equal(w_got, w_ref)
+
+        # Fallback casting when x.dtype differs from qscale.dtype
+        other_dtype = torch.float32 if target_dtype == torch.bfloat16 else torch.bfloat16
+        x_other = torch.randn(2, 64, dtype=other_dtype)
+        y_other = lin(x_other)
+        w_other_ref = (q_int8.to(dtype=other_dtype) * lin.qscale.to(dtype=other_dtype).unsqueeze(-1)).reshape(8, 64)
+        assert y_other.dtype == other_dtype
+        assert torch.allclose(y_other, torch.nn.functional.linear(x_other, w_other_ref), atol=1e-3)
+
+    # Autograd safety when scale.requires_grad is True
+    scale_grad = scale_rand.to(torch.float32).requires_grad_(True)
+    w_grad = dequantize_gguf_tensor(packed_rand, scale_grad, GGML_TYPE_Q4_0, dtype=torch.float32)
+    assert w_grad.requires_grad
+    w_grad.sum().backward()
+    assert scale_grad.grad is not None
 
 
 def test_wan22_ti2v_dit_forward_t2v_and_i2v() -> None:
@@ -183,6 +257,305 @@ def test_wan22_ti2v_dit_forward_t2v_and_i2v() -> None:
     assert torch.isfinite(out_i2v).all()
 
 
+def _ref_expand_per_frame_mod(mod: torch.Tensor, seq_len: int) -> torch.Tensor:
+    if mod.shape[1] == 1 or mod.shape[1] == seq_len:
+        return mod
+    return mod.repeat_interleave(seq_len // mod.shape[1], dim=1)
+
+
+def _ref_block_forward(
+    blk: Wan22Block,
+    x: torch.Tensor,
+    e: torch.Tensor,
+    freqs_cos: torch.Tensor,
+    freqs_sin: torch.Tensor,
+    context: torch.Tensor,
+) -> torch.Tensor:
+    seq_len = x.shape[1]
+    mod_p = blk.modulation.to(device=x.device, dtype=torch.float32)
+    if e.ndim == 4:
+        m0, m1, m2, m3, m4, m5 = (mod_p.unsqueeze(0) + e.float()).unbind(dim=2)
+        s0 = _ref_expand_per_frame_mod(m0, seq_len)
+        sc0 = _ref_expand_per_frame_mod(m1, seq_len)
+        g0 = _ref_expand_per_frame_mod(m2, seq_len)
+        s1 = _ref_expand_per_frame_mod(m3, seq_len)
+        sc1 = _ref_expand_per_frame_mod(m4, seq_len)
+        g1 = _ref_expand_per_frame_mod(m5, seq_len)
+    else:
+        s0, sc0, g0, s1, sc1, g1 = (mod_p + e.float()).chunk(6, dim=1)
+
+    h = (blk.norm1(x) * (1.0 + sc0) + s0).to(x.dtype)
+    y = blk.self_attn(h, freqs_cos, freqs_sin)
+    x = (x.float() + y.float() * g0).to(x.dtype)
+    x = x + blk.cross_attn(blk.norm3(x).to(x.dtype), context)
+    h = (blk.norm2(x) * (1.0 + sc1) + s1).to(x.dtype)
+    y = blk.ffn(h)
+    return (x.float() + y.float() * g1).to(x.dtype)
+
+
+def _ref_head_forward(head: Wan22Head, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+    seq_len = x.shape[1]
+    mod_p = head.modulation.to(device=x.device, dtype=torch.float32)
+    if t_emb.ndim == 3:
+        m0, m1 = (mod_p.unsqueeze(0) + t_emb.float().unsqueeze(2)).unbind(dim=2)
+        shift = _ref_expand_per_frame_mod(m0, seq_len)
+        scale = _ref_expand_per_frame_mod(m1, seq_len)
+    else:
+        shift, scale = (mod_p + t_emb.float().unsqueeze(1)).chunk(2, dim=1)
+    h = (head.norm(x) * (1.0 + scale) + shift).to(x.dtype)
+    return head.head(h)
+
+
+def _ref_dit_forward(
+    dit: Wan22TI2VDiT,
+    x_lat: torch.Tensor,
+    timesteps: torch.Tensor,
+    context: torch.Tensor,
+) -> torch.Tensor:
+    from native_runtime.wan22_dit import sinusoidal_embedding_1d
+
+    b, _, t_lat, h_lat, w_lat = x_lat.shape
+    pt, ph, pw = dit.patch_size
+    ppf, pph, ppw = t_lat // pt, h_lat // ph, w_lat // pw
+
+    x = dit.patch_embedding(x_lat.to(dtype=dit.patch_embedding.weight.dtype))
+    x = x.flatten(2).transpose(1, 2).contiguous()
+
+    if timesteps.ndim == 2:
+        b_t, n_t = timesteps.shape
+        sin_t = sinusoidal_embedding_1d(dit.freq_dim, timesteps.reshape(-1)).to(device=x.device, dtype=x.dtype)
+        t_emb = dit.time_fc2(torch.nn.functional.silu(dit.time_fc1(sin_t))).view(b_t, n_t, dit.dim)
+        e_proj = dit.time_proj(torch.nn.functional.silu(t_emb)).view(b_t, n_t, 6, dit.dim)
+    else:
+        sin_t = sinusoidal_embedding_1d(dit.freq_dim, timesteps).to(device=x.device, dtype=x.dtype)
+        t_emb = dit.time_fc2(torch.nn.functional.silu(dit.time_fc1(sin_t)))
+        e_proj = dit.time_proj(torch.nn.functional.silu(t_emb)).view(b, 6, dit.dim)
+
+    ctx = dit.text_fc2(
+        torch.nn.functional.gelu(dit.text_fc1(context.to(device=x.device, dtype=x.dtype)), approximate="tanh")
+    )
+    freqs_cos, freqs_sin = dit._get_rope_3d(ppf, pph, ppw, x.device)
+    for blk in dit.blocks:
+        x = _ref_block_forward(blk, x, e_proj, freqs_cos, freqs_sin, ctx)
+    out = _ref_head_forward(dit.head, x, t_emb)
+    out = out.view(b, ppf, pph, ppw, pt, ph, pw, dit.out_channels)
+    out = out.permute(0, 7, 1, 4, 2, 5, 3, 6).contiguous()
+    return out.view(b, dit.out_channels, t_lat, h_lat, w_lat)
+
+
+def _init_toy_wan22_dit(
+    *,
+    dim: int = 96,
+    ffn_dim: int = 192,
+    num_heads: int = 4,
+    num_layers: int = 2,
+    dtype: torch.dtype = torch.float32,
+) -> Wan22TI2VDiT:
+    dit = Wan22TI2VDiT(
+        in_channels=48,
+        out_channels=48,
+        dim=dim,
+        ffn_dim=ffn_dim,
+        num_heads=num_heads,
+        num_layers=num_layers,
+        text_dim=64,
+        freq_dim=32,
+        patch_size=(1, 2, 2),
+    ).eval()
+    for m in dit.modules():
+        if isinstance(m, GGUFLinear):
+            w = torch.randn(m.out_features, m.in_features, dtype=dtype) * 0.02
+            m.set_gguf_weight(w, None, GGML_TYPE_F32, dtype)
+            if m.bias is not None:
+                m.set_bias(torch.randn(m.out_features, dtype=dtype) * 0.01, dtype)
+        elif isinstance(m, (Wan22Block, Wan22Head)):
+            m.modulation.copy_(torch.randn_like(m.modulation) * 0.05)
+    dit.patch_embedding.to(dtype)
+    return dit
+
+
+@pytest.mark.parametrize("t_frames", [1, 3, 12])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("non_contiguous", [False, True])
+def test_per_frame_broadcast_helpers_equivalence(
+    t_frames: int, dtype: torch.dtype, non_contiguous: bool
+) -> None:
+    torch.manual_seed(123)
+    b, seq_len, c = 2, 12, 32
+    x = torch.randn(b, seq_len, c, dtype=dtype)
+    y = torch.randn(b, seq_len, c, dtype=dtype)
+    if non_contiguous:
+        x = x.transpose(1, 2).contiguous().transpose(1, 2)
+        y = y.transpose(1, 2).contiguous().transpose(1, 2)
+        assert not x.is_contiguous()
+
+    shift = torch.randn(b, t_frames, c, dtype=torch.float32)
+    scale = torch.randn(b, t_frames, c, dtype=torch.float32)
+    gate = torch.randn(b, t_frames, c, dtype=torch.float32)
+
+    # Shift-scale operates on float32 normalized tokens
+    x_norm = x.float()
+    actual_ss = _apply_per_frame_shift_scale(x_norm, shift, scale).to(dtype)
+    ref_ss = (
+        x_norm * (1.0 + _ref_expand_per_frame_mod(scale, seq_len))
+        + _ref_expand_per_frame_mod(shift, seq_len)
+    ).to(dtype)
+    assert actual_ss.shape == ref_ss.shape
+    assert actual_ss.dtype == dtype
+    assert torch.equal(actual_ss, ref_ss)
+
+    # Residual gate operates in float32 and returns x.dtype
+    actual_gate = _apply_per_frame_gate_residual(x, y, gate)
+    ref_gate = (x.float() + y.float() * _ref_expand_per_frame_mod(gate, seq_len)).to(dtype)
+    assert actual_gate.shape == ref_gate.shape
+    assert actual_gate.dtype == dtype
+    assert torch.equal(actual_gate, ref_gate)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_wan22_block_head_and_dit_broadcast_equivalence(dtype: torch.dtype) -> None:
+    torch.manual_seed(7)
+    dit = _init_toy_wan22_dit(dtype=dtype)
+
+    # 1. Wan22Block equivalence in uniform (3D e) and per-frame (4D e) modes
+    blk = dit.blocks[0]
+    b, ppf, pph, ppw = 2, 3, 2, 3
+    seq_len = ppf * pph * ppw
+    x_tok = torch.randn(b, seq_len, dit.dim, dtype=dtype)
+    ctx_proj = torch.randn(b, 5, dit.dim, dtype=dtype)
+    freqs_cos, freqs_sin = dit._get_rope_3d(ppf, pph, ppw, x_tok.device)
+
+    e_uniform = torch.randn(b, 6, dit.dim, dtype=dtype)
+    out_blk_u = blk(x_tok, e_uniform, freqs_cos, freqs_sin, ctx_proj)
+    ref_blk_u = _ref_block_forward(blk, x_tok, e_uniform, freqs_cos, freqs_sin, ctx_proj)
+    assert out_blk_u.dtype == dtype
+    assert torch.equal(out_blk_u, ref_blk_u)
+
+    e_per_frame = torch.randn(b, ppf, 6, dit.dim, dtype=dtype)
+    out_blk_pf = blk(x_tok, e_per_frame, freqs_cos, freqs_sin, ctx_proj)
+    ref_blk_pf = _ref_block_forward(blk, x_tok, e_per_frame, freqs_cos, freqs_sin, ctx_proj)
+    assert out_blk_pf.dtype == dtype
+    assert torch.equal(out_blk_pf, ref_blk_pf)
+
+    # 2. Wan22Head equivalence in uniform (2D t_emb) and per-frame (3D t_emb) modes
+    t_emb_u = torch.randn(b, dit.dim, dtype=dtype)
+    out_head_u = dit.head(x_tok, t_emb_u)
+    ref_head_u = _ref_head_forward(dit.head, x_tok, t_emb_u)
+    assert out_head_u.dtype == dtype
+    assert torch.equal(out_head_u, ref_head_u)
+
+    t_emb_pf = torch.randn(b, ppf, dit.dim, dtype=dtype)
+    out_head_pf = dit.head(x_tok, t_emb_pf)
+    ref_head_pf = _ref_head_forward(dit.head, x_tok, t_emb_pf)
+    assert out_head_pf.dtype == dtype
+    assert torch.equal(out_head_pf, ref_head_pf)
+
+    # 3. Full Wan22TI2VDiT equivalence in T2V and I2V modes
+    x_lat = torch.randn(b, 48, ppf, pph * 2, ppw * 2, dtype=dtype)
+    ctx_raw = torch.randn(b, 6, 64, dtype=dtype)
+
+    t_t2v = torch.tensor([500.0, 250.0])
+    out_t2v = dit(x_lat, t_t2v, ctx_raw)
+    ref_t2v = _ref_dit_forward(dit, x_lat, t_t2v, ctx_raw)
+    assert out_t2v.shape == x_lat.shape
+    assert out_t2v.dtype == dtype
+    assert torch.equal(out_t2v, ref_t2v)
+
+    t_i2v = torch.tensor([[0.0, 500.0, 500.0], [0.0, 250.0, 750.0]])
+    out_i2v = dit(x_lat, t_i2v, ctx_raw)
+    ref_i2v = _ref_dit_forward(dit, x_lat, t_i2v, ctx_raw)
+    assert out_i2v.shape == x_lat.shape
+    assert out_i2v.dtype == dtype
+    assert torch.equal(out_i2v, ref_i2v)
+
+
+def test_per_frame_broadcast_raises_on_non_divisible_seq_len() -> None:
+    b, seq_len, c = 1, 10, 16
+    x = torch.randn(b, seq_len, c)
+    y = torch.randn(b, seq_len, c)
+    bad_t = 3  # 10 % 3 != 0
+
+    with pytest.raises(ValueError, match="not divisible"):
+        _apply_per_frame_shift_scale(x, torch.randn(b, bad_t, c), torch.randn(b, bad_t, c))
+
+    with pytest.raises(ValueError, match="not divisible"):
+        _apply_per_frame_gate_residual(x, y, torch.randn(b, bad_t, c))
+
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1)
+    freqs_cos, freqs_sin = dit._get_rope_3d(1, 2, 5, x.device)
+    x_blk = torch.randn(b, seq_len, 32)
+    ctx = torch.randn(b, 4, 32)
+    with pytest.raises(ValueError, match="not divisible"):
+        dit.blocks[0](x_blk, torch.randn(b, bad_t, 6, 32), freqs_cos, freqs_sin, ctx)
+
+    with pytest.raises(ValueError, match="not divisible"):
+        dit.head(x_blk, torch.randn(b, bad_t, 32))
+
+
+def test_wan22_i2v_broadcast_reduces_modulation_allocations() -> None:
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _TensorAllocCounter(TorchDispatchMode):
+        _VIEW_OPS = (
+            "view",
+            "reshape",
+            "unsqueeze",
+            "squeeze",
+            "unbind",
+            "transpose",
+            "permute",
+            "slice",
+            "select",
+            "expand",
+            "chunk",
+            "split",
+            "alias",
+            "detach",
+        )
+
+        def __init__(self) -> None:
+            self.total_bytes = 0
+
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            out = func(*args, **(kwargs or {}))
+            op_name = func.__name__
+            if not func._schema.is_mutable and not any(v in op_name for v in self._VIEW_OPS):
+                tensors = (
+                    [out]
+                    if isinstance(out, torch.Tensor)
+                    else ([t for t in out if isinstance(t, torch.Tensor)] if isinstance(out, (tuple, list)) else [])
+                )
+                for t in tensors:
+                    self.total_bytes += t.numel() * t.element_size()
+            return out
+
+    torch.manual_seed(99)
+    num_layers = 4
+    dim = 128
+    dit = _init_toy_wan22_dit(dim=dim, ffn_dim=256, num_heads=4, num_layers=num_layers, dtype=torch.bfloat16)
+
+    # Synthetic I2V pass: T_lat=6, H_lat=8, W_lat=12 -> seq_len = 6 * 4 * 6 = 144
+    x_lat = torch.randn(1, 48, 6, 8, 12, dtype=torch.bfloat16)
+    t_i2v = torch.tensor([[0.0, 500.0, 500.0, 500.0, 500.0, 500.0]])
+    ctx = torch.randn(1, 6, 64, dtype=torch.bfloat16)
+    seq_len = 6 * 4 * 6
+
+    with torch.no_grad():
+        ref_counter = _TensorAllocCounter()
+        with ref_counter:
+            ref_out = _ref_dit_forward(dit, x_lat, t_i2v, ctx)
+
+        new_counter = _TensorAllocCounter()
+        with new_counter:
+            new_out = dit(x_lat, t_i2v, ctx)
+
+    assert torch.equal(new_out, ref_out)
+    # Eliminated 6 * num_layers + 2 full-sequence float32 modulation tensors
+    expected_saved_bytes = (6 * num_layers + 2) * seq_len * dim * 4
+    saved_bytes = ref_counter.total_bytes - new_counter.total_bytes
+    assert saved_bytes >= expected_saved_bytes
+
+
 def test_wan22_vae_helpers_and_sigmas() -> None:
     x = torch.randn(1, 3, 5, 32, 48)
     xp = patchify_5d(x, 2)
@@ -210,7 +583,7 @@ def test_wan22_vae_helpers_and_sigmas() -> None:
     assert float(sigs[-1]) == 0.0
     assert torch.all(sigs[:-1] > sigs[1:])
 
-    # Wan 2.2 uses 32px spatial stride -> 4x fewer tokens than 16px Cosmos
+    # Wan 2.2 uses 32px spatial stride -> 4x fewer tokens than 16px stride
     assert compute_video_token_count(832, 480, 25, spatial_stride=32) == 7 * (480 // 32) * (832 // 32)
     assert compute_video_token_count(1280, 704, 25, spatial_stride=32) == 7 * 22 * 40
 
@@ -250,3 +623,19 @@ def test_flat_models_root_discovers_wan22_gguf_and_companions(tmp_path: Path, mo
     assert m["default_vae"] == str(flat_root / "wan2.2_vae.safetensors")
     assert [te["name"] for te in assets["text_encoders"]] == ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"]
     assert [v["name"] for v in assets["vaes"]] == ["wan2.2_vae.safetensors"]
+
+
+def test_umt5_fp8_linear_and_layer_norm() -> None:
+    lin = FP8Linear(8, 4)
+    w = torch.randn(4, 8, dtype=torch.float32)
+    lin.weight = torch.nn.Parameter(w.to(torch.float8_e4m3fn), requires_grad=False)
+    lin.register_buffer("scale_weight", torch.tensor(0.5, dtype=torch.float32), persistent=False)
+    x = torch.randn(2, 3, 8, dtype=torch.float32)
+    out = lin(x)
+    ref = torch.nn.functional.linear(x, lin.weight.float() * 0.5)
+    assert torch.allclose(out, ref, atol=1e-5)
+
+    norm = T5LayerNorm(8)
+    y = norm(x)
+    assert y.shape == x.shape
+    assert torch.isfinite(y).all()

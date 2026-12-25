@@ -20,7 +20,8 @@ import math
 import random
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,13 @@ try:
 except Exception:
     WanImageToVideoPipeline = None  # type: ignore[assignment,misc]
 
+from hosted_backend import (
+    HOSTED_MODEL_PRESETS,
+    HostedPipelineFacade,
+    is_hosted_model_id,
+    load_hosted_model,
+    run_hosted_stream,
+)
 from native_runtime import (
     NativeLocalPipelineFacade,
     discover_local_models,
@@ -319,7 +327,7 @@ class GenerateRequest:
     num_frames: int = 17
     fps: int = 16
     seed: int = -1
-    preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae"
+    preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
     scheduler: str = "default"
     variation_mode: str = "seeds"  # "seeds" | "lenses"
@@ -378,10 +386,10 @@ def _frame_to_pil(frame: Any) -> Image.Image:
             arr = arr * 255.0
         arr = np.clip(np.round(arr), 0, 255).astype(np.uint8)
     if arr.ndim == 2:
-        return Image.fromarray(arr, mode="L").convert("RGB")
+        return Image.fromarray(arr).convert("RGB")
     if arr.shape[-1] == 1:
-        return Image.fromarray(arr[:, :, 0], mode="L").convert("RGB")
-    return Image.fromarray(arr[:, :, :3], mode="RGB")
+        return Image.fromarray(arr[:, :, 0]).convert("RGB")
+    return Image.fromarray(arr[:, :, :3])
 
 
 def _normalize_video_frames(frames: Any) -> list[list[Image.Image]]:
@@ -456,6 +464,8 @@ def _should_enable_attention_slicing(device: str, is_rocm: bool) -> bool:
 
 
 class DiffusionEngine:
+    _MAX_CACHED_RUN_VIDEOS: int = 4
+
     def __init__(self) -> None:
         self.device, self.default_fp16, self.bf16_ok, self.device_name = _detect_device()
         self.dtype: torch.dtype = self.default_fp16
@@ -484,15 +494,16 @@ class DiffusionEngine:
         self._cancel_event = threading.Event()
         self._last_run_videos: dict[str, list[list[Image.Image]]] = {}
         self._fallback_rgb_cache: dict[int, torch.Tensor] = {}
+        self._cached_vram_gb: tuple[float | None, float | None] = (None, None)
 
-    def get_status(self) -> dict[str, Any]:
-        vram_used_gb = None
-        vram_total_gb = None
-        if self.device == "cuda":
+    def get_status(self, query_cuda: bool = False) -> dict[str, Any]:
+        vram_used_gb, vram_total_gb = self._cached_vram_gb
+        if query_cuda and self.device == "cuda":
             try:
                 free_b, total_b = torch.cuda.mem_get_info(0)
                 vram_total_gb = round(total_b / (1024**3), 2)
                 vram_used_gb = round((total_b - free_b) / (1024**3), 2)
+                self._cached_vram_gb = (vram_used_gb, vram_total_gb)
             except Exception:
                 pass
         return {
@@ -505,6 +516,7 @@ class DiffusionEngine:
             "family": self.family,
             "active_offload": self.active_offload,
             "taesd_loaded": self.taesd is not None,
+            "cpu_decode_default": bool(self.capabilities.get("cpu_decode_default", self.device != "cuda")),
             "loading": self.loading,
             "generating": self.generating,
             "status_message": self.status_message,
@@ -716,6 +728,47 @@ class DiffusionEngine:
             return torch.bfloat16
         return torch.float16
 
+    def unload_model(
+        self,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Unload any active model/pipelines and release PyTorch CUDA/ROCm VRAM cache."""
+        self.cancel()
+        with self._lock:
+            self.sculptor.clear_hooks()
+            if self.pipe is not None and hasattr(self.pipe, "unload"):
+                try:
+                    self.pipe.unload()
+                except Exception:
+                    log_warning("pipe.unload() failed during model unload")
+            for attr in ("pipe", "_img2img_pipe", "_inpaint_pipe", "_i2v_pipe", "taesd"):
+                obj = getattr(self, attr, None)
+                if obj is not None:
+                    del obj
+                    setattr(self, attr, None)
+            self._fallback_rgb_cache.clear()
+            self.taesd_id = None
+            self.model_id = None
+            self.family = None
+            self.text_encoder_path = None
+            self.vae_path = None
+            self.capabilities = {}
+            self.default_scheduler_cls = None
+            self.default_scheduler_config = None
+            gc.collect()
+            if self.device == "cuda" and torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                    if hasattr(torch.cuda, "ipc_collect"):
+                        torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+            self.status_message = "Model unloaded · VRAM freed"
+            st = self.get_status()
+            if emit:
+                emit({"type": "status", "message": self.status_message, "status": st})
+            return st
+
     def load_model(
         self,
         model_id: str,
@@ -736,7 +789,7 @@ class DiffusionEngine:
             and self.text_encoder_path == text_encoder_path
             and self.vae_path == vae_path
         ):
-            return self.get_status()
+            return self.get_status(query_cuda=True)
 
         self.cancel()
         with self._lock:
@@ -747,7 +800,7 @@ class DiffusionEngine:
                 and self.text_encoder_path == text_encoder_path
                 and self.vae_path == vae_path
             ):
-                return self.get_status()
+                return self.get_status(query_cuda=True)
 
             self.loading = True
             self.status_message = f"Loading {model_id}..."
@@ -767,6 +820,27 @@ class DiffusionEngine:
                 gc.collect()
                 if self.device == "cuda":
                     torch.cuda.empty_cache()
+
+                if is_hosted_model_id(model_id):
+                    if not allow_online:
+                        raise ValueError(
+                            f"External/remote model loading is disabled. Select a local model or explicitly "
+                            f"allow online hosted models (got: {model_id})."
+                        )
+                    facade, caps = load_hosted_model(model_id, emit=emit)
+                    self.pipe = facade
+                    self.model_id = model_id
+                    self.family = "hosted"
+                    self.offload_mode = offload_mode
+                    self.active_offload = "hosted"
+                    self.text_encoder_path = None
+                    self.vae_path = None
+                    self.capabilities = caps
+                    self.default_scheduler_cls = None
+                    self.default_scheduler_config = None
+                    self.loading = False
+                    self.status_message = f"Ready — {facade.short_name} (Free Hosted · No Sign-Up)"
+                    return self.get_status(query_cuda=False)
 
                 model_path = Path(model_id)
                 if model_path.is_file() and model_path.suffix.lower() in (".safetensors", ".ckpt"):
@@ -806,7 +880,7 @@ class DiffusionEngine:
 
                     self.loading = False
                     self.status_message = f"Ready — {model_path.name} ({caps['arch']})"
-                    return self.get_status()
+                    return self.get_status(query_cuda=True)
 
                 if not allow_online and not model_path.exists():
                     raise ValueError(
@@ -826,11 +900,9 @@ class DiffusionEngine:
                 pipe = None
                 local_only = not bool(allow_online)
                 prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
-                prev_tf_offline = os.environ.get("TRANSFORMERS_OFFLINE")
                 try:
                     if allow_online:
                         os.environ["HF_HUB_OFFLINE"] = "0"
-                        os.environ["TRANSFORMERS_OFFLINE"] = "0"
                     try:
                         pipe = DiffusionPipeline.from_pretrained(
                             model_id,
@@ -850,10 +922,6 @@ class DiffusionEngine:
                             os.environ.pop("HF_HUB_OFFLINE", None)
                         else:
                             os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
-                        if prev_tf_offline is None:
-                            os.environ.pop("TRANSFORMERS_OFFLINE", None)
-                        else:
-                            os.environ["TRANSFORMERS_OFFLINE"] = prev_tf_offline
 
                 # Disable safety checker so abstract visualizations never blank out
                 if hasattr(pipe, "safety_checker"):
@@ -875,8 +943,12 @@ class DiffusionEngine:
                     est_gb = _estimate_pipe_vram_gb(pipe)
                     free_gb = 12.0
                     try:
-                        free_b, _ = torch.cuda.mem_get_info(0)
+                        free_b, total_b = torch.cuda.mem_get_info(0)
                         free_gb = free_b / (1024**3)
+                        self._cached_vram_gb = (
+                            round((total_b - free_b) / (1024**3), 2),
+                            round(total_b / (1024**3), 2),
+                        )
                     except Exception:
                         pass
 
@@ -909,14 +981,15 @@ class DiffusionEngine:
                         pipe.enable_attention_slicing("auto")
                     except Exception:
                         pass
-                if hasattr(pipe, "enable_vae_slicing"):
+                vae = getattr(pipe, "vae", None)
+                if vae is not None and hasattr(vae, "enable_slicing"):
                     try:
-                        pipe.enable_vae_slicing()
+                        vae.enable_slicing()
                     except Exception:
                         pass
-                if is_dit and hasattr(pipe, "enable_vae_tiling"):
+                if is_dit and vae is not None and hasattr(vae, "enable_tiling"):
                     try:
-                        pipe.enable_vae_tiling()
+                        vae.enable_tiling()
                     except Exception:
                         pass
                 if hasattr(pipe, "set_progress_bar_config"):
@@ -960,7 +1033,7 @@ class DiffusionEngine:
                 self.loading = False
                 offload_note = f" [{chosen_offload}]" if chosen_offload != "gpu" else ""
                 self.status_message = f"Ready — {model_id} ({self.capabilities['arch']}{offload_note})"
-                return self.get_status()
+                return self.get_status(query_cuda=True)
             except Exception as exc:
                 self.status_message = f"Failed to load {model_id}: {exc}"
                 raise
@@ -1170,7 +1243,7 @@ class DiffusionEngine:
         prev_h = max(32, int(round(height * scale)))
 
         mode = decoder_mode
-        if mode == "taesd":
+        if mode in ("taesd", "tiny_cpu"):
             mode = "latent_rgb"
 
         vae = getattr(active_pipe, "vae", None)
@@ -1235,6 +1308,8 @@ class DiffusionEngine:
             return _tensor_to_pils(rgb)
 
         mode = decoder_mode
+        if mode == "tiny_cpu":
+            mode = "latent_rgb"
         if mode == "taesd" and self.taesd is None:
             mode = "latent_rgb"
 
@@ -1281,6 +1356,232 @@ class DiffusionEngine:
         rgb = (rgb * 0.5 + 0.5).clamp(0.0, 1.0)
         return _tensor_to_pils(rgb)
 
+    def _prepare_grid_and_seeds(
+        self,
+        req: GenerateRequest,
+        *,
+        default_size: int,
+        align: int,
+        min_dim: int,
+        max_dim: int,
+    ) -> tuple[int, int, int, int, int, list[int]]:
+        grid = max(1, min(8, int(req.grid)))
+        batch_size = grid * grid
+        steps = max(1, min(80, int(req.steps)))
+        default_sz = int(self.capabilities.get("default_size", default_size))
+        width = max(min_dim, min(max_dim, (int(req.width or default_sz) // align) * align))
+        height = max(min_dim, min(max_dim, (int(req.height or default_sz) // align) * align))
+        rng_seed = random.SystemRandom()
+        if req.seed >= 0:
+            seeds = [int(req.seed) + i for i in range(batch_size)]
+        else:
+            seeds = [rng_seed.randint(0, 2**31 - 1) for _ in range(batch_size)]
+        return grid, batch_size, steps, width, height, seeds
+
+    def _abort_setup_error(
+        self,
+        emit: Callable[[dict[str, Any]], None],
+        run_id: str,
+        exc: Exception,
+    ) -> None:
+        self.generating = False
+        emit({"type": "error", "run_id": run_id, "message": str(exc)})
+        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+
+    def _emit_run_start(
+        self,
+        emit: Callable[[dict[str, Any]], None],
+        req: GenerateRequest,
+        *,
+        display_prompt: str,
+        grid: int,
+        batch_size: int,
+        total_steps: int,
+        width: int,
+        height: int,
+        is_video: bool,
+        seeds: list[int],
+        labels: list[str],
+        num_frames: int | None = None,
+    ) -> None:
+        emit(
+            {
+                "type": "run_start",
+                "run_id": req.run_id,
+                "prompt": display_prompt,
+                "grid": grid,
+                "batch_size": batch_size,
+                "total_steps": total_steps,
+                "width": width,
+                "height": height,
+                "is_video": is_video,
+                "num_frames": int(req.num_frames) if num_frames is None else num_frames,
+                "fps": int(req.fps),
+                "seeds": seeds,
+                "labels": labels,
+                "model_id": self.model_id,
+                "decoder": req.preview_decoder,
+                "stage": req.preview_stage,
+            }
+        )
+
+    @contextmanager
+    def _sculptor_context(self, pipe: Any, *, bypass: bool) -> Iterator[None]:
+        prev_lora_enabled = self.sculptor.lora_enabled
+        prev_dampen_enabled = self.sculptor.dampen_enabled
+        if bypass:
+            self.sculptor.lora_enabled = False
+            self.sculptor.dampen_enabled = False
+        self.sculptor.attach(pipe)
+        try:
+            yield
+        finally:
+            if bypass:
+                self.sculptor.lora_enabled = prev_lora_enabled
+                self.sculptor.dampen_enabled = prev_dampen_enabled
+                self.sculptor.attach(pipe)
+
+    @staticmethod
+    def _spatial_attention_context(
+        pipe: Any,
+        prompt: str,
+        *,
+        enabled: bool,
+        batch_size: int,
+    ) -> AbstractContextManager[SpatialAttentionCapture | None]:
+        clean_prompt = prompt.strip()
+        if enabled and clean_prompt:
+            return SpatialAttentionCapture(pipe, clean_prompt, batch_size=batch_size)
+        return nullcontext(None)
+
+    @staticmethod
+    def _build_step_payload(
+        *,
+        run_id: str,
+        step: int,
+        total_steps: int,
+        stage: str,
+        decoder: str,
+        elapsed_ms: int,
+        step_ms: int,
+        is_video: bool,
+        media: Any,
+        fps: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": "step",
+            "run_id": run_id,
+            "step": step,
+            "total_steps": total_steps,
+            "stage": stage,
+            "decoder": decoder,
+            "elapsed_ms": elapsed_ms,
+            "step_ms": step_ms,
+            "is_video": is_video,
+        }
+        if is_video:
+            if fps is not None:
+                payload["fps"] = int(fps)
+            payload["pil_videos"] = media
+        else:
+            payload["pil_images"] = media
+        return payload
+
+    def _finalize_stream_run(
+        self,
+        emit: Callable[[dict[str, Any]], None],
+        req: GenerateRequest,
+        *,
+        is_video: bool,
+        media: Any,
+        total_steps: int,
+        elapsed_ms: int,
+        step_ms: int,
+        seeds: list[int],
+        labels: list[str],
+        stage: str,
+        token_maps: list[dict[str, Any]] | None,
+    ) -> None:
+        if is_video:
+            self._last_run_videos[req.run_id] = media
+            while len(self._last_run_videos) > self._MAX_CACHED_RUN_VIDEOS:
+                del self._last_run_videos[next(iter(self._last_run_videos))]
+
+        emit(
+            self._build_step_payload(
+                run_id=req.run_id,
+                step=total_steps,
+                total_steps=total_steps,
+                stage="final",
+                decoder="vae",
+                elapsed_ms=elapsed_ms,
+                step_ms=step_ms,
+                is_video=is_video,
+                media=media,
+                fps=int(req.fps) if is_video else None,
+            )
+        )
+
+        complete_payload: dict[str, Any] = {
+            "type": "run_complete",
+            "run_id": req.run_id,
+            "total_steps": total_steps,
+            "elapsed_ms": elapsed_ms,
+            "seeds": seeds,
+            "labels": labels,
+            "stage": stage,
+            "is_video": is_video,
+            "fps": int(req.fps),
+        }
+        if token_maps is not None:
+            complete_payload["token_maps"] = token_maps
+        emit(complete_payload)
+
+    @staticmethod
+    def _emit_cancelled(
+        emit: Callable[[dict[str, Any]], None],
+        run_id: str,
+        t_start: float,
+    ) -> None:
+        emit(
+            {
+                "type": "cancelled",
+                "run_id": run_id,
+                "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+            }
+        )
+
+    def _handle_stream_exception(
+        self,
+        emit: Callable[[dict[str, Any]], None],
+        run_id: str,
+        exc: Exception,
+        t_start: float,
+    ) -> None:
+        if (
+            isinstance(exc, _GenerationCancelled)
+            or exc.__class__.__name__ == "InterruptProcessingException"
+            or self._cancel_event.is_set()
+        ):
+            self._emit_cancelled(emit, run_id, t_start)
+        else:
+            emit(
+                {
+                    "type": "error",
+                    "run_id": run_id,
+                    "message": str(exc),
+                }
+            )
+
+    def _finish_stream_status(
+        self,
+        emit: Callable[[dict[str, Any]], None],
+        status_message: str,
+    ) -> None:
+        self.generating = False
+        self.status_message = status_message
+        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+
     def generate_stream(
         self,
         req: GenerateRequest,
@@ -1303,28 +1604,105 @@ class DiffusionEngine:
                 offload_mode=req.offload_mode,
                 text_encoder_path=req.text_encoder_path,
                 vae_path=req.vae_path,
+                allow_online=is_hosted_model_id(req.model_id),
             )
         elif self.pipe is None:
             raise ValueError(
-                "No model loaded yet. Select a local .safetensors/.ckpt model and click Load Model."
+                "No model loaded yet. Select a local model, a Free Hosted model (no sign-up), "
+                "or open Get Models to download one."
             )
 
         with self._lock:
             self._cancel_event.clear()
             self.generating = True
 
+            if isinstance(self.pipe, HostedPipelineFacade):
+                grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
+                    req,
+                    default_size=int(self.capabilities.get("default_size", 768)),
+                    align=64,
+                    min_dim=256,
+                    max_dim=1024,
+                )
+                base_prompt = req.prompt.strip()
+                try:
+                    if not base_prompt:
+                        raise ValueError("Enter a prompt to generate with the free hosted model.")
+                    if batch_size > 1 and req.variation_mode == "lenses":
+                        lenses = STYLE_LENSES[:batch_size]
+                        prompts = [tpl.format(prompt=base_prompt) for _, tpl in lenses]
+                        labels = [name for name, _ in lenses]
+                    else:
+                        prompts = [base_prompt] * batch_size
+                        labels = [f"Seed {s}" for s in seeds]
+                except Exception as exc:
+                    self._abort_setup_error(emit, req.run_id, exc)
+                    return
+
+                self.status_message = f"{self.pipe.short_name}: generating…"
+                t_start = time.perf_counter()
+                self._emit_run_start(
+                    emit,
+                    req,
+                    display_prompt=base_prompt,
+                    grid=grid,
+                    batch_size=batch_size,
+                    total_steps=batch_size,
+                    width=width,
+                    height=height,
+                    is_video=False,
+                    seeds=seeds,
+                    labels=labels,
+                )
+                try:
+                    final_pils, total_actual = run_hosted_stream(
+                        self.pipe,
+                        self.capabilities,
+                        req,
+                        prompts,
+                        labels,
+                        seeds,
+                        width,
+                        height,
+                        self._cancel_event,
+                        emit,
+                    )
+                    if self._cancel_event.is_set():
+                        self._emit_cancelled(emit, req.run_id, t_start)
+                        return
+                    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                    self._finalize_stream_run(
+                        emit,
+                        req,
+                        is_video=False,
+                        media=final_pils,
+                        total_steps=total_actual,
+                        elapsed_ms=elapsed_ms,
+                        step_ms=0,
+                        seeds=seeds,
+                        labels=labels,
+                        stage="hosted",
+                        token_maps=None,
+                    )
+                except InterruptedError:
+                    self._emit_cancelled(emit, req.run_id, t_start)
+                except Exception as exc:
+                    self._handle_stream_exception(emit, req.run_id, exc, t_start)
+                finally:
+                    self._finish_stream_status(
+                        emit,
+                        f"Ready — {self.pipe.short_name} (Free Hosted · No Sign-Up)",
+                    )
+                return
+
             if isinstance(self.pipe, NativeLocalPipelineFacade) or type(self.pipe).__name__ == "ExternalPipelineFacade":
-                grid = max(1, min(8, int(req.grid)))
-                batch_size = grid * grid
-                steps = max(1, min(80, int(req.steps)))
-                default_sz = int(self.capabilities.get("default_size", 768))
-                width = max(256, min(2048, (int(req.width or default_sz) // 16) * 16))
-                height = max(256, min(2048, (int(req.height or default_sz) // 16) * 16))
-                rng_seed = random.SystemRandom()
-                if req.seed >= 0:
-                    seeds = [int(req.seed) + i for i in range(batch_size)]
-                else:
-                    seeds = [rng_seed.randint(0, 2**31 - 1) for _ in range(batch_size)]
+                grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
+                    req,
+                    default_size=768,
+                    align=16,
+                    min_dim=256,
+                    max_dim=2048,
+                )
 
                 has_image = req.input_image_pil is not None
                 base_prompt = req.prompt.strip()
@@ -1350,176 +1728,84 @@ class DiffusionEngine:
                     if req.mask_image_pil is not None:
                         mask_pil = req.mask_image_pil.convert("L")
                 except Exception as exc:
-                    self.generating = False
-                    emit({"type": "error", "run_id": req.run_id, "message": str(exc)})
-                    emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                    self._abort_setup_error(emit, req.run_id, exc)
                     return
 
                 self.status_message = f"Visualizing “{display_prompt[:48]}”..."
                 t_start = time.perf_counter()
 
                 is_native_video = bool(getattr(self.pipe, "is_video_model", False))
-                emit(
-                    {
-                        "type": "run_start",
-                        "run_id": req.run_id,
-                        "prompt": display_prompt,
-                        "grid": grid,
-                        "batch_size": batch_size,
-                        "total_steps": steps,
-                        "width": width,
-                        "height": height,
-                        "is_video": is_native_video,
-                        "num_frames": int(req.num_frames),
-                        "fps": int(req.fps),
-                        "seeds": seeds,
-                        "labels": labels,
-                        "model_id": self.model_id,
-                        "decoder": req.preview_decoder,
-                        "stage": req.preview_stage,
-                    }
+                self._emit_run_start(
+                    emit,
+                    req,
+                    display_prompt=display_prompt,
+                    grid=grid,
+                    batch_size=batch_size,
+                    total_steps=steps,
+                    width=width,
+                    height=height,
+                    is_video=is_native_video,
+                    seeds=seeds,
+                    labels=labels,
                 )
 
-                prev_lora_enabled = self.sculptor.lora_enabled
-                prev_dampen_enabled = self.sculptor.dampen_enabled
-                if req.bypass_sculptor:
-                    self.sculptor.lora_enabled = False
-                    self.sculptor.dampen_enabled = False
-                self.sculptor.attach(self.pipe)
-
                 try:
-                    token_maps: list[dict[str, Any]] | None = None
-                    if isinstance(self.pipe, NativeLocalPipelineFacade):
-                        stream_fn = run_native_stream
-                    else:
-                        from ext_backend import run_external_stream
-                        stream_fn = run_external_stream
+                    with self._sculptor_context(self.pipe, bypass=req.bypass_sculptor):
+                        try:
+                            if isinstance(self.pipe, NativeLocalPipelineFacade):
+                                stream_fn = run_native_stream
+                            else:
+                                from ext_backend import run_external_stream
+                                stream_fn = run_external_stream
 
-                    if req.capture_spatial_attn and base_prompt:
-                        with SpatialAttentionCapture(
-                            self.pipe, base_prompt, batch_size=batch_size
-                        ) as spatial_cap:
-                            final_pils, total_actual = stream_fn(
+                            with self._spatial_attention_context(
                                 self.pipe,
-                                self.capabilities,
-                                req,
-                                prompts,
-                                labels,
-                                seeds,
-                                width,
-                                height,
-                                input_pil,
-                                mask_pil,
-                                self._cancel_event,
+                                base_prompt,
+                                enabled=req.capture_spatial_attn,
+                                batch_size=batch_size,
+                            ) as spatial_cap:
+                                final_pils, total_actual = stream_fn(
+                                    self.pipe,
+                                    self.capabilities,
+                                    req,
+                                    prompts,
+                                    labels,
+                                    seeds,
+                                    width,
+                                    height,
+                                    input_pil,
+                                    mask_pil,
+                                    self._cancel_event,
+                                    emit,
+                                )
+                                token_maps = spatial_cap.build_token_maps() if spatial_cap is not None else None
+
+                            if self._cancel_event.is_set():
+                                self._emit_cancelled(emit, req.run_id, t_start)
+                                return
+
+                            elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                            self._finalize_stream_run(
                                 emit,
+                                req,
+                                is_video=is_native_video,
+                                media=final_pils,
+                                total_steps=total_actual,
+                                elapsed_ms=elapsed_ms,
+                                step_ms=0,
+                                seeds=seeds,
+                                labels=labels,
+                                stage=req.preview_stage,
+                                token_maps=token_maps,
                             )
-                            token_maps = spatial_cap.build_token_maps()
-                    else:
-                        final_pils, total_actual = stream_fn(
-                            self.pipe,
-                            self.capabilities,
-                            req,
-                            prompts,
-                            labels,
-                            seeds,
-                            width,
-                            height,
-                            input_pil,
-                            mask_pil,
-                            self._cancel_event,
-                            emit,
-                        )
-
-                    if self._cancel_event.is_set():
-                        emit(
-                            {
-                                "type": "cancelled",
-                                "run_id": req.run_id,
-                                "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                            }
-                        )
-                        return
-
-                    now = time.perf_counter()
-                    elapsed_ms = int((now - t_start) * 1000)
-
-                    if is_native_video:
-                        # final_pils is list[list[Image.Image]] (list of video frame sequences per tile)
-                        self._last_run_videos[req.run_id] = final_pils
-                        if len(self._last_run_videos) > 4:
-                            del self._last_run_videos[next(iter(self._last_run_videos))]
-                        final_step_payload: dict[str, Any] = {
-                            "type": "step",
-                            "run_id": req.run_id,
-                            "step": total_actual,
-                            "total_steps": total_actual,
-                            "stage": "final",
-                            "decoder": "vae",
-                            "elapsed_ms": elapsed_ms,
-                            "step_ms": 0,
-                            "is_video": True,
-                            "pil_videos": final_pils,
-                        }
-                        emit(final_step_payload)
-                    else:
-                        final_step_payload = {
-                            "type": "step",
-                            "run_id": req.run_id,
-                            "step": total_actual,
-                            "total_steps": total_actual,
-                            "stage": "final",
-                            "decoder": "vae",
-                            "elapsed_ms": elapsed_ms,
-                            "step_ms": 0,
-                            "is_video": False,
-                            "pil_images": final_pils,
-                        }
-                        emit(final_step_payload)
-
-                    complete_payload: dict[str, Any] = {
-                        "type": "run_complete",
-                        "run_id": req.run_id,
-                        "total_steps": total_actual,
-                        "elapsed_ms": elapsed_ms,
-                        "seeds": seeds,
-                        "labels": labels,
-                        "stage": req.preview_stage,
-                        "is_video": is_native_video,
-                        "fps": int(req.fps),
-                    }
-                    if token_maps is not None:
-                        complete_payload["token_maps"] = token_maps
-                    emit(complete_payload)
-                except Exception as exc:
-                    if (
-                        isinstance(exc, _GenerationCancelled)
-                        or exc.__class__.__name__ == "InterruptProcessingException"
-                        or self._cancel_event.is_set()
-                    ):
-                        emit(
-                            {
-                                "type": "cancelled",
-                                "run_id": req.run_id,
-                                "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                            }
-                        )
-                    else:
-                        emit(
-                            {
-                                "type": "error",
-                                "run_id": req.run_id,
-                                "message": str(exc),
-                            }
-                        )
+                        except Exception as exc:
+                            self._handle_stream_exception(emit, req.run_id, exc, t_start)
                 finally:
-                    if req.bypass_sculptor:
-                        self.sculptor.lora_enabled = prev_lora_enabled
-                        self.sculptor.dampen_enabled = prev_dampen_enabled
-                        self.sculptor.attach(self.pipe)
-                    self.generating = False
                     model_label = Path(self.model_id).name if self.model_id else "Local"
-                    self.status_message = f"Ready — {model_label} ({self.capabilities.get('arch', 'Local')})"
-                    emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                    self._finish_stream_status(
+                        emit,
+                        f"Ready — {model_label} ({self.capabilities.get('arch', 'Local')})",
+                    )
                 return
 
             has_image = req.input_image_pil is not None
@@ -1529,9 +1815,7 @@ class DiffusionEngine:
             try:
                 active_pipe = self._get_active_pipeline(has_image=has_image, has_mask=has_mask)
             except Exception as exc:
-                self.generating = False
-                emit({"type": "error", "run_id": req.run_id, "message": str(exc)})
-                emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                self._abort_setup_error(emit, req.run_id, exc)
                 return
 
             params = _get_call_params(active_pipe)
@@ -1541,19 +1825,13 @@ class DiffusionEngine:
                 pass
 
             is_video = bool("num_frames" in params or self.capabilities.get("is_video", False))
-            grid = max(1, min(8, int(req.grid)))
-            batch_size = grid * grid
-            steps = max(1, min(80, int(req.steps)))
-            default_sz = self.capabilities.get("default_size", 512)
-            align = 32 if is_video else 64
-            max_dim = 1280 if is_video else 1024
-            width = max(128, min(max_dim, (int(req.width or default_sz) // align) * align))
-            height = max(128, min(max_dim, (int(req.height or default_sz) // align) * align))
-            rng_seed = random.SystemRandom()
-            if req.seed >= 0:
-                seeds = [int(req.seed) + i for i in range(batch_size)]
-            else:
-                seeds = [rng_seed.randint(0, 2**31 - 1) for _ in range(batch_size)]
+            grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
+                req,
+                default_size=512,
+                align=32 if is_video else 64,
+                min_dim=128,
+                max_dim=1280 if is_video else 1024,
+            )
 
             # Build conditioning inputs based on what this DiT / UNet pipeline accepts
             call_kwargs: dict[str, Any] = {}
@@ -1675,9 +1953,7 @@ class DiffusionEngine:
                         if k in params and k not in call_kwargs:
                             call_kwargs[k] = v
             except Exception as exc:
-                self.generating = False
-                emit({"type": "error", "run_id": req.run_id, "message": str(exc)})
-                emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                self._abort_setup_error(emit, req.run_id, exc)
                 return
 
             self.status_message = f"Visualizing “{display_prompt[:48]}”..."
@@ -1689,25 +1965,19 @@ class DiffusionEngine:
             last_step_t = t_start
             step_state = {"count": 0, "stage": req.preview_stage, "step0_done": False}
 
-            emit(
-                {
-                    "type": "run_start",
-                    "run_id": req.run_id,
-                    "prompt": display_prompt,
-                    "grid": grid,
-                    "batch_size": batch_size,
-                    "total_steps": steps,
-                    "width": width,
-                    "height": height,
-                    "is_video": is_video,
-                    "num_frames": call_kwargs.get("num_frames", int(req.num_frames)),
-                    "fps": int(req.fps),
-                    "seeds": seeds,
-                    "labels": labels,
-                    "model_id": self.model_id,
-                    "decoder": req.preview_decoder,
-                    "stage": req.preview_stage,
-                }
+            self._emit_run_start(
+                emit,
+                req,
+                display_prompt=display_prompt,
+                grid=grid,
+                batch_size=batch_size,
+                total_steps=steps,
+                width=width,
+                height=height,
+                is_video=is_video,
+                seeds=seeds,
+                labels=labels,
+                num_frames=call_kwargs.get("num_frames", int(req.num_frames)),
             )
 
             # One-shot forward pre-hook (with kwargs!) on transformer or unet to capture Step 0 initial noise
@@ -1735,29 +2005,29 @@ class DiffusionEngine:
                             and len(active_pipe.scheduler.timesteps) > 0
                             else steps
                         )
-                        step0_payload: dict[str, Any] = {
-                            "type": "step",
-                            "run_id": req.run_id,
-                            "step": 0,
-                            "total_steps": actual_total,
-                            "stage": "noise",
-                            "decoder": req.preview_decoder,
-                            "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                            "step_ms": 0,
-                        }
-                        if init_latents.ndim == 5:
-                            videos = self._decode_video_preview(
+                        is_vid = init_latents.ndim == 5
+                        media = (
+                            self._decode_video_preview(
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
-                            step0_payload["is_video"] = True
-                            step0_payload["pil_videos"] = videos
-                        else:
-                            pils = self._decode_preview(
+                            if is_vid
+                            else self._decode_preview(
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
-                            step0_payload["is_video"] = False
-                            step0_payload["pil_images"] = pils
-                        emit(step0_payload)
+                        )
+                        emit(
+                            self._build_step_payload(
+                                run_id=req.run_id,
+                                step=0,
+                                total_steps=actual_total,
+                                stage="noise",
+                                decoder=req.preview_decoder,
+                                elapsed_ms=int((time.perf_counter() - t_start) * 1000),
+                                step_ms=0,
+                                is_video=is_vid,
+                                media=media,
+                            )
+                        )
                 except Exception:
                     log_warning("preview failed")
 
@@ -1831,44 +2101,32 @@ class DiffusionEngine:
                     step_state["stage"] = actual_stage
 
                     try:
-                        if target.ndim == 5:
-                            videos = self._decode_video_preview(
+                        is_vid = target.ndim == 5
+                        media = (
+                            self._decode_video_preview(
                                 active_pipe, target, req.preview_decoder, width, height
                             )
-                            now = time.perf_counter()
-                            step_ms = int((now - last_step_t) * 1000)
-                            last_step_t = now
-                            step_payload: dict[str, Any] = {
-                                "type": "step",
-                                "run_id": req.run_id,
-                                "step": step_num,
-                                "total_steps": total_actual,
-                                "stage": actual_stage,
-                                "decoder": req.preview_decoder,
-                                "elapsed_ms": int((now - t_start) * 1000),
-                                "step_ms": step_ms,
-                                "is_video": True,
-                                "pil_videos": videos,
-                            }
-                            emit(step_payload)
-                        else:
-                            pils = self._decode_preview(active_pipe, target, req.preview_decoder, width, height)
-                            now = time.perf_counter()
-                            step_ms = int((now - last_step_t) * 1000)
-                            last_step_t = now
-                            step_payload = {
-                                "type": "step",
-                                "run_id": req.run_id,
-                                "step": step_num,
-                                "total_steps": total_actual,
-                                "stage": actual_stage,
-                                "decoder": req.preview_decoder,
-                                "elapsed_ms": int((now - t_start) * 1000),
-                                "step_ms": step_ms,
-                                "is_video": False,
-                                "pil_images": pils,
-                            }
-                            emit(step_payload)
+                            if is_vid
+                            else self._decode_preview(
+                                active_pipe, target, req.preview_decoder, width, height
+                            )
+                        )
+                        now = time.perf_counter()
+                        step_ms = int((now - last_step_t) * 1000)
+                        last_step_t = now
+                        emit(
+                            self._build_step_payload(
+                                run_id=req.run_id,
+                                step=step_num,
+                                total_steps=total_actual,
+                                stage=actual_stage,
+                                decoder=req.preview_decoder,
+                                elapsed_ms=int((now - t_start) * 1000),
+                                step_ms=step_ms,
+                                is_video=is_vid,
+                                media=media,
+                            )
+                        )
                     except Exception:
                         log_warning("preview decode failed")
 
@@ -1879,116 +2137,55 @@ class DiffusionEngine:
 
             scheduler.step = wrapped_scheduler_step
 
-            prev_lora_enabled = self.sculptor.lora_enabled
-            prev_dampen_enabled = self.sculptor.dampen_enabled
-            if req.bypass_sculptor:
-                self.sculptor.lora_enabled = False
-                self.sculptor.dampen_enabled = False
-            self.sculptor.attach(active_pipe)
-
             try:
-                token_maps: list[dict[str, Any]] | None = None
-                if req.capture_spatial_attn and req.prompt.strip():
-                    with SpatialAttentionCapture(
-                        active_pipe, req.prompt.strip(), batch_size=batch_size
-                    ) as spatial_cap:
-                        result = active_pipe(**call_kwargs)
-                        token_maps = spatial_cap.build_token_maps()
-                else:
-                    result = active_pipe(**call_kwargs)
+                with self._sculptor_context(active_pipe, bypass=req.bypass_sculptor):
+                    try:
+                        with self._spatial_attention_context(
+                            active_pipe,
+                            req.prompt,
+                            enabled=req.capture_spatial_attn,
+                            batch_size=batch_size,
+                        ) as spatial_cap:
+                            result = active_pipe(**call_kwargs)
+                            token_maps = spatial_cap.build_token_maps() if spatial_cap is not None else None
 
-                if self._cancel_event.is_set():
-                    emit(
-                        {
-                            "type": "cancelled",
-                            "run_id": req.run_id,
-                            "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                        }
-                    )
-                    return
+                        if self._cancel_event.is_set():
+                            self._emit_cancelled(emit, req.run_id, t_start)
+                            return
 
-                now = time.perf_counter()
-                step_ms = int((now - last_step_t) * 1000)
-                ts = getattr(scheduler, "timesteps", None)
-                total_actual = len(ts) if ts is not None and len(ts) > 0 else steps
+                        now = time.perf_counter()
+                        elapsed_ms = int((now - t_start) * 1000)
+                        step_ms = int((now - last_step_t) * 1000)
+                        ts = getattr(scheduler, "timesteps", None)
+                        total_actual = len(ts) if ts is not None and len(ts) > 0 else steps
 
-                has_video_frames = hasattr(result, "frames") and result.frames is not None
-                if has_video_frames:
-                    final_videos = _normalize_video_frames(result.frames)
-                    self._last_run_videos[req.run_id] = final_videos
-                    if len(self._last_run_videos) > 3:
-                        oldest_vid_key = next(iter(self._last_run_videos))
-                        del self._last_run_videos[oldest_vid_key]
-
-                    final_step_payload: dict[str, Any] = {
-                        "type": "step",
-                        "run_id": req.run_id,
-                        "step": total_actual,
-                        "total_steps": total_actual,
-                        "stage": "final",
-                        "decoder": "vae",
-                        "elapsed_ms": int((now - t_start) * 1000),
-                        "step_ms": step_ms,
-                        "is_video": True,
-                        "fps": int(req.fps),
-                        "pil_videos": final_videos,
-                    }
-                    emit(final_step_payload)
-                else:
-                    final_pils: list[Image.Image] = list(result.images)
-                    final_step_payload = {
-                        "type": "step",
-                        "run_id": req.run_id,
-                        "step": total_actual,
-                        "total_steps": total_actual,
-                        "stage": "final",
-                        "decoder": "vae",
-                        "elapsed_ms": int((now - t_start) * 1000),
-                        "step_ms": step_ms,
-                        "is_video": False,
-                        "pil_images": final_pils,
-                    }
-                    emit(final_step_payload)
-
-                complete_payload: dict[str, Any] = {
-                    "type": "run_complete",
-                    "run_id": req.run_id,
-                    "total_steps": total_actual,
-                    "elapsed_ms": int((now - t_start) * 1000),
-                    "seeds": seeds,
-                    "labels": labels,
-                    "stage": step_state["stage"],
-                    "is_video": has_video_frames,
-                    "fps": int(req.fps),
-                }
-                if token_maps is not None:
-                    complete_payload["token_maps"] = token_maps
-                emit(complete_payload)
-            except _GenerationCancelled:
-                emit(
-                    {
-                        "type": "cancelled",
-                        "run_id": req.run_id,
-                        "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                    }
-                )
-            except Exception as exc:
-                emit(
-                    {
-                        "type": "error",
-                        "run_id": req.run_id,
-                        "message": str(exc),
-                    }
-                )
+                        has_video_frames = hasattr(result, "frames") and result.frames is not None
+                        media = (
+                            _normalize_video_frames(result.frames)
+                            if has_video_frames
+                            else list(result.images)
+                        )
+                        self._finalize_stream_run(
+                            emit,
+                            req,
+                            is_video=has_video_frames,
+                            media=media,
+                            total_steps=total_actual,
+                            elapsed_ms=elapsed_ms,
+                            step_ms=step_ms,
+                            seeds=seeds,
+                            labels=labels,
+                            stage=step_state["stage"],
+                            token_maps=token_maps,
+                        )
+                    except Exception as exc:
+                        self._handle_stream_exception(emit, req.run_id, exc, t_start)
             finally:
-                if req.bypass_sculptor:
-                    self.sculptor.lora_enabled = prev_lora_enabled
-                    self.sculptor.dampen_enabled = prev_dampen_enabled
-                    self.sculptor.attach(active_pipe)
                 if hook_handle is not None:
                     hook_handle.remove()
                 scheduler.step = orig_scheduler_step
-                self.generating = False
                 offload_note = f" [{self.active_offload}]" if self.active_offload != "gpu" else ""
-                self.status_message = f"Ready — {self.model_id} ({self.capabilities.get('arch', 'UNet')}{offload_note})"
-                emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                self._finish_stream_status(
+                    emit,
+                    f"Ready — {self.model_id} ({self.capabilities.get('arch', 'UNet')}{offload_note})",
+                )
