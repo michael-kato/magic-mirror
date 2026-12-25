@@ -607,11 +607,11 @@ def probe_model_text_activations(
         lines.append("── Compact High-Leverage Negative (Top Probed Anchors) ──")
         lines.append("  " + ", ".join(top_neg_anchors))
 
-    # Append checkpoint forensics (safetensors metadata, resolutions, CFG, CLIP Skip, SLG & per-block energy!)
+    # Append checkpoint forensics (safetensors metadata, resolutions, CFG, CLIP Skip & SLG guidance)
     forensics: CheckpointForensics | None = None
     try:
         if status_cb:
-            status_cb("Inspecting checkpoint metadata, resolutions, CFG & per-block weight energy…")
+            status_cb("Inspecting checkpoint metadata, resolutions, CFG & prompting guidance…")
         forensics = inspect_checkpoint(model_id or "active_model", profile_weights=False, pipe=pipe, family_hint=family)
         lines.append("")
         lines.append(forensics.format_report())

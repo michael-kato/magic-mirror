@@ -625,7 +625,7 @@ def inspect_checkpoint(
         embedded_resolutions=_parse_bucket_resolutions(meta),
     )
 
-    if pipe is not None:
+    if profile_weights and pipe is not None:
         rep.block_stats = profile_cross_attn_blocks_from_pipe(pipe)
     elif profile_weights and p.is_file() and p.suffix.lower() == ".safetensors":
         rep.block_stats = profile_cross_attn_blocks_from_file(p, fam)
