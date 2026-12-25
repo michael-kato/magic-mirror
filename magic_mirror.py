@@ -32,6 +32,7 @@ import json
 import random
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -64,6 +65,7 @@ from device_config import parse_device_cli_args
 from engine import DiffusionEngine, GenerateRequest
 from error_recovery import RecoveryInfo, map_exception_to_recovery
 from hosted_backend import is_hosted_model_id
+from native_runtime.nano_flow import is_builtin_model_id
 from model_atlas import (
     EmbeddingAtlas,
     SnippetResolver,
@@ -229,6 +231,11 @@ class MirrorWorker(QObject):
                 f"{feature} inspects local model weights and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to inspect its weights."
             )
+        if getattr(pipe, "is_builtin", False):
+            raise RuntimeError(
+                f"{feature} inspects local PyTorch checkpoint weights and is not available for the "
+                "Built-in NanoFlow CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
+            )
         return pipe
 
     @Slot()
@@ -374,9 +381,90 @@ class MirrorWorker(QObject):
                     offload_mode="auto",
                 )
                 self.model_loaded.emit(st)
+                self.engine._cancel_event.clear()
             pipe = getattr(self.engine, "pipe", None)
             if pipe is None:
-                raise RuntimeError("Load a native Cosmos Image model first.")
+                raise RuntimeError("Load a native Cosmos Image or Built-in NanoFlow CPU model first.")
+            if getattr(pipe, "is_builtin", False):
+                from PIL import Image as _PILImage
+
+                panel_prompts = tuple(kw["panel_prompts"])
+                seeds = tuple(kw["seeds"])
+                run_id = str(kw.get("run_id", "comic"))
+                w = max(64, min(256, (int(kw.get("width", 128)) // 8) * 8))
+                h = max(64, min(256, (int(kw.get("height", 128)) // 8) * 8))
+                steps = max(1, int(kw.get("steps", 6)))
+                cfg = float(kw.get("cfg", 3.5))
+                neg = str(kw.get("negative_prompt", "") or "")
+                n_panels = len(panel_prompts)
+                total_steps = steps * max(1, n_panels)
+                placeholder = _PILImage.new("RGB", (w, h), (14, 18, 30))
+                panel_pils = [placeholder.copy() for _ in range(n_panels)]
+
+                for p_idx, p_prompt in enumerate(panel_prompts):
+                    if self.engine._cancel_event.is_set():
+                        raise CancelledError("Comic panel run cancelled")
+                    self.comic_ev.emit({
+                        "type": "status",
+                        "message": f"NanoFlow CPU: generating panel {p_idx + 1}/{n_panels} offline…",
+                    })
+                    step_t0 = time.perf_counter()
+
+                    def _on_panel_step(
+                        step_i: int,
+                        _panel_steps: int,
+                        _sigma: float,
+                        _latent: Any,
+                        prev_img: Any,
+                        *,
+                        _p_idx: int = p_idx,
+                    ) -> None:
+                        nonlocal step_t0
+                        if self.engine._cancel_event.is_set():
+                            raise CancelledError("Comic panel run cancelled")
+                        now = time.perf_counter()
+                        step_ms = int((now - step_t0) * 1000)
+                        step_t0 = now
+                        if prev_img is not None:
+                            panel_pils[_p_idx] = prev_img
+                        self.comic_ev.emit({
+                            "type": "step",
+                            "run_id": run_id,
+                            "step": _p_idx * steps + step_i,
+                            "total_steps": total_steps,
+                            "stage": "preview",
+                            "decoder": "tiny_cpu",
+                            "step_ms": step_ms,
+                            "pil_images": list(panel_pils),
+                        })
+
+                    res = pipe.pipeline.generate(
+                        p_prompt,
+                        negative_prompt=neg,
+                        width=w,
+                        height=h,
+                        steps=steps,
+                        cfg=cfg,
+                        seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
+                        on_step=_on_panel_step,
+                        cancel_event=self.engine._cancel_event,
+                    )
+                    if self.engine._cancel_event.is_set():
+                        raise CancelledError("Comic panel run cancelled")
+                    panel_pils[p_idx] = res.image
+
+                if panel_pils and not self.engine._cancel_event.is_set():
+                    self.comic_ev.emit({
+                        "type": "step",
+                        "run_id": run_id,
+                        "step": total_steps,
+                        "total_steps": total_steps,
+                        "stage": "final",
+                        "decoder": "tiny_cpu",
+                        "step_ms": 0,
+                        "pil_images": panel_pils,
+                    })
+                return
             preview_decoder = kw.get("preview_decoder")
             run_meta: dict[str, Any] = {}
             final_pils = run_consistent_cosmos_panels(
@@ -418,7 +506,7 @@ class MirrorWorker(QObject):
                     "step_ms": 0,
                     "pil_images": final_pils,
                 })
-        except CancelledError:
+        except (CancelledError, InterruptedError):
             self.status_msg.emit("Comic panel run cancelled")
         except Exception as exc:
             self._emit_error("generate_comic", exc)
@@ -953,6 +1041,7 @@ class MagicMirrorWindow(QMainWindow):
         dlg = ModelHubDialog(self, initial_tab=initial_tab)
         dlg.models_changed.connect(self._on_hub_models_changed)
         dlg.use_hosted_requested.connect(self._on_use_hosted_from_hub)
+        dlg.use_builtin_requested.connect(self._on_use_builtin_from_hub)
         self._model_hub_dialog = dlg
         try:
             dlg.exec()
@@ -968,6 +1057,11 @@ class MagicMirrorWindow(QMainWindow):
         self.switch_to_tab("image_gen")
         if self.image_tab.select_model_by_id(hosted_id):
             self._start_load_model(hosted_id, "auto", None, None, True)
+
+    def _on_use_builtin_from_hub(self, builtin_id: str) -> None:
+        self.switch_to_tab("image_gen")
+        if self.image_tab.select_model_by_id(builtin_id):
+            self._start_load_model(builtin_id, "auto", None, None, False)
 
     def _rescan_local_assets(self) -> None:
         if hasattr(self, "_discovery_thread") and self._discovery_thread.isRunning():
@@ -1254,13 +1348,20 @@ class MagicMirrorWindow(QMainWindow):
         caps = st.get("capabilities") or {}
         if mid:
             arch = caps.get("arch", st.get("family", ""))
-            if caps.get("is_hosted") or is_hosted_model_id(str(mid)):
+            if caps.get("is_builtin") or is_builtin_model_id(str(mid)):
+                display_name = str(caps.get("short_name") or mid)
+                self.lbl_active_model.setText(f"Loaded: ⚡ {display_name}  ({arch} · Offline)")
+            elif caps.get("is_hosted") or is_hosted_model_id(str(mid)):
                 display_name = str(caps.get("short_name") or mid)
                 self.lbl_active_model.setText(f"Loaded: ☁ {display_name}  ({arch} · No Sign-Up)")
             else:
                 self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
         else:
-            self.lbl_active_model.setText("No model loaded yet — pick a local or Free Hosted model, or click Get Models")
+            self.lbl_active_model.setText("No model loaded yet — pick Built-in NanoFlow CPU, a local or Free Hosted model, or click Get Models")
+        if mid and (caps.get("is_builtin") or is_builtin_model_id(str(mid))):
+            short = str(caps.get("short_name") or "NanoFlow CPU")[:24]
+            self.pill_status.setText(f"● {short}  ·  Offline CPU")
+            return True
         if mid and (caps.get("is_hosted") or is_hosted_model_id(str(mid))):
             short = str(caps.get("short_name") or "Hosted")[:24]
             self.pill_status.setText(f"☁ {short}  ·  Free Cloud")
@@ -1344,6 +1445,7 @@ class MagicMirrorWindow(QMainWindow):
             return
         self._pending_post_load_cb = None
         hosted = is_hosted_model_id(mid)
+        builtin = is_builtin_model_id(mid)
         effective_online = bool(allow_online or hosted)
         self._last_operation = "load_model"
         self._last_retry_cb = (
@@ -1352,12 +1454,12 @@ class MagicMirrorWindow(QMainWindow):
             )
         )
         self._dismiss_recovery_banner()
-        if not hosted and not self._preflight_or_notify("load_model", model_path=mid):
+        if not hosted and not builtin and not self._preflight_or_notify("load_model", model_path=mid):
             self._pending_post_load_cb = None
             return
         if post_load_cb is not None:
             self._pending_post_load_cb = post_load_cb
-        elif not hosted:
+        elif not hosted and not builtin:
             self._pending_post_load_cb = self._run_background_auto_scan
         self._set_busy(True)
         self.sig_load.emit(mid, offload, te, vae, effective_online)
@@ -1375,6 +1477,9 @@ class MagicMirrorWindow(QMainWindow):
         is_hosted = is_hosted_model_id(req_mid) or (
             not req_mid and bool(getattr(self.engine.pipe, "is_hosted", False))
         )
+        is_builtin = is_builtin_model_id(req_mid) or (
+            not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
+        )
         action = "video_gen" if tab_id == "video_gen" else "image_gen"
         caps = getattr(self.engine, "capabilities", None) or {}
         spatial_stride = int(caps.get("spatial_stride", 16))
@@ -1382,7 +1487,7 @@ class MagicMirrorWindow(QMainWindow):
             sel_mid = self.video_tab.selected_model_id().lower()
             if "wan2.2" in sel_mid or "ti2v" in sel_mid:
                 spatial_stride = 32
-        if not is_hosted and not self._preflight_or_notify(
+        if not is_hosted and not is_builtin and not self._preflight_or_notify(
             action,
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),
@@ -1531,7 +1636,11 @@ class MagicMirrorWindow(QMainWindow):
         self._last_operation = "generate_comic"
         self._last_retry_cb = self.comic_tab._on_generate_clicked
         self._dismiss_recovery_banner()
-        if not self._preflight_or_notify(
+        req_mid = str(kw.get("model_id") or "")
+        is_builtin = is_builtin_model_id(req_mid) or (
+            not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
+        )
+        if not is_builtin and not self._preflight_or_notify(
             "image_gen",
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),

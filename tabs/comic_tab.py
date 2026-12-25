@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from native_runtime.consistent_char import compose_comic_page
+from native_runtime.nano_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -150,6 +151,9 @@ class ComicTab(BaseWorkspaceTab):
         super().__init__(parent)
         self.engine = engine
         self._local_assets = local_assets
+        self._assets_loaded: bool = bool(
+            local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
+        )
         self._model_settings = model_settings
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
@@ -496,8 +500,12 @@ class ComicTab(BaseWorkspaceTab):
                 self.combo_count.setCurrentIndex(idx_cnt)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        was_loaded = self._assets_loaded
         prev_mid = self.selected_model_id()
         self._local_assets = local_assets
+        self._assets_loaded = True
+        if not was_loaded and is_builtin_model_id(prev_mid) and (local_assets.get("models") or []):
+            prev_mid = ""
         self._populate_models(preserve_selection=prev_mid)
 
     def _populate_models(self, preserve_selection: str = "") -> None:
@@ -510,6 +518,12 @@ class ComicTab(BaseWorkspaceTab):
         for m in cosmos_m + other_m:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
+        if self._assets_loaded:
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for bpreset in BUILTIN_MODEL_PRESETS:
+                self._preset_by_id[bpreset["id"]] = bpreset
+                self.combo_model.addItem(bpreset["name"], bpreset["id"])
         if preserve_selection:
             idx = self.combo_model.findData(preserve_selection)
             if idx >= 0:
