@@ -1,6 +1,7 @@
 """Image Generation Tab — Full-canvas live streaming image diffusion studio."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import random
 import uuid
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 
 from PIL import Image
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -107,6 +109,9 @@ class ImageGenTab(BaseWorkspaceTab):
         self._step_idx = -1
         self._token_maps: list[dict[str, Any]] = []
         self._active_attn_token: int | None = None
+        self._step_pixmap_cache: OrderedDict[tuple[int, int, int, int | None], QPixmap] = OrderedDict()
+        self._max_step_pixmap_cache = 256
+        self._cache_generation = 0
         self._input_pil: Image.Image | None = None
         self._pending_live_regen = False
         self._no_local_banner_dismissed = False
@@ -767,6 +772,9 @@ class ImageGenTab(BaseWorkspaceTab):
         t = ev.get("type")
         if t == "run_start":
             self._stop_replay()
+            self._clear_step_pixmap_cache()
+            for tile in getattr(self, "tiles", ()):
+                tile.clear_scale_cache()
             self._active_run_id = ev["run_id"]
             self._active_labels = ev.get("labels", [])
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
@@ -785,6 +793,8 @@ class ImageGenTab(BaseWorkspaceTab):
             self._render_step(len(self._history) - 1)
         elif t == "run_complete":
             self._token_maps = ev.get("token_maps") or []
+            for k in [k for k in self._step_pixmap_cache if k[3] is not None]:
+                del self._step_pixmap_cache[k]
             self._rebuild_word_strip()
 
     def handle_ab_event(self, side: str, ev: dict[str, Any]) -> None:
@@ -1129,10 +1139,13 @@ class ImageGenTab(BaseWorkspaceTab):
                 combo.blockSignals(False)
 
     def _rebuild_tiles(self, grid: int, ab_mode: bool = False) -> None:
+        self._clear_step_pixmap_cache()
         while self.tile_grid.count():
             item = self.tile_grid.takeAt(0)
             w = item.widget()
             if w is not None:
+                if isinstance(w, PictureTile):
+                    w.clear_scale_cache()
                 w.deleteLater()
         self.tiles = []
         self._ab_mode = ab_mode
@@ -1142,6 +1155,7 @@ class ImageGenTab(BaseWorkspaceTab):
                 t.clicked.connect(self._on_tile_clicked)
                 self.tile_grid.addWidget(t, 0, idx)
                 self.tiles.append(t)
+            self._ensure_tile_scale_cache_capacity()
             return
         for i in range(grid * grid):
             t = PictureTile(i, placeholder="Your live image will stream here")
@@ -1152,6 +1166,7 @@ class ImageGenTab(BaseWorkspaceTab):
             r, c = divmod(i, grid)
             self.tile_grid.addWidget(t, r, c)
             self.tiles.append(t)
+        self._ensure_tile_scale_cache_capacity()
         self._selected_tile = 0
 
     def _on_tile_clicked(self, idx: int) -> None:
@@ -1302,10 +1317,27 @@ class ImageGenTab(BaseWorkspaceTab):
     # Rendering, Replay & Word Glow
     # ------------------------------------------------------------------
 
+    def _clear_step_pixmap_cache(self) -> None:
+        self._step_pixmap_cache.clear()
+        self._cache_generation += 1
+
+    def _cache_step_pixmap(self, key: tuple[int, int, int, int | None], pix: QPixmap) -> None:
+        cap = max(1, self._max_step_pixmap_cache, len(self.tiles))
+        self._step_pixmap_cache[key] = pix
+        self._step_pixmap_cache.move_to_end(key)
+        while len(self._step_pixmap_cache) > cap:
+            self._step_pixmap_cache.popitem(last=False)
+
+    def _ensure_tile_scale_cache_capacity(self) -> None:
+        cap = max(32, min(128, max(1, len(self._history)) * 2))
+        for tile in self.tiles:
+            tile.set_scale_cache_capacity(cap)
+
     def _render_step(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._history):
             return
         self._step_idx = idx
+        self._ensure_tile_scale_cache_capacity()
         rec = self._history[idx]
         step = rec.get("step", 0)
         tot = rec.get("total_steps", 0)
@@ -1325,14 +1357,26 @@ class ImageGenTab(BaseWorkspaceTab):
         imgs = rec.get("pil_images") or []
         for i, tile in enumerate(self.tiles):
             if i < len(imgs):
-                im = imgs[i]
+                glow_token: int | None = None
+                attn_map = None
                 if self._active_attn_token is not None and self._active_attn_token < len(self._token_maps):
                     maps = self._token_maps[self._active_attn_token]["maps"]
                     if i < maps.shape[0]:
-                        im = blend_attention(im, maps[i], opacity=0.6)
+                        glow_token = self._active_attn_token
+                        attn_map = maps[i]
+                key = (self._cache_generation, idx, i, glow_token)
+                pix = self._step_pixmap_cache.get(key)
+                if pix is None:
+                    im = imgs[i]
+                    if attn_map is not None:
+                        im = blend_attention(im, attn_map, opacity=0.6)
+                    pix = pil_to_qpixmap(im)
+                    self._cache_step_pixmap(key, pix)
+                else:
+                    self._step_pixmap_cache.move_to_end(key)
                 cap = self._active_labels[i] if i < len(self._active_labels) else ""
                 tile.set_progress(prog)
-                tile.set_content(im, cap, fast_scale=is_live, morph=do_morph)
+                tile.set_pixmap(pix, cap, fast_scale=is_live, morph=do_morph)
 
     def _on_step_scrub(self, idx: int) -> None:
         self._stop_replay()

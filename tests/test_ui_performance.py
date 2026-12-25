@@ -1,5 +1,5 @@
 """Regression tests for PictureTile scaling cache, coalesced updates, shared morph clock,
-VideoGenTab frame pixmap caching, and tab-switch pause/resume behavior.
+ImageGenTab and VideoGenTab pixmap caching, and tab-switch pause/resume behavior.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+import numpy as np
 from PIL import Image
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QRect, QSize, Qt, QTimer
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import QApplication, QTabWidget, QVBoxLayout
 import magic_mirror as mm
 import tabs.common as tc
 from tabs.common import BaseWorkspaceTab, PictureTile, get_shared_morph_clock, pil_to_qpixmap
+import tabs.image_tab as it
 import tabs.video_tab as vt
 
 
@@ -603,6 +605,308 @@ def test_video_tab_1280x704_steady_state_tick_latency(
     assert scale_calls == n_frames
     assert warm_ms_per_tick < cold_ms_per_tick / 5.0
     assert warm_ms_per_tick < 5.0
+
+    tab.stop_timers()
+    tab.deleteLater()
+    qapp.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# Requirement 9: ImageGenTab bounded LRU pixmap caching & word-glow reuse
+# ---------------------------------------------------------------------------
+
+def test_image_tab_replay_scrub_and_word_glow_reuse_caches(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blend_calls = 0
+    pil_calls = 0
+    scale_calls = 0
+    orig_it_blend = it.blend_attention
+    orig_it_conv = it.pil_to_qpixmap
+    orig_tc_conv = tc.pil_to_qpixmap
+    orig_scaled = QPixmap.scaled
+
+    def counting_blend(img: Image.Image, heat_map: np.ndarray, opacity: float = 0.6) -> Image.Image:
+        nonlocal blend_calls
+        blend_calls += 1
+        return orig_it_blend(img, heat_map, opacity=opacity)
+
+    def counting_it_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_it_conv(img)
+
+    def counting_tc_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_tc_conv(img)
+
+    def counting_scaled(self: QPixmap, *args, **kwargs):
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scaled(self, *args, **kwargs)
+
+    monkeypatch.setattr(it, "blend_attention", counting_blend)
+    monkeypatch.setattr(it, "pil_to_qpixmap", counting_it_conv)
+    monkeypatch.setattr(tc, "pil_to_qpixmap", counting_tc_conv)
+    monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
+
+    tab = it.ImageGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    grid = 2
+    n_tiles = grid * grid
+    n_steps = 6
+
+    tab.handle_stream_event(
+        {
+            "type": "run_start",
+            "run_id": "img_run_1",
+            "grid": grid,
+            "seeds": [10, 11, 12, 13],
+            "labels": [f"Seed {i}" for i in range(n_tiles)],
+        }
+    )
+    for tile in tab.tiles:
+        tile.resize(220, 220)
+
+    def _paint_all_tiles() -> None:
+        for tile in tab.tiles:
+            _force_paint(tile)
+
+    for s in range(n_steps):
+        stage = "final" if s == n_steps - 1 else "x0"
+        imgs = [
+            _make_img((256, 256), ((s * 30 + i * 17) % 256, (i * 50 + 40) % 256, 120))
+            for i in range(n_tiles)
+        ]
+        tab.handle_stream_event(
+            {
+                "type": "step",
+                "step": s + 1,
+                "total_steps": n_steps,
+                "stage": stage,
+                "pil_images": imgs,
+            }
+        )
+        _paint_all_tiles()
+
+    expected_base = n_steps * n_tiles
+    assert blend_calls == 0
+    assert pil_calls == expected_base
+    assert scale_calls == expected_base
+    assert len(tab._step_pixmap_cache) == expected_base
+    assert all(tile._max_scale_cache >= 32 for tile in tab.tiles)
+
+    # run_complete delivers token_maps while preserving non-glow entries for warm replay
+    rng = np.random.default_rng(7)
+    token_maps = [
+        {"token": "cat", "maps": rng.random((n_tiles, 16, 16), dtype=np.float32)},
+        {"token": "neon", "maps": rng.random((n_tiles, 16, 16), dtype=np.float32)},
+    ]
+    tab.handle_stream_event({"type": "run_complete", "token_maps": token_maps})
+    assert len(tab._step_pixmap_cache) == expected_base
+
+    # First replay pass warms any cross-stage morph (final Smooth -> x0 Fast) once;
+    # subsequent replay ticks, slider scrubs, and step_delta hit both caches with zero conversions/scales.
+    tab._step_idx = -1
+    for _ in range(n_steps):
+        tab._on_replay_tick()
+        _paint_all_tiles()
+    assert blend_calls == 0
+    assert pil_calls == expected_base
+    warm_scale_baseline = scale_calls
+    assert warm_scale_baseline <= expected_base + n_tiles
+
+    tab._step_idx = -1
+    for _ in range(n_steps):
+        tab._on_replay_tick()
+        _paint_all_tiles()
+    for idx in (0, 3, 5, 2, 4, 1):
+        tab._on_step_scrub(idx)
+        _paint_all_tiles()
+    tab.step_delta(1)
+    _paint_all_tiles()
+    tab.step_delta(-1)
+    _paint_all_tiles()
+    assert blend_calls == 0
+    assert pil_calls == expected_base
+    assert scale_calls == warm_scale_baseline
+
+    # Enabling word glow computes blend_attention, pil_to_qpixmap, and scaled once per tile/step
+    tab._on_word_glow_clicked(0)
+    _paint_all_tiles()
+    assert blend_calls == n_tiles
+    assert pil_calls == expected_base + n_tiles
+    assert scale_calls == warm_scale_baseline + n_tiles
+
+    # Toggling word glow off -> on hits both caches with zero extra work
+    tab._on_word_glow_clicked(-1)
+    _paint_all_tiles()
+    tab._on_word_glow_clicked(0)
+    _paint_all_tiles()
+    assert blend_calls == n_tiles
+    assert pil_calls == expected_base + n_tiles
+    assert scale_calls == warm_scale_baseline + n_tiles
+
+    # Full replay with word glow enabled populates remaining steps once;
+    # after wrapping final -> step 0 once, a full steady-state replay pass is 100% warm
+    tab._step_idx = -1
+    for _ in range(n_steps):
+        tab._on_replay_tick()
+        _paint_all_tiles()
+    expected_with_glow = expected_base * 2
+    assert blend_calls == expected_base
+    assert pil_calls == expected_with_glow
+
+    # One wrap-around pass warms final(glow) in FastTransformation if morph is enabled
+    tab._step_idx = -1
+    for _ in range(n_steps):
+        tab._on_replay_tick()
+        _paint_all_tiles()
+    glow_scale_baseline = scale_calls
+    assert glow_scale_baseline <= warm_scale_baseline + expected_base + n_tiles
+
+    # Steady-state replay pass with word glow enabled: zero blend, pil, or scale calls
+    tab._step_idx = -1
+    for _ in range(n_steps):
+        tab._on_replay_tick()
+        _paint_all_tiles()
+    assert blend_calls == expected_base
+    assert pil_calls == expected_with_glow
+    assert scale_calls == glow_scale_baseline
+
+    # Resizing tiles invalidates tile scale caches while _step_pixmap_cache avoids re-blending/converting
+    for tile in tab.tiles:
+        old_size = tile.size()
+        tile.resize(280, 280)
+        QCoreApplication.sendEvent(tile, QResizeEvent(QSize(280, 280), old_size))
+        assert len(tile._scale_cache) == 0
+    _paint_all_tiles()
+    assert blend_calls == expected_base
+    assert pil_calls == expected_with_glow
+    assert scale_calls == glow_scale_baseline + n_tiles
+    _paint_all_tiles()
+    assert scale_calls == glow_scale_baseline + n_tiles
+
+    # _rebuild_tiles clears _step_pixmap_cache, increments generation, and resets tile scale caches
+    gen_before_rebuild = tab._cache_generation
+    tab._rebuild_tiles(grid)
+    assert len(tab._step_pixmap_cache) == 0
+    assert tab._cache_generation > gen_before_rebuild
+    assert all(len(tile._scale_cache) == 0 for tile in tab.tiles)
+
+    # Bounded LRU capacity never evicts the active step even when len(tiles) > _max_step_pixmap_cache
+    tab._max_step_pixmap_cache = 2
+    tab._render_step(0)
+    assert len(tab._step_pixmap_cache) == n_tiles
+
+    # run_start clears both _step_pixmap_cache and tile scale caches and increments generation
+    gen_before_run_start = tab._cache_generation
+    tab.handle_stream_event({"type": "run_start", "run_id": "img_run_2", "grid": 1, "seeds": [99]})
+    assert len(tab._step_pixmap_cache) == 0
+    assert tab._cache_generation > gen_before_run_start
+    assert all(len(tile._scale_cache) == 0 for tile in tab.tiles)
+
+    tab.stop_timers()
+    tab.deleteLater()
+    qapp.processEvents()
+
+
+def test_image_tab_768x768_grid_steady_state_tick_latency(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blend_calls = 0
+    pil_calls = 0
+    scale_calls = 0
+    orig_it_blend = it.blend_attention
+    orig_it_conv = it.pil_to_qpixmap
+    orig_scaled = QPixmap.scaled
+
+    def counting_blend(img: Image.Image, heat_map: np.ndarray, opacity: float = 0.6) -> Image.Image:
+        nonlocal blend_calls
+        blend_calls += 1
+        return orig_it_blend(img, heat_map, opacity=opacity)
+
+    def counting_it_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_it_conv(img)
+
+    def counting_scaled(self: QPixmap, *args, **kwargs):
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scaled(self, *args, **kwargs)
+
+    monkeypatch.setattr(it, "blend_attention", counting_blend)
+    monkeypatch.setattr(it, "pil_to_qpixmap", counting_it_conv)
+    monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
+
+    tab = it.ImageGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    grid = 2
+    n_tiles = grid * grid
+    n_steps = 5
+
+    tab.handle_stream_event(
+        {
+            "type": "run_start",
+            "run_id": "bench_img_768",
+            "grid": grid,
+            "seeds": list(range(n_tiles)),
+            "labels": [f"Tile {i}" for i in range(n_tiles)],
+        }
+    )
+    for tile in tab.tiles:
+        tile.resize(260, 260)
+
+    for s in range(n_steps):
+        imgs = [
+            _make_img((768, 768), ((s * 40 + i * 25) % 256, 90, (i * 35 + 40) % 256))
+            for i in range(n_tiles)
+        ]
+        tab.handle_stream_event(
+            {
+                "type": "step",
+                "step": s + 1,
+                "total_steps": n_steps,
+                "stage": "final",
+                "pil_images": imgs,
+            }
+        )
+
+    rng = np.random.default_rng(13)
+    token_maps = [{"token": "glow", "maps": rng.random((n_tiles, 24, 24), dtype=np.float32)}]
+    tab.handle_stream_event({"type": "run_complete", "token_maps": token_maps})
+    tab._active_attn_token = 0
+
+    def _paint_all_tiles() -> None:
+        for tile in tab.tiles:
+            _force_paint(tile)
+
+    # Pass 1 (cold with word glow): blends attention, converts PIL -> QPixmap, and scales at 768x768
+    blend_calls = 0
+    pil_calls = 0
+    scale_calls = 0
+    tab._step_idx = -1
+    t0 = time.perf_counter()
+    for _ in range(n_steps):
+        tab._on_replay_tick()
+        _paint_all_tiles()
+    cold_ms_per_tick = ((time.perf_counter() - t0) * 1000.0) / n_steps
+    assert blend_calls == n_steps * n_tiles
+    assert pil_calls == n_steps * n_tiles
+    assert scale_calls == n_steps * n_tiles
+
+    # Pass 2 (warm steady-state cached): zero blend_attention, pil_to_qpixmap, and QPixmap.scaled calls
+    tab._step_idx = -1
+    t1 = time.perf_counter()
+    for _ in range(n_steps):
+        tab._on_replay_tick()
+        _paint_all_tiles()
+    warm_ms_per_tick = ((time.perf_counter() - t1) * 1000.0) / n_steps
+
+    assert blend_calls == n_steps * n_tiles
+    assert pil_calls == n_steps * n_tiles
+    assert scale_calls == n_steps * n_tiles
+    assert warm_ms_per_tick < cold_ms_per_tick / 5.0
 
     tab.stop_timers()
     tab.deleteLater()
