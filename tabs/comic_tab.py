@@ -599,6 +599,8 @@ class ComicTab(BaseWorkspaceTab):
             self.setTabOrder(first, second)
 
     def _on_panel_count_changed(self) -> None:
+        if self._busy:
+            return
         n = int(self.combo_count.currentData() or 4)
         self._rebuild_panel_slots(n)
 
@@ -610,6 +612,8 @@ class ComicTab(BaseWorkspaceTab):
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
 
     def _apply_story_preset(self, name: str, cfg: dict[str, Any], silent: bool = False) -> None:
+        if self._busy:
+            return
         panels = list(cfg.get("panels") or [])
         n = len(panels)
         self.combo_count.blockSignals(True)
@@ -741,8 +745,16 @@ class ComicTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        self.btn_load.setEnabled(not busy)
-        self.btn_presets.setEnabled(not busy)
+        for ctrl in (
+            self.btn_load,
+            self.btn_presets,
+            self.combo_count,
+            self.combo_model,
+            self.combo_res,
+            self.btn_pick_ref,
+            self.btn_clear_ref,
+        ):
+            ctrl.setEnabled(not busy)
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
