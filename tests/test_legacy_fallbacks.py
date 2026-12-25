@@ -116,11 +116,15 @@ def _make_missing_dep_stubs() -> dict[str, types.ModuleType]:
         pil_image.__getattr__ = lambda attr: MagicMock()  # type: ignore[method-assign]
         pil_draw = types.ModuleType("PIL.ImageDraw")
         pil_draw.__getattr__ = lambda attr: MagicMock()  # type: ignore[method-assign]
+        pil_filter = types.ModuleType("PIL.ImageFilter")
+        pil_filter.__getattr__ = lambda attr: MagicMock()  # type: ignore[method-assign]
         pil_mod.Image = pil_image  # type: ignore[attr-defined]
         pil_mod.ImageDraw = pil_draw  # type: ignore[attr-defined]
+        pil_mod.ImageFilter = pil_filter  # type: ignore[attr-defined]
         stubs["PIL"] = pil_mod
         stubs["PIL.Image"] = pil_image
         stubs["PIL.ImageDraw"] = pil_draw
+        stubs["PIL.ImageFilter"] = pil_filter
 
     if importlib.util.find_spec("safetensors") is None:
         st_mod = types.ModuleType("safetensors")
@@ -135,10 +139,8 @@ def _make_missing_dep_stubs() -> dict[str, types.ModuleType]:
         stubs["torch"] = _make_torch_stub()
         for submod in (
             "native_runtime.cosmos_dit",
-            "native_runtime.cosmos_video",
             "native_runtime.qwen3",
             "native_runtime.sampler",
-            "native_runtime.t5_old",
             "native_runtime.taew21",
             "native_runtime.umt5",
             "native_runtime.wan22_dit",
@@ -187,6 +189,7 @@ def _import_magic_mirror_module() -> types.ModuleType:
         for mod_name in (
             "engine",
             "help_guide",
+            "hosted_backend",
             "model_atlas",
             "native_runtime.consistent_char",
             "native_runtime.sampler",

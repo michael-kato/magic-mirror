@@ -19,16 +19,25 @@ if str(REPO_ROOT) not in sys.path:
 
 from engine import DiffusionEngine
 from native_runtime import backend
-from native_runtime.t5_old import find_oldt5_path
+from native_runtime.umt5 import find_umt5_path
+from native_runtime.wan22_vae import find_wan22_vae_path
 
 
-def _write_safetensors(path: Path, keys: list[str], *, metadata: dict[str, str] | None = None, payload_bytes: int = 16) -> None:
+def _write_safetensors(
+    path: Path,
+    keys: list[str],
+    *,
+    metadata: dict[str, str] | None = None,
+    payload_bytes: int = 16,
+    shapes: dict[str, list[int]] | None = None,
+) -> None:
     header: dict[str, Any] = {}
     if metadata is not None:
         header["__metadata__"] = metadata
     offset = 0
     for k in keys:
-        header[k] = {"dtype": "F16", "shape": [1], "data_offsets": [offset, offset + 2]}
+        shp = (shapes or {}).get(k, [1])
+        header[k] = {"dtype": "F16", "shape": shp, "data_offsets": [offset, offset + 2]}
         offset += 2
     hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,15 +49,22 @@ def _write_safetensors(path: Path, keys: list[str], *, metadata: dict[str, str] 
 
 def _orig_detect_native_arch(model_path: str) -> str | None:
     """Reference implementation matching the pre-optimization _detect_native_arch."""
-    keys = backend._read_safetensors_keys(Path(model_path))
-    if not keys:
+    p = Path(model_path)
+    if p.suffix.lower() != ".safetensors" or not p.is_file():
         return None
+    with open(p, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hdr_len))
+    hdr.pop("__metadata__", None)
+    for k in ("patch_embedding.weight", "model.diffusion_model.patch_embedding.weight"):
+        entry = hdr.get(k)
+        if isinstance(entry, dict) and isinstance(entry.get("shape"), list) and len(entry["shape"]) == 5 and entry["shape"][1] == 48:
+            return "wan22_video"
+    keys = set(hdr.keys())
     if not any(k.endswith("x_embedder.proj.1.weight") for k in keys):
         return None
     if any(k.endswith("llm_adapter.blocks.0.cross_attn.q_proj.weight") for k in keys):
         return "cosmos_image"
-    if any(k.endswith("blocks.0.mlp.layer1.weight") for k in keys):
-        return "cosmos_video"
     return None
 
 
@@ -87,14 +103,14 @@ def _orig_discover_local_models(
             size_gb = round(f.stat().st_size / (1024**3), 2) if f.is_file() else 0.0
             native_arch = _orig_detect_native_arch(str(f))
             native_ok = native_arch is not None
-            if native_arch == "cosmos_video" or "cosmos" in name_l:
+            if native_arch == "wan22_video":
                 models.append({
                     "id": str(f),
                     "name": f"[Native Video] {stem}",
-                    "family": "cosmos_video",
-                    "native_supported": native_arch == "cosmos_video",
-                    "default_text_encoder": find_oldt5_path(te_dirs),
-                    "default_vae": _orig_find_matching_file(vae_dirs, ["wan_2.1_vae", "wan2.1_vae", "wan", "qwen_image_vae", "qwen_image_hdr_vae"]),
+                    "family": "wan22_video",
+                    "native_supported": True,
+                    "default_text_encoder": find_umt5_path(te_dirs),
+                    "default_vae": find_wan22_vae_path(vae_dirs),
                     "size_gb": size_gb,
                 })
             elif native_arch == "cosmos_image":
@@ -163,8 +179,9 @@ def isolated_model_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict
 
     # Create representative checkpoints across all families
     _write_safetensors(
-        diff_dir / "cosmos_predict2_video_2b.safetensors",
-        ["net.x_embedder.proj.1.weight", "net.blocks.0.mlp.layer1.weight"],
+        diff_dir / "wan22_ti2v_5b.safetensors",
+        ["model.diffusion_model.patch_embedding.weight"],
+        shapes={"model.diffusion_model.patch_embedding.weight": [3072, 48, 1, 2, 2]},
     )
     _write_safetensors(
         diff_dir / "z_img_dit.safetensors",
@@ -197,13 +214,13 @@ def isolated_model_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict
     )
 
     # Create text encoders & VAEs (including preview TAE that should be excluded from list_local_vaes)
-    (te_dir1 / "oldt5_xxl_fp8.safetensors").write_bytes(b"te")
     (te_dir1 / "qwen_3_06b_base.safetensors").write_bytes(b"te")
     (te_dir1 / "umt5_xxl.safetensors").write_bytes(b"te")
     (te_dir2 / "qwen3vl_4b.safetensors").write_bytes(b"te")
     (te_dir2 / "clip_l.safetensors").write_bytes(b"te")
 
     (vae_dir / "wan_2.1_vae.safetensors").write_bytes(b"vae")
+    (vae_dir / "wan2.2_vae.safetensors").write_bytes(b"vae")
     (vae_dir / "qwen_image_vae.safetensors").write_bytes(b"vae")
     (vae_dir / "taew2_1.safetensors").write_bytes(b"tae")
     (vae_dir / "lighttae_preview.safetensors").write_bytes(b"tae")
@@ -323,11 +340,12 @@ def test_cache_invalidation_on_mtime_and_size(isolated_model_tree: dict[str, Any
     )
     assert backend._detect_native_arch(str(target)) == "cosmos_image"
 
-    # 2) Keep exact same size, change content to cosmos_video and bump st_mtime_ns -> must invalidate
+    # 2) Keep exact same size, change content to wan22_video and bump st_mtime_ns -> must invalidate
     orig_size = target.stat().st_size
     _write_safetensors(
         target,
-        ["net.x_embedder.proj.1.weight", "net.blocks.0.mlp.layer1.weight"],
+        ["patch_embedding.weight"],
+        shapes={"patch_embedding.weight": [3072, 48, 1, 2, 2]},
         payload_bytes=16,
     )
     cur_size = target.stat().st_size
@@ -337,7 +355,7 @@ def test_cache_invalidation_on_mtime_and_size(isolated_model_tree: dict[str, Any
     st = target.stat()
     os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
     assert target.stat().st_size == orig_size
-    assert backend._detect_native_arch(str(target)) == "cosmos_video"
+    assert backend._detect_native_arch(str(target)) == "wan22_video"
 
 
 def test_corrupt_cache_recovery(isolated_model_tree: dict[str, Any]) -> None:
@@ -349,7 +367,7 @@ def test_corrupt_cache_recovery(isolated_model_tree: dict[str, Any]) -> None:
     # Should cleanly ignore corrupt JSON and fall back to live header inspection
     res = backend.discover_local_models()
     families = {m["family"] for m in res["models"]}
-    assert "cosmos_video" in families
+    assert "wan22_video" in families
     assert "cosmos_image" in families
 
     # Cache file should now be overwritten with valid JSON
@@ -373,8 +391,9 @@ def _create_100_model_fixture(base: Path) -> tuple[list[Path], list[Path], list[
             )
         elif i % 5 == 1:
             _write_safetensors(
-                diff_dir / f"cosmos_vid_{i:03d}.safetensors",
-                ["net.x_embedder.proj.1.weight", "net.blocks.0.mlp.layer1.weight"],
+                diff_dir / f"wan22_vid_{i:03d}.safetensors",
+                ["model.diffusion_model.patch_embedding.weight"],
+                shapes={"model.diffusion_model.patch_embedding.weight": [3072, 48, 1, 2, 2]},
             )
         elif i % 5 == 2:
             _write_safetensors(diff_dir / f"krea2_{i:03d}.safetensors", ["blocks.0.weight"])
@@ -384,7 +403,7 @@ def _create_100_model_fixture(base: Path) -> tuple[list[Path], list[Path], list[
             _write_safetensors(diff_dir / f"sdxl_{i:03d}.safetensors", ["unet.weight"])
 
     for i in range(20):
-        prefix = "oldt5_xxl" if i == 0 else ("qwen_3_06b" if i == 1 else f"encoder_{i:02d}")
+        prefix = "umt5_xxl" if i == 0 else ("qwen_3_06b" if i == 1 else f"encoder_{i:02d}")
         (te_dir / f"{prefix}.safetensors").write_bytes(b"te")
     for i in range(20):
         prefix = "wan_2.1_vae" if i == 0 else ("qwen_image_vae" if i == 1 else f"vae_{i:02d}")

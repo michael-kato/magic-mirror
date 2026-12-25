@@ -119,7 +119,7 @@ _HTML_CSS = """
 MODEL_CHEAT_SHEET_HTML = _HTML_CSS + """
 <h2>Model Tuning Cheat Sheet — Resolutions, CFG, CLIP Skip &amp; Skip-Layer Guidance</h2>
 <p class="muted">
-  Tailored to your local architectures (Anima 2B/2.9B DiT, Krea 2 Single-Stream MMDiT, SDXL Illustrious/Pony UNet, and Cosmos/Wan Video).
+  Tailored to your local architectures (Anima 2B/2.9B DiT, Krea 2 Single-Stream MMDiT, SDXL Illustrious/Pony UNet, and Wan 2.x Video).
   Prioritizes full fine-tuned style fidelity and prompt adherence with zero quality compromises.
 </p>
 
@@ -215,10 +215,10 @@ MODEL_CHEAT_SHEET_HTML = _HTML_CSS + """
   </tr>
 </table>
 
-<h3>Video Models (Cosmos-Predict2 Video2World &amp; Wan 2.x)</h3>
+<h3>Video Models (Wan 2.x)</h3>
 <ul>
-  <li><b>Resolution:</b> <code>640×384</code> or <code>704×480</code> (mult. of 16), 17–33 frames at 16 FPS.</li>
-  <li><b>CFG &amp; Caching:</b> Cosmos <code>6.0–6.5</code> · Wan 2.x <code>5.0–5.5</code> (full CFG is always preserved across all steps; <b>LiteCa Cache (Exp)</b> is OFF by default for maximum quality and can be enabled optionally to test ~1.4×–1.8× faster inference).</li>
+  <li><b>Resolution:</b> <code>832×480</code>, <code>704×480</code>, or <code>1280×704</code> (mult. of 32 for Wan 2.2 TI2V-5B), 17–49 frames at 24 FPS.</li>
+  <li><b>CFG:</b> Wan 2.x <code>5.0–5.5</code> (full CFG is preserved across all steps).</li>
   <li><b>CLIP Skip / SLG:</b> Keep CLIP Skip OFF. Optional SLG on mid-blocks only if you want extra temporal edge contrast.</li>
 </ul>
 """
@@ -242,7 +242,7 @@ PROMPT_BLUEPRINTS_HTML = _HTML_CSS + """
 <div class="box"><b>Positive:</b> masterpiece, best quality, newest, absurdres, highres, &lt;1girl / subject&gt;, &lt;appearance &amp; outfit&gt;, &lt;pose &amp; camera angle&gt;, &lt;lighting &amp; background&gt;, &lt;style / photoreal or illustration modifiers&gt;</div>
 <div class="negbox"><b>Negative:</b> worst quality, low quality, old, early, lowres, bad anatomy, bad hands, missing fingers, extra digits, blurry, watermark, signature, text, jpeg artifacts</div>
 
-<h3>4. Cosmos-Predict2 / Wan 2.x Video</h3>
+<h3>4. Wan 2.x Video</h3>
 <p><b>Strength:</b> Physical motion verbs, weight shift, camera trajectory, and secondary physics (hair, fabric, lighting parallax) in 1–3 clear sentences.</p>
 <div class="box"><b>Positive:</b> A realistic 35mm daylight video of &lt;subject&gt; &lt;physical action with natural weight shift&gt;, subtle hair and clothing movement, &lt;camera motion&gt;, crisp focus.</div>
 <div class="negbox"><b>Negative:</b> static with no motion, frozen pose, blurry, motion blur, jittery, flickering, morphing face, deformed hands, extra limbs, low resolution, artifacts.</div>

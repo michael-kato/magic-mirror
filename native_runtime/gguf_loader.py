@@ -201,20 +201,33 @@ def dequantize_gguf_tensor(
         return data.to(dtype=dtype)
 
     if qtype == GGML_TYPE_Q8_0:
-        # data: (..., in_dim) int8; scale: (..., in_dim // 32) fp16
+        # data: (..., in_dim) int8; scale: (..., in_dim // 32)
         out_shape = data.shape
-        blocks = data.reshape(*out_shape[:-1], out_shape[-1] // 32, 32).to(dtype=dtype)
-        return (blocks * scale.to(dtype=dtype).unsqueeze(-1)).reshape(out_shape)
+        s = scale if scale.dtype == dtype else scale.to(dtype=dtype)
+        blocks = data.reshape(*out_shape[:-1], out_shape[-1] // 32, 32).to(
+            dtype=dtype, copy=(data.dtype == dtype)
+        )
+        if blocks.requires_grad or s.requires_grad:
+            blocks = blocks * s.unsqueeze(-1)
+        else:
+            blocks.mul_(s.unsqueeze(-1))
+        return blocks.reshape(out_shape)
 
     if qtype == GGML_TYPE_Q4_0:
         # data: (..., in_dim // 2) uint8 packed (low nibble = first 16, high nibble = second 16 in GGML Q4_0!)
         prefix = data.shape[:-1]
         n_blk = scale.shape[-1]
+        s = scale if scale.dtype == dtype else scale.to(dtype=dtype)
         p = data.reshape(*prefix, n_blk, 16)
-        lo = (p & 0x0F).to(torch.int8) - 8
-        hi = ((p >> 4) & 0x0F).to(torch.int8) - 8
-        q = torch.cat([lo, hi], dim=-1).to(dtype=dtype)
-        return (q * scale.to(dtype=dtype).unsqueeze(-1)).reshape(*prefix, n_blk * 32)
+        out = torch.empty((*prefix, n_blk, 32), dtype=dtype, device=data.device)
+        out[..., :16] = p & 0x0F
+        out[..., 16:] = p >> 4
+        out.sub_(8.0)
+        if s.requires_grad:
+            out = out * s.unsqueeze(-1)
+        else:
+            out.mul_(s.unsqueeze(-1))
+        return out.reshape(*prefix, n_blk * 32)
 
     raise NotImplementedError(f"Unsupported qtype {qtype}")
 
@@ -243,7 +256,7 @@ class GGUFLinear(nn.Module):
         if scale is not None and qtype in (GGML_TYPE_Q8_0, GGML_TYPE_Q4_0):
             self.weight = None
             self.register_buffer("qweight", data.contiguous(), persistent=True)
-            self.register_buffer("qscale", scale.to(dtype=torch.float16).contiguous(), persistent=True)
+            self.register_buffer("qscale", scale.to(dtype=target_dtype).contiguous(), persistent=True)
         else:
             self.register_buffer("qweight", None, persistent=True)
             self.register_buffer("qscale", None, persistent=True)
