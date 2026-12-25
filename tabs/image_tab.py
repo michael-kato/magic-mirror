@@ -865,7 +865,6 @@ class ImageGenTab(BaseWorkspaceTab):
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self._input_pil,
-            "emit_pil": True,
             "capture_spatial_attn": True,
             "progressive": bool(self.chk_progressive.isChecked()),
             "cfg_cutoff": float(self.combo_cfg_cutoff.currentData() if self.combo_cfg_cutoff.currentData() is not None else 1.0),

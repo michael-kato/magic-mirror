@@ -815,7 +815,6 @@ class SnippetResolver:
                 preview_decoder="taesd" if getattr(engine, "taesd", None) else "latent_rgb",
                 preview_stage="x0",
                 model_id=model_key,
-                emit_pil=True,
                 capture_spatial_attn=False,
                 progressive=False,
                 cfg_cutoff=1.0,

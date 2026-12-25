@@ -644,10 +644,8 @@ class _AsyncFramePresenter:
     with the GPU launching the very next DiT step immediately!
     """
 
-    def __init__(self, emit_fn: Callable[[dict[str, Any]], None], encode_data_url_fn: Callable[[Image.Image, str, int], str], emit_pil: bool) -> None:
+    def __init__(self, emit_fn: Callable[[dict[str, Any]], None]) -> None:
         self._emit_fn = emit_fn
-        self._encode_fn = encode_data_url_fn
-        self._emit_pil = emit_pil
         self._q: queue.Queue[Any] = queue.Queue()
         # 2-slot reusable pinned host buffer pool per shape avoids repeated hipHostMalloc/cudaHostAlloc stalls
         self._pool_lock = threading.Lock()
@@ -711,10 +709,7 @@ class _AsyncFramePresenter:
                         is_pooled = False
                 else:
                     pils = payload
-                if self._emit_pil:
-                    ev["pil_images"] = pils
-                else:
-                    ev["images"] = [self._encode_fn(im, "JPEG", 88) for im in pils]
+                ev["pil_images"] = pils
                 self._emit_fn(ev)
             except Exception:
                 if is_pooled and isinstance(payload, torch.Tensor):
@@ -734,12 +729,11 @@ def run_native_stream(
     mask_pil: Image.Image | None,
     cancel_event: Any,
     emit: Callable[[dict[str, Any]], None],
-    encode_data_url_fn: Callable[[Image.Image, str, int], str],
 ) -> tuple[list[Any], int]:
     """Run pure-PyTorch Cosmos Image or Cosmos-Predict2 Video2World with live streaming."""
     if facade.is_video_model:
         return _run_cosmos_video_stream(
-            facade, caps, req, prompts, labels, seeds, width, height, input_pil, cancel_event, emit, encode_data_url_fn
+            facade, caps, req, prompts, labels, seeds, width, height, input_pil, cancel_event, emit
         )
     width = max(256, (width // 16) * 16)
     height = max(256, (height // 16) * 16)
@@ -789,7 +783,7 @@ def run_native_stream(
         facade._move_only("vae")
     cond_pos = pos_cpu.to(device=facade.device, dtype=facade.dtype)
     cond_neg = neg_cpu.to(device=facade.device, dtype=facade.dtype)
-    presenter = _AsyncFramePresenter(emit, encode_data_url_fn, bool(req.emit_pil))
+    presenter = _AsyncFramePresenter(emit)
 
     def _emit_preview(lat_tensor: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
         nonlocal last_emit_t
@@ -926,7 +920,6 @@ def _run_cosmos_video_stream(
     input_pil: Image.Image | None,
     cancel_event: Any,
     emit: Callable[[dict[str, Any]], None],
-    encode_data_url_fn: Callable[[Image.Image, str, int], str],
 ) -> tuple[list[list[Image.Image]], int]:
     """
     Standalone pure-PyTorch Cosmos-Predict2 2B Video2World streaming loop:
@@ -1013,11 +1006,8 @@ def _run_cosmos_video_stream(
             "elapsed_ms": int((now - t_start) * 1000),
             "step_ms": step_ms,
             "is_video": True,
+            "pil_videos": vids,
         }
-        if req.emit_pil:
-            ev["pil_videos"] = vids
-        else:
-            ev["videos"] = [[encode_data_url_fn(im, "JPEG", 82) for im in v] for v in vids]
         emit(ev)
 
     try:

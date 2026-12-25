@@ -22,10 +22,8 @@ from logging_utils import (
 configure_logging_env()
 configure_logging()
 
-import base64
 import dataclasses
 import inspect
-import io
 import json
 import random
 import sys
@@ -176,11 +174,6 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
     raw = rgb.tobytes("raw", "RGB")
     qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
     return QPixmap.fromImage(qimg)
-
-
-def data_url_to_pil(data_url: str) -> Image.Image:
-    raw = data_url.split(",", 1)[1] if "," in data_url else data_url
-    return Image.open(io.BytesIO(base64.b64decode(raw))).convert("RGB")
 
 
 def blend_attention_heatmap(
@@ -3096,7 +3089,6 @@ class MainWindow(QMainWindow):
             "vae_path": self._selected_vae_path(),
             "step_delay_ms": int(self.spin_delay.value()),
             "extra_kwargs": extra_kwargs,
-            "emit_pil": True,
             "capture_spatial_attn": True,
             "bypass_sculptor": False,
         }
@@ -3221,8 +3213,6 @@ class MainWindow(QMainWindow):
         pil_images = ev.get("pil_images") or []
         if pil_videos:
             is_vid = True
-        elif not pil_images and ev.get("images"):
-            pil_images = [data_url_to_pil(u) for u in ev["images"]]
 
         return {
             "step": int(ev.get("step", 0)),

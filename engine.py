@@ -11,11 +11,9 @@ from logging_utils import configure_logging, configure_logging_env, log_warning
 configure_logging_env()
 configure_logging()
 
-import base64
 import copy
 import gc
 import inspect
-import io
 import math
 import random
 import threading
@@ -302,10 +300,7 @@ class GenerateRequest:
     prompt: str = ""
     negative_prompt: str = ""
     class_labels: str = ""  # Class name(s) or ID(s) for class-conditional DiTs (e.g. "volcano" or "281, 980")
-    input_image_b64: str | None = None  # Reference / img2img / edit input image (data URL or base64)
-    mask_image_b64: str | None = None  # Mask image for inpainting DiTs (white = inpaint)
-    control_image_b64: str | None = None  # Control / depth / canny conditioning image
-    input_image_pil: Any = None  # Direct PIL image for desktop GUI (alternative to input_image_b64)
+    input_image_pil: Any = None  # Direct PIL image for desktop GUI
     mask_image_pil: Any = None  # Direct PIL mask image for desktop GUI
     control_image_pil: Any = None  # Direct PIL control image for desktop GUI
     strength: float = 0.75
@@ -327,7 +322,6 @@ class GenerateRequest:
     vae_path: str | None = None
     offload_mode: str = "auto"  # "auto" | "gpu" | "model_cpu" | "sequential_cpu"
     step_delay_ms: int = 0
-    emit_pil: bool = False  # Emit PIL images/videos directly instead of base64 JPEG encoding
     capture_spatial_attn: bool = False  # Capture DAAM-style spatial token attention maps
     bypass_sculptor: bool = False  # Temporarily disable NegativeLoRASculptor for A/B comparison
     extra_kwargs: dict[str, Any] = field(default_factory=dict)
@@ -346,24 +340,6 @@ def _detect_device() -> tuple[str, torch.dtype, bool, str]:
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return "mps", torch.float16, False, "Apple Silicon MPS"
     return "cpu", torch.float32, False, "CPU"
-
-
-def _encode_pil_to_data_url(img: Image.Image, fmt: str = "JPEG", quality: int = 84) -> str:
-    buf = io.BytesIO()
-    if fmt == "PNG":
-        img.save(buf, format="PNG", compress_level=3)
-        mime = "image/png"
-    else:
-        img.convert("RGB").save(buf, format="JPEG", quality=quality)
-        mime = "image/jpeg"
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
-
-
-def _decode_data_url_to_pil(data: str, mode: str = "RGB") -> Image.Image:
-    raw = data.split(",", 1)[1] if "," in data else data
-    img = Image.open(io.BytesIO(base64.b64decode(raw)))
-    return img.convert(mode)
 
 
 def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
@@ -489,8 +465,6 @@ class DiffusionEngine:
 
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
-        self._last_run_images: dict[str, list[bytes]] = {}
-        self._last_run_pil_images: dict[str, list[Image.Image]] = {}
         self._last_run_videos: dict[str, list[list[Image.Image]]] = {}
         self._fallback_rgb_cache: dict[int, torch.Tensor] = {}
 
@@ -526,26 +500,6 @@ class DiffusionEngine:
         assets = discover_local_models()
         assets["native_runtime"] = True
         return assets
-
-    def get_saved_png(self, run_id: str, tile_index: int) -> bytes | None:
-        imgs = self._last_run_images.get(run_id)
-        if imgs and 0 <= tile_index < len(imgs):
-            return imgs[tile_index]
-        pil_im = self.get_saved_pil(run_id, tile_index)
-        if pil_im is None:
-            return None
-        buf = io.BytesIO()
-        pil_im.save(buf, format="PNG")
-        return buf.getvalue()
-
-    def get_saved_pil(self, run_id: str, tile_index: int) -> Image.Image | None:
-        pils = self._last_run_pil_images.get(run_id)
-        if pils and 0 <= tile_index < len(pils):
-            return pils[tile_index]
-        vid = self.get_saved_video(run_id, tile_index)
-        if vid:
-            return vid[len(vid) // 2]
-        return None
 
     def get_saved_video(self, run_id: str, tile_index: int) -> list[Image.Image] | None:
         videos = self._last_run_videos.get(run_id)
@@ -1339,7 +1293,7 @@ class DiffusionEngine:
                 else:
                     seeds = [rng_seed.randint(0, 2**31 - 1) for _ in range(batch_size)]
 
-                has_image = bool(req.input_image_b64) or req.input_image_pil is not None
+                has_image = req.input_image_pil is not None
                 base_prompt = req.prompt.strip()
                 display_prompt = base_prompt or "(image input)"
 
@@ -1358,14 +1312,10 @@ class DiffusionEngine:
                     input_pil: Image.Image | None = None
                     if req.input_image_pil is not None:
                         input_pil = req.input_image_pil.convert("RGB")
-                    elif req.input_image_b64:
-                        input_pil = _decode_data_url_to_pil(req.input_image_b64, "RGB")
 
                     mask_pil: Image.Image | None = None
                     if req.mask_image_pil is not None:
                         mask_pil = req.mask_image_pil.convert("L")
-                    elif req.mask_image_b64:
-                        mask_pil = _decode_data_url_to_pil(req.mask_image_b64, "L")
                 except Exception as exc:
                     self.generating = False
                     emit({"type": "error", "run_id": req.run_id, "message": str(exc)})
@@ -1431,7 +1381,6 @@ class DiffusionEngine:
                                 mask_pil,
                                 self._cancel_event,
                                 emit,
-                                _encode_pil_to_data_url,
                             )
                             token_maps = spatial_cap.build_token_maps()
                     else:
@@ -1448,7 +1397,6 @@ class DiffusionEngine:
                             mask_pil,
                             self._cancel_event,
                             emit,
-                            _encode_pil_to_data_url,
                         )
 
                     if self._cancel_event.is_set():
@@ -1469,9 +1417,6 @@ class DiffusionEngine:
                         self._last_run_videos[req.run_id] = final_pils
                         if len(self._last_run_videos) > 4:
                             del self._last_run_videos[next(iter(self._last_run_videos))]
-                        mid_frames = [v[len(v) // 2] for v in final_pils if v]
-                        if mid_frames:
-                            self._last_run_pil_images[req.run_id] = mid_frames
                         final_step_payload: dict[str, Any] = {
                             "type": "step",
                             "run_id": req.run_id,
@@ -1482,20 +1427,10 @@ class DiffusionEngine:
                             "elapsed_ms": elapsed_ms,
                             "step_ms": 0,
                             "is_video": True,
+                            "pil_videos": final_pils,
                         }
-                        if req.emit_pil:
-                            final_step_payload["pil_videos"] = final_pils
-                        else:
-                            final_step_payload["videos"] = [
-                                [_encode_pil_to_data_url(im, "JPEG", 90) for im in v] for v in final_pils
-                            ]
                         emit(final_step_payload)
                     else:
-                        self._last_run_pil_images[req.run_id] = final_pils
-                        if len(self._last_run_pil_images) > 4:
-                            oldest_pil_key = next(iter(self._last_run_pil_images))
-                            del self._last_run_pil_images[oldest_pil_key]
-
                         final_step_payload = {
                             "type": "step",
                             "run_id": req.run_id,
@@ -1506,22 +1441,8 @@ class DiffusionEngine:
                             "elapsed_ms": elapsed_ms,
                             "step_ms": 0,
                             "is_video": False,
+                            "pil_images": final_pils,
                         }
-                        if req.emit_pil:
-                            final_step_payload["pil_images"] = final_pils
-                        else:
-                            png_list: list[bytes] = []
-                            final_data_urls: list[str] = []
-                            for im in final_pils:
-                                buf = io.BytesIO()
-                                im.save(buf, format="PNG")
-                                png_list.append(buf.getvalue())
-                                final_data_urls.append(_encode_pil_to_data_url(im, "JPEG", 95))
-                            self._last_run_images[req.run_id] = png_list
-                            if len(self._last_run_images) > 4:
-                                oldest_key = next(iter(self._last_run_images))
-                                del self._last_run_images[oldest_key]
-                            final_step_payload["images"] = final_data_urls
                         emit(final_step_payload)
 
                     complete_payload: dict[str, Any] = {
@@ -1569,9 +1490,9 @@ class DiffusionEngine:
                     emit({"type": "status", "message": self.status_message, "status": self.get_status()})
                 return
 
-            has_image = bool(req.input_image_b64) or req.input_image_pil is not None
-            has_mask = bool(req.mask_image_b64) or req.mask_image_pil is not None
-            has_control = bool(req.control_image_b64) or req.control_image_pil is not None
+            has_image = req.input_image_pil is not None
+            has_mask = req.mask_image_pil is not None
+            has_control = req.control_image_pil is not None
 
             try:
                 active_pipe = self._get_active_pipeline(has_image=has_image, has_mask=has_mask)
@@ -1676,11 +1597,7 @@ class DiffusionEngine:
 
                 # Image / Edit / Img2Img / I2V input
                 if has_image:
-                    raw_img = (
-                        req.input_image_pil.convert("RGB")
-                        if req.input_image_pil is not None
-                        else _decode_data_url_to_pil(req.input_image_b64 or "", "RGB")
-                    )
+                    raw_img = req.input_image_pil.convert("RGB")
                     pil_img = raw_img.resize((width, height), Image.Resampling.LANCZOS)
                     if "image" in params:
                         call_kwargs["image"] = [pil_img] * batch_size if replicate_cond else pil_img
@@ -1691,21 +1608,13 @@ class DiffusionEngine:
 
                 # Inpainting mask input
                 if has_mask and "mask_image" in params:
-                    raw_mask = (
-                        req.mask_image_pil.convert("L")
-                        if req.mask_image_pil is not None
-                        else _decode_data_url_to_pil(req.mask_image_b64 or "", "L")
-                    )
+                    raw_mask = req.mask_image_pil.convert("L")
                     pil_mask = raw_mask.resize((width, height), Image.Resampling.NEAREST)
                     call_kwargs["mask_image"] = [pil_mask] * batch_size if replicate_cond else pil_mask
 
                 # Control image input (ControlNet / Depth / Canny DiTs)
                 if has_control:
-                    raw_ctrl = (
-                        req.control_image_pil.convert("RGB")
-                        if req.control_image_pil is not None
-                        else _decode_data_url_to_pil(req.control_image_b64 or "", "RGB")
-                    )
+                    raw_ctrl = req.control_image_pil.convert("RGB")
                     pil_ctrl = raw_ctrl.resize((width, height), Image.Resampling.LANCZOS)
                     if "control_image" in params:
                         call_kwargs["control_image"] = [pil_ctrl] * batch_size if replicate_cond else pil_ctrl
@@ -1818,21 +1727,13 @@ class DiffusionEngine:
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
                             step0_payload["is_video"] = True
-                            if req.emit_pil:
-                                step0_payload["pil_videos"] = videos
-                            else:
-                                step0_payload["images"] = [
-                                    _encode_pil_to_data_url(v[len(v) // 2], "JPEG", 78) for v in videos
-                                ]
+                            step0_payload["pil_videos"] = videos
                         else:
                             pils = self._decode_preview(
                                 active_pipe, init_latents, req.preview_decoder, width, height
                             )
                             step0_payload["is_video"] = False
-                            if req.emit_pil:
-                                step0_payload["pil_images"] = pils
-                            else:
-                                step0_payload["images"] = [_encode_pil_to_data_url(im, "JPEG", 78) for im in pils]
+                            step0_payload["pil_images"] = pils
                         emit(step0_payload)
                 except Exception:
                     log_warning("preview failed")
@@ -1924,13 +1825,8 @@ class DiffusionEngine:
                                 "elapsed_ms": int((now - t_start) * 1000),
                                 "step_ms": step_ms,
                                 "is_video": True,
+                                "pil_videos": videos,
                             }
-                            if req.emit_pil:
-                                step_payload["pil_videos"] = videos
-                            else:
-                                step_payload["images"] = [
-                                    _encode_pil_to_data_url(v[len(v) // 2], "JPEG", 84) for v in videos
-                                ]
                             emit(step_payload)
                         else:
                             pils = self._decode_preview(active_pipe, target, req.preview_decoder, width, height)
@@ -1947,11 +1843,8 @@ class DiffusionEngine:
                                 "elapsed_ms": int((now - t_start) * 1000),
                                 "step_ms": step_ms,
                                 "is_video": False,
+                                "pil_images": pils,
                             }
-                            if req.emit_pil:
-                                step_payload["pil_images"] = pils
-                            else:
-                                step_payload["images"] = [_encode_pil_to_data_url(im, "JPEG", 84) for im in pils]
                             emit(step_payload)
                     except Exception:
                         log_warning("preview decode failed")
@@ -2003,12 +1896,6 @@ class DiffusionEngine:
                         oldest_vid_key = next(iter(self._last_run_videos))
                         del self._last_run_videos[oldest_vid_key]
 
-                    mid_pils = [v[len(v) // 2] for v in final_videos if v]
-                    self._last_run_pil_images[req.run_id] = mid_pils
-                    if len(self._last_run_pil_images) > 4:
-                        oldest_pil_key = next(iter(self._last_run_pil_images))
-                        del self._last_run_pil_images[oldest_pil_key]
-
                     final_step_payload: dict[str, Any] = {
                         "type": "step",
                         "run_id": req.run_id,
@@ -2020,30 +1907,11 @@ class DiffusionEngine:
                         "step_ms": step_ms,
                         "is_video": True,
                         "fps": int(req.fps),
+                        "pil_videos": final_videos,
                     }
-                    if req.emit_pil:
-                        final_step_payload["pil_videos"] = final_videos
-                    else:
-                        png_list: list[bytes] = []
-                        final_data_urls: list[str] = []
-                        for im in mid_pils:
-                            buf = io.BytesIO()
-                            im.save(buf, format="PNG")
-                            png_list.append(buf.getvalue())
-                            final_data_urls.append(_encode_pil_to_data_url(im, "JPEG", 95))
-                        self._last_run_images[req.run_id] = png_list
-                        if len(self._last_run_images) > 4:
-                            oldest_key = next(iter(self._last_run_images))
-                            del self._last_run_images[oldest_key]
-                        final_step_payload["images"] = final_data_urls
                     emit(final_step_payload)
                 else:
                     final_pils: list[Image.Image] = list(result.images)
-                    self._last_run_pil_images[req.run_id] = final_pils
-                    if len(self._last_run_pil_images) > 4:
-                        oldest_pil_key = next(iter(self._last_run_pil_images))
-                        del self._last_run_pil_images[oldest_pil_key]
-
                     final_step_payload = {
                         "type": "step",
                         "run_id": req.run_id,
@@ -2054,22 +1922,8 @@ class DiffusionEngine:
                         "elapsed_ms": int((now - t_start) * 1000),
                         "step_ms": step_ms,
                         "is_video": False,
+                        "pil_images": final_pils,
                     }
-                    if req.emit_pil:
-                        final_step_payload["pil_images"] = final_pils
-                    else:
-                        png_list = []
-                        final_data_urls = []
-                        for im in final_pils:
-                            buf = io.BytesIO()
-                            im.save(buf, format="PNG")
-                            png_list.append(buf.getvalue())
-                            final_data_urls.append(_encode_pil_to_data_url(im, "JPEG", 95))
-                        self._last_run_images[req.run_id] = png_list
-                        if len(self._last_run_images) > 4:
-                            oldest_key = next(iter(self._last_run_images))
-                            del self._last_run_images[oldest_key]
-                        final_step_payload["images"] = final_data_urls
                     emit(final_step_payload)
 
                 complete_payload: dict[str, Any] = {
