@@ -25,7 +25,7 @@ def _next_causal_cache(prev: Any, x: torch.Tensor) -> torch.Tensor:
     if cur.shape[2] < CACHE_T and isinstance(prev, torch.Tensor):
         need = CACHE_T - cur.shape[2]
         return torch.cat([prev[:, :, -need:, :, :].to(device=cur.device, dtype=cur.dtype), cur], dim=2)
-    return cur
+    return cur.clone()
 
 # Official Wan 2.1 16-channel latent -> RGB projection (used by Cosmos, Krea 2, Wan 2.1)
 WAN21_LATENT_RGB_16CH = (

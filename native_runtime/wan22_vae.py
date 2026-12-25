@@ -286,11 +286,16 @@ class Wan22Resample(nn.Module):
                 feat_cache[idx] = "Rep"
                 feat_idx[0] += 1
             else:
-                cache_x = x[:, :, -CACHE_T:, :, :].clone()
-                if cache_x.shape[2] < 2 and feat_cache[idx] != "Rep":
-                    cache_x = torch.cat([feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x], dim=2)
-                elif cache_x.shape[2] < 2 and feat_cache[idx] == "Rep":
-                    cache_x = torch.cat([torch.zeros_like(cache_x), cache_x], dim=2)
+                cur = x[:, :, -CACHE_T:, :, :]
+                if cur.shape[2] < 2 and feat_cache[idx] != "Rep":
+                    cache_x = torch.cat(
+                        [feat_cache[idx][:, :, -1:, :, :].to(device=cur.device, dtype=cur.dtype), cur],
+                        dim=2,
+                    )
+                elif cur.shape[2] < 2 and feat_cache[idx] == "Rep":
+                    cache_x = torch.cat([torch.zeros_like(cur), cur], dim=2)
+                else:
+                    cache_x = cur.clone()
                 x = self.time_conv(x) if feat_cache[idx] == "Rep" else self.time_conv(x, feat_cache[idx])
                 feat_cache[idx] = cache_x
                 feat_idx[0] += 1
@@ -334,7 +339,7 @@ class Wan22ResidualBlock(nn.Module):
         for layer in self.residual:
             if isinstance(layer, WanCausalConv3d) and feat_cache is not None and feat_idx is not None:
                 idx = feat_idx[0]
-                cache_x = _next_causal_cache(feat_cache[idx], x).clone()
+                cache_x = _next_causal_cache(feat_cache[idx], x)
                 x = layer(x, feat_cache[idx])
                 feat_cache[idx] = cache_x
                 feat_idx[0] += 1
@@ -426,7 +431,7 @@ class Wan22Encoder3d(nn.Module):
     def forward(self, x: torch.Tensor, feat_cache: list[Any] | None = None, feat_idx: list[int] | None = None) -> torch.Tensor:
         if feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
-            cache_x = _next_causal_cache(feat_cache[idx], x).clone()
+            cache_x = _next_causal_cache(feat_cache[idx], x)
             x = self.conv1(x, feat_cache[idx])
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
@@ -439,7 +444,7 @@ class Wan22Encoder3d(nn.Module):
         for layer in self.head:
             if isinstance(layer, WanCausalConv3d) and feat_cache is not None and feat_idx is not None:
                 idx = feat_idx[0]
-                cache_x = _next_causal_cache(feat_cache[idx], x).clone()
+                cache_x = _next_causal_cache(feat_cache[idx], x)
                 x = layer(x, feat_cache[idx])
                 feat_cache[idx] = cache_x
                 feat_idx[0] += 1
@@ -487,7 +492,7 @@ class Wan22Decoder3d(nn.Module):
     ) -> torch.Tensor:
         if feat_cache is not None and feat_idx is not None:
             idx = feat_idx[0]
-            cache_x = _next_causal_cache(feat_cache[idx], x).clone()
+            cache_x = _next_causal_cache(feat_cache[idx], x)
             x = self.conv1(x, feat_cache[idx])
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
@@ -500,7 +505,7 @@ class Wan22Decoder3d(nn.Module):
         for layer in self.head:
             if isinstance(layer, WanCausalConv3d) and feat_cache is not None and feat_idx is not None:
                 idx = feat_idx[0]
-                cache_x = _next_causal_cache(feat_cache[idx], x).clone()
+                cache_x = _next_causal_cache(feat_cache[idx], x)
                 x = layer(x, feat_cache[idx])
                 feat_cache[idx] = cache_x
                 feat_idx[0] += 1
@@ -511,6 +516,18 @@ class Wan22Decoder3d(nn.Module):
 
 def _count_causal_conv3d(module: nn.Module) -> int:
     return sum(1 for m in module.modules() if isinstance(m, WanCausalConv3d))
+
+
+def _tile_starts(length: int, tile_size: int, stride: int) -> list[int]:
+    """Minimal tile start offsets that cover `length` without redundant trailing tiles."""
+    if length <= 0:
+        return []
+    starts = [0]
+    pos = 0
+    while pos + tile_size < length:
+        pos += stride
+        starts.append(pos)
+    return starts
 
 
 class Wan22VAE(nn.Module):
@@ -588,22 +605,38 @@ class Wan22VAE(nn.Module):
         b[:, :, :, :, :ext] = (a[:, :, :, :, -ext:].float() * (1.0 - w) + b[:, :, :, :, :ext].float() * w).to(b.dtype)
         return b
 
-    def _decode_direct(self, z: torch.Tensor) -> torch.Tensor:
-        t_lat = z.shape[2]
-        x = self.conv2(z)
+    def _decode_projected(
+        self,
+        x: torch.Tensor,
+        *,
+        pace_chunks: bool = True,
+        pace_interval_s: float = 0.05,
+    ) -> torch.Tensor:
+        t_lat = x.shape[2]
+        is_cuda = x.device.type == "cuda"
         feat_map: list[Any] = [None] * self._dec_conv_count
         chunks: list[torch.Tensor] = []
+        last_guard_t = time.monotonic()
+        last_yield_t = last_guard_t
         for i in range(t_lat):
-            if x.device.type == "cuda":
-                assert_memory_safe(f"wan22_vae_decode_chunk_{i}")
+            if pace_chunks and is_cuda:
+                now = time.monotonic()
+                if i == 0 or (now - last_guard_t) >= pace_interval_s:
+                    assert_memory_safe(f"wan22_vae_decode_chunk_{i}")
+                    last_guard_t = now
             idx = [0]
             chunk = self.decoder(x[:, :, i : i + 1], feat_cache=feat_map, feat_idx=idx, first_chunk=(i == 0))
             chunk_rgb = unpatchify_5d(chunk, self.patch_size).clamp(-1.0, 1.0)
-            chunks.append(chunk_rgb.cpu() if t_lat > 1 and x.device.type == "cuda" else chunk_rgb)
-            if x.device.type == "cuda":
-                torch.cuda.synchronize()
-                time.sleep(0.002)
+            chunks.append(chunk_rgb.cpu() if t_lat > 1 and is_cuda else chunk_rgb)
+            if pace_chunks and is_cuda:
+                now = time.monotonic()
+                if (now - last_yield_t) >= pace_interval_s:
+                    time.sleep(0.002)
+                    last_yield_t = time.monotonic()
         return torch.cat(chunks, dim=2)
+
+    def _decode_direct(self, z: torch.Tensor) -> torch.Tensor:
+        return self._decode_projected(self.conv2(z), pace_chunks=True)
 
     @torch.inference_mode()
     def tiled_decode(
@@ -630,24 +663,40 @@ class Wan22VAE(nn.Module):
         blend_h = tile_sample_min_h - tile_sample_stride_h
         blend_w = tile_sample_min_w - tile_sample_stride_w
 
+        # Hoist 1x1x1 pointwise conv2 out of the tile loop so overlapping pixels are projected once.
+        x = self.conv2(z)
+        is_cuda = x.device.type == "cuda"
+        h_starts = _tile_starts(lh, tile_lh, stride_lh)
+        w_starts = _tile_starts(lw, tile_lw, stride_lw)
+
         rows: list[list[torch.Tensor]] = []
-        for i in range(0, lh, stride_lh):
+        tile_idx = 0
+        for i in h_starts:
             row: list[torch.Tensor] = []
-            for j in range(0, lw, stride_lw):
-                z_tile = z[:, :, :, i : i + tile_lh, j : j + tile_lw]
-                dec_tile = self._decode_direct(z_tile).cpu()
+            for j in w_starts:
+                if is_cuda:
+                    assert_memory_safe(f"wan22_vae_tile_{tile_idx}")
+                x_tile = x[:, :, :, i : i + tile_lh, j : j + tile_lw]
+                dec_tile = self._decode_projected(x_tile, pace_chunks=False).cpu()
                 row.append(dec_tile)
+                tile_idx += 1
+                if is_cuda:
+                    time.sleep(0.002)
             rows.append(row)
 
+        num_rows = len(rows)
         result_rows: list[torch.Tensor] = []
         for i, row in enumerate(rows):
+            num_cols = len(row)
             result_row: list[torch.Tensor] = []
             for j, tile in enumerate(row):
                 if i > 0:
                     tile = self._blend_v(rows[i - 1][j], tile, blend_h)
                 if j > 0:
                     tile = self._blend_h(row[j - 1], tile, blend_w)
-                result_row.append(tile[:, :, :, :tile_sample_stride_h, :tile_sample_stride_w])
+                end_h = None if i == num_rows - 1 else tile_sample_stride_h
+                end_w = None if j == num_cols - 1 else tile_sample_stride_w
+                result_row.append(tile[:, :, :, :end_h, :end_w])
             result_rows.append(torch.cat(result_row, dim=-1))
         out = torch.cat(result_rows, dim=-2)[:, :, :, :sample_h, :sample_w]
         return out.clamp(-1.0, 1.0)
