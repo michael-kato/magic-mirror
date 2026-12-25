@@ -7,6 +7,7 @@ import gc
 import os
 from pathlib import Path
 import sys
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -16,8 +17,8 @@ if _REPO_ROOT not in sys.path:
 
 from PIL import Image
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QRect, Qt, QTimer
-from PySide6.QtGui import QPaintEvent, QPixmap
+from PySide6.QtCore import QCoreApplication, QEvent, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QPaintEvent, QPixmap, QResizeEvent
 from PySide6.QtWidgets import QApplication, QTabWidget, QVBoxLayout
 
 import magic_mirror as mm
@@ -356,4 +357,253 @@ def test_hidden_tab_pauses_and_resumes_active_morphs(qapp: QApplication) -> None
     assert not clock.is_active()
 
     tabs_widget.deleteLater()
+    qapp.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# Requirement 8: 81-frame video loop LRU caching & lightweight playback ticks
+# ---------------------------------------------------------------------------
+
+def test_video_tab_81_frame_loop_reuses_caches_and_skips_redundant_updates(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pil_calls = 0
+    scale_calls = 0
+    orig_vt_conv = vt.pil_to_qpixmap
+    orig_tc_conv = tc.pil_to_qpixmap
+    orig_scaled = QPixmap.scaled
+
+    def counting_vt_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_vt_conv(img)
+
+    def counting_tc_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_tc_conv(img)
+
+    def counting_scaled(self: QPixmap, *args, **kwargs):
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scaled(self, *args, **kwargs)
+
+    monkeypatch.setattr(vt, "pil_to_qpixmap", counting_vt_conv)
+    monkeypatch.setattr(tc, "pil_to_qpixmap", counting_tc_conv)
+    monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
+
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab.tile.resize(320, 180)
+    frames = [_make_img((256, 144), ((i * 3) % 256, (i * 7) % 256, 90)) for i in range(81)]
+
+    tab.handle_stream_event({"type": "run_start", "run_id": "run81", "seeds": [42]})
+    tab.handle_stream_event({"type": "step", "step": 1, "total_steps": 1, "stage": "final", "pil_videos": [frames]})
+    _force_paint(tab.tile)
+    assert pil_calls == 1
+    assert scale_calls == 1
+
+    # Spy on metadata/progress calls that should be skipped during playback ticks & scrubs
+    lbl_step_calls = 0
+    slider_range_calls = 0
+    progress_calls = 0
+    orig_lbl_step_set_text = tab.lbl_step.setText
+    orig_slider_set_range = tab.slider_vid.setRange
+    orig_tile_set_progress = tab.tile.set_progress
+
+    def spy_lbl_step_set_text(text: str) -> None:
+        nonlocal lbl_step_calls
+        lbl_step_calls += 1
+        orig_lbl_step_set_text(text)
+
+    def spy_slider_set_range(lo: int, hi: int) -> None:
+        nonlocal slider_range_calls
+        slider_range_calls += 1
+        orig_slider_set_range(lo, hi)
+
+    def spy_tile_set_progress(frac: float) -> None:
+        nonlocal progress_calls
+        progress_calls += 1
+        orig_tile_set_progress(frac)
+
+    monkeypatch.setattr(tab.lbl_step, "setText", spy_lbl_step_set_text)
+    monkeypatch.setattr(tab.slider_vid, "setRange", spy_slider_set_range)
+    monkeypatch.setattr(tab.tile, "set_progress", spy_tile_set_progress)
+
+    # Complete first pass (frames 1..80) + full second pass (frames 0..80)
+    for _ in range(80):
+        tab._on_vid_tick()
+        _force_paint(tab.tile)
+    assert pil_calls == 81
+    assert scale_calls == 81
+
+    for _ in range(81):
+        tab._on_vid_tick()
+        _force_paint(tab.tile)
+    assert pil_calls == 81
+    assert scale_calls == 81
+
+    # Manual scrubbing also hits both caches and skips metadata rewrites
+    for fi in (0, 40, 80, 17, 0):
+        tab._on_vid_scrub(fi)
+        _force_paint(tab.tile)
+    assert pil_calls == 81
+    assert scale_calls == 81
+    assert lbl_step_calls == 0
+    assert slider_range_calls == 0
+    assert progress_calls == 0
+
+    # Resizing the tile invalidates the scale cache so frames rescale to the new size
+    old_size = tab.tile.size()
+    tab.tile.resize(400, 225)
+    QCoreApplication.sendEvent(tab.tile, QResizeEvent(QSize(400, 225), old_size))
+    assert len(tab.tile._scale_cache) == 0
+    _force_paint(tab.tile)
+    assert scale_calls == 82
+    _force_paint(tab.tile)
+    assert scale_calls == 82
+
+    # Starting a new run clears both frame and scale caches
+    tab.handle_stream_event({"type": "run_start", "run_id": "run82", "seeds": [43]})
+    assert len(tab._frame_pixmap_cache) == 0
+    assert len(tab.tile._scale_cache) == 0
+
+    tab.stop_timers()
+    tab.deleteLater()
+    qapp.processEvents()
+
+
+def test_picture_tile_progress_guard_and_long_clip_cache_expansion(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tile = PictureTile(0)
+    tile.resize(200, 200)
+
+    update_calls = 0
+    orig_update = PictureTile.update
+
+    def count_update(self, *args, **kwargs):
+        nonlocal update_calls
+        update_calls += 1
+        return orig_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(PictureTile, "update", count_update)
+
+    # Initial _progress is 0.0: setting 0.0 or negative clamps to 0.0 -> no update()
+    tile.set_progress(0.0)
+    tile.set_progress(-0.25)
+    assert update_calls == 0
+
+    # Changing progress calls update() once; repeating the same value skips update()
+    tile.set_progress(0.5)
+    assert update_calls == 1
+    tile.set_progress(0.5)
+    assert update_calls == 1
+    tile.set_progress(1.5)
+    assert update_calls == 2
+    tile.set_progress(1.0)
+    assert update_calls == 2
+
+    # set_pixmap(None) clears scale cache
+    tile.set_content(_make_img((128, 128), (50, 100, 150)), fast_scale=False, morph=False)
+    _force_paint(tile)
+    assert len(tile._scale_cache) == 1
+    tile.set_pixmap(None)
+    assert len(tile._scale_cache) == 0
+
+    tile.deleteLater()
+    qapp.processEvents()
+
+    # Clips longer than 96 frames (e.g. 100 frames) expand both caches without thrashing
+    pil_calls = 0
+    scale_calls = 0
+    orig_vt_conv = vt.pil_to_qpixmap
+    orig_scaled = QPixmap.scaled
+
+    def counting_vt_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_vt_conv(img)
+
+    def counting_scaled(self: QPixmap, *args, **kwargs):
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scaled(self, *args, **kwargs)
+
+    monkeypatch.setattr(vt, "pil_to_qpixmap", counting_vt_conv)
+    monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
+
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab.tile.resize(240, 160)
+    long_frames = [_make_img((128, 96), (i % 256, 60, 120)) for i in range(100)]
+    tab.handle_stream_event({"type": "run_start", "run_id": "run100", "seeds": [9]})
+    tab.handle_stream_event({"type": "step", "step": 1, "total_steps": 1, "stage": "final", "pil_videos": [long_frames]})
+    _force_paint(tab.tile)
+
+    for _ in range(199):
+        tab._on_vid_tick()
+        _force_paint(tab.tile)
+
+    assert pil_calls == 100
+    assert scale_calls == 100
+    assert len(tab._frame_pixmap_cache) == 100
+    assert len(tab.tile._scale_cache) == 100
+
+    tab.stop_timers()
+    tab.deleteLater()
+    qapp.processEvents()
+
+
+def test_video_tab_1280x704_steady_state_tick_latency(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pil_calls = 0
+    scale_calls = 0
+    orig_vt_conv = vt.pil_to_qpixmap
+    orig_scaled = QPixmap.scaled
+
+    def counting_vt_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_vt_conv(img)
+
+    def counting_scaled(self: QPixmap, *args, **kwargs):
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scaled(self, *args, **kwargs)
+
+    monkeypatch.setattr(vt, "pil_to_qpixmap", counting_vt_conv)
+    monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
+
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab.tile.resize(640, 360)
+    n_frames = 25
+    frames = [_make_img((1280, 704), ((i * 9) % 256, 80, (i * 5) % 256)) for i in range(n_frames)]
+
+    tab.handle_stream_event({"type": "run_start", "run_id": "bench_hd", "seeds": [11]})
+    tab.handle_stream_event({"type": "step", "step": 1, "total_steps": 1, "stage": "final", "pil_videos": [frames]})
+    _force_paint(tab.tile)
+
+    # Pass 1 (cold): converts PIL -> QPixmap and runs SmoothTransformation scaling at 1280x704
+    t0 = time.perf_counter()
+    for _ in range(n_frames - 1):
+        tab._on_vid_tick()
+        _force_paint(tab.tile)
+    cold_ms_per_tick = ((time.perf_counter() - t0) * 1000.0) / (n_frames - 1)
+    assert pil_calls == n_frames
+    assert scale_calls == n_frames
+
+    # Pass 2 (steady-state cached): zero PIL conversions and zero SmoothTransformation rescales
+    t1 = time.perf_counter()
+    for _ in range(n_frames):
+        tab._on_vid_tick()
+        _force_paint(tab.tile)
+    warm_ms_per_tick = ((time.perf_counter() - t1) * 1000.0) / n_frames
+
+    assert pil_calls == n_frames
+    assert scale_calls == n_frames
+    assert warm_ms_per_tick < cold_ms_per_tick / 5.0
+    assert warm_ms_per_tick < 5.0
+
+    tab.stop_timers()
+    tab.deleteLater()
     qapp.processEvents()
