@@ -254,20 +254,21 @@ INSPECTION_TOOLS_HTML = _HTML_CSS + """
 
 <h3>1. Zero-VRAM Safetensors Forensics (Instant — No GPU Required)</h3>
 <ul>
-  <li><b>In the UI:</b> Open the <b>🧪 Labs &amp; Future</b> tab and click <b>Inspect .safetensors…</b> to pick any checkpoint in <code>ComfyUI/models</code>.</li>
+  <li><b>In the UI:</b> Open the inline <b>Model Insights</b> drawer inside <b>🖼 Image Generation</b> or <b>🎬 Video Generation</b> and click <b>Inspect .safetensors…</b> to pick any checkpoint in <code>ComfyUI/models</code>.</li>
   <li>Reads safetensors headers &amp; embedded <code>__metadata__</code> in &lt;20 ms: trained tag frequencies/trigger words (<code>ss_tag_frequency</code>), trained resolution buckets (<code>ss_bucket_info</code>), <code>ss_clip_skip</code>, <code>v_pred</code> vs <code>eps</code>, parameter count, quantization, and exact tuning recommendations.</li>
 </ul>
 
 <h3>2. Live Cross-Attention Prompt Prober</h3>
 <ul>
-  <li><b>In the UI:</b> Load any model (Image or Video), open <b>🧪 Labs &amp; Future</b>, and click <b>Probe Active Model</b>.</li>
-  <li>Projects prompt styles, quality boosters, motion cues, and negative anchors through the model's real cross-attention <code>W_k</code> / <code>W_v</code> weights to rank what fires strongest, builds an orthogonal complementary positive combo, and profiles per-block weight energy &amp; effective spectral rank (highlighting candidate SLG mid-blocks).</li>
+  <li><b>In the UI:</b> Load any model (Image or Video), open the inline <b>Model Insights</b> drawer, and click <b>Probe Active Model</b>.</li>
+  <li>Projects prompt styles, quality boosters, motion cues, and negative anchors through the model's real cross-attention <code>W_k</code> / <code>W_v</code> weights to rank what fires strongest, builds an orthogonal complementary positive combo, and applies recommendations in place without leaving your active tab.</li>
 </ul>
 
-<h3>3. Brain X-Ray, 3D Model Viewer &amp; Reverse Lens</h3>
+<h3>3. 3D Atlas, 2D Brain X-Ray &amp; Reverse Model Dictionary</h3>
 <ul>
-  <li><b>🧠 Model Viewer 3D (<code>Ctrl+F</code>):</b> Search any individual tag/word to see which layers and attention heads actually respond (supports Anima <code>cross_attn</code>, Krea 2 <code>wk</code>/<code>wv</code>, SDXL <code>attn2</code>, Cosmos, and Wan).</li>
+  <li><b>🧠 Model Viewer 3D (<code>Ctrl+F</code>):</b> Switch between <b>3D Atlas</b>, <b>2D Brain X-Ray</b>, and <b>Model Dictionary</b> to inspect and brush cross-attention heads or decode SVD weight axes into words (supports Anima <code>cross_attn</code>, Krea 2 <code>wk</code>/<code>wv</code>, SDXL <code>attn2</code>, Cosmos, and Wan).</li>
   <li><b>✂ Negative Sculpt:</b> Dampen unwanted attention heads or build a closed-form Negative Concept LoRA without retraining.</li>
+  <li><b>🛡 System Guard &amp; Diagnostics:</b> Click the <b>Guard Active</b> pill in the top bar anytime to inspect live VRAM/RAM pressure, adjust <code>ResourceGuard</code> reserves, or copy engine status JSON.</li>
 </ul>
 
 <h3>4. CLI Batch Scanner (With Per-Block Weight Profiling)</h3>
@@ -280,7 +281,7 @@ INSPECTION_TOOLS_HTML = _HTML_CSS + """
 CLI_FORENSICS_CMD = "/home/rawmeat/.venv/bin/python /opt/git/magic-mirror/model_forensics.py --all --weights"
 
 SHORTCUTS_ROWS: list[tuple[str, str]] = [
-    ("Ctrl + 1 .. 6", "Switch workspace tabs (Image, Video, Comic & Sheet, Model Viewer 3D, Sculpt, Labs)"),
+    ("Ctrl + 1 .. 5", "Switch workspace tabs (Image, Video, Comic & Sheet, Model Viewer 3D, Negative Sculpt)"),
     ("Ctrl + Enter", "Generate (or Stop) in the active tab"),
     ("Ctrl + F", "Focus word-search input (Model Viewer 3D tab)"),
     ("Ctrl + R", "New random seed / batch (Image & Video tabs)"),

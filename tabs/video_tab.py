@@ -24,14 +24,17 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
+from engine import MODEL_PRESETS
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
 from .common import BaseWorkspaceTab, PictureTile, is_video_model_meta, pil_to_qpixmap
+from .model_insights import ModelInsightsDrawer
 
 
 class VideoGenTab(BaseWorkspaceTab):
@@ -40,11 +43,12 @@ class VideoGenTab(BaseWorkspaceTab):
     tab_id = "video_gen"
     tab_title = "Video Generation"
 
-    load_model_requested = Signal(str, str, object, object)   # (model_id, offload, te, vae)
-    generate_requested = Signal(object)                       # req_kwargs dict
+    load_model_requested = Signal(str, str, object, object, bool)  # (model_id, offload, te, vae, allow_online)
+    generate_requested = Signal(object)                          # req_kwargs dict
     cancel_requested = Signal()
-    export_video_requested = Signal(str, int, str, int)       # (run_id, tile_idx, path, fps)
+    export_video_requested = Signal(str, int, str, int)          # (run_id, tile_idx, path, fps)
     grab_from_image_requested = Signal()
+    probe_model_requested = Signal()
     toast_requested = Signal(str)
 
     def __init__(
@@ -107,8 +111,21 @@ class VideoGenTab(BaseWorkspaceTab):
         mlbl = QLabel("Video Model")
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
-        self.combo_model.setMinimumWidth(280)
+        self.combo_model.setMinimumWidth(240)
         self.combo_model.currentIndexChanged.connect(self._on_model_changed)
+
+        self.edit_custom_model = QLineEdit()
+        self.edit_custom_model.setPlaceholderText("owner/repo-id (e.g. Wan-AI/Wan2.2-TI2V-5B-Diffusers)")
+        self.edit_custom_model.setVisible(False)
+        self.edit_custom_model.setMinimumWidth(200)
+
+        self.chk_online_presets = QCheckBox("Online Presets")
+        self.chk_online_presets.setChecked(False)
+        self.chk_online_presets.setToolTip(
+            "Enable HuggingFace model presets and custom repo IDs (disabled by default to keep local-only privacy)"
+        )
+        self.chk_online_presets.toggled.connect(self._on_online_presets_toggled)
+
         self.btn_load = QPushButton("Load Video Model")
         self.btn_load.setObjectName("TealBtn")
         self.btn_load.clicked.connect(self._on_load_clicked)
@@ -124,12 +141,21 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_more.setCheckable(True)
         self.btn_more.toggled.connect(self._toggle_drawer)
 
+        self.btn_insights = QPushButton("Model Insights")
+        self.btn_insights.setObjectName("TealBtn")
+        self.btn_insights.setCheckable(True)
+        self.btn_insights.setToolTip("Toggle inline Model Insights drawer (checkpoint forensics & prompt probing)")
+        self.btn_insights.toggled.connect(self._toggle_insights_drawer)
+
         mrow.addWidget(mlbl)
         mrow.addWidget(self.combo_model, 1)
+        mrow.addWidget(self.edit_custom_model, 1)
+        mrow.addWidget(self.chk_online_presets)
         mrow.addWidget(self.btn_load)
         mrow.addWidget(self.btn_browse)
         mrow.addWidget(self.btn_motion_presets)
         mrow.addWidget(self.btn_more)
+        mrow.addWidget(self.btn_insights)
         p_outer.addLayout(mrow)
 
         # Prompt row
@@ -263,9 +289,23 @@ class VideoGenTab(BaseWorkspaceTab):
 
         root.addWidget(pbar)
 
-        # 2) Full-Canvas Video Preview Tile
+        # 2) Full-Canvas Video Preview Tile + Collapsible Inline Model Insights Side Drawer
+        self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.workspace_splitter.setHandleWidth(6)
+
         self.tile = PictureTile(0, placeholder="Your live video frames will stream & loop here")
-        root.addWidget(self.tile, 1)
+
+        self.insights_drawer = ModelInsightsDrawer()
+        self.insights_drawer.setVisible(False)
+        self.insights_drawer.probe_model_requested.connect(self.probe_model_requested.emit)
+        self.insights_drawer.apply_negative_requested.connect(self._on_apply_insight_negative)
+        self.insights_drawer.append_prompt_requested.connect(self._on_append_insight_prompt)
+
+        self.workspace_splitter.addWidget(self.tile)
+        self.workspace_splitter.addWidget(self.insights_drawer)
+        self.workspace_splitter.setStretchFactor(0, 13)
+        self.workspace_splitter.setStretchFactor(1, 7)
+        root.addWidget(self.workspace_splitter, 1)
 
         # 3) Dedicated Video Transport & Export Bar
         tbar = QFrame()
@@ -403,6 +443,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._populate_models(preserve_selection=prev_mid)
 
     def _populate_models(self, preserve_selection: str = "") -> None:
+        prev_id = preserve_selection or self.selected_model_id()
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
@@ -415,9 +456,19 @@ class VideoGenTab(BaseWorkspaceTab):
             prefix = "" if (is_video_model_meta(m) or m["id"] in self._manual_models) else "[Other] "
             self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
             self._preset_by_id[m["id"]] = m
+        if self.chk_online_presets.isChecked():
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            hf_vid = [p for p in MODEL_PRESETS if is_video_model_meta(p)]
+            hf_other = [p for p in MODEL_PRESETS if not is_video_model_meta(p)]
+            for preset in hf_vid + hf_other:
+                self._preset_by_id[preset["id"]] = preset
+                self.combo_model.addItem(f"[HF] {preset['name']}", preset["id"])
+            self.combo_model.addItem("Custom HuggingFace Repo ID...", "__custom__")
+
         restored = False
-        if preserve_selection:
-            idx = self.combo_model.findData(preserve_selection)
+        if prev_id:
+            idx = self.combo_model.findData(prev_id)
             if idx >= 0:
                 self.combo_model.setCurrentIndex(idx)
                 restored = True
@@ -425,8 +476,24 @@ class VideoGenTab(BaseWorkspaceTab):
         if not restored:
             self._on_model_changed()
 
+    def _on_online_presets_toggled(self, checked: bool) -> None:
+        if not checked:
+            self.edit_custom_model.setVisible(False)
+        self._populate_models()
+
     def selected_model_id(self) -> str:
-        return str(self.combo_model.currentData() or "")
+        data = str(self.combo_model.currentData() or "")
+        if data == "__custom__":
+            return self.edit_custom_model.text().strip()
+        return data
+
+    def allow_online_download(self) -> bool:
+        if not self.chk_online_presets.isChecked():
+            return False
+        data = str(self.combo_model.currentData() or "")
+        if data == "__custom__":
+            return True
+        return any(p["id"] == data for p in MODEL_PRESETS)
 
     def set_prompt(self, text: str) -> None:
         self.edit_prompt.setText(text)
@@ -462,6 +529,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_gen.style().polish(self.btn_gen)
         for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
             b.setEnabled(not busy)
+        self.insights_drawer.set_busy(busy)
 
     def on_deactivated(self) -> None:
         super().on_deactivated()
@@ -510,6 +578,8 @@ class VideoGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def _on_model_changed(self) -> None:
+        is_custom = str(self.combo_model.currentData() or "") == "__custom__"
+        self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
         family = str(preset.get("family", "cosmos_video"))
@@ -608,7 +678,9 @@ class VideoGenTab(BaseWorkspaceTab):
             return
         mid = self.selected_model_id()
         if mid:
-            self.load_model_requested.emit(mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData())
+            self.load_model_requested.emit(
+                mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData(), self.allow_online_download()
+            )
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
@@ -679,6 +751,23 @@ class VideoGenTab(BaseWorkspaceTab):
     def _toggle_drawer(self, checked: bool) -> None:
         self.drawer.setVisible(checked)
         self.btn_more.setText("Video Settings ▴" if checked else "Video Settings ▾")
+
+    def _toggle_insights_drawer(self, checked: bool) -> None:
+        self.insights_drawer.setVisible(checked)
+        if checked:
+            total = max(900, self.workspace_splitter.width())
+            self.workspace_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
+
+    def set_probe_report(self, report: Any) -> None:
+        self.insights_drawer.set_probe_report(report)
+
+    def _on_apply_insight_negative(self, neg_text: str) -> None:
+        self.set_negative_prompt(neg_text)
+        self.toast_requested.emit("Applied recommended negative prompt")
+
+    def _on_append_insight_prompt(self, text: str) -> None:
+        self.append_prompt(text)
+        self.toast_requested.emit("Appended insight tags to prompt")
 
     def _render_step(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._history):

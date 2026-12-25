@@ -477,8 +477,8 @@ def test_alt_1_to_4_scoped_to_image_tab(win: _ShortcutTestWindow, qapp: QApplica
 def test_global_shortcuts_remain_active_from_any_tab(
     win: _ShortcutTestWindow, qapp: QApplication
 ) -> None:
-    # Ctrl+1..6 switch tabs from anywhere
-    for idx in range(6):
+    # Ctrl+1..5 switch tabs from anywhere
+    for idx in range(5):
         _trigger(win, f"Ctrl+{idx + 1}", qapp)
         assert win.tabs.currentIndex() == idx
 

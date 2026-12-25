@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -20,8 +22,11 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
+    QSpinBox,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,6 +37,7 @@ from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictiona
 from xray import ConceptXRayResult
 
 from .common import BaseWorkspaceTab, pil_to_qpixmap
+from .widgets import InfernoLegendBar, XRayHeatmapWidget
 
 
 class ModelViewerTab(BaseWorkspaceTab):
@@ -49,12 +55,15 @@ class ModelViewerTab(BaseWorkspaceTab):
     scan_requested = Signal()
     search_heatmap_requested = Signal(str, str)             # (query, heatmap_mode)
     resolve_snippets_requested = Signal(object, str, bool)  # (items_list, tier, is_background)
+    scan_xray_2d_requested = Signal(str, str)               # (concept_word, baseline_word)
+    decode_dictionary_requested = Signal(str)               # (mode: 'concept_atlas' | 'raw_vocab')
     send_to_image_requested = Signal(str)
     send_to_video_requested = Signal(str)
     erase_word_requested = Signal(str)
     carve_axis_requested = Signal(int, int, str, object)
     shrink_head_requested = Signal(int, int, float)
     restore_head_requested = Signal(int, int)
+    sculpt_changed = Signal()
     toast_requested = Signal(str)
 
     def __init__(self, engine: Any, parent: QWidget | None = None) -> None:
@@ -66,12 +75,50 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._dict_res: ModelDictionaryResult | None = None
         self._xray_res: ConceptXRayResult | None = None
         self._galaxy: ConceptGalaxyLayout | None = None
+        self._filtered_dict_entries: list[HeadDictionaryEntry] = []
+        self._selected_dict_entry: HeadDictionaryEntry | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(8)
+
+        # 0) Top-level Sub-View Switcher (3D Atlas / 2D Brain X-Ray / Model Dictionary)
+        sv_bar = QFrame()
+        sv_bar.setObjectName("PromptBar")
+        sv_lay = QHBoxLayout(sv_bar)
+        sv_lay.setContentsMargins(10, 6, 10, 6)
+        sv_lay.setSpacing(6)
+
+        lbl_view = QLabel("View")
+        lbl_view.setObjectName("MutedText")
+        self.btn_sub_3d = QPushButton("3D Atlas")
+        self.btn_sub_xray = QPushButton("2D Brain X-Ray")
+        self.btn_sub_dict = QPushButton("Model Dictionary")
+        self._subview_grp = QButtonGroup(self)
+        self._subview_grp.setExclusive(True)
+        for idx, b in enumerate((self.btn_sub_3d, self.btn_sub_xray, self.btn_sub_dict)):
+            b.setObjectName("SegBtn")
+            b.setCheckable(True)
+            self._subview_grp.addButton(b, idx)
+        self.btn_sub_3d.setChecked(True)
+        self._subview_grp.idClicked.connect(self._switch_subview)
+
+        sv_lay.addWidget(lbl_view)
+        sv_lay.addWidget(self.btn_sub_3d)
+        sv_lay.addWidget(self.btn_sub_xray)
+        sv_lay.addWidget(self.btn_sub_dict)
+        sv_lay.addStretch(1)
+        root.addWidget(sv_bar)
+
+        self.subview_stack = QStackedWidget()
+
+        # Page 0: 3D Atlas View (existing 3D control bar + 3D viewport & inspector)
+        page_3d = QWidget()
+        p3d_lay = QVBoxLayout(page_3d)
+        p3d_lay.setContentsMargins(0, 0, 0, 0)
+        p3d_lay.setSpacing(8)
 
         # 1) Top Viewer Control Bar
         bar = QFrame()
@@ -183,7 +230,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         row2.addWidget(self.lbl_atlas_stats)
         row2.addWidget(self.btn_reset_cam)
         bl.addLayout(row2)
-        root.addWidget(bar)
+        p3d_lay.addWidget(bar)
 
         # 2) Main Split: Giant 3D Viewport (left) + Live Snippet & Neighbor Inspector (right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -352,7 +399,262 @@ class ModelViewerTab(BaseWorkspaceTab):
         splitter.addWidget(canvas_frame)
         splitter.addWidget(side)
         splitter.setSizes([1060, 340])
-        root.addWidget(splitter, 1)
+        p3d_lay.addWidget(splitter, 1)
+
+        self.subview_stack.addWidget(page_3d)
+        self.subview_stack.addWidget(self._build_subview_xray())
+        self.subview_stack.addWidget(self._build_subview_model_dictionary())
+        root.addWidget(self.subview_stack, 1)
+
+    def _switch_subview(self, idx: int) -> None:
+        if 0 <= idx < self.subview_stack.count():
+            self.subview_stack.setCurrentIndex(idx)
+
+    def _build_subview_xray(self) -> QWidget:
+        """Ported 2D Brain X-Ray attention-head heatmap & strictly-negative region sculptor."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(8)
+
+        top_card = QFrame()
+        top_card.setObjectName("SectionCard")
+        form = QGridLayout(top_card)
+        form.setContentsMargins(12, 10, 12, 10)
+        form.setSpacing(6)
+
+        self.edit_xray_word = QLineEdit()
+        self.edit_xray_word.setPlaceholderText("Concept to search (e.g. watermark, green, hat)")
+        self.edit_xray_word.returnPressed.connect(self._on_scan_xray_clicked)
+
+        self.edit_xray_base = QLineEdit()
+        self.edit_xray_base.setPlaceholderText("Baseline word (blank = neutral/empty)")
+
+        self.btn_xray_scan = QPushButton("Scan X-Ray")
+        self.btn_xray_scan.setObjectName("PrimaryBtn")
+        self.btn_xray_scan.clicked.connect(self._on_scan_xray_clicked)
+
+        form.addWidget(QLabel("Concept"), 0, 0)
+        form.addWidget(self.edit_xray_word, 0, 1)
+        form.addWidget(self.btn_xray_scan, 0, 2)
+        form.addWidget(QLabel("Baseline"), 1, 0)
+        form.addWidget(self.edit_xray_base, 1, 1, 1, 2)
+        lay.addWidget(top_card)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(7)
+
+        # Left: Inferno legend + scrollable 2D heatmap
+        left_frame = QFrame()
+        left_frame.setObjectName("SectionCard")
+        ll = QVBoxLayout(left_frame)
+        ll.setContentsMargins(10, 8, 10, 8)
+        ll.setSpacing(6)
+
+        leg_row = QHBoxLayout()
+        leg_row.setSpacing(6)
+        l_low = QLabel("0.0")
+        l_low.setObjectName("MutedText")
+        l_hi = QLabel("1.0")
+        l_hi.setObjectName("MutedText")
+        l_hint = QLabel("L-drag: Shrink · R-drag: Restore")
+        l_hint.setObjectName("MutedText")
+        leg_row.addWidget(l_low)
+        leg_row.addWidget(InfernoLegendBar(), 1)
+        leg_row.addWidget(l_hi)
+        leg_row.addWidget(l_hint)
+        ll.addLayout(leg_row)
+
+        self.xray_scroll = QScrollArea()
+        self.xray_scroll.setWidgetResizable(True)
+        self.xray_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.xray_heatmap = XRayHeatmapWidget()
+        self.xray_heatmap.cell_sculpted.connect(self._on_heatmap_cell_sculpted)
+        self.xray_scroll.setWidget(self.xray_heatmap)
+        ll.addWidget(self.xray_scroll, 1)
+
+        # Right: Strictly-Negative Region Sculptor + Top 6 Hottest Regions
+        right_panel = QFrame()
+        right_panel.setObjectName("SidePanel")
+        right_panel.setMinimumWidth(300)
+        right_panel.setMaximumWidth(420)
+        rl = QVBoxLayout(right_panel)
+        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setSpacing(8)
+
+        sculpt_box = QGroupBox("Strictly-Negative Region Sculptor")
+        sb = QVBoxLayout(sculpt_box)
+        sb.setSpacing(6)
+
+        row_brush = QHBoxLayout()
+        self.lbl_brush_scale = QLabel("Brush Target Scale: 0.20")
+        self.slider_brush_scale = QSlider(Qt.Orientation.Horizontal)
+        self.slider_brush_scale.setRange(0, 100)
+        self.slider_brush_scale.setValue(20)
+        self.slider_brush_scale.valueChanged.connect(self._on_brush_scale_changed)
+        row_brush.addWidget(self.lbl_brush_scale)
+        row_brush.addWidget(self.slider_brush_scale, 1)
+        sb.addLayout(row_brush)
+
+        row_mode = QHBoxLayout()
+        self.combo_dampen_mode = QComboBox()
+        self.combo_dampen_mode.addItem("Smooth to Neighbors", "neighbors")
+        self.combo_dampen_mode.addItem("Zero", "zero")
+        self.combo_dampen_mode.currentIndexChanged.connect(self._on_dampen_settings_changed)
+
+        self.chk_dampen_enabled = QCheckBox("Region Dampening")
+        self.chk_dampen_enabled.setChecked(True)
+        self.chk_dampen_enabled.toggled.connect(self._on_dampen_settings_changed)
+
+        row_mode.addWidget(self.combo_dampen_mode, 1)
+        row_mode.addWidget(self.chk_dampen_enabled)
+        sb.addLayout(row_mode)
+
+        row_auto = QHBoxLayout()
+        self.spin_auto_pct = QSpinBox()
+        self.spin_auto_pct.setRange(5, 50)
+        self.spin_auto_pct.setValue(12)
+        self.spin_auto_pct.setPrefix("Top ")
+        self.spin_auto_pct.setSuffix("%")
+        self.spin_auto_pct.setFixedWidth(84)
+
+        self.btn_auto_shrink = QPushButton("Auto-Shrink Top %")
+        self.btn_auto_shrink.setObjectName("TealBtn")
+        self.btn_auto_shrink.clicked.connect(self._on_auto_shrink_clicked)
+
+        self.btn_reset_regions = QPushButton("Reset All")
+        self.btn_reset_regions.setObjectName("GhostBtn")
+        self.btn_reset_regions.clicked.connect(self._on_reset_regions_clicked)
+
+        row_auto.addWidget(self.spin_auto_pct)
+        row_auto.addWidget(self.btn_auto_shrink, 1)
+        row_auto.addWidget(self.btn_reset_regions)
+        sb.addLayout(row_auto)
+
+        self.lbl_shrunk_summary = QLabel("0 head(s) shrunk")
+        self.lbl_shrunk_summary.setObjectName("MutedText")
+        sb.addWidget(self.lbl_shrunk_summary)
+        rl.addWidget(sculpt_box)
+
+        lbl_top = QLabel("Top 6 Hottest Regions (click to shrink)")
+        lbl_top.setObjectName("SectionTitle")
+        rl.addWidget(lbl_top)
+
+        self.list_top_regions = QListWidget()
+        self.list_top_regions.itemClicked.connect(self._on_top_region_clicked)
+        rl.addWidget(self.list_top_regions, 1)
+
+        right_panel.setMinimumWidth(300)
+        right_panel.setMaximumWidth(420)
+        splitter.addWidget(left_frame)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([860, 440])
+        lay.addWidget(splitter, 1)
+        return page
+
+    def _build_subview_model_dictionary(self) -> QWidget:
+        """Ported Reverse Model Dictionary (SVD of cross-attention K/V mapped back to words)."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(8)
+
+        hdr_card = QFrame()
+        hdr_card.setObjectName("SectionCard")
+        hl = QVBoxLayout(hdr_card)
+        hl.setContentsMargins(12, 10, 12, 10)
+        hl.setSpacing(6)
+
+        intro = QLabel(
+            "Reverse-maps internal attention weights (SVD of K/V) back into the model's own words — "
+            "no prompt needed. Carve out unwanted axes or shrink heads progressively."
+        )
+        intro.setObjectName("MutedText")
+        intro.setWordWrap(True)
+        hl.addWidget(intro)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        self.combo_dict_mode = QComboBox()
+        self.combo_dict_mode.addItem("Concept Atlas (Text Space)", "concept_atlas")
+        self.combo_dict_mode.addItem("Native Token Vocab (Raw Tokens)", "raw_vocab")
+
+        self.btn_dict_decode = QPushButton("Decode Model")
+        self.btn_dict_decode.setObjectName("PrimaryBtn")
+        self.btn_dict_decode.clicked.connect(self._on_decode_dict_clicked)
+
+        self.edit_dict_filter = QLineEdit()
+        self.edit_dict_filter.setPlaceholderText("Filter heads or words (e.g. text, green, B12, watermark)...")
+        self.edit_dict_filter.textChanged.connect(self._refresh_dict_list)
+
+        top_row.addWidget(self.combo_dict_mode)
+        top_row.addWidget(self.btn_dict_decode)
+        top_row.addWidget(self.edit_dict_filter, 1)
+        hl.addLayout(top_row)
+
+        self.lbl_dict_meta = QLabel("Not decoded yet — load a model and click Decode Model.")
+        self.lbl_dict_meta.setObjectName("MutedText")
+        hl.addWidget(self.lbl_dict_meta)
+        lay.addWidget(hdr_card)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(7)
+
+        self.list_dict_heads = QListWidget()
+        self.list_dict_heads.setMinimumWidth(340)
+        self.list_dict_heads.currentRowChanged.connect(self._on_dict_head_selected)
+
+        detail_box = QGroupBox("Selected Head — Top 3 Weight Axes")
+        d_lay = QVBoxLayout(detail_box)
+        d_lay.setSpacing(8)
+
+        hdr_row = QHBoxLayout()
+        self.lbl_dict_selected = QLabel("Select a head on the left to inspect & carve its SVD axes.")
+        self.lbl_dict_selected.setWordWrap(True)
+        self.btn_dict_shrink_head = QPushButton("Shrink Head")
+        self.btn_dict_shrink_head.setObjectName("GhostBtn")
+        self.btn_dict_shrink_head.setEnabled(False)
+        self.btn_dict_shrink_head.clicked.connect(self._on_dict_shrink_head_clicked)
+        hdr_row.addWidget(self.lbl_dict_selected, 1)
+        hdr_row.addWidget(self.btn_dict_shrink_head)
+        d_lay.addLayout(hdr_row)
+
+        self._dict_axis_widgets: list[dict[str, Any]] = []
+        for ai in range(3):
+            card = QFrame()
+            card.setObjectName("MetaCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(5)
+
+            lbl_ax = QLabel(f"Axis {ai + 1}: —")
+            lbl_ax.setWordWrap(True)
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(6)
+            btn_raw = QPushButton("Carve Raw Axis (-)")
+            btn_raw.setObjectName("TealBtn")
+            btn_raw.setEnabled(False)
+            btn_raw.clicked.connect(lambda _c=False, idx=ai: self._on_dict_carve_axis(idx))
+            btn_words = QPushButton("Carve +Pole Words (-)")
+            btn_words.setObjectName("GhostBtn")
+            btn_words.setEnabled(False)
+            btn_words.clicked.connect(lambda _c=False, idx=ai: self._on_dict_carve_words(idx))
+            btn_row.addWidget(btn_raw, 1)
+            btn_row.addWidget(btn_words, 1)
+
+            cl.addWidget(lbl_ax)
+            cl.addLayout(btn_row)
+            d_lay.addWidget(card)
+            self._dict_axis_widgets.append(
+                {"card": card, "label": lbl_ax, "btn_raw": btn_raw, "btn_words": btn_words}
+            )
+        d_lay.addStretch(1)
+
+        splitter.addWidget(self.list_dict_heads)
+        splitter.addWidget(detail_box)
+        splitter.setSizes([520, 680])
+        lay.addWidget(splitter, 1)
+        return page
 
     # ------------------------------------------------------------------
     # Lifecycle & Public Hooks
@@ -369,6 +671,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.canvas.set_generating(busy)
         self.btn_scan.setEnabled(not busy)
         self.btn_search.setEnabled(not busy)
+        self.btn_xray_scan.setEnabled(not busy)
+        self.btn_dict_decode.setEnabled(not busy)
         self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
 
     def on_model_loaded(self, _status: dict[str, Any]) -> None:
@@ -377,9 +681,15 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._xray_res = None
         self._galaxy = None
         self._selected_info = None
+        self._filtered_dict_entries = []
+        self._selected_dict_entry = None
         self.canvas.clear_snippets()
         self.canvas.set_atlas(None)
         self.list_matches.clear()
+        self.xray_heatmap.set_data(None, self.engine.sculptor.head_scales)
+        self.list_top_regions.clear()
+        self.list_dict_heads.clear()
+        self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
         self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
         self._show_preview_image(None, "No Preview")
 
@@ -399,6 +709,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         for k, (tier, im) in cached_snippets.items():
             self.canvas.set_snippet(k, tier, im)
         self.canvas.set_scene_data(dict_res, self._xray_res, galaxy, head_scales, erased_words, atlas=atlas)
+        if dict_res is not None:
+            self.set_dictionary_result(dict_res)
         if atlas is not None:
             self.lbl_atlas_stats.setText(
                 f"{len(atlas.words)} concepts · {len(cached_snippets)} cached cards · {len(dict_res.entries) if dict_res else 0} heads"
@@ -419,18 +731,38 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._xray_res = xray_res
         self.canvas.set_scene_data(self._dict_res, xray_res, self._galaxy, head_scales, erased_words, atlas=self._atlas)
         self.canvas.set_heatmap_query_result(heat_res)
+        if xray_res is not None:
+            self.set_xray_2d_result(xray_res)
         q = str(heat_res.get("query", "") or "")
         top = heat_res.get("top_matches") or []
         self._populate_matches(top, f"Heatmap Matches for “{q}”" if q else "Hottest Concepts")
         if q:
             self.canvas.focus_word(q)
-            # Auto-switch to Neighborhood view if user is in Embedding Space & searched a term?
-            # Keep user's view choice, or let them toggle Neighborhood cleanly!
             if self.chk_auto_resolve.isChecked() and not self._busy:
                 self._request_resolve_visible(limit=4, is_background=True)
 
+    def set_xray_2d_result(self, res: ConceptXRayResult) -> None:
+        self._xray_res = res
+        self.xray_heatmap.set_data(res, self.engine.sculptor.head_scales)
+        self._refresh_top_regions_list()
+        self._update_shrunk_summary()
+
+    def set_dictionary_result(self, res: ModelDictionaryResult) -> None:
+        self._dict_res = res
+        mode_lbl = "Concept Atlas" if res.mode == "concept_atlas" else "Native Vocab"
+        self.lbl_dict_meta.setText(
+            f"{mode_lbl} · {res.vocab_size:,} words · {len(res.entries)} heads · dim {res.text_dim}"
+        )
+        self._refresh_dict_list()
+
     def sync_sculpt_state(self, head_scales: dict[tuple[int, int], float], erased_words: set[str]) -> None:
         self.canvas.set_scene_data(self._dict_res, self._xray_res, self._galaxy, head_scales, erased_words, atlas=self._atlas)
+        self.xray_heatmap.head_scales = head_scales
+        self.xray_heatmap.update()
+        self._update_shrunk_summary()
+        self._refresh_top_regions_list()
+        if self._selected_dict_entry is not None:
+            self._on_dict_head_selected(self.list_dict_heads.currentRow())
 
     def clear_pending_resolving(self) -> None:
         if self.canvas.resolving_keys:
@@ -774,3 +1106,186 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.canvas.clear_snippets()
         self._show_preview_image(None, "Cleared")
         self.toast_requested.emit(f"Cleared {n} cached 3D image snippets")
+
+    # ------------------------------------------------------------------
+    # 2D Brain X-Ray Handlers
+    # ------------------------------------------------------------------
+
+    def _on_scan_xray_clicked(self) -> None:
+        if self._busy:
+            return
+        word = self.edit_xray_word.text().strip()
+        if not word:
+            self.toast_requested.emit("Enter a concept word to X-Ray scan")
+            self.edit_xray_word.setFocus()
+            return
+        if getattr(self.engine, "pipe", None) is None:
+            self.toast_requested.emit("Load a model first before X-Ray scanning")
+            return
+        self.scan_xray_2d_requested.emit(word, self.edit_xray_base.text().strip())
+
+    def _on_brush_scale_changed(self, val: int) -> None:
+        scale = val / 100.0
+        self.lbl_brush_scale.setText(f"Brush Target Scale: {scale:.2f}")
+        self.xray_heatmap.set_brush_scale(scale)
+
+    def _on_heatmap_cell_sculpted(self, layer_idx: int, head_idx: int, scale: float) -> None:
+        if scale >= 0.999:
+            self.restore_head_requested.emit(layer_idx, head_idx)
+        else:
+            self.shrink_head_requested.emit(layer_idx, head_idx, scale)
+
+    def _on_dampen_settings_changed(self) -> None:
+        sc = self.engine.sculptor
+        sc.dampen_mode = str(self.combo_dampen_mode.currentData() or "neighbors")
+        sc.dampen_enabled = self.chk_dampen_enabled.isChecked()
+        self._update_shrunk_summary()
+        self.sculpt_changed.emit()
+
+    def _on_auto_shrink_clicked(self) -> None:
+        if self._xray_res is None:
+            self.toast_requested.emit("Run Scan X-Ray first to find hot concept heads")
+            return
+        sc = self.engine.sculptor
+        pct = float(self.spin_auto_pct.value())
+        target = self.slider_brush_scale.value() / 100.0
+        count = sc.auto_shrink_hot_regions(self._xray_res, top_percent=pct, target_scale=target)
+        if getattr(self.engine, "pipe", None) is not None and not sc._handles:
+            sc.attach(self.engine.pipe)
+        self.sculpt_changed.emit()
+        self.toast_requested.emit(f"Auto-shrunk top {count} hot heads to scale {target:.2f}")
+
+    def _on_reset_regions_clicked(self) -> None:
+        self.engine.sculptor.reset_head_scales()
+        self.sculpt_changed.emit()
+        self.toast_requested.emit("Reset all X-Ray region scales back to 1.00")
+
+    def _update_shrunk_summary(self) -> None:
+        sc = self.engine.sculptor
+        n = len(sc.head_scales)
+        state = "active" if sc.dampen_enabled else "paused"
+        mode = "Smooth→Neighbors" if sc.dampen_mode == "neighbors" else "Zero"
+        self.lbl_shrunk_summary.setText(f"{n} head(s) shrunk ({mode}, {state})")
+
+    def _refresh_top_regions_list(self) -> None:
+        self.list_top_regions.clear()
+        if self._xray_res is None:
+            return
+        sc = self.engine.sculptor
+        for reg in self._xray_res.top_regions[:6]:
+            li = int(reg["layer_idx"])
+            hi = int(reg["head_idx"])
+            score = float(reg["score"])
+            scale = float(sc.head_scales.get((li, hi), 1.0))
+            txt = f"{reg['layer_name']} · H{hi}  |  score {score:.2f}  |  scale {scale:.2f}"
+            item = QListWidgetItem(txt)
+            item.setData(Qt.ItemDataRole.UserRole, (li, hi))
+            self.list_top_regions.addItem(item)
+
+    def _on_top_region_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple):
+            return
+        li, hi = data
+        target = self.slider_brush_scale.value() / 100.0
+        self._on_heatmap_cell_sculpted(li, hi, target)
+
+    # ------------------------------------------------------------------
+    # Reverse Model Dictionary Handlers
+    # ------------------------------------------------------------------
+
+    def _on_decode_dict_clicked(self) -> None:
+        if self._busy:
+            return
+        if getattr(self.engine, "pipe", None) is None:
+            self.toast_requested.emit("Load a model first before decoding its dictionary")
+            return
+        mode = str(self.combo_dict_mode.currentData() or "concept_atlas")
+        self.decode_dictionary_requested.emit(mode)
+
+    def _refresh_dict_list(self) -> None:
+        self.list_dict_heads.clear()
+        self._filtered_dict_entries = []
+        if self._dict_res is None:
+            return
+        q = self.edit_dict_filter.text().strip().lower()
+        for entry in self._dict_res.entries:
+            summary = entry.summary_label()
+            haystack = f"{entry.layer_name} H{entry.head_idx} {summary}".lower()
+            if q:
+                axis_words = " ".join(
+                    w for ax in entry.axes for w, _ in (ax.pos_words + ax.neg_words)
+                ).lower()
+                if q not in haystack and q not in axis_words:
+                    continue
+            self._filtered_dict_entries.append(entry)
+            item = QListWidgetItem(
+                f"{entry.layer_name} · H{entry.head_idx}  |  E={entry.total_energy:.2f}\n  {summary}"
+            )
+            self.list_dict_heads.addItem(item)
+        if self._filtered_dict_entries:
+            self.list_dict_heads.setCurrentRow(0)
+        else:
+            self._selected_dict_entry = None
+            self.lbl_dict_selected.setText("No matching heads.")
+            self.btn_dict_shrink_head.setEnabled(False)
+            for aw in self._dict_axis_widgets:
+                aw["label"].setText("—")
+                aw["btn_raw"].setEnabled(False)
+                aw["btn_words"].setEnabled(False)
+
+    def _on_dict_head_selected(self, row: int) -> None:
+        if row < 0 or row >= len(self._filtered_dict_entries):
+            self._selected_dict_entry = None
+            self.btn_dict_shrink_head.setEnabled(False)
+            return
+        entry = self._filtered_dict_entries[row]
+        self._selected_dict_entry = entry
+        sc = self.engine.sculptor
+        cur_scale = float(sc.head_scales.get((entry.layer_idx, entry.head_idx), 1.0))
+        self.lbl_dict_selected.setText(
+            f"<b>{entry.layer_name} · H{entry.head_idx}</b>  (energy {entry.total_energy:.2f}, scale {cur_scale:.2f})"
+        )
+        self.btn_dict_shrink_head.setEnabled(True)
+        for ai, aw in enumerate(self._dict_axis_widgets):
+            if ai < len(entry.axes):
+                ax = entry.axes[ai]
+                pos_s = ", ".join(f"{w} ({s:.2f})" for w, s in ax.pos_words[:4])
+                neg_s = ", ".join(f"{w} ({s:.2f})" for w, s in ax.neg_words[:4])
+                aw["label"].setText(
+                    f"<b>Axis {ai + 1}</b> ({ax.energy_fraction * 100:.1f}% energy)<br>"
+                    f"<span style='color:#ffbe6b'>+</span> {pos_s}<br>"
+                    f"<span style='color:#7fd4ff'>−</span> {neg_s}"
+                )
+                aw["btn_raw"].setEnabled(True)
+                aw["btn_words"].setEnabled(bool(ax.pos_words))
+            else:
+                aw["label"].setText(f"Axis {ai + 1}: —")
+                aw["btn_raw"].setEnabled(False)
+                aw["btn_words"].setEnabled(False)
+
+    def _on_dict_carve_axis(self, axis_idx: int) -> None:
+        entry = self._selected_dict_entry
+        if entry is None or axis_idx >= len(entry.axes) or self._busy:
+            return
+        ax = entry.axes[axis_idx]
+        top_words = ", ".join(w for w, _ in ax.pos_words[:3])
+        lbl = f"Axis {entry.layer_name}·H{entry.head_idx} [{top_words}]"
+        self.carve_axis_requested.emit(entry.layer_idx, entry.head_idx, lbl, ax.vector.tolist())
+
+    def _on_dict_carve_words(self, axis_idx: int) -> None:
+        entry = self._selected_dict_entry
+        if entry is None or axis_idx >= len(entry.axes) or self._busy:
+            return
+        ax = entry.axes[axis_idx]
+        words = ", ".join(w for w, _ in ax.pos_words[:3])
+        if words:
+            self.erase_word_requested.emit(words)
+
+    def _on_dict_shrink_head_clicked(self) -> None:
+        entry = self._selected_dict_entry
+        if entry is None:
+            return
+        target = self.slider_brush_scale.value() / 100.0
+        self.shrink_head_requested.emit(entry.layer_idx, entry.head_idx, target)
+        self.toast_requested.emit(f"Shrunk {entry.layer_name} · H{entry.head_idx} to scale {target:.2f}")

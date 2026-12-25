@@ -3,11 +3,11 @@
 Magic Mirror — Modular Tabbed Diffusion Studio & 3D Model Viewer
 
 Top-level workspace tabs (extensible via `tabs/`):
-  1) Image Generation  — Full-canvas live streaming image studio (1x1..NxN grid, word glow, A/B compare)
-  2) Video Generation  — Dedicated temporal diffusion studio (Frames, FPS, I2V start frame, MP4/GIF)
-  3) Model Viewer 3D   — Real-time 3D word-search heatmap + progressive resolving image-snippet billboards
-  4) Negative Sculpt   — Closed-form Negative Concept LoRA & attention-head dampening
-  5) Labs & Future     — Diagnostics, local caches, and modular slot for future features & requests
+  1) Image Generation  — Full-canvas live streaming image studio (1x1..NxN grid, inpaint mask, Model Insights, A/B compare)
+  2) Video Generation  — Dedicated temporal diffusion studio (Frames, FPS, I2V start frame, Model Insights, MP4/GIF)
+  3) Comic & Sheet     — Consistent multi-panel character sheets & storyboards
+  4) Model Viewer 3D   — 3D Atlas word-search heatmap, 2D Brain X-Ray, and Reverse Model Dictionary
+  5) Negative Sculpt   — Closed-form Negative Concept LoRA & attention-head dampening
 """
 
 from __future__ import annotations
@@ -72,9 +72,9 @@ from tabs import (
     BaseWorkspaceTab,
     ComicTab,
     ImageGenTab,
-    LabsTab,
     ModelViewerTab,
     SculptTab,
+    SystemGuardDialog,
     TabSpec,
     VideoGenTab,
 )
@@ -97,6 +97,8 @@ class MirrorWorker(QObject):
     ab_done = Signal()
     scan_3d_done = Signal(object, object, object, object)   # (atlas, dict_res, galaxy, cached_snippets)
     heatmap_done = Signal(object, object)                   # (heat_res, xray_res)
+    xray_2d_done = Signal(object)                           # ConceptXRayResult
+    dict_done = Signal(object)                              # ModelDictionaryResult
     snippet_ready = Signal(str, str, object, int)           # (key, tier, PIL, elapsed_ms)
     lora_rebuilt = Signal(object)
     lora_saved = Signal(str)
@@ -115,8 +117,15 @@ class MirrorWorker(QObject):
         self.active_atlas: EmbeddingAtlas | None = None
         self.snippet_cancel = threading.Event()
 
-    @Slot(str, str, object, object)
-    def load_model(self, model_id: str, offload: str, te_path: str | None, vae_path: str | None) -> None:
+    @Slot(str, str, object, object, bool)
+    def load_model(
+        self,
+        model_id: str,
+        offload: str,
+        te_path: str | None,
+        vae_path: str | None,
+        allow_online: bool = False,
+    ) -> None:
         try:
             self.snippet_cancel.set()
             self.active_atlas = None
@@ -127,6 +136,7 @@ class MirrorWorker(QObject):
                 offload_mode=offload,
                 text_encoder_path=te_path,
                 vae_path=vae_path,
+                allow_online=allow_online,
             )
             self.model_loaded.emit(st)
         except Exception as exc:
@@ -366,6 +376,37 @@ class MirrorWorker(QObject):
         finally:
             self.busy_done.emit()
 
+    @Slot(str, str)
+    def scan_xray_2d(self, word: str, baseline: str) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                raise RuntimeError("Load a model first.")
+            self.status_msg.emit(f"Running 2D Brain X-Ray for “{word}”…")
+            res = scan_concept_xray(pipe, search_word=word, baseline_word=baseline, device=self.engine.device)
+            self.xray_2d_done.emit(res)
+        except Exception as exc:
+            self.error.emit(f"2D Brain X-Ray failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
+    @Slot(str)
+    def decode_dictionary(self, mode: str) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is None:
+                raise RuntimeError("Load a model first.")
+            key = str(self.engine.model_id or "model")
+            self.status_msg.emit(f"Decoding Model Dictionary ({mode})…")
+            res = decode_model_dictionary(
+                pipe, model_key=key, mode=mode, top_axes=3, top_words=5, device=self.engine.device
+            )
+            self.dict_done.emit(res)
+        except Exception as exc:
+            self.error.emit(f"Model Dictionary decode failed: {exc}")
+        finally:
+            self.busy_done.emit()
+
     @Slot()
     def probe_activations(self) -> None:
         try:
@@ -412,11 +453,13 @@ class _AssetDiscoveryThread(QThread):
 
 
 class MagicMirrorWindow(QMainWindow):
-    sig_load = Signal(str, str, object, object)
+    sig_load = Signal(str, str, object, object, bool)
     sig_generate = Signal(str, object)
     sig_compare = Signal(object)
     sig_scan_3d = Signal()
     sig_search_heatmap = Signal(str, str)
+    sig_scan_xray_2d = Signal(str, str)
+    sig_decode_dictionary = Signal(str)
     sig_resolve_snippets = Signal(object, str)
     sig_rebuild_lora = Signal()
     sig_save_lora = Signal(str, str)
@@ -447,6 +490,7 @@ class MagicMirrorWindow(QMainWindow):
         self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
         self._busy = False
         self._pending_auto_scan = False
+        self._guard_dialog: SystemGuardDialog | None = None
         self._tab_specs: list[TabSpec] = []
         self._tab_by_id: dict[str, BaseWorkspaceTab] = {}
         self._active_tab_idx: int = -1
@@ -461,6 +505,8 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_compare.connect(self._worker.compare_ab)
         self.sig_scan_3d.connect(self._worker.scan_3d)
         self.sig_search_heatmap.connect(self._worker.search_heatmap)
+        self.sig_scan_xray_2d.connect(self._worker.scan_xray_2d)
+        self.sig_decode_dictionary.connect(self._worker.decode_dictionary)
         self.sig_resolve_snippets.connect(self._worker.resolve_snippets)
         self.sig_rebuild_lora.connect(self._worker.rebuild_lora)
         self.sig_save_lora.connect(self._worker.save_lora)
@@ -476,6 +522,8 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.ab_done.connect(lambda: self._set_status_text("Compare complete — Original vs Sculpted"))
         self._worker.scan_3d_done.connect(self._on_scan_3d_done)
         self._worker.heatmap_done.connect(self._on_heatmap_done)
+        self._worker.xray_2d_done.connect(self._on_xray_2d_done)
+        self._worker.dict_done.connect(self._on_dict_done)
         self._worker.snippet_ready.connect(self._on_snippet_ready)
         self._worker.lora_rebuilt.connect(self._on_lora_rebuilt)
         self._worker.lora_saved.connect(lambda p: QMessageBox.information(self, "Magic Mirror", f"Saved Negative LoRA:\n{p}"))
@@ -551,9 +599,12 @@ class MagicMirrorWindow(QMainWindow):
         self.lbl_active_model = QLabel("No model loaded yet")
         self.lbl_active_model.setObjectName("CardSub")
 
-        self.pill_health = QLabel("🛡 Guard Active")
-        self.pill_health.setObjectName("StatusPill")
-        self.pill_health.setToolTip("Live system-wide VRAM, GTT spillover, RAM, GPU %, and temperature (polled every 750 ms)")
+        self.pill_health = QPushButton("🛡 Guard Active ▾")
+        self.pill_health.setObjectName("GuardPillBtn")
+        self.pill_health.setToolTip(
+            "Click to open System Guard & Diagnostics (live VRAM/RAM reserves, cache stats, and engine status)"
+        )
+        self.pill_health.clicked.connect(self._show_guard_dialog)
 
         self.pill_status = QLabel("Local-only · Ready")
         self.pill_status.setObjectName("StatusPill")
@@ -588,14 +639,12 @@ class MagicMirrorWindow(QMainWindow):
         self.comic_tab = ComicTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
         self.viewer_tab = ModelViewerTab(self.engine)
         self.sculpt_tab = SculptTab(self.engine)
-        self.labs_tab = LabsTab(self.engine, self.guard)
 
         self.register_tab(TabSpec("image_gen", "🖼 Image Generation", self.image_tab))
         self.register_tab(TabSpec("video_gen", "🎬 Video Generation", self.video_tab))
         self.register_tab(TabSpec("comic_sheet", "📖 Comic & Sheet", self.comic_tab))
         self.register_tab(TabSpec("model_viewer", "🧠 Model Viewer 3D", self.viewer_tab))
         self.register_tab(TabSpec("sculpt", "✂ Negative Sculpt", self.sculpt_tab))
-        self.register_tab(TabSpec("labs", "🧪 Labs & Future", self.labs_tab))
 
         self._wire_tab_signals()
         root.addWidget(self.tabs, 1)
@@ -620,6 +669,7 @@ class MagicMirrorWindow(QMainWindow):
         self.image_tab.compare_requested.connect(self._start_compare)
         self.image_tab.cancel_requested.connect(self._cancel_active)
         self.image_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
+        self.image_tab.probe_model_requested.connect(self._start_probe_activations)
         self.image_tab.toast_requested.connect(self._show_toast)
 
         # Video Generation tab
@@ -628,18 +678,23 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.cancel_requested.connect(self._cancel_active)
         self.video_tab.export_video_requested.connect(self._start_export_video)
         self.video_tab.grab_from_image_requested.connect(self._grab_image_for_video)
+        self.video_tab.probe_model_requested.connect(self._start_probe_activations)
         self.video_tab.toast_requested.connect(self._show_toast)
 
         # Comic & Character Sheet tab
-        self.comic_tab.load_model_requested.connect(self._start_load_model)
+        self.comic_tab.load_model_requested.connect(
+            lambda mid, off, te, vae: self._start_load_model(mid, off, te, vae, False)
+        )
         self.comic_tab.generate_comic_requested.connect(self._start_generate_comic)
         self.comic_tab.cancel_requested.connect(self._cancel_active)
         self.comic_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
         self.comic_tab.toast_requested.connect(self._show_toast)
 
-        # Model Viewer 3D tab
+        # Model Viewer 3D tab (3D Atlas, 2D Brain X-Ray, Model Dictionary)
         self.viewer_tab.scan_requested.connect(self._start_scan_3d)
         self.viewer_tab.search_heatmap_requested.connect(self._start_search_heatmap)
+        self.viewer_tab.scan_xray_2d_requested.connect(self._start_scan_xray_2d)
+        self.viewer_tab.decode_dictionary_requested.connect(self._start_decode_dictionary)
         self.viewer_tab.resolve_snippets_requested.connect(self._start_resolve_snippets)
         self.viewer_tab.send_to_image_requested.connect(self._handoff_prompt_to_image)
         self.viewer_tab.send_to_video_requested.connect(self._handoff_prompt_to_video)
@@ -647,6 +702,7 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.carve_axis_requested.connect(self._on_carve_axis)
         self.viewer_tab.shrink_head_requested.connect(self._on_shrink_head)
         self.viewer_tab.restore_head_requested.connect(self._on_restore_head)
+        self.viewer_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
         self.viewer_tab.toast_requested.connect(self._show_toast)
 
         # Negative Sculpt tab
@@ -655,12 +711,6 @@ class MagicMirrorWindow(QMainWindow):
         self.sculpt_tab.load_lora_requested.connect(self._start_load_lora)
         self.sculpt_tab.compare_in_image_requested.connect(self._handoff_compare_in_image)
         self.sculpt_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
-
-        # Labs & Future tab
-        self.labs_tab.cache_cleared.connect(self._on_cache_cleared)
-        self.labs_tab.probe_model_requested.connect(self._start_probe_activations)
-        self.labs_tab.apply_recommended_neg_requested.connect(self._on_apply_probed_neg)
-        self.labs_tab.apply_recommended_combo_requested.connect(self._on_apply_probed_combo)
 
     # ------------------------------------------------------------------
     # Toast & Shortcuts
@@ -726,7 +776,7 @@ class MagicMirrorWindow(QMainWindow):
                 sc.activated.connect(fn)
             self._shortcuts[seq] = sc
 
-        for idx in range(6):
+        for idx in range(5):
             bind(f"Ctrl+{idx + 1}", lambda i=idx: self.tabs.setCurrentIndex(i) if i < self.tabs.count() else None)
         bind("Ctrl+Return", self._shortcut_generate)
         bind("Ctrl+R", self._shortcut_next_seed)
@@ -793,6 +843,14 @@ class MagicMirrorWindow(QMainWindow):
     def _show_shortcuts_dialog(self) -> None:
         self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT)
 
+    def _show_guard_dialog(self) -> None:
+        dlg = SystemGuardDialog(self.engine, self.guard, parent=self)
+        self._guard_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._guard_dialog = None
+
     # ------------------------------------------------------------------
     # Busy & Status Coordination
     # ------------------------------------------------------------------
@@ -806,18 +864,19 @@ class MagicMirrorWindow(QMainWindow):
     @Slot(object)
     def _on_telemetry_snapshot(self, snap: ResourceSnapshot) -> None:
         icon = "🟢" if snap.health == "ok" else ("🟠" if snap.health == "warn" else "🔴")
-        self.pill_health.setText(f"{icon} {snap.compact_label()}")
+        self.pill_health.setText(f"{icon} {snap.compact_label()} ▾")
         if snap.health == "critical":
             self.pill_health.setStyleSheet(
-                "background-color:#381620; border:1px solid #ef5369; border-radius:11px; padding:4px 11px; font-size:11px; color:#ffd0d7; font-weight:700;"
+                "background-color:#381620; border:1px solid #ef5369; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffd0d7; font-weight:700;"
             )
         elif snap.health == "warn":
             self.pill_health.setStyleSheet(
-                "background-color:#2f2414; border:1px solid #e6a84c; border-radius:11px; padding:4px 11px; font-size:11px; color:#ffe2a8; font-weight:600;"
+                "background-color:#2f2414; border:1px solid #e6a84c; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffe2a8; font-weight:600;"
             )
         else:
             self.pill_health.setStyleSheet("")
-        self.labs_tab.update_telemetry(snap)
+        if self._guard_dialog is not None:
+            self._guard_dialog.update_telemetry(snap)
 
     @Slot(str, object)
     def _on_guard_emergency_abort(self, reason: str, _snap: ResourceSnapshot) -> None:
@@ -888,14 +947,21 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.snippet_cancel.set()
         self.engine.cancel()
 
-    def _start_load_model(self, mid: str, offload: str, te: Any, vae: Any) -> None:
+    def _start_load_model(
+        self,
+        mid: str,
+        offload: str,
+        te: Any,
+        vae: Any,
+        allow_online: bool = False,
+    ) -> None:
         if self._busy:
             return
         if not self._preflight_or_notify("load_model", model_path=mid):
             return
         self._pending_auto_scan = True
         self._set_busy(True)
-        self.sig_load.emit(mid, offload, te, vae)
+        self.sig_load.emit(mid, offload, te, vae, bool(allow_online))
 
     def _start_generate(self, tab_id: str, kw: dict[str, Any]) -> None:
         if self._busy:
@@ -950,6 +1016,22 @@ class MagicMirrorWindow(QMainWindow):
             return
         self._set_busy(True)
         self.sig_search_heatmap.emit(query, heat_mode)
+
+    def _start_scan_xray_2d(self, word: str, baseline: str) -> None:
+        if self._busy or getattr(self.engine, "pipe", None) is None:
+            return
+        if not self._preflight_or_notify("scan_3d"):
+            return
+        self._set_busy(True)
+        self.sig_scan_xray_2d.emit(word, baseline)
+
+    def _start_decode_dictionary(self, mode: str) -> None:
+        if self._busy or getattr(self.engine, "pipe", None) is None:
+            return
+        if not self._preflight_or_notify("scan_3d"):
+            return
+        self._set_busy(True)
+        self.sig_decode_dictionary.emit(mode)
 
     def _start_resolve_snippets(self, items: list[dict[str, Any]], tier: str, is_background: bool = False) -> None:
         if self._busy or getattr(self.engine, "pipe", None) is None or not items:
@@ -1016,29 +1098,10 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(object)
     def _on_probe_done(self, report: Any) -> None:
-        self.labs_tab.set_probe_report(report)
+        self.image_tab.set_probe_report(report)
+        self.video_tab.set_probe_report(report)
         self._set_status_text(f"Probed {Path(str(report.model_id)).name} · Best: {report.best_style}")
         self._show_toast(f"Activation probe complete — best style: {report.best_style}")
-
-    def _on_apply_probed_neg(self, neg_text: str, is_video: bool) -> None:
-        if is_video:
-            self.video_tab.set_negative_prompt(neg_text)
-            self.switch_to_tab("video_gen")
-            self._show_toast("Applied recommended negative prompt to Video tab")
-        else:
-            self.image_tab.set_negative_prompt(neg_text)
-            self.switch_to_tab("image_gen")
-            self._show_toast("Applied recommended negative prompt to Image tab")
-
-    def _on_apply_probed_combo(self, combo_text: str, is_video: bool) -> None:
-        if is_video:
-            self.video_tab.append_prompt(combo_text)
-            self.switch_to_tab("video_gen")
-            self._show_toast("Appended optimal text combo to Video prompt")
-        else:
-            self.image_tab.append_prompt(combo_text)
-            self.switch_to_tab("image_gen")
-            self._show_toast("Appended optimal text combo to Image prompt")
 
     # ------------------------------------------------------------------
     # Worker Result Handlers
@@ -1091,7 +1154,8 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.set_scan_results(
             atlas, dict_res, galaxy, cached or {}, self.engine.sculptor.head_scales, self._erased_word_set()
         )
-        self.labs_tab.refresh_diagnostics()
+        if self._guard_dialog is not None:
+            self._guard_dialog.refresh_diagnostics()
         self._show_toast(f"3D Model Viewer ready — {len(atlas.words)} concepts mapped")
 
     @Slot(object, object)
@@ -1099,6 +1163,18 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.set_heatmap_results(
             heat_res, xray_res, self.engine.sculptor.head_scales, self._erased_word_set()
         )
+
+    @Slot(object)
+    def _on_xray_2d_done(self, xray_res: ConceptXRayResult) -> None:
+        self.viewer_tab.set_xray_2d_result(xray_res)
+        self._set_status_text(f"2D X-Ray complete for “{xray_res.search_word}”")
+        self._show_toast(f"2D Brain X-Ray scanned {len(xray_res.layer_names)} layers")
+
+    @Slot(object)
+    def _on_dict_done(self, dict_res: ModelDictionaryResult) -> None:
+        self.viewer_tab.set_dictionary_result(dict_res)
+        self._set_status_text(f"Decoded {len(dict_res.entries)} heads ({dict_res.mode})")
+        self._show_toast(f"Decoded {len(dict_res.entries)} attention heads")
 
     @Slot(str, str, object, int)
     def _on_snippet_ready(self, key: str, tier: str, pil_img: Any, elapsed_ms: int) -> None:
@@ -1190,10 +1266,6 @@ class MagicMirrorWindow(QMainWindow):
             self.engine.sculptor.reset_head_scales()
             self._sync_sculpt_across_tabs()
             self._show_toast("Restored all faded heads")
-
-    def _on_cache_cleared(self, count: int) -> None:
-        self.viewer_tab.canvas.clear_snippets()
-        self._show_toast(f"Cleared {count} cached 3D snippets")
 
     def closeEvent(self, event: Any) -> None:
         self.guard.stop_polling()
