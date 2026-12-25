@@ -20,14 +20,18 @@ import numpy as np
 import torch
 from PIL import Image
 
+from backend_contracts import (
+    BackendCapabilities,
+    StreamDispatchRequest,
+    _UNSET,
+    _resolve_stream_dispatch_request,
+    build_backend_capabilities,
+)
 from logging_utils import configure_logging, log_warning, suppress_stdio
 from native_runtime.backend import (
-    StreamDispatchRequest,
     _AsyncFramePresenter,
-    _resolve_stream_dispatch_request,
     classify_local_model,
 )
-from native_runtime.sampler import _UNSET
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
@@ -217,6 +221,9 @@ class ExternalPipelineFacade:
         self.transformer = dm if meta["family"] != "sdxl" else None
         self.unet = dm if meta["family"] == "sdxl" else None
         self.tokenizer = None
+        self.is_video_model: bool = meta["family"] == "wan"
+        self.is_ext_local: bool = True
+        self.is_native_local: bool = False
 
     @property
     def denoiser(self) -> torch.nn.Module | None:
@@ -266,7 +273,7 @@ def load_external_local_model(
     text_encoder_path: str | None = None,
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[ExternalPipelineFacade, dict[str, Any]]:
+) -> tuple[ExternalPipelineFacade, BackendCapabilities]:
     """Load a local .safetensors / .ckpt checkpoint through the optional external backend."""
     sd, _sample, _cs, mm, utils, root = _ensure_external_imported()
     path = Path(model_path)
@@ -335,37 +342,37 @@ def load_external_local_model(
     latent_ch = int(getattr(latent_fmt, "latent_channels", 16 if meta["family"] in ("cosmos_image", "krea2", "wan") else 4))
     is_5d_latent = meta["family"] in ("cosmos_image", "wan") and hasattr(latent_fmt, "latent_dimensions") and getattr(latent_fmt, "latent_dimensions", 2) == 3
 
-    caps = {
-        "pipeline_class": f"ExternalLocal({meta.get('arch', meta['family'])})",
-        "is_dit": meta["family"] != "sdxl",
-        "is_video": meta["family"] == "wan",
-        "is_local": True,
-        "is_5d_latent": is_5d_latent,
-        "arch": meta.get("arch", meta["family"]),
-        "family": meta["family"],
-        "latent_channels": latent_ch,
-        "scheduler_class": "ExternalSampler",
-        "is_flow_match": meta["family"] in ("cosmos_image", "krea2", "wan"),
-        "supports_prompt": True,
-        "supports_negative_prompt": True,
-        "supports_class_labels": False,
-        "supports_image": True,
-        "native_image": True,
-        "supports_mask": True,
-        "native_mask": True,
-        "supports_control_image": False,
-        "supports_strength": True,
-        "supports_guidance_scale": True,
-        "supports_size": True,
-        "default_size": meta.get("default_size", 768),
-        "default_frames": meta.get("default_frames", 17),
-        "default_fps": meta.get("default_fps", 16),
-        "text_encoder_path": te_used,
-        "vae_path": vae_used,
-        "class_count": 0,
-        "class_examples": [],
-        "call_params": ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image", "mask_image"],
-    }
+    caps: BackendCapabilities = build_backend_capabilities(
+        pipeline_class=f"ExternalLocal({meta.get('arch', meta['family'])})",
+        is_dit=meta["family"] != "sdxl",
+        is_video=meta["family"] == "wan",
+        is_local=True,
+        is_5d_latent=is_5d_latent,
+        arch=meta.get("arch", meta["family"]),
+        family=meta["family"],
+        latent_channels=latent_ch,
+        scheduler_class="ExternalSampler",
+        is_flow_match=meta["family"] in ("cosmos_image", "krea2", "wan"),
+        supports_prompt=True,
+        supports_negative_prompt=True,
+        supports_class_labels=False,
+        supports_image=True,
+        native_image=True,
+        supports_mask=True,
+        native_mask=True,
+        supports_control_image=False,
+        supports_strength=True,
+        supports_guidance_scale=True,
+        supports_size=True,
+        default_size=meta.get("default_size", 768),
+        default_frames=meta.get("default_frames", 17),
+        default_fps=meta.get("default_fps", 16),
+        text_encoder_path=te_used,
+        vae_path=vae_used,
+        class_count=0,
+        class_examples=[],
+        call_params=["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image", "mask_image"],
+    )
     return facade, caps
 
 
