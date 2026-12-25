@@ -11,10 +11,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 
 def _make_stub_class(name: str) -> type:
     return type(name, (), {"__init__": lambda self, *args, **kwargs: None})
@@ -287,6 +283,7 @@ class TestNativeBackendCompileWarning(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"MAGIC_MIRROR_COMPILE": "1"}, clear=False),
                 patch.object(self.backend_mod.torch.cuda, "is_available", return_value=True),
+                patch.object(self.backend_mod, "resolve_device_name", return_value="cuda"),
                 patch.object(self.backend_mod, "classify_local_model", return_value=fake_meta),
                 patch.object(self.backend_mod, "load_cosmos_image_dit", return_value=fake_dit),
                 patch.object(self.backend_mod, "load_qwen3_encoder", return_value=fake_te),

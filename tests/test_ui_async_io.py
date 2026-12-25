@@ -17,10 +17,6 @@ from PySide6.QtCore import QEventLoop, Qt, QThread
 from PySide6.QtWidgets import QApplication, QFileDialog
 from shiboken6 import delete as shiboken_delete
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 import tabs.guard_dialog as guard_dialog_mod
 import tabs.model_insights as model_insights_mod
 import tabs.model_viewer_tab as model_viewer_mod

@@ -16,10 +16,6 @@ import torch
 from PIL import Image
 from PySide6.QtWidgets import QApplication, QFileDialog
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 import magic_mirror
 from native_runtime.consistent_char import run_consistent_cosmos_panels
 from native_runtime.cosmos_dit import CosmosImageDiT

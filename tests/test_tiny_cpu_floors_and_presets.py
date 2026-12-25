@@ -17,8 +17,6 @@ from PIL import Image
 from PySide6.QtWidgets import QApplication
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 import engine as engine_mod
 import ext_backend

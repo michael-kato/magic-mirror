@@ -15,10 +15,6 @@ import pytest
 import torch
 from PySide6.QtWidgets import QApplication
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 from native_runtime import backend as backend_mod
 from native_runtime.sampler import sample_flow_streaming
 from native_runtime.tiny_cpu_decode import TieredTinyCPUDecoder

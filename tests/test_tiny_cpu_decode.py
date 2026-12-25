@@ -17,8 +17,6 @@ from safetensors.numpy import save_file as st_save_np
 from safetensors.torch import save_file as st_save_torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 from native_runtime import backend as backend_mod
 from native_runtime.taew21 import TAEW21Decoder

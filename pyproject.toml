@@ -4,8 +4,6 @@ version = "0.1.0"
 description = "Magic Mirror — Live streaming diffusion & Cosmos studio, 3D model viewer, and consistent comic/video workbench"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "torch>=2.8.0",
-    "torchvision>=0.23.0",
     "diffusers>=0.32.0",
     "transformers>=4.46.0",
     "accelerate>=1.0.0",
@@ -21,16 +19,63 @@ dependencies = [
     "imageio-ffmpeg>=0.5.1",
 ]
 
+[project.optional-dependencies]
+rocm = [
+    "torch>=2.8.0",
+    "torchvision>=0.23.0",
+    "pytorch-triton-rocm; sys_platform == 'linux'",
+]
+cpu = [
+    "torch>=2.8.0",
+    "torchvision>=0.23.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+
 [tool.uv]
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
 ]
+conflicts = [
+    [
+        { extra = "rocm" },
+        { extra = "cpu" },
+    ],
+]
 
 [tool.uv.sources]
-torch = { index = "pytorch-rocm", marker = "sys_platform == 'linux'" }
-torchvision = { index = "pytorch-rocm", marker = "sys_platform == 'linux'" }
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform == 'linux'" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform == 'linux'" },
+]
+pytorch-triton-rocm = { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform == 'linux'" }
 
 [[tool.uv.index]]
 name = "pytorch-rocm"
 url = "https://download.pytorch.org/whl/rocm6.4"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+ignore = ["F401", "F541", "F841"]

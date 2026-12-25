@@ -17,8 +17,6 @@ from PySide6.QtWidgets import QApplication
 from safetensors.torch import save_file as save_safetensors
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 import magic_mirror
 from native_runtime.cosmos_dit import CosmosImageDiT
