@@ -424,6 +424,7 @@ class MagicMirrorWindow(QMainWindow):
         self._pending_auto_scan = False
         self._tab_specs: list[TabSpec] = []
         self._tab_by_id: dict[str, BaseWorkspaceTab] = {}
+        self._active_tab_idx: int = -1
 
         # Single background GPU worker thread shared across all tabs
         self._thread = QThread(self)
@@ -771,6 +772,10 @@ class MagicMirrorWindow(QMainWindow):
             self.pill_status.setText(f"● {short}  ·  {st['vram_used_gb']:.1f}/{st['vram_total_gb']:.0f} GB")
 
     def _on_tab_changed(self, idx: int) -> None:
+        prev = self._active_tab_idx
+        if prev != idx and 0 <= prev < len(self._tab_specs):
+            self._tab_specs[prev].widget.on_deactivated()
+        self._active_tab_idx = idx
         if 0 <= idx < len(self._tab_specs):
             self._tab_specs[idx].widget.on_activated()
 
