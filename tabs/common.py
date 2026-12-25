@@ -765,7 +765,6 @@ class RecoveryBanner(QFrame):
     def _on_help_clicked(self) -> None:
         tab_idx = self._info.help_tab if self._info is not None else 0
         self.help_clicked.emit(tab_idx)
->>>>>>> origin/stitch/add-recovery-banner-guards-diagnostics-jm1-b4094302-9256-466d-96f4-2e728eb2eea3
 
 
 class PictureTile(QFrame):
