@@ -358,9 +358,15 @@ class ModelViewerTab(BaseWorkspaceTab):
     # Lifecycle & Public Hooks
     # ------------------------------------------------------------------
 
+    def on_activated(self) -> None:
+        self.canvas.resume_timers()
+
+    def on_deactivated(self) -> None:
+        self.canvas.pause_timers()
+
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
-        self.canvas.is_generating = busy
+        self.canvas.set_generating(busy)
         self.btn_scan.setEnabled(not busy)
         self.btn_search.setEnabled(not busy)
         self.btn_resolve_visible.setEnabled(not busy and self._atlas is not None)
@@ -429,6 +435,7 @@ class ModelViewerTab(BaseWorkspaceTab):
     def clear_pending_resolving(self) -> None:
         if self.canvas.resolving_keys:
             self.canvas.resolving_keys.clear()
+            self.canvas._sync_anim_timer()
             self.canvas.update()
 
     def on_snippet_resolved(self, key: str, tier: str, pil_img: Image.Image, elapsed_ms: int) -> None:
@@ -464,8 +471,7 @@ class ModelViewerTab(BaseWorkspaceTab):
                 self.search_heatmap_requested.emit(q, str(self.combo_heat_mode.currentData() or "combined"))
 
     def _on_search_typed(self, text: str) -> None:
-        self.canvas.search_text = text.strip()
-        self.canvas.update()
+        self.canvas.set_search_text(text)
 
     def _on_search_submit(self) -> None:
         q = self.edit_search.text().strip()
@@ -493,7 +499,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.canvas.update()
 
     def _on_autorot_toggled(self, checked: bool) -> None:
-        self.canvas.auto_rotate = checked
+        self.canvas.set_auto_rotate(checked)
 
     def _on_card_size_changed(self, val: int) -> None:
         self.canvas.billboard_scale = val / 100.0
@@ -513,6 +519,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             return
         for it in items:
             self.canvas.resolving_keys.add(str(it["key"]).lower())
+        self.canvas._sync_anim_timer()
         self.canvas.update()
         self.resolve_snippets_requested.emit(items, "glimpse", is_background)
 
@@ -535,6 +542,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.lbl_sel_sub.setText(f"Blended embeddings: {recipe_txt}")
         if not self._busy and getattr(self.engine, "pipe", None) is not None:
             self.canvas.resolving_keys.add(pkey)
+            self.canvas._sync_anim_timer()
             self.resolve_snippets_requested.emit(
                 [{"key": pkey, "prompt": prompt_blend, "blend": recipe}],
                 "glimpse",
@@ -640,6 +648,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             # Auto-resolve clicked node immediately if not cached yet!
             if snip is None and has_model and not self._busy and skey not in self.canvas.resolving_keys:
                 self.canvas.resolving_keys.add(skey)
+                self.canvas._sync_anim_timer()
                 self.canvas.update()
                 self.resolve_snippets_requested.emit([{"key": skey, "prompt": word, "blend": None}], "glimpse", False)
 
@@ -696,6 +705,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             return
         blend = info.get("recipe") if info.get("kind") == "probe" else None
         self.canvas.resolving_keys.add(skey)
+        self.canvas._sync_anim_timer()
         self.lbl_tier_badge.setText("Refining…" if tier == "crisp" else "Resolving…")
         self.canvas.update()
         self.resolve_snippets_requested.emit([{"key": skey, "prompt": prompt, "blend": blend}], tier, False)

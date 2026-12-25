@@ -535,6 +535,9 @@ class BaseWorkspaceTab(QWidget):
     def on_activated(self) -> None:
         """Called when the user switches to this tab."""
 
+    def on_deactivated(self) -> None:
+        """Called when the user switches away from this tab."""
+
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Called when any model finishes loading into the shared engine."""
 

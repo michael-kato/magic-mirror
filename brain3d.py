@@ -58,7 +58,7 @@ def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
     )
 
 
-def _inferno_color(t: float) -> QColor:
+def _inferno_color_compute(t: float) -> QColor:
     """Smooth Inferno-like heatmap ramp in [0, 1]: deep indigo -> magenta -> ember -> blazing gold."""
     t = max(0.0, min(1.0, float(t)))
     stops = (
@@ -75,6 +75,19 @@ def _inferno_color(t: float) -> QColor:
             frac = (t - t0) / max(t1 - t0, 1e-6)
             return _lerp_color(c0, c1, frac)
     return stops[-1][1]
+
+
+_INFERNO_LUT: tuple[QColor, ...] = tuple(_inferno_color_compute(i / 255.0) for i in range(256))
+
+
+def _inferno_color(t: float) -> QColor:
+    """Fast LUT lookup for smooth Inferno-like heatmap ramp in [0, 1]."""
+    idx = int(t * 255.0 + 0.5)
+    if idx <= 0:
+        return _INFERNO_LUT[0]
+    if idx >= 255:
+        return _INFERNO_LUT[255]
+    return _INFERNO_LUT[idx]
 
 
 def _pil_to_qpixmap(img: Image.Image) -> QPixmap:
@@ -163,7 +176,17 @@ class Embedding3DCanvas(QWidget):
         # Background ambient star dust (deterministic)
         rng = np.random.default_rng(2026)
         self._dust = rng.uniform(-1.0, 1.0, (110, 3))
+        self._dust_scaled = self._dust * 2.1
         self._dust_alpha = rng.uniform(0.10, 0.36, 110)
+
+        # Cached background radial gradient pixmap keyed by (width, height)
+        self._bg_cache_pixmap: QPixmap | None = None
+        self._bg_cache_size: tuple[int, int] = (0, 0)
+        self._halo_cache: dict[tuple[int, int, int], QPixmap] = {}
+        self._label_width_cache: dict[str, int] = {}
+        self._label_font = QFont()
+        self._label_font.setPointSize(8)
+        self._label_font.setWeight(QFont.Weight.Medium)
 
         # Hit targets & viewport visibility cache rebuilt on paint
         self._hit_targets: list[dict[str, Any]] = []
@@ -175,11 +198,10 @@ class Embedding3DCanvas(QWidget):
         self._demo_layers = 10
         self._demo_heads = 8
 
-        # Smooth animation timer
+        # Smooth animation timer (started only when visible and animation is active)
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(33)
         self._anim_timer.timeout.connect(self._on_tick)
-        self._anim_timer.start()
 
         # Debounce timer to notify parent when camera settles (for Auto-Resolve Visible!)
         self._settle_timer = QTimer(self)
@@ -187,7 +209,56 @@ class Embedding3DCanvas(QWidget):
         self._settle_timer.setInterval(620)
         self._settle_timer.timeout.connect(self.viewport_settled.emit)
 
+    def _needs_animation(self) -> bool:
+        return bool(
+            self.auto_rotate
+            or self.is_generating
+            or self.search_text
+            or self.active_query
+            or self.resolving_keys
+            or self.xray_res is not None
+        )
+
+    def _sync_anim_timer(self) -> None:
+        if self.isVisible() and self._needs_animation():
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
+
+    def pause_timers(self) -> None:
+        self._anim_timer.stop()
+        self._settle_timer.stop()
+
+    def resume_timers(self) -> None:
+        self._sync_anim_timer()
+
+    def set_auto_rotate(self, enabled: bool) -> None:
+        self.auto_rotate = bool(enabled)
+        self._sync_anim_timer()
+
+    def set_generating(self, active: bool) -> None:
+        self.is_generating = bool(active)
+        self._sync_anim_timer()
+
+    def set_search_text(self, text: str) -> None:
+        self.search_text = text.strip()
+        self._sync_anim_timer()
+        self.update()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_anim_timer()
+
+    def hideEvent(self, event: Any) -> None:
+        self.pause_timers()
+        super().hideEvent(event)
+
     def _on_tick(self) -> None:
+        if not self.isVisible() or not self._needs_animation():
+            self._anim_timer.stop()
+            return
         dirty = False
         if self.auto_rotate and not self._dragging and self.hover_key is None and self.probe_info is None:
             self.yaw += 0.0032
@@ -214,7 +285,8 @@ class Embedding3DCanvas(QWidget):
         self.pan_x = 0.0
         self.pan_y = 0.0
         self.update()
-        self._settle_timer.start()
+        if self.isVisible():
+            self._settle_timer.start()
 
     def set_view_mode(self, mode: str) -> None:
         if mode == "galaxy":
@@ -244,6 +316,7 @@ class Embedding3DCanvas(QWidget):
             self.atlas = atlas
             if self.heatmap_values is None or len(self.heatmap_values) != len(atlas.words):
                 self.heatmap_values = atlas.weight_energy.copy()
+        self._sync_anim_timer()
         self.update()
 
     def set_atlas(self, atlas: EmbeddingAtlas | None) -> None:
@@ -262,18 +335,22 @@ class Embedding3DCanvas(QWidget):
         self.heatmap_values = res.get("heat")
         self.nbr_indices = res.get("nbr_indices")
         self.nbr_coords = res.get("nbr_coords")
+        self._sync_anim_timer()
         self.update()
-        self._settle_timer.start()
+        if self.isVisible():
+            self._settle_timer.start()
 
     def set_snippet(self, key: str, tier: str, pil_img: Image.Image) -> None:
         kl = key.strip().lower()
         self.snippets[kl] = (tier, _pil_to_qpixmap(pil_img), pil_img)
         self.resolving_keys.discard(kl)
+        self._sync_anim_timer()
         self.update()
 
     def clear_snippets(self) -> None:
         self.snippets.clear()
         self.resolving_keys.clear()
+        self._sync_anim_timer()
         self.update()
 
     def focus_word(self, word: str) -> None:
@@ -321,11 +398,27 @@ class Embedding3DCanvas(QWidget):
     # 3D Projection & Unprojection
     # ------------------------------------------------------------------
 
-    def _project(self, x: float, y: float, z: float, w: float, h: float) -> tuple[float, float, float, float]:
-        cy = math.cos(self.yaw)
-        sy = math.sin(self.yaw)
-        cp = math.cos(self.pitch)
-        sp = math.sin(self.pitch)
+    def _camera_trig(self) -> tuple[float, float, float, float]:
+        return (
+            math.cos(self.yaw),
+            math.sin(self.yaw),
+            math.cos(self.pitch),
+            math.sin(self.pitch),
+        )
+
+    def _project(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        w: float,
+        h: float,
+        trig: tuple[float, float, float, float] | None = None,
+    ) -> tuple[float, float, float, float]:
+        if trig is None:
+            cy, sy, cp, sp = self._camera_trig()
+        else:
+            cy, sy, cp, sp = trig
 
         x1 = x * cy - z * sy
         z1 = x * sy + z * cy
@@ -335,6 +428,34 @@ class Embedding3DCanvas(QWidget):
         dz = z2 + self.distance
         if dz < 0.25:
             dz = 0.25
+        fov = min(w, h) * 1.18
+        sc = fov / dz
+        sx = w * 0.5 + self.pan_x + x1 * sc
+        sy_s = h * 0.5 + self.pan_y - y2 * sc
+        return sx, sy_s, dz, sc
+
+    def _project_batch(
+        self,
+        coords: np.ndarray,
+        w: float,
+        h: float,
+        trig: tuple[float, float, float, float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if trig is None:
+            cy, sy, cp, sp = self._camera_trig()
+        else:
+            cy, sy, cp, sp = trig
+
+        x = coords[:, 0]
+        y = coords[:, 1]
+        z = coords[:, 2]
+
+        x1 = x * cy - z * sy
+        z1 = x * sy + z * cy
+        y2 = y * cp - z1 * sp
+        z2 = y * sp + z1 * cp
+
+        dz = np.maximum(z2 + self.distance, 0.25)
         fov = min(w, h) * 1.18
         sc = fov / dz
         sx = w * 0.5 + self.pan_x + x1 * sc
@@ -378,6 +499,8 @@ class Embedding3DCanvas(QWidget):
         return 0.0
 
     def _is_word_erased(self, word: str) -> bool:
+        if not self.erased_words:
+            return False
         wl = word.strip().lower()
         for ew in self.erased_words:
             if ew == wl or (len(ew) >= 3 and ew in wl):
@@ -388,7 +511,14 @@ class Embedding3DCanvas(QWidget):
     # Scene Builders
     # ------------------------------------------------------------------
 
-    def _build_layers_scene(self, w: float, h: float) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _build_layers_scene(
+        self,
+        w: float,
+        h: float,
+        trig: tuple[float, float, float, float] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if trig is None:
+            trig = self._camera_trig()
         draw_items: list[dict[str, Any]] = []
         hit_targets: list[dict[str, Any]] = []
         self._visible_word_nodes = []
@@ -414,8 +544,8 @@ class Embedding3DCanvas(QWidget):
         ring_positions: list[list[tuple[float, float, float, float]]] = []
 
         spine_pts = [
-            self._project(0.0, -y_span * 0.56, 0.0, w, h),
-            self._project(0.0, y_span * 0.56, 0.0, w, h),
+            self._project(0.0, -y_span * 0.56, 0.0, w, h, trig),
+            self._project(0.0, y_span * 0.56, 0.0, w, h, trig),
         ]
         draw_items.append(
             {
@@ -442,7 +572,7 @@ class Embedding3DCanvas(QWidget):
             z_avg = 0.0
             for si in range(segs + 1):
                 ang = (si / segs) * math.pi * 2.0
-                sx, sy, sz, _ = self._project(math.cos(ang) * radius, y, math.sin(ang) * radius, w, h)
+                sx, sy, sz, _ = self._project(math.cos(ang) * radius, y, math.sin(ang) * radius, w, h, trig)
                 pts_2d.append(QPointF(sx, sy))
                 z_avg += sz
             z_avg /= len(pts_2d)
@@ -452,7 +582,7 @@ class Embedding3DCanvas(QWidget):
 
             stride = 1 if n_layers <= 16 else (2 if n_layers <= 28 else 4)
             if li % stride == 0 or li == n_layers - 1:
-                lx, ly, lz, _ = self._project(-radius - 0.18, y, 0.0, w, h)
+                lx, ly, lz, _ = self._project(-radius - 0.18, y, 0.0, w, h, trig)
                 label_txt = "Input" if li == 0 else ("Output" if li == n_layers - 1 else f"L{li + 1}")
                 draw_items.append({"kind": "layer_label", "z": lz + 0.2, "pos": QPointF(lx, ly), "text": label_txt})
 
@@ -462,7 +592,7 @@ class Embedding3DCanvas(QWidget):
                 ang = (hi / max(1, n_h)) * math.pi * 2.0 + li * 0.18
                 wx = math.cos(ang) * radius
                 wz = math.sin(ang) * radius
-                sx, sy, sz, sc = self._project(wx, y, wz, w, h)
+                sx, sy, sz, sc = self._project(wx, y, wz, w, h, trig)
                 cur_ring_pts.append((sx, sy, sz, sc))
 
                 entry = entry_map.get((li, hi))
@@ -545,11 +675,18 @@ class Embedding3DCanvas(QWidget):
 
         return draw_items, hit_targets
 
-    def _build_embedding_scene(self, w: float, h: float) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _build_embedding_scene(
+        self,
+        w: float,
+        h: float,
+        trig: tuple[float, float, float, float] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """
         Build the 3D Word-Search Heatmap + Resolving Image-Snippet Billboard Cloud!
         Supports both `embedding` (global) and `neighborhood` (search-centered local 3D).
         """
+        if trig is None:
+            trig = self._camera_trig()
         draw_items: list[dict[str, Any]] = []
         hit_targets: list[dict[str, Any]] = []
         self._visible_word_nodes = []
@@ -575,7 +712,7 @@ class Embedding3DCanvas(QWidget):
                 ang = (ci / len(cats)) * math.pi * 2.0 + rng.uniform(-0.35, 0.35)
                 rad = 0.72 + rng.uniform(-0.22, 0.28)
                 wy = rng.uniform(-0.55, 0.55)
-                sx, sy, sz, sc = self._project(math.cos(ang) * rad, wy, math.sin(ang) * rad, w, h)
+                sx, sy, sz, sc = self._project(math.cos(ang) * rad, wy, math.sin(ang) * rad, w, h, trig)
                 col = CAT_COLORS.get(cat, CAT_COLORS["other"])
                 erased = self._is_word_erased(word)
                 r = max(4.5, min(14.0, 0.032 * sc))
@@ -610,12 +747,15 @@ class Embedding3DCanvas(QWidget):
 
         # Build coordinate list from Atlas (preferred) or legacy Galaxy fallback
         nodes_to_draw: list[tuple[int, str, str, tuple[float, float, float], float, float]] = []
+        coords_arr: np.ndarray | None = None
         if self.atlas is not None:
             heat_arr = self.heatmap_values if (self.heatmap_values is not None and len(self.heatmap_values) == len(self.atlas.words)) else self.atlas.weight_energy
             if self.view_mode == "neighborhood" and self.nbr_indices is not None and self.nbr_coords is not None:
+                valid_pos: list[int] = []
                 for pos_i, idx in enumerate(self.nbr_indices):
                     if idx < len(self.atlas.words):
                         xyz = self.nbr_coords[pos_i]
+                        valid_pos.append(pos_i)
                         nodes_to_draw.append(
                             (
                                 idx,
@@ -626,8 +766,11 @@ class Embedding3DCanvas(QWidget):
                                 float(self.atlas.weight_energy[idx]),
                             )
                         )
+                if valid_pos:
+                    coords_arr = np.asarray(self.nbr_coords, dtype=np.float64)[valid_pos]
             else:
-                for idx in range(len(self.atlas.words)):
+                n_words = len(self.atlas.words)
+                for idx in range(n_words):
                     xyz = self.atlas.global_coords[idx]
                     nodes_to_draw.append(
                         (
@@ -639,18 +782,22 @@ class Embedding3DCanvas(QWidget):
                             float(self.atlas.weight_energy[idx]),
                         )
                     )
+                if n_words > 0:
+                    coords_arr = np.asarray(self.atlas.global_coords[:n_words], dtype=np.float64)
         elif self.galaxy is not None:
             for idx, st in enumerate(self.galaxy.stars):
                 nodes_to_draw.append((idx, st.word, st.category, st.pos, 0.35, 0.5))
+            if nodes_to_draw:
+                coords_arr = np.array([n[3] for n in nodes_to_draw], dtype=np.float64)
 
         # Subtle coordinate axis crosshair for spatial grounding in 3D
-        origin = self._project(0.0, 0.0, 0.0, w, h)
+        origin = self._project(0.0, 0.0, 0.0, w, h, trig)
         for axis_end, col in (
             ((1.15, 0.0, 0.0), QColor(120, 145, 220, 26)),
             ((0.0, 1.15, 0.0), QColor(70, 210, 195, 26)),
             ((0.0, 0.0, 1.15), QColor(190, 120, 255, 26)),
         ):
-            p_end = self._project(*axis_end, w, h)
+            p_end = self._project(*axis_end, w, h, trig)
             draw_items.append(
                 {
                     "kind": "line",
@@ -662,17 +809,28 @@ class Embedding3DCanvas(QWidget):
                 }
             )
 
+        # Batch-project all node coordinates with NumPy
+        if coords_arr is not None and len(coords_arr) > 0:
+            sx_arr, sy_arr, sz_arr, sc_arr = self._project_batch(coords_arr, w, h, trig)
+            sx_list = sx_arr.tolist()
+            sy_list = sy_arr.tolist()
+            sz_list = sz_arr.tolist()
+            sc_list = sc_arr.tolist()
+        else:
+            sx_list = sy_list = sz_list = sc_list = []
+
         # In neighborhood mode, connect center query node to its hottest semantic neighbors
         center_proj: tuple[float, float, float] | None = None
         if self.view_mode == "neighborhood" and nodes_to_draw:
-            c0 = nodes_to_draw[0][3]
-            cx, cy, cz, _ = self._project(c0[0], c0[1], c0[2], w, h)
-            center_proj = (cx, cy, cz)
+            center_proj = (sx_list[0], sy_list[0], sz_list[0])
 
         word_proj_map: dict[str, tuple[float, float, float]] = {}
 
         for rank_i, (atlas_idx, word, cat, pos3, heat, w_energy) in enumerate(nodes_to_draw):
-            sx, sy, sz, sc = self._project(pos3[0], pos3[1], pos3[2], w, h)
+            sx = sx_list[rank_i]
+            sy = sy_list[rank_i]
+            sz = sz_list[rank_i]
+            sc = sc_list[rank_i]
             wl = word.lower()
             word_proj_map[wl] = (sx, sy, sz)
 
@@ -806,7 +964,7 @@ class Embedding3DCanvas(QWidget):
         # Draw active 3D Space Probe (interpolated point between words!)
         if self.probe_info is not None:
             px3, py3, pz3 = self.probe_info["pos"]
-            sx, sy, sz, sc = self._project(px3, py3, pz3, w, h)
+            sx, sy, sz, sc = self._project(px3, py3, pz3, w, h, trig)
             pkey = str(self.probe_info["key"]).lower()
             snip = self.snippets.get(pkey)
             recipe = self.probe_info.get("recipe") or []
@@ -883,44 +1041,84 @@ class Embedding3DCanvas(QWidget):
     # Painting
     # ------------------------------------------------------------------
 
+    def _get_bg_pixmap(self, w_px: int, h_px: int) -> QPixmap:
+        w_i = max(1, int(w_px))
+        h_i = max(1, int(h_px))
+        if self._bg_cache_pixmap is None or self._bg_cache_size != (w_i, h_i):
+            pix = QPixmap(w_i, h_i)
+            bp = QPainter(pix)
+            wf = float(w_i)
+            hf = float(h_i)
+            bg = QRadialGradient(wf * 0.5, hf * 0.46, max(wf, hf) * 0.74)
+            bg.setColorAt(0.0, QColor("#11172a"))
+            bg.setColorAt(0.55, QColor("#090c16"))
+            bg.setColorAt(1.0, QColor("#05060c"))
+            bp.fillRect(0, 0, w_i, h_i, QBrush(bg))
+            bp.end()
+            self._bg_cache_pixmap = pix
+            self._bg_cache_size = (w_i, h_i)
+        return self._bg_cache_pixmap
+
+    def _get_halo_pixmap(self, color: QColor) -> QPixmap:
+        key = (color.red() & 0xF0, color.green() & 0xF0, color.blue() & 0xF0)
+        pix = self._halo_cache.get(key)
+        if pix is None:
+            size = 48
+            half = size * 0.5
+            pix = QPixmap(size, size)
+            pix.fill(Qt.GlobalColor.transparent)
+            hp = QPainter(pix)
+            hp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            grad = QRadialGradient(half, half, half)
+            c0 = QColor(key[0], key[1], key[2], 255)
+            c1 = QColor(key[0], key[1], key[2], 0)
+            grad.setColorAt(0.0, c0)
+            grad.setColorAt(1.0, c1)
+            hp.setPen(Qt.PenStyle.NoPen)
+            hp.setBrush(QBrush(grad))
+            hp.drawEllipse(0, 0, size, size)
+            hp.end()
+            if len(self._halo_cache) >= 256:
+                self._halo_cache.clear()
+            self._halo_cache[key] = pix
+        return pix
+
     def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        w = float(self.width())
-        h = float(self.height())
+        w_px = self.width()
+        h_px = self.height()
+        w = float(w_px)
+        h = float(h_px)
 
-        # Deep atmospheric space backdrop
-        bg = QRadialGradient(w * 0.5, h * 0.46, max(w, h) * 0.74)
-        bg.setColorAt(0.0, QColor("#11172a"))
-        bg.setColorAt(0.55, QColor("#090c16"))
-        bg.setColorAt(1.0, QColor("#05060c"))
-        p.fillRect(self.rect(), QBrush(bg))
+        # Deep atmospheric space backdrop (cached per widget size)
+        p.drawPixmap(0, 0, self._get_bg_pixmap(w_px, h_px))
 
-        # Subtle floating cosmic dust
-        for i in range(len(self._dust)):
-            dx, dy, dz = self._dust[i] * 2.1
-            sx, sy, sz, _ = self._project(dx, dy, dz, w, h)
-            if 0 <= sx <= w and 0 <= sy <= h:
-                a = int(255 * self._dust_alpha[i] * max(0.2, 1.0 - sz / 7.5))
-                p.setPen(Qt.PenStyle.NoPen)
+        # Precompute camera rotation trig once per frame
+        trig = self._camera_trig()
+
+        # Subtle floating cosmic dust (batch-projected with NumPy)
+        dsx, dsy, dsz, _ = self._project_batch(self._dust_scaled, w, h, trig)
+        p.setPen(Qt.PenStyle.NoPen)
+        for sx, sy, sz, da in zip(dsx.tolist(), dsy.tolist(), dsz.tolist(), self._dust_alpha.tolist()):
+            if 0.0 <= sx <= w and 0.0 <= sy <= h:
+                a = int(255 * da * max(0.2, 1.0 - sz / 7.5))
                 p.setBrush(QColor(175, 198, 255, a))
                 p.drawEllipse(QPointF(sx, sy), 1.25, 1.25)
 
         if self.view_mode == "layers":
-            items, hits = self._build_layers_scene(w, h)
+            items, hits = self._build_layers_scene(w, h, trig)
         else:
-            items, hits = self._build_embedding_scene(w, h)
+            items, hits = self._build_embedding_scene(w, h, trig)
 
         self._hit_targets = sorted(hits, key=lambda t: t["z"])
         items.sort(key=lambda d: d["z"], reverse=True)
 
-        font_lbl = QFont()
-        font_lbl.setPointSize(8)
-        font_lbl.setWeight(QFont.Weight.Medium)
-        p.setFont(font_lbl)
-        fm = QFontMetrics(font_lbl)
+        p.setFont(self._label_font)
+        fm = QFontMetrics(self._label_font)
         deferred_labels: list[tuple[QPointF, float, str, bool, float, str]] = []
+        halo_src = QRectF(0.0, 0.0, 48.0, 48.0)
 
         for it in items:
             kind = it["kind"]
@@ -959,18 +1157,16 @@ class Embedding3DCanvas(QWidget):
                 half = sz_px * 0.5
                 card_rect = QRectF(pos.x() - half, pos.y() - half, sz_px, sz_px)
 
-                # Soft heatmap glow behind the 3D image card
+                # Soft heatmap glow behind the 3D image card (cached radial halo sprite)
                 glow_r = half * (1.85 if (selected or hovered) else 1.45)
-                halo = QRadialGradient(pos, glow_r)
-                hc = QColor(bc)
-                hc.setAlpha(int((145 if (selected or hovered) else 76) * depth_fade))
-                halo.setColorAt(0.0, hc)
-                hc2 = QColor(bc)
-                hc2.setAlpha(0)
-                halo.setColorAt(1.0, hc2)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(halo))
-                p.drawEllipse(pos, glow_r, glow_r)
+                halo_pix = self._get_halo_pixmap(bc)
+                p.setOpacity(min(1.0, ((145 if (selected or hovered) else 76) * depth_fade) / 255.0))
+                p.drawPixmap(
+                    QRectF(pos.x() - glow_r, pos.y() - glow_r, glow_r * 2.0, glow_r * 2.0),
+                    halo_pix,
+                    halo_src,
+                )
+                p.setOpacity(1.0)
 
                 # Rounded-corner 3D image snippet billboard
                 p.save()
@@ -1012,16 +1208,15 @@ class Embedding3DCanvas(QWidget):
                 resolving = it.get("resolving", False)
 
                 halo_r = r * (3.2 if (selected or hovered or it.get("highlight") or it.get("heat", 0) > 0.55) else 2.2)
-                halo = QRadialGradient(pos, halo_r)
-                hc = QColor(base_c)
-                hc.setAlpha(int((130 if (selected or hovered) else 72) * depth_fade))
-                halo.setColorAt(0.0, hc)
-                hc2 = QColor(base_c)
-                hc2.setAlpha(0)
-                halo.setColorAt(1.0, hc2)
+                halo_pix = self._get_halo_pixmap(base_c)
+                p.setOpacity(min(1.0, ((130 if (selected or hovered) else 72) * depth_fade) / 255.0))
+                p.drawPixmap(
+                    QRectF(pos.x() - halo_r, pos.y() - halo_r, halo_r * 2.0, halo_r * 2.0),
+                    halo_pix,
+                    halo_src,
+                )
+                p.setOpacity(1.0)
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(halo))
-                p.drawEllipse(pos, halo_r, halo_r)
 
                 if kind == "orb":
                     core_grad = QRadialGradient(QPointF(pos.x() - r * 0.3, pos.y() - r * 0.35), r * 1.25)
@@ -1061,17 +1256,51 @@ class Embedding3DCanvas(QWidget):
                 if lbl:
                     deferred_labels.append((pos, r, lbl, bool(selected or hovered or it.get("highlight")), depth_fade, kind))
 
-        # Crisp non-occluded floating labels on top
-        placed_rects: list[QRectF] = []
+        # Crisp non-occluded floating labels on top (2D screen-space grid bucket for near-O(1) collision checks)
+        cell_w = 64.0
+        cell_h = 24.0
+        label_grid: dict[tuple[int, int], list[QRectF]] = {}
+        fm_ascent = fm.ascent()
+        fm_height = fm.height()
         deferred_labels.sort(key=lambda x: (0 if x[3] else 1, -x[4]))
+        label_widths = self._label_width_cache
         for pos, r, lbl, is_pill, depth_fade, kind in deferred_labels:
-            tw = fm.horizontalAdvance(lbl)
+            tw = label_widths.get(lbl)
+            if tw is None:
+                tw = fm.horizontalAdvance(lbl)
+                if len(label_widths) >= 2048:
+                    label_widths.clear()
+                label_widths[lbl] = tw
             tx = pos.x() - tw * 0.5
             ty = pos.y() - r - 8.0
-            rect = QRectF(tx - 6, ty - fm.ascent() - 2, tw + 12, fm.height() + 4)
-            if not is_pill and any(rect.intersects(pr) for pr in placed_rects):
-                continue
-            placed_rects.append(rect)
+            rx = tx - 6.0
+            ry = ty - fm_ascent - 2.0
+            rw = tw + 12.0
+            rh = fm_height + 4.0
+            rect = QRectF(rx, ry, rw, rh)
+            gx0 = int(math.floor(rx / cell_w))
+            gx1 = int(math.floor((rx + rw) / cell_w))
+            gy0 = int(math.floor(ry / cell_h))
+            gy1 = int(math.floor((ry + rh) / cell_h))
+            if not is_pill:
+                occluded = False
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        bucket = label_grid.get((gx, gy))
+                        if bucket is not None:
+                            for pr in bucket:
+                                if rect.intersects(pr):
+                                    occluded = True
+                                    break
+                        if occluded:
+                            break
+                    if occluded:
+                        break
+                if occluded:
+                    continue
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    label_grid.setdefault((gx, gy), []).append(rect)
             if is_pill:
                 p.setPen(QPen(QColor(255, 255, 255, 85), 1))
                 p.setBrush(QColor(10, 14, 24, 228))
