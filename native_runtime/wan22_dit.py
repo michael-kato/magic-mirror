@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 
+from domain_types import ModelFamily
 from resource_guard import (
     MemoryWatchdogContext,
     ResourceGuard,
@@ -532,7 +533,7 @@ def detect_wan22_ti2v_arch(path: str | Path) -> bool:
             if pe is None:
                 return False
             # PyTorch shape (dim, in_channels, pt, ph, pw) -> in_channels == 48 for TI2V-5B
-            if len(pe.shape) == 5 and pe.shape[1] == 48 and (arch == "wan" or "blocks.0.self_attn.q.weight" in hdr.tensors):
+            if len(pe.shape) == 5 and pe.shape[1] == 48 and (arch == ModelFamily.WAN or "blocks.0.self_attn.q.weight" in hdr.tensors):
                 return True
         except Exception:
             return False

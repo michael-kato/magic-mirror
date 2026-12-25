@@ -16,6 +16,12 @@ from typing import Any
 import torch
 
 from device_config import resolve_device_name
+from domain_types import (
+    COSMOS_ANIMA_FAMILIES,
+    WAN_FAMILIES,
+    ModelFamily,
+    normalize_model_family,
+)
 from xray import (
     CrossAttnLayerInfo,
     discover_cross_attn_layers,
@@ -58,7 +64,7 @@ GENERIC_DEFAULT_NEG = (
 
 
 PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
-    "wan": {
+    ModelFamily.WAN: {
         "prompt_style": "Descriptive motion sentences combining subject appearance, action verbs, and camera framing.",
         "default_negative": WAN_MOTION_NEG,
         "recommended_video_defaults": {
@@ -144,7 +150,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
             ),
         ],
     },
-    "cosmos_image": {
+    ModelFamily.COSMOS_IMAGE: {
         "prompt_style": "Hybrid Danbooru tags + concise descriptive phrases (subject count, framing, lighting, style tags).",
         "default_negative": COSMOS_IMAGE_DEFAULT_NEG,
         "negative_presets": [
@@ -166,7 +172,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "motion_presets": [],
     },
-    "sdxl": {
+    ModelFamily.SDXL: {
         "prompt_style": "Structured subject + style/medium tags + lighting & lens modifiers.",
         "default_negative": SDXL_DEFAULT_NEG,
         "negative_presets": [
@@ -183,7 +189,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "motion_presets": [],
     },
-    "krea2": {
+    ModelFamily.KREA2: {
         "prompt_style": "Rich natural-language photography & composition descriptions (avoid booru tag soup).",
         "default_negative": KREA2_DEFAULT_NEG,
         "negative_presets": [
@@ -195,7 +201,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "motion_presets": [],
     },
-    "custom": {
+    ModelFamily.CUSTOM: {
         "prompt_style": "Clear subject + action + lighting + camera framing description.",
         "default_negative": GENERIC_DEFAULT_NEG,
         "negative_presets": [
@@ -214,18 +220,14 @@ MODEL_PRESETS = PROMPT_FAMILY_PRESETS
 
 
 def get_family_presets(family: str) -> dict[str, Any]:
-    fam = (family or "custom").lower()
-    if fam in PROMPT_FAMILY_PRESETS:
-        return PROMPT_FAMILY_PRESETS[fam]
-    if "anima" in fam or "cosmos_image" in fam:
-        return PROMPT_FAMILY_PRESETS["cosmos_image"]
-    if "wan" in fam:
-        return PROMPT_FAMILY_PRESETS["wan"]
-    if "krea" in fam:
-        return PROMPT_FAMILY_PRESETS["krea2"]
-    if "sdxl" in fam:
-        return PROMPT_FAMILY_PRESETS["sdxl"]
-    return PROMPT_FAMILY_PRESETS["custom"]
+    norm = normalize_model_family(family, default=ModelFamily.CUSTOM)
+    if norm in PROMPT_FAMILY_PRESETS:
+        return PROMPT_FAMILY_PRESETS[norm]
+    if norm in COSMOS_ANIMA_FAMILIES:
+        return PROMPT_FAMILY_PRESETS[ModelFamily.COSMOS_IMAGE]
+    if norm in WAN_FAMILIES:
+        return PROMPT_FAMILY_PRESETS[ModelFamily.WAN]
+    return PROMPT_FAMILY_PRESETS[ModelFamily.CUSTOM]
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +561,7 @@ def _normalize_group(
 def probe_model_text_activations(
     pipe: Any,
     model_id: str = "",
-    family: str = "custom",
+    family: str = ModelFamily.CUSTOM,
     use_cache: bool = True,
     status_cb: Callable[[str], None] | None = None,
     device: str | torch.device | None = None,
@@ -574,7 +576,7 @@ def probe_model_text_activations(
     if use_cache and cache_key in _PROBE_CACHE:
         return _PROBE_CACHE[cache_key]
 
-    is_video = bool(getattr(pipe, "is_video_model", False) or "wan" in (family or "").lower())
+    is_video = bool(getattr(pipe, "is_video_model", False) or normalize_model_family(family) in WAN_FAMILIES)
     presets = get_family_presets(family)
 
     # Check if text encoder is even present

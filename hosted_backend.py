@@ -22,6 +22,7 @@ from urllib.parse import quote, urlencode
 import requests
 from PIL import Image
 
+from domain_types import ModelFamily, StreamEventType
 from logging_utils import log_warning
 
 HOSTED_MODEL_PREFIX = "hosted:"
@@ -38,7 +39,7 @@ HOSTED_MODEL_PRESETS: list[dict[str, Any]] = [
         "short_name": "Pollinations Flux",
         "provider": "pollinations",
         "remote_model": "flux",
-        "family": "hosted",
+        "family": ModelFamily.HOSTED,
         "arch": "Free Hosted · Pollinations",
         "input_kind": "text",
         "modality": "image",
@@ -61,7 +62,7 @@ HOSTED_MODEL_PRESETS: list[dict[str, Any]] = [
         "short_name": "Pollinations Turbo",
         "provider": "pollinations",
         "remote_model": "turbo",
-        "family": "hosted",
+        "family": ModelFamily.HOSTED,
         "arch": "Free Hosted · Pollinations",
         "input_kind": "text",
         "modality": "image",
@@ -84,7 +85,7 @@ HOSTED_MODEL_PRESETS: list[dict[str, Any]] = [
         "short_name": "AI Horde Community",
         "provider": "aihorde",
         "remote_model": "auto",
-        "family": "hosted",
+        "family": ModelFamily.HOSTED,
         "arch": "Free Hosted · AI Horde",
         "input_kind": "text",
         "modality": "image",
@@ -156,7 +157,7 @@ def load_hosted_model(
         "remote_model": facade.remote_model,
         "short_name": facade.short_name,
         "arch": preset.get("arch", "Free Hosted"),
-        "family": "hosted",
+        "family": ModelFamily.HOSTED,
         "latent_channels": 0,
         "scheduler_class": "Remote",
         "is_flow_match": False,
@@ -179,7 +180,7 @@ def load_hosted_model(
         "cpu_decode_default": False,
     }
     if emit:
-        emit({"type": "status", "message": f"Ready — {facade.short_name} (Free Hosted · No Sign-Up)"})
+        emit({"type": StreamEventType.STATUS, "message": f"Ready — {facade.short_name} (Free Hosted · No Sign-Up)"})
     return facade, caps
 
 
@@ -360,7 +361,7 @@ def _generate_aihorde_tile(
                     if q_pos
                     else f"AI Horde{tile_tag}: generating on volunteer GPU (~{wait_s}s)…"
                 )
-                emit({"type": "status", "message": msg})
+                emit({"type": StreamEventType.STATUS, "message": msg})
 
             sleep_end = time.monotonic() + poll_interval_s
             while time.monotonic() < sleep_end:
@@ -418,7 +419,7 @@ def run_hosted_stream(
 
         emit(
             {
-                "type": "status",
+                "type": StreamEventType.STATUS,
                 "message": (
                     f"{facade.short_name}: requesting image {idx + 1}/{batch_size}…"
                     if batch_size > 1
@@ -459,12 +460,12 @@ def run_hosted_stream(
         if batch_size > 1 and idx + 1 < batch_size:
             emit(
                 {
-                    "type": "step",
+                    "type": StreamEventType.STEP,
                     "run_id": req.run_id,
                     "step": idx + 1,
                     "total_steps": batch_size,
-                    "stage": "hosted",
-                    "decoder": "hosted",
+                    "stage": ModelFamily.HOSTED,
+                    "decoder": ModelFamily.HOSTED,
                     "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
                     "step_ms": int((time.perf_counter() - tile_t0) * 1000),
                     "is_video": False,

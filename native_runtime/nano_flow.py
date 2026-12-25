@@ -34,6 +34,14 @@ from typing import Any
 
 from PIL import Image, ImageEnhance, ImageFilter
 
+try:
+    from domain_types import ModelFamily
+except ImportError:  # pragma: no cover - direct script execution fallback
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from domain_types import ModelFamily
+
 from .tiny_cpu_decode import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
@@ -876,7 +884,7 @@ class NanoFlowPipeline:
     def __init__(self, *, enhance_decode: bool = True) -> None:
         self.encoder = NanoPromptEncoder()
         self.model = NanoFlowModel(latent_channels=16, embed_dim=64)
-        self.decoder = TieredTinyCPUDecoder(family="wan21", tier="micro", enhance=enhance_decode)
+        self.decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN21, tier="micro", enhance=enhance_decode)
 
     @property
     def resident_bytes(self) -> int:
