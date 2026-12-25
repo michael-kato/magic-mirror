@@ -1436,6 +1436,16 @@ def _resolve_native_cpu_decode(facade: Any, req: Any) -> bool:
     return bool(getattr(facade, "cpu_decode_default", False)) or getattr(facade, "vae", None) is None
 
 
+def _resolve_native_preview_decoder(facade: Any, req: Any, use_tiny_cpu: bool) -> str:
+    """Resolve the effective native preview decoder strictly from req.preview_decoder."""
+    if use_tiny_cpu:
+        return "tiny_cpu"
+    req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
+    if req_decoder in ("tiny_cpu", "latent_rgb", "taesd", "vae"):
+        return req_decoder
+    return "taesd" if getattr(facade, "tae", None) is not None else "latent_rgb"
+
+
 def _get_facade_cpu_decoder(facade: Any, *, family: str) -> TieredTinyCPUDecoder:
     dec = getattr(facade, "cpu_decoder", None)
     if dec is not None:
@@ -1629,7 +1639,8 @@ def run_native_stream(
         use_teacache = False
     use_crisp_stages = bool(getattr(req, "crisp_stages", True)) and batch_size <= 4
     use_tiny_cpu = _resolve_native_cpu_decode(facade, req)
-    cpu_dec = _get_facade_cpu_decoder(facade, family="wan21") if use_tiny_cpu else None
+    preview_mode = _resolve_native_preview_decoder(facade, req, use_tiny_cpu)
+    cpu_dec = _get_facade_cpu_decoder(facade, family="wan21") if (use_tiny_cpu or preview_mode == "tiny_cpu") else None
 
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -1666,19 +1677,32 @@ def run_native_stream(
         facade.text_encoder.to("cpu")
         torch.cuda.empty_cache()
     facade._move_only("dit")
-    has_tae = (not use_tiny_cpu) and (facade.tae is not None)
-    if use_crisp_stages and not has_tae and not use_tiny_cpu and facade.vae is not None:
+    has_tae = (preview_mode == "taesd") and (facade.tae is not None)
+    if preview_mode == "vae" and facade.vae is not None:
         facade._move_only("vae")
     cond_pos = pos_cpu.to(device=facade.device, dtype=facade.dtype)
     cond_neg = neg_cpu.to(device=facade.device, dtype=facade.dtype)
     presenter = _AsyncFramePresenter(emit)
 
-    def _emit_preview(lat_tensor: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
+    def _decode_and_emit(
+        lat_tensor: torch.Tensor,
+        step_num: float,
+        stage_label: str,
+        cw: int,
+        ch: int,
+        *,
+        crisp: bool,
+    ) -> None:
         nonlocal last_emit_t
         if cancel_event.is_set():
             return
-        if use_tiny_cpu and cpu_dec is not None:
-            pils, dec_name = cpu_dec.decode_preview(lat_tensor, cw, ch, max_preview_side=256)
+
+        if preview_mode == "tiny_cpu" and cpu_dec is not None:
+            pils, dec_name = (
+                cpu_dec.decode_crisp(lat_tensor, cw, ch)
+                if crisp
+                else cpu_dec.decode_preview(lat_tensor, cw, ch, max_preview_side=256)
+            )
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
@@ -1695,15 +1719,16 @@ def run_native_stream(
             }
             presenter.submit_pils(pils, ev_cpu)
             return
-        # When local taew2_1.safetensors is available and Live Crisp VAE is ON, decode EVERY real step
-        # (including 256p & half-steps!) with real neural TAEW2.1 in 5.7-48 ms!
-        if use_crisp_stages and has_tae and step_num > 0:
+
+        if preview_mode == "taesd" and facade.tae is not None:
             with torch.inference_mode():
-                u8_gpu = facade.tae.decode_to_uint8_gpu(lat_tensor.detach().to(device=facade.device, dtype=facade.dtype))
+                u8_gpu = facade.tae.decode_to_uint8_gpu(
+                    lat_tensor.detach().to(device=facade.device, dtype=facade.dtype)
+                )
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
-            ev: dict[str, Any] = {
+            ev_tae: dict[str, Any] = {
                 "type": "step",
                 "run_id": req.run_id,
                 "step": step_num,
@@ -1714,14 +1739,43 @@ def run_native_stream(
                 "step_ms": step_ms,
                 "is_video": False,
             }
-            presenter.submit_gpu_uint8(u8_gpu, ev)
+            presenter.submit_gpu_uint8(u8_gpu, ev_tae)
             return
 
+        if preview_mode == "vae":
+            vae_mod = _ensure_facade_vae(facade, emit=emit)
+            if vae_mod is not None:
+                facade._move_only("vae")
+                with torch.inference_mode():
+                    z_out = facade.latent_fmt.process_out(lat_tensor.detach()).to(
+                        device=facade.device, dtype=facade.dtype
+                    )
+                    dec = vae_mod.decode_2d(z_out.squeeze(2) if z_out.ndim == 5 else z_out)
+                    u8_gpu = _vae_tensor_to_uint8_gpu(dec)
+                facade._move_only("dit")
+                now = time.perf_counter()
+                step_ms = int((now - last_emit_t) * 1000)
+                last_emit_t = now
+                ev_vae: dict[str, Any] = {
+                    "type": "step",
+                    "run_id": req.run_id,
+                    "step": step_num,
+                    "total_steps": steps,
+                    "stage": stage_label,
+                    "decoder": "vae",
+                    "elapsed_ms": int((now - t_start) * 1000),
+                    "step_ms": step_ms,
+                    "is_video": False,
+                }
+                presenter.submit_gpu_uint8(u8_gpu, ev_vae)
+                return
+
+        # "latent_rgb" or fallback when "taesd" has no facade.tae
         pils = latent_to_rgb_pils(lat_tensor, cw, ch, max_preview_side=256)
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
-        ev = {
+        ev_rgb: dict[str, Any] = {
             "type": "step",
             "run_id": req.run_id,
             "step": step_num,
@@ -1732,59 +1786,14 @@ def run_native_stream(
             "step_ms": step_ms,
             "is_video": False,
         }
-        presenter.submit_pils(pils, ev)
+        presenter.submit_pils(pils, ev_rgb)
+
+    def _emit_preview(lat_tensor: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
+        _decode_and_emit(lat_tensor, step_num, stage_label, cw, ch, crisp=False)
 
     def _emit_crisp_stage(lat_tensor: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
-        """Ultra-fast live neural decode: Tiny CPU tiered decoder, GPU TAEW2.1 (6-48ms), or 2D WanVAE!"""
-        nonlocal last_emit_t
-        if cancel_event.is_set():
-            return
-        if use_tiny_cpu and cpu_dec is not None:
-            pils, dec_name = cpu_dec.decode_crisp(lat_tensor, cw, ch)
-            now = time.perf_counter()
-            step_ms = int((now - last_emit_t) * 1000)
-            last_emit_t = now
-            ev_cpu: dict[str, Any] = {
-                "type": "step",
-                "run_id": req.run_id,
-                "step": step_num,
-                "total_steps": steps,
-                "stage": stage_label,
-                "decoder": dec_name,
-                "elapsed_ms": int((now - t_start) * 1000),
-                "step_ms": step_ms,
-                "is_video": False,
-            }
-            presenter.submit_pils(pils, ev_cpu)
-            return
-        if has_tae:
-            with torch.inference_mode():
-                u8_gpu = facade.tae.decode_to_uint8_gpu(lat_tensor.detach().to(device=facade.device, dtype=facade.dtype))
-            dec_name = "taew21"
-        else:
-            vae_mod = _ensure_facade_vae(facade, emit=emit)
-            facade._move_only("vae")
-            with torch.inference_mode():
-                z_out = facade.latent_fmt.process_out(lat_tensor.detach()).to(device=facade.device, dtype=facade.dtype)
-                dec = vae_mod.decode_2d(z_out.squeeze(2) if z_out.ndim == 5 else z_out)
-                u8_gpu = _vae_tensor_to_uint8_gpu(dec)
-            facade._move_only("dit")
-            dec_name = "vae"
-        now = time.perf_counter()
-        step_ms = int((now - last_emit_t) * 1000)
-        last_emit_t = now
-        ev: dict[str, Any] = {
-            "type": "step",
-            "run_id": req.run_id,
-            "step": step_num,
-            "total_steps": steps,
-            "stage": stage_label,
-            "decoder": dec_name,
-            "elapsed_ms": int((now - t_start) * 1000),
-            "step_ms": step_ms,
-            "is_video": False,
-        }
-        presenter.submit_gpu_uint8(u8_gpu, ev)
+        """Live neural/RGB decode strictly honoring req.preview_decoder."""
+        _decode_and_emit(lat_tensor, step_num, stage_label, cw, ch, crisp=True)
 
     try:
         final_lat_in = sample_flow_streaming(
@@ -1838,7 +1847,7 @@ def run_native_stream(
     facade._move_only("vae")
     with torch.inference_mode():
         dec = vae_mod.decode_2d(final_lat_out.squeeze(2).to(device=facade.device, dtype=facade.dtype))
-    final_pils = _vae_tensor_to_pils(dec)
+        final_pils = _vae_tensor_to_pils(dec)
     presenter.flush()
     return final_pils, steps
 
