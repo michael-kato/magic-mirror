@@ -23,15 +23,24 @@ directly as a CLI:
 from __future__ import annotations
 
 import argparse
+import array
+import ast
 import contextlib
+import math
 import os
+import random
+import struct
 import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - numpy-free sandbox fallback
+    np = None  # type: ignore[assignment]
+
 from PIL import Image, ImageFilter
 
 # ---------------------------------------------------------------------------
@@ -136,25 +145,59 @@ WAN22_LATENTS_STD: tuple[float, ...] = (
     0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
 )
 
+def _build_family_spec(
+    channels: int,
+    spatial_scale: int,
+    temporal_scale: int,
+    mat_rows: tuple[tuple[float, float, float], ...],
+    bias_vals: tuple[float, float, float],
+    mean_vals: tuple[float, ...],
+    std_vals: tuple[float, ...],
+) -> dict[str, Any]:
+    mat_r = tuple(float(row[0]) for row in mat_rows)
+    mat_g = tuple(float(row[1]) for row in mat_rows)
+    mat_b = tuple(float(row[2]) for row in mat_rows)
+    inv_std = tuple(1.0 / float(s) for s in std_vals)
+    weight_elements = (channels * 3) + 3 + channels + channels
+    spec: dict[str, Any] = {
+        "channels": channels,
+        "spatial_scale": spatial_scale,
+        "temporal_scale": temporal_scale,
+        "mat_r": mat_r,
+        "mat_g": mat_g,
+        "mat_b": mat_b,
+        "bias_py": tuple(float(v) for v in bias_vals),
+        "mean_py": tuple(float(v) for v in mean_vals),
+        "inv_std_py": inv_std,
+        "resident_bytes": weight_elements * 4,
+    }
+    if np is not None:
+        spec["mat"] = np.ascontiguousarray(mat_rows, dtype=np.float32)
+        spec["bias"] = np.ascontiguousarray(bias_vals, dtype=np.float32)
+        spec["mean"] = np.ascontiguousarray(mean_vals, dtype=np.float32)
+        spec["std"] = np.ascontiguousarray(std_vals, dtype=np.float32)
+    return spec
+
+
 _FAMILY_SPECS: dict[str, dict[str, Any]] = {
-    "wan21": {
-        "channels": 16,
-        "spatial_scale": 8,
-        "temporal_scale": 4,
-        "mat": np.ascontiguousarray(WAN21_LATENT_RGB_16CH, dtype=np.float32),
-        "bias": np.ascontiguousarray(WAN21_LATENT_RGB_BIAS, dtype=np.float32),
-        "mean": np.ascontiguousarray(WAN21_LATENTS_MEAN, dtype=np.float32),
-        "std": np.ascontiguousarray(WAN21_LATENTS_STD, dtype=np.float32),
-    },
-    "wan22": {
-        "channels": 48,
-        "spatial_scale": 16,
-        "temporal_scale": 4,
-        "mat": np.ascontiguousarray(WAN22_LATENT_RGB_48CH, dtype=np.float32),
-        "bias": np.ascontiguousarray(WAN22_LATENT_RGB_BIAS, dtype=np.float32),
-        "mean": np.ascontiguousarray(WAN22_LATENTS_MEAN, dtype=np.float32),
-        "std": np.ascontiguousarray(WAN22_LATENTS_STD, dtype=np.float32),
-    },
+    "wan21": _build_family_spec(
+        16,
+        8,
+        4,
+        WAN21_LATENT_RGB_16CH,
+        WAN21_LATENT_RGB_BIAS,
+        WAN21_LATENTS_MEAN,
+        WAN21_LATENTS_STD,
+    ),
+    "wan22": _build_family_spec(
+        48,
+        16,
+        4,
+        WAN22_LATENT_RGB_48CH,
+        WAN22_LATENT_RGB_BIAS,
+        WAN22_LATENTS_MEAN,
+        WAN22_LATENTS_STD,
+    ),
 }
 
 _CPU_COMPUTE_DTYPE_CACHE: Any = None
@@ -203,10 +246,80 @@ def _normalize_family_name(family: str | None) -> str:
     raise ValueError(f"Unsupported native latent family: {family!r} (expected 'auto', 'wan21', or 'wan22')")
 
 
-def _to_numpy_f32(latents: Any) -> np.ndarray:
-    """Convert a NumPy array or PyTorch tensor (without importing torch) to contiguous float32."""
+class _PureLatentBuffer:
+    """Lightweight zero-dependency float32 N-D buffer used when NumPy is unavailable."""
+
+    __slots__ = ("shape", "data")
+
+    def __init__(self, shape: tuple[int, ...], data: array.array) -> None:
+        self.shape = tuple(int(dim) for dim in shape)
+        self.data = data
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+
+def _infer_nested_shape(obj: Any) -> tuple[int, ...]:
+    dims: list[int] = []
+    curr = obj
+    while isinstance(curr, (list, tuple)):
+        dims.append(len(curr))
+        if not curr:
+            break
+        curr = curr[0]
+    return tuple(dims)
+
+
+def _flatten_nested_floats(obj: Any, out: array.array) -> None:
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _flatten_nested_floats(item, out)
+    else:
+        out.append(float(obj))
+
+
+def _to_pure_f32(latents: Any) -> tuple[tuple[int, ...], array.array]:
+    """Convert a latent buffer, NanoTensor, torch Tensor, or nested list to (shape, array('f'))."""
+    if hasattr(latents, "shape") and hasattr(latents, "data") and isinstance(latents.data, array.array):
+        shape = tuple(int(dim) for dim in latents.shape)
+        buf = latents.data if latents.data.typecode == "f" else array.array("f", latents.data)
+        return shape, buf
+    if hasattr(latents, "detach") and hasattr(latents, "cpu"):
+        tensor_cpu = latents.detach().cpu().float().contiguous()
+        shape = tuple(int(dim) for dim in tensor_cpu.shape)
+        flat = array.array("f")
+        _flatten_nested_floats(tensor_cpu.tolist(), flat)
+        return shape, flat
+    if np is not None and isinstance(latents, np.ndarray):
+        contig = np.ascontiguousarray(latents, dtype=np.float32)
+        shape = tuple(int(dim) for dim in contig.shape)
+        buf = array.array("f")
+        buf.frombytes(contig.tobytes())
+        return shape, buf
+    shape = _infer_nested_shape(latents)
+    flat = array.array("f")
+    _flatten_nested_floats(latents, flat)
+    return shape, flat
+
+
+def _make_seeded_pure_latent(shape: tuple[int, ...], seed: int = 0) -> _PureLatentBuffer:
+    rng = random.Random(int(seed))
+    total = 1
+    for dim in shape:
+        total *= int(dim)
+    data = array.array("f", (rng.gauss(0.0, 1.0) for _ in range(total)))
+    return _PureLatentBuffer(shape, data)
+
+
+def _to_numpy_f32(latents: Any) -> Any:
+    """Convert a NumPy array, NanoTensor, or PyTorch tensor (without importing torch) to contiguous float32."""
+    if np is None:
+        raise ImportError("NumPy is not installed in this environment.")
     if isinstance(latents, np.ndarray):
         arr = latents
+    elif hasattr(latents, "shape") and hasattr(latents, "data") and isinstance(latents.data, array.array):
+        arr = np.frombuffer(latents.data, dtype=np.float32).reshape(tuple(int(d) for d in latents.shape))
     elif hasattr(latents, "detach") and hasattr(latents, "cpu"):
         arr = latents.detach().cpu().float().numpy()
     else:
@@ -264,8 +377,7 @@ class MicroCPUColorDecoder:
     def resident_bytes() -> int:
         total = 0
         for spec in _FAMILY_SPECS.values():
-            for k in ("mat", "bias", "mean", "std"):
-                total += int(spec[k].nbytes)
+            total += int(spec["resident_bytes"])
         return total
 
     def _resolve_spec(self, channels: int) -> tuple[str, dict[str, Any]]:
@@ -316,17 +428,16 @@ class MicroCPUColorDecoder:
     def _rgb_float_to_u8(rgb: np.ndarray) -> np.ndarray:
         return np.clip(np.rint((rgb + 1.0) * 127.5), 0.0, 255.0).astype(np.uint8)
 
-    def _upscale_pil(
+    def _upscale_pil_image(
         self,
-        u8_hwc: np.ndarray,
+        im: Image.Image,
         target_w: int,
         target_h: int,
         *,
         enhance: bool,
         post_sharpen: bool = True,
     ) -> Image.Image:
-        im = Image.fromarray(np.ascontiguousarray(u8_hwc))
-        h0, w0 = u8_hwc.shape[0], u8_hwc.shape[1]
+        w0, h0 = im.size
         if w0 != target_w or h0 != target_h:
             resample = Image.Resampling.BICUBIC if enhance else Image.Resampling.BILINEAR
             im = im.resize((target_w, target_h), resample)
@@ -335,6 +446,154 @@ class MicroCPUColorDecoder:
                     ImageFilter.UnsharpMask(radius=1.2, percent=self.sharpen_percent, threshold=3)
                 )
         return im
+
+    def _upscale_pil(
+        self,
+        u8_hwc: Any,
+        target_w: int,
+        target_h: int,
+        *,
+        enhance: bool,
+        post_sharpen: bool = True,
+    ) -> Image.Image:
+        im = Image.fromarray(np.ascontiguousarray(u8_hwc))
+        return self._upscale_pil_image(im, target_w, target_h, enhance=enhance, post_sharpen=post_sharpen)
+
+    def _project_chw_slice_pure(
+        self,
+        flat_data: array.array,
+        base_offset: int,
+        channels: int,
+        plane_size: int,
+        spec: dict[str, Any],
+        *,
+        normalized: bool,
+        enhance: bool,
+    ) -> list[float]:
+        """Project one (C, H*W) float32 slice to flat RGB floats in [-1, 1] without NumPy."""
+        mat_r = spec["mat_r"]
+        mat_g = spec["mat_g"]
+        mat_b = spec["mat_b"]
+        bias_r, bias_g, bias_b = spec["bias_py"]
+        mean_vals = spec["mean_py"]
+        inv_std_vals = spec["inv_std_py"]
+
+        rgb_r = [bias_r] * plane_size
+        rgb_g = [bias_g] * plane_size
+        rgb_b = [bias_b] * plane_size
+
+        for ch in range(channels):
+            mr = mat_r[ch]
+            mg = mat_g[ch]
+            mb = mat_b[ch]
+            ch_start = base_offset + ch * plane_size
+            plane = flat_data[ch_start : ch_start + plane_size]
+            if normalized:
+                for idx, val in enumerate(plane):
+                    rgb_r[idx] += val * mr
+                    rgb_g[idx] += val * mg
+                    rgb_b[idx] += val * mb
+            else:
+                mu = mean_vals[ch]
+                inv_s = inv_std_vals[ch]
+                for idx, raw_val in enumerate(plane):
+                    val = (raw_val - mu) * inv_s
+                    rgb_r[idx] += val * mr
+                    rgb_g[idx] += val * mg
+                    rgb_b[idx] += val * mb
+
+        out_rgb = [0.0] * (plane_size * 3)
+        knee = self.soft_knee
+        headroom = 1.0 - knee
+        inv_headroom = 1.0 / headroom
+        tanh_fn = math.tanh
+
+        for idx in range(plane_size):
+            r_val = rgb_r[idx]
+            g_val = rgb_g[idx]
+            b_val = rgb_b[idx]
+            if enhance:
+                if r_val > knee:
+                    r_val = knee + headroom * tanh_fn((r_val - knee) * inv_headroom)
+                elif r_val < -knee:
+                    r_val = -(knee + headroom * tanh_fn((-r_val - knee) * inv_headroom))
+                if g_val > knee:
+                    g_val = knee + headroom * tanh_fn((g_val - knee) * inv_headroom)
+                elif g_val < -knee:
+                    g_val = -(knee + headroom * tanh_fn((-g_val - knee) * inv_headroom))
+                if b_val > knee:
+                    b_val = knee + headroom * tanh_fn((b_val - knee) * inv_headroom)
+                elif b_val < -knee:
+                    b_val = -(knee + headroom * tanh_fn((-b_val - knee) * inv_headroom))
+            out_idx = idx * 3
+            out_rgb[out_idx] = r_val
+            out_rgb[out_idx + 1] = g_val
+            out_rgb[out_idx + 2] = b_val
+        return out_rgb
+
+    @staticmethod
+    def _rgb_flat_to_bytes(rgb_flat: list[float]) -> bytes:
+        buf = bytearray(len(rgb_flat))
+        for idx, val in enumerate(rgb_flat):
+            scaled = round((val + 1.0) * 127.5)
+            if scaled < 0:
+                buf[idx] = 0
+            elif scaled > 255:
+                buf[idx] = 255
+            else:
+                buf[idx] = scaled
+        return bytes(buf)
+
+    def _decode_image_pils_pure(
+        self,
+        latents: Any,
+        width: int | None,
+        height: int | None,
+        *,
+        normalized: bool,
+        enhance: bool | None,
+        max_side: int | None,
+    ) -> list[Image.Image]:
+        shape, flat_data = _to_pure_f32(latents)
+        ndim = len(shape)
+        if ndim == 3:
+            b, c, h, w = 1, shape[0], shape[1], shape[2]
+            t_dim = 1
+        elif ndim == 4:
+            b, c, h, w = shape
+            t_dim = 1
+        elif ndim == 5:
+            b, c, t_dim, h, w = shape
+        else:
+            raise ValueError(f"Expected 3D/4D/5D latent tensor, got shape {shape}")
+
+        _, spec = self._resolve_spec(c)
+        use_enh = self.enhance if enhance is None else bool(enhance)
+        tw, th = _compute_target_size(h, w, spec["spatial_scale"], width, height, max_side)
+        plane_size = h * w
+        pils: list[Image.Image] = []
+
+        for bi in range(b):
+            if t_dim == 1:
+                base_offset = bi * c * plane_size
+                rgb_flat = self._project_chw_slice_pure(
+                    flat_data, base_offset, c, plane_size, spec, normalized=normalized, enhance=use_enh
+                )
+            else:
+                # Extract t=0 slice from (B, C, T, H, W)
+                t0_buf = array.array("f")
+                batch_stride = c * t_dim * plane_size
+                ch_stride = t_dim * plane_size
+                for ch in range(c):
+                    start = bi * batch_stride + ch * ch_stride
+                    t0_buf.extend(flat_data[start : start + plane_size])
+                rgb_flat = self._project_chw_slice_pure(
+                    t0_buf, 0, c, plane_size, spec, normalized=normalized, enhance=use_enh
+                )
+            rgb_bytes = self._rgb_flat_to_bytes(rgb_flat)
+            im = Image.frombytes("RGB", (w, h), rgb_bytes)
+            pils.append(self._upscale_pil_image(im, tw, th, enhance=use_enh))
+        return pils
 
     @staticmethod
     def _sharpen_latent_rgb_3d(rgb_thwc: np.ndarray, amount: float = 0.25) -> np.ndarray:
@@ -398,6 +657,15 @@ class MicroCPUColorDecoder:
         max_side: int | None = None,
     ) -> list[Image.Image]:
         """Decode (C,H,W), (B,C,H,W), or (B,C,T,H,W) latent -> list[PIL.Image]."""
+        if np is None:
+            return self._decode_image_pils_pure(
+                latents,
+                width,
+                height,
+                normalized=normalized,
+                enhance=enhance,
+                max_side=max_side,
+            )
         arr = _to_numpy_f32(latents)
         if arr.ndim == 3:
             arr = arr[None, ...]
@@ -428,8 +696,10 @@ class MicroCPUColorDecoder:
         normalized: bool = True,
         enhance: bool | None = None,
         max_side: int | None = None,
-    ) -> np.ndarray:
+    ) -> Any:
         """Decode image latent -> contiguous (B, H, W, 3) uint8 numpy array."""
+        if np is None:
+            raise ImportError("decode_image_u8 requires numpy; use decode_image_pils() in numpy-free environments.")
         pils = self.decode_image_pils(
             latents,
             width=width,
@@ -439,6 +709,97 @@ class MicroCPUColorDecoder:
             max_side=max_side,
         )
         return np.stack([np.asarray(im, dtype=np.uint8) for im in pils], axis=0)
+
+    def _decode_video_pils_pure(
+        self,
+        latents_5d: Any,
+        width: int | None,
+        height: int | None,
+        *,
+        target_frames: int | None,
+        temporal_expand: bool,
+        normalized: bool,
+        enhance: bool | None,
+        max_side: int | None,
+    ) -> list[list[Image.Image]]:
+        shape, flat_data = _to_pure_f32(latents_5d)
+        if len(shape) == 4:
+            b, c, h, w = shape
+            t_lat = 1
+        elif len(shape) == 5:
+            b, c, t_lat, h, w = shape
+        else:
+            raise ValueError(f"Expected 4D or 5D video latent, got shape {shape}")
+
+        _, spec = self._resolve_spec(c)
+        use_enh = self.enhance if enhance is None else bool(enhance)
+        tw, th = _compute_target_size(h, w, spec["spatial_scale"], width, height, max_side)
+        if temporal_expand and t_lat > 1:
+            out_t = (
+                int(target_frames)
+                if target_frames is not None and target_frames > 0
+                else (spec["temporal_scale"] * (t_lat - 1) + 1)
+            )
+        else:
+            out_t = t_lat
+
+        plane_size = h * w
+        ch_stride = t_lat * plane_size
+        batch_stride = c * ch_stride
+        videos: list[list[Image.Image]] = []
+
+        for bi in range(b):
+            frame_rgbs: list[list[float]] = []
+            for ti in range(t_lat):
+                frame_buf = array.array("f")
+                for ch in range(c):
+                    start = bi * batch_stride + ch * ch_stride + ti * plane_size
+                    frame_buf.extend(flat_data[start : start + plane_size])
+                frame_rgbs.append(
+                    self._project_chw_slice_pure(
+                        frame_buf, 0, c, plane_size, spec, normalized=normalized, enhance=use_enh
+                    )
+                )
+
+            if out_t != t_lat and t_lat > 1 and out_t > 1:
+                expanded: list[list[float]] = []
+                num_vals = plane_size * 3
+                step = float(t_lat - 1) / float(out_t - 1)
+                for oi in range(out_t):
+                    pos = oi * step
+                    i1 = min(t_lat - 1, int(math.floor(pos)))
+                    frac = pos - i1
+                    i2 = min(t_lat - 1, i1 + 1)
+                    if not use_enh or t_lat < 4:
+                        w1 = 1.0 - frac
+                        f1 = frame_rgbs[i1]
+                        f2 = frame_rgbs[i2]
+                        expanded.append([f1[k] * w1 + f2[k] * frac for k in range(num_vals)])
+                    else:
+                        i0 = max(0, i1 - 1)
+                        i3 = min(t_lat - 1, i1 + 2)
+                        t2 = frac * frac
+                        t3 = t2 * frac
+                        p0, p1, p2, p3 = frame_rgbs[i0], frame_rgbs[i1], frame_rgbs[i2], frame_rgbs[i3]
+                        interp = [
+                            0.5 * (
+                                (2.0 * p1[k])
+                                + (-p0[k] + p2[k]) * frac
+                                + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t2
+                                + (-p0[k] + 3.0 * p1[k] - 3.0 * p2[k] + p3[k]) * t3
+                            )
+                            for k in range(num_vals)
+                        ]
+                        expanded.append(interp)
+                frame_rgbs = expanded
+
+            frames: list[Image.Image] = []
+            for rgb_flat in frame_rgbs:
+                rgb_bytes = self._rgb_flat_to_bytes(rgb_flat)
+                im = Image.frombytes("RGB", (w, h), rgb_bytes)
+                frames.append(self._upscale_pil_image(im, tw, th, enhance=use_enh, post_sharpen=False))
+            videos.append(frames)
+        return videos
 
     def decode_video_pils(
         self,
@@ -457,6 +818,17 @@ class MicroCPUColorDecoder:
         When `temporal_expand=True`, smoothly interpolates T_lat -> 4*(T_lat-1)+1
         (or `target_frames`) in tiny latent RGB space before per-frame upsampling.
         """
+        if np is None:
+            return self._decode_video_pils_pure(
+                latents_5d,
+                width,
+                height,
+                target_frames=target_frames,
+                temporal_expand=temporal_expand,
+                normalized=normalized,
+                enhance=enhance,
+                max_side=max_side,
+            )
         arr = _to_numpy_f32(latents_5d)
         if arr.ndim == 4:
             # Treat (B, C, H, W) as T=1 video
@@ -1028,7 +1400,10 @@ class TieredTinyCPUDecoder:
 
     @staticmethod
     def _channels_of(latents: Any) -> int:
-        shape = tuple(latents.shape)
+        if hasattr(latents, "shape"):
+            shape = tuple(int(dim) for dim in latents.shape)
+        else:
+            shape = _infer_nested_shape(latents)
         if len(shape) == 3:
             return int(shape[0])
         if len(shape) in (4, 5):
@@ -1141,12 +1516,35 @@ class TieredTinyCPUDecoder:
 # ---------------------------------------------------------------------------
 
 
-def _load_latent_file(path: Path, key: str | None = None) -> np.ndarray:
-    """Load a latent array from .npy, .npz, .safetensors (NumPy only!), or .pt/.pth."""
+def _load_npy_pure(path: Path) -> _PureLatentBuffer:
+    """Load a standard float32 C-order .npy file using only Python stdlib."""
+    with open(path, "rb") as fh:
+        magic = fh.read(6)
+        if magic != b"\x93NUMPY":
+            raise ValueError(f"Invalid .npy header in {path}")
+        major, _minor = struct.unpack("BB", fh.read(2))
+        header_len = struct.unpack("<H", fh.read(2))[0] if major == 1 else struct.unpack("<I", fh.read(4))[0]
+        header_dict = ast.literal_eval(fh.read(header_len).decode("latin1"))
+        descr = str(header_dict.get("descr", ""))
+        shape = tuple(int(d) for d in header_dict.get("shape", ()))
+        raw = fh.read()
+    if descr in ("<f4", "=f4", "f4"):
+        data = array.array("f")
+        data.frombytes(raw)
+        return _PureLatentBuffer(shape, data)
+    raise ValueError(f"Pure-Python .npy loader only supports float32 ('<f4'), got {descr!r}")
+
+
+def _load_latent_file(path: Path, key: str | None = None) -> Any:
+    """Load a latent array from .npy, .npz, .safetensors, or .pt/.pth."""
     suf = path.suffix.lower()
     if suf == ".npy":
+        if np is None:
+            return _load_npy_pure(path)
         return np.ascontiguousarray(np.load(str(path)), dtype=np.float32)
     if suf == ".npz":
+        if np is None:
+            raise ImportError("Loading .npz files requires numpy.")
         data = np.load(str(path))
         chosen = key if key else data.files[0]
         return np.ascontiguousarray(data[chosen], dtype=np.float32)
@@ -1220,18 +1618,23 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     if args.benchmark:
-        rng = np.random.default_rng(0)
-        z16 = rng.standard_normal((1, 16, 64, 64), dtype=np.float32)
+        if np is not None:
+            rng = np.random.default_rng(0)
+            z16: Any = rng.standard_normal((1, 16, 64, 64), dtype=np.float32)
+            z48: Any = rng.standard_normal((1, 48, 7, 30, 52), dtype=np.float32)
+        else:
+            z16 = _make_seeded_pure_latent((1, 16, 64, 64), seed=0)
+            z48 = _make_seeded_pure_latent((1, 48, 7, 30, 52), seed=1)
         t0 = time.perf_counter()
         _, tag16 = decoder.decode_final(z16, width=512, height=512)
         dt16 = (time.perf_counter() - t0) * 1000.0
-        print(f"Cosmos 16-ch 512x512  [{tag16}]: {dt16:.2f} ms (resident {decoder.resident_bytes / 1024:.1f} KB)")
+        backend_label = "numpy" if np is not None else "pure-python"
+        print(f"Cosmos 16-ch 512x512  [{tag16}/{backend_label}]: {dt16:.2f} ms (resident {decoder.resident_bytes / 1024:.1f} KB)")
 
-        z48 = rng.standard_normal((1, 48, 7, 30, 52), dtype=np.float32)
         t0 = time.perf_counter()
         vids, tag48 = decoder.decode_video_final(z48, width=832, height=480, target_frames=25)
         dt48 = (time.perf_counter() - t0) * 1000.0
-        print(f"Wan 2.2 48-ch 25f 832x480 [{tag48}]: {dt48:.2f} ms ({len(vids[0])} frames)")
+        print(f"Wan 2.2 48-ch 25f 832x480 [{tag48}/{backend_label}]: {dt48:.2f} ms ({len(vids[0])} frames)")
         if not args.input:
             return 0
 

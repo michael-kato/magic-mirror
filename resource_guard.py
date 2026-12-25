@@ -14,11 +14,13 @@ Provides:
 """
 from __future__ import annotations
 
+import ctypes
 import gc
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -139,6 +141,66 @@ def _discover_drm_gpu_device() -> tuple[Path | None, Path | None]:
     return best_dev, temp_file
 
 
+def _read_windows_meminfo() -> dict[str, float]:
+    """Read system RAM and pagefile metrics on Windows via GlobalMemoryStatusEx."""
+    out: dict[str, float] = {}
+    if sys.platform != "win32":
+        return out
+
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    try:
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return out
+        gib = float(1024**3)
+        total_ram = status.ullTotalPhys / gib
+        avail_ram = status.ullAvailPhys / gib
+        out["MemTotal"] = total_ram
+        out["MemAvailable"] = avail_ram
+        out["MemFree"] = avail_ram
+        page_total = max(0.0, (status.ullTotalPageFile / gib) - total_ram)
+        page_avail = max(0.0, (status.ullAvailPageFile / gib) - avail_ram)
+        out["SwapTotal"] = page_total
+        out["SwapFree"] = min(page_total, page_avail)
+    except Exception:
+        pass
+    return out
+
+
+def _read_torch_vram_gb() -> tuple[float | None, float | None, float | None]:
+    """Query GPU VRAM via PyTorch only if torch is already imported and CUDA/ROCm is initialized."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None, None, None
+    try:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is None or not cuda_mod.is_available():
+            return None, None, None
+        if hasattr(cuda_mod, "is_initialized") and not cuda_mod.is_initialized():
+            return None, None, None
+        free_bytes, total_bytes = cuda_mod.mem_get_info()
+        gib = float(1024**3)
+        total_gb = total_bytes / gib
+        free_gb = free_bytes / gib
+        used_gb = max(0.0, total_gb - free_gb)
+        return total_gb, used_gb, free_gb
+    except Exception:
+        return None, None, None
+
+
 def _read_proc_meminfo() -> dict[str, float]:
     out: dict[str, float] = {}
     try:
@@ -152,6 +214,8 @@ def _read_proc_meminfo() -> dict[str, float]:
                         out[key] = int(parts[1]) / (1024.0 * 1024.0)
     except Exception:
         pass
+    if not out and sys.platform == "win32":
+        return _read_windows_meminfo()
     return out
 
 
@@ -264,7 +328,13 @@ class ResourceGuard:
                 if t_mc is not None:
                     gpu_temp = t_mc / 1000.0
         else:
-            source = "proc"
+            source = "win32" if sys.platform == "win32" else "proc"
+            t_total, t_used, t_free = _read_torch_vram_gb()
+            if t_total is not None:
+                vram_total = t_total
+                vram_used = t_used
+                vram_free = t_free
+                source = f"{source}+torch"
 
         # Classify health state
         p = self.policy
@@ -840,6 +910,14 @@ _PROTECTED_VRAM_PROCESS_NAMES: frozenset[str] = frozenset(
         "xdg-desktop-portal-gtk",
         "xdg-desktop-portal-hyprland",
         "xdg-desktop-portal-wlr",
+        "dwm.exe",
+        "explorer.exe",
+        "csrss.exe",
+        "winlogon.exe",
+        "wininit.exe",
+        "smss.exe",
+        "svchost.exe",
+        "system",
     }
 )
 
@@ -1157,6 +1235,20 @@ def list_vram_processes(
 
 
 def _pid_is_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        process_query_limited = 0x1000
+        still_active = 259
+        handle = ctypes.windll.kernel32.OpenProcess(process_query_limited, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            if not ok:
+                return False
+            return exit_code.value == still_active
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         # On Linux a zombie still responds to kill(0); check /proc/<pid>/stat state 'Z'
@@ -1258,7 +1350,8 @@ def evict_vram_processes(
                 results[pid] = EvictResult(pid, name, vram_b, "exited", "Terminated cleanly (SIGTERM).")
             elif force:
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+                    os.kill(pid, kill_sig)
                     kill_pending.append((pid, name, vram_b))
                 except ProcessLookupError:
                     results[pid] = EvictResult(pid, name, vram_b, "exited", "Exited before SIGKILL.")

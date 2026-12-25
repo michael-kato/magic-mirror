@@ -13,6 +13,16 @@ _TINY_CPU_EXPORTS = frozenset(
     }
 )
 
+_NANO_FLOW_EXPORTS = frozenset(
+    {
+        "NanoFlowPipeline",
+        "NanoGenerationResult",
+        "NanoTensor",
+        "generate_nano_image",
+        "run_sandbox_benchmark",
+    }
+)
+
 _BACKEND_EXPORTS = frozenset(
     {
         "NativeLocalPipelineFacade",
@@ -29,6 +39,10 @@ def __getattr__(name: str) -> Any:
         from . import tiny_cpu_decode
 
         return getattr(tiny_cpu_decode, name)
+    if name in _NANO_FLOW_EXPORTS:
+        from . import nano_flow
+
+        return getattr(nano_flow, name)
     if name in _BACKEND_EXPORTS:
         from gpu_accel import configure_gpu_env, configure_torch_backends
 
@@ -42,14 +56,19 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "MicroCPUColorDecoder",
+    "NanoFlowPipeline",
+    "NanoGenerationResult",
+    "NanoTensor",
     "NativeLocalPipelineFacade",
     "TieredTinyCPUDecoder",
     "TinyCPUTAEDecoder",
     "discover_local_models",
     "env_cpu_decode_enabled",
+    "generate_nano_image",
     "is_native_supported",
     "load_native_local_model",
     "load_tiny_cpu_tae",
     "run_native_stream",
+    "run_sandbox_benchmark",
     "should_use_tiny_cpu_decode",
 ]

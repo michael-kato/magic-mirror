@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -91,7 +92,12 @@ class SystemGuardDialog(QDialog):
         hdr.setSpacing(8)
         title = QLabel("🛡 VRAM Manager & System Guard")
         title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f3f6ff;")
-        self.lbl_live_telemetry = QLabel("Polling kernel sysfs & /proc/meminfo…")
+        telemetry_label = (
+            "Polling Windows memory & GPU telemetry…"
+            if sys.platform == "win32"
+            else "Polling kernel sysfs & /proc/meminfo…"
+        )
+        self.lbl_live_telemetry = QLabel(telemetry_label)
         self.lbl_live_telemetry.setObjectName("StatusPill")
         hdr.addWidget(title)
         hdr.addStretch(1)
@@ -161,10 +167,11 @@ class SystemGuardDialog(QDialog):
 
         vact = QHBoxLayout()
         vact.setSpacing(8)
-        self.chk_force_kill = QCheckBox("Force Kill (SIGKILL) if stuck")
+        force_label = "Force Kill if stuck" if sys.platform == "win32" else "Force Kill (SIGKILL) if stuck"
+        self.chk_force_kill = QCheckBox(force_label)
         self.chk_force_kill.setChecked(False)
         self.chk_force_kill.setToolTip(
-            "When unchecked, sends graceful SIGTERM. Check to escalate to SIGKILL if a GPU program refuses to exit."
+            "When unchecked, sends graceful SIGTERM. Check to escalate to a forced termination if a GPU program refuses to exit."
         )
 
         self.btn_evict_selected = QPushButton("Evict Selected")
