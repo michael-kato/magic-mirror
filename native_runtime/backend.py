@@ -6,6 +6,7 @@ Qwen3-0.6B / UMT5-XXL, and WanVAE directly with PyTorch + safetensors.
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import queue
@@ -27,6 +28,16 @@ from PIL import Image
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
 from device_config import resolve_device_name
+from forensics_contract import (
+    CrossAttnLayerInfo,
+    ForensicsCapabilities,
+    UnsupportedForensicsCapabilityError,
+    align_tokens_to_seq_len,
+    discover_cross_attn_layers_from_module,
+    extract_raw_vocab_from_encoder,
+    extract_tokens_batch_from_tokenizer,
+    extract_tokens_from_tokenizer,
+)
 from logging_utils import log_warning
 from prompt_probe import get_family_presets
 from resource_guard import (
@@ -40,7 +51,14 @@ from resource_guard import (
 
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .qwen3 import Qwen3TextEncoder, load_qwen3_encoder
-from .sampler import CancelledError, FlowSamplingConfig, VideoSamplingConfig, _UNSET, sample_flow_streaming
+from .sampler import (
+    CancelledError,
+    FlowSamplingConfig,
+    VideoSamplingConfig,
+    _UNSET,
+    build_flow_sigmas,
+    sample_flow_streaming,
+)
 from .taew21 import TAEW21Decoder, find_taew21_path, load_taew21
 from .tiny_cpu_decode import (
     TieredTinyCPUDecoder,
@@ -49,7 +67,14 @@ from .tiny_cpu_decode import (
 )
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
 from .wan22_dit import Wan22TI2VDiT, detect_wan22_ti2v_arch, load_wan22_ti2v_dit, sample_wan22_video_streaming
-from .wan22_vae import Wan22LatentFormat, Wan22VAE, find_wan22_vae_path, latent_video_to_rgb_48ch_u8_gpu, load_wan22_vae
+from .wan22_vae import (
+    Wan22LatentFormat,
+    Wan22VAE,
+    find_wan22_vae_path,
+    latent_to_rgb_48ch_pils,
+    latent_video_to_rgb_48ch_u8_gpu,
+    load_wan22_vae,
+)
 from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_pils, load_wan_vae
 
 # Model data folders (reads .safetensors weights directly; add extra roots via MAGIC_MIRROR_MODEL_ROOTS)
@@ -786,6 +811,384 @@ class NativeLocalPipelineFacade:
     @property
     def denoiser(self) -> torch.nn.Module | None:
         return self.dit
+
+    def capabilities(self) -> ForensicsCapabilities:
+        is_wan22 = bool(getattr(self, "is_wan22_video", False) or getattr(self, "is_video_model", False))
+        dit = getattr(self, "dit", None) or getattr(self, "transformer", None)
+        te = getattr(self, "text_encoder", None)
+        tok = getattr(self, "tokenizer", None)
+        has_vocab = bool(
+            tok is not None
+            and te is not None
+            and hasattr(te, "get_input_embeddings")
+            and hasattr(tok, "get_vocab")
+        )
+        return ForensicsCapabilities(
+            supports_weight_inspection=dit is not None,
+            supports_text_encoding=te is not None,
+            supports_vocab_embeddings=has_vocab,
+            supports_native_snippets=dit is not None,
+            supports_concept_batch=bool(not is_wan22 and te is not None),
+            is_video=is_wan22,
+            is_hosted=False,
+            latent_channels=48 if is_wan22 else 16,
+            latent_downsample=16 if is_wan22 else 8,
+            backend_name="NativeLocalPipelineFacade",
+        )
+
+    def get_device(self) -> torch.device | None:
+        dev = getattr(self, "device", None)
+        return dev if isinstance(dev, torch.device) else None
+
+    def get_denoiser(self) -> torch.nn.Module | None:
+        return getattr(self, "dit", None) or getattr(self, "transformer", None)
+
+    def discover_cross_attn_layers(
+        self, text_dim: int | None = None
+    ) -> list[CrossAttnLayerInfo]:
+        return discover_cross_attn_layers_from_module(self.get_denoiser(), text_dim=text_dim)
+
+    def extract_tokens(self, text: str) -> tuple[list[str], list[bool]]:
+        return extract_tokens_from_tokenizer(getattr(self, "tokenizer", None), text)
+
+    def extract_tokens_batch(
+        self, texts: list[str]
+    ) -> list[tuple[list[str], list[bool]]]:
+        return extract_tokens_batch_from_tokenizer(getattr(self, "tokenizer", None), texts)
+
+    @torch.inference_mode()
+    def encode_text(
+        self,
+        text: str,
+        device: torch.device | str | None = None,
+    ) -> tuple[torch.Tensor, list[str], list[bool]]:
+        if getattr(self, "text_encoder", None) is None:
+            raise UnsupportedForensicsCapabilityError(
+                "text_encoding",
+                "NativeLocalPipelineFacade",
+                "NativeLocalPipelineFacade has no text encoder loaded.",
+            )
+        (embeds,) = self.encode_prompt(text, device=device)
+        if embeds.ndim == 2:
+            embeds = embeds.unsqueeze(0)
+        tokens, valid_mask = self.extract_tokens(text)
+        tokens, valid_mask = align_tokens_to_seq_len(tokens, valid_mask, embeds.shape[1])
+        return embeds.detach(), tokens, valid_mask
+
+    @torch.inference_mode()
+    def encode_text_batch(
+        self,
+        texts: list[str],
+        device: torch.device | str | None = None,
+        max_batch_size: int = 16,
+    ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
+        return [self.encode_text(t, device=device) for t in texts]
+
+    @torch.inference_mode()
+    def encode_concepts(
+        self,
+        words: list[str],
+        *,
+        device: torch.device | str | None = None,
+        max_fallback_words: int | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> tuple[list[str], torch.Tensor]:
+        caps = self.capabilities()
+        if caps.supports_concept_batch:
+            if status_cb:
+                status_cb(f"Encoding {len(words)} visual concepts through model text encoder…")
+            mat, _ = self.encode_concept_batch(words)
+            return list(words), mat.detach().float().cpu()
+
+        selected = list(words)
+        if max_fallback_words is not None and len(selected) > max_fallback_words:
+            step = max(1, len(selected) // max_fallback_words)
+            selected = selected[::step][:max_fallback_words]
+        vecs: list[torch.Tensor] = []
+        for idx, w in enumerate(selected):
+            if status_cb and idx % 16 == 0:
+                status_cb(f"Encoding concepts ({idx + 1}/{len(selected)})…")
+            emb, _, mask = self.encode_text(w, device=device)
+            valid = [i for i, ok in enumerate(mask) if ok]
+            if not valid:
+                valid = [min(1, emb.shape[1] - 1)]
+            vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
+        return selected, torch.stack(vecs, dim=0)
+
+    @torch.inference_mode()
+    def encode_probe_phrases(
+        self,
+        texts: list[str],
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        unique_texts = list(dict.fromkeys(texts))
+        if not unique_texts:
+            return {}
+
+        caps = self.capabilities()
+        te = getattr(self, "text_encoder", None)
+        dtype = getattr(self, "dtype", torch.float32)
+
+        if caps.is_video:
+            if te is not None and hasattr(te, "encode_prompt_batch"):
+                batch_ctx = te.encode_prompt_batch(
+                    unique_texts,
+                    max_len=64,
+                    device=torch.device("cpu"),
+                    dtype=dtype,
+                    max_batch_size=32,
+                )
+                out: dict[str, torch.Tensor] = {}
+                for text, ctx_raw in zip(unique_texts, batch_ctx):
+                    ctx = ctx_raw.float().detach().cpu()
+                    if ctx.ndim == 3:
+                        ctx = ctx[0]
+                    norms = ctx.norm(dim=-1)
+                    valid = norms > 1e-4
+                    out[text] = ctx[valid] if valid.any() else ctx[:1]
+                return out
+            if te is not None and hasattr(te, "encode_prompt"):
+                out = {}
+                for text in unique_texts:
+                    ctx = te.encode_prompt(
+                        text, max_len=64, device=torch.device("cpu"), dtype=dtype
+                    ).float()[0]
+                    norms = ctx.norm(dim=-1)
+                    valid = norms > 1e-4
+                    out[text] = ctx[valid] if valid.any() else ctx[:1]
+                return out
+            return {text: torch.zeros((1, 4096), dtype=torch.float32) for text in unique_texts}
+
+        # Cosmos Image native path: length-bucketed GPU batches with a single _move_only("te") call
+        if len(unique_texts) == 1:
+            (ctx_b,) = self.encode_prompt(unique_texts[0], device=torch.device("cpu"))
+            ctx = ctx_b.float()[0]
+            norms = ctx.norm(dim=-1)
+            valid = norms > 1e-4
+            return {unique_texts[0]: ctx[valid] if valid.any() else ctx[:1]}
+
+        mat, _mat_seq = self.encode_concept_batch(unique_texts, device=torch.device("cpu"))
+        mat = mat.float().detach().cpu()
+        return {text: mat[i : i + 1] for i, text in enumerate(unique_texts)}
+
+    def extract_raw_vocab_embeddings(
+        self, target_dim: int
+    ) -> tuple[list[str], torch.Tensor] | None:
+        if not self.capabilities().supports_vocab_embeddings:
+            return None
+        return extract_raw_vocab_from_encoder(
+            getattr(self, "text_encoder", None),
+            getattr(self, "tokenizer", None),
+            target_dim,
+        )
+
+    @torch.inference_mode()
+    def render_snippets(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        tier: str = "glimpse",
+        cancel_event: Any = None,
+        on_snippet: Callable[[str, str, Image.Image, int], None] | None = None,
+        guard: Any = None,
+    ) -> list[tuple[str, str, Image.Image]]:
+        """
+        Render concept image snippets using native micro-denoise, two-phase DiT/VAE residency,
+        and architecture-specific latent geometry (16-ch / 8x for Cosmos Image, 48-ch / 16x for Wan 2.2 TI2V-5B).
+        """
+        if not items:
+            return []
+
+        caps = self.capabilities()
+        if not caps.supports_native_snippets:
+            raise UnsupportedForensicsCapabilityError(
+                "native_snippets",
+                caps.backend_name,
+                "NativeLocalPipelineFacade has no loaded DiT for snippet rendering.",
+            )
+
+        device = getattr(self, "device", torch.device("cpu"))
+        dtype = getattr(self, "dtype", torch.float32)
+        is_video = caps.is_video
+        latent_channels = caps.latent_channels
+        latent_downsample = caps.latent_downsample
+        tae = getattr(self, "tae", None)
+        vae = getattr(self, "vae", None)
+        latent_fmt = getattr(self, "latent_fmt", None)
+        te = getattr(self, "text_encoder", None)
+
+        # ROCm-safe micro-denoise parameters (low peak VRAM)
+        if tier == "crisp":
+            side = 256
+            steps = 6
+            cfg = 3.6
+            batch_max = 1
+        else:
+            side = 256
+            steps = 2
+            cfg = 1.0 if is_video else 1.8
+            batch_max = 2 if not is_video else 1
+
+        sigmas = build_flow_sigmas(steps, shift=3.0, schedule="simple")
+        neg_cpu = self.encode_prompt_cached("") if cfg > 1.05 else None
+
+        # Pre-encode all conditioning tensors while TE is hot (minimizes GPU/CPU swaps)
+        conds: list[tuple[dict[str, Any], torch.Tensor]] = []
+        for it in items:
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            blend = it.get("blend")
+            if blend and len(blend) >= 2:
+                acc: torch.Tensor | None = None
+                w_sum = 0.0
+                for b_word, b_w in blend:
+                    c_i = self.encode_prompt_cached(str(b_word)).float()
+                    acc = c_i * float(b_w) if acc is None else (acc + c_i * float(b_w))
+                    w_sum += float(b_w)
+                assert acc is not None
+                c_pos = (acc / max(w_sum, 1e-5)).to(dtype=dtype)
+            else:
+                c_pos = self.encode_prompt_cached(str(it["prompt"]))
+            conds.append((it, c_pos))
+
+        # Keep DiT (+ tiny TAEW2.1) resident on GPU
+        if device.type == "cuda" and te is not None and self._module_on_gpu(te):
+            te.to("cpu")
+            torch.cuda.empty_cache()
+        self._move_only("dit")
+
+        out_all: list[tuple[str, str, Image.Image]] = []
+        lh, lw = side // latent_downsample, side // latent_downsample
+        use_two_phase_vae = tae is None and tier == "crisp" and vae is not None
+        staged: list[tuple[list[tuple[dict[str, Any], torch.Tensor]], torch.Tensor, float]] = []
+
+        def _should_stop() -> bool:
+            return (cancel_event is not None and cancel_event.is_set()) or (
+                guard is not None and guard.is_emergency()
+            )
+
+        for start in range(0, len(conds), batch_max):
+            if _should_stop():
+                break
+            chunk = conds[start : start + batch_max]
+            t0 = time.perf_counter()
+            b = len(chunk)
+
+            # Match sequence length across batch if needed
+            max_s = max(c.shape[1] for _, c in chunk)
+            padded = []
+            for _, c in chunk:
+                if c.shape[1] < max_s:
+                    pad = torch.zeros((1, max_s - c.shape[1], c.shape[2]), dtype=c.dtype)
+                    c = torch.cat([c, pad], dim=1)
+                padded.append(c)
+            cond_pos = torch.cat(padded, dim=0).to(device=device, dtype=dtype)
+            cond_neg = None
+            if neg_cpu is not None:
+                cn = neg_cpu
+                if cn.shape[1] < max_s:
+                    cn = torch.cat(
+                        [cn, torch.zeros((1, max_s - cn.shape[1], cn.shape[2]), dtype=cn.dtype)],
+                        dim=1,
+                    )
+                elif cn.shape[1] > max_s:
+                    cn = cn[:, :max_s, :]
+                cond_neg = cn.repeat(b, 1, 1).to(device=device, dtype=dtype)
+
+            # Deterministic seed per concept word so revisiting produces consistent visuals
+            noises = []
+            for it, _ in chunk:
+                seed = int(hashlib.sha1(str(it["key"]).encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
+                g = torch.Generator(device="cpu").manual_seed(seed)
+                noises.append(torch.randn((1, latent_channels, 1, lh, lw), dtype=torch.float32, generator=g))
+            x = torch.cat(noises, dim=0).to(device=device, dtype=torch.float32)
+
+            last_x0 = x
+            aborted = False
+            t_vec = v_pos = v_neg = v = None
+            for si in range(steps):
+                if _should_stop():
+                    aborted = True
+                    break
+                sigma = float(sigmas[si])
+                sigma_next = float(sigmas[si + 1])
+                if is_video:
+                    t_vec = torch.full((b, 1), sigma, device=device, dtype=torch.float32)
+                else:
+                    t_vec = torch.full((b,), sigma, device=device, dtype=torch.float32)
+
+                v_pos = self.dit(x.to(dtype=dtype), t_vec, cond_pos).float()
+                if cond_neg is not None and cfg > 1.05:
+                    v_neg = self.dit(x.to(dtype=dtype), t_vec, cond_neg).float()
+                    v = v_neg + cfg * (v_pos - v_neg)
+                else:
+                    v = v_pos
+                last_x0 = x - sigma * v
+                x = x + (sigma_next - sigma) * v
+
+            if aborted or _should_stop():
+                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
+                break
+
+            # Two-phase full-VAE crisp path: stage finished CPU latents while DiT stays resident
+            if use_two_phase_vae:
+                denoise_s = time.perf_counter() - t0
+                staged.append((chunk, last_x0.detach().cpu(), denoise_s))
+                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
+                continue
+
+            # Decode with fast TAEW2.1 (6-20ms) or LatentRGB fallback (48-ch Wan 2.2 or 16-ch Cosmos)
+            if tae is not None:
+                u8 = tae.decode_to_uint8_gpu(last_x0.to(device=device, dtype=dtype)).cpu().numpy()
+                pils = [Image.fromarray(u8[i]) for i in range(b)]
+            elif latent_channels == 48:
+                pils = latent_to_rgb_48ch_pils(last_x0, side, side, max_preview_side=256)
+            else:
+                pils = latent_to_rgb_pils(last_x0, side, side, max_preview_side=256)
+
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            for (it, _), im in zip(chunk, pils):
+                key = str(it["key"]).lower()
+                out_all.append((key, tier, im))
+                if on_snippet:
+                    on_snippet(key, tier, im, elapsed_ms)
+
+        # Phase 2: switch to VAE once and decode all staged crisp latents in input order
+        if use_two_phase_vae and staged and not _should_stop():
+            self._move_only("vae")
+            for chunk, x0_cpu, denoise_s in staged:
+                if _should_stop():
+                    break
+                t_dec0 = time.perf_counter()
+                z_out = (
+                    latent_fmt.process_out(x0_cpu).to(device=device, dtype=dtype)
+                    if latent_fmt is not None
+                    else x0_cpu.to(device=device, dtype=dtype)
+                )
+                if hasattr(vae, "decode_2d"):
+                    dec = vae.decode_2d(z_out.squeeze(2))
+                else:
+                    dec = vae.decode(z_out)
+                    if dec.ndim == 5:
+                        dec = dec[:, :, 0]
+                arr = (
+                    ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5)
+                    .to(torch.uint8)
+                    .permute(0, 2, 3, 1)
+                    .cpu()
+                    .numpy()
+                )
+                pils = [Image.fromarray(arr[i]) for i in range(len(chunk))]
+                del z_out, dec
+                elapsed_ms = int((denoise_s + (time.perf_counter() - t_dec0)) * 1000)
+                for (it, _), im in zip(chunk, pils):
+                    key = str(it["key"]).lower()
+                    out_all.append((key, tier, im))
+                    if on_snippet:
+                        on_snippet(key, tier, im, elapsed_ms)
+
+        return out_all
 
     @torch.inference_mode()
     def encode_prompt(self, prompt: str, device: Any = None, **_kwargs: Any) -> tuple[torch.Tensor]:

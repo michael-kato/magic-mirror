@@ -221,14 +221,13 @@ class MirrorWorker(QObject):
             self.busy_done.emit()
 
     def _require_local_pipe(self, feature: str) -> Any:
+        from forensics_contract import adapt_pipeline, require_capability
+
         pipe = getattr(self.engine, "pipe", None)
         if pipe is None:
             raise RuntimeError("Load a model first.")
-        if getattr(pipe, "is_hosted", False):
-            raise RuntimeError(
-                f"{feature} inspects local model weights and cannot run on a remote hosted model. "
-                "Download a free local model via '⬇ Get Models' to inspect its weights."
-            )
+        adapter = adapt_pipeline(pipe)
+        require_capability(adapter, "weight_inspection", feature=feature)
         return pipe
 
     @Slot()

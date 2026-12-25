@@ -5,7 +5,6 @@ import json
 import struct
 import sys
 import time
-import types
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import model_forensics
+from forensics_contract import ForensicsBackendAdapter, ForensicsCapabilities
 from model_forensics import BlockWeightStat, inspect_checkpoint
 
 
@@ -64,10 +64,57 @@ def _make_mock_layers(num_blocks: int = 12, dim: int = 64, seed: int = 0) -> lis
     ]
 
 
-def _install_fake_xray(monkeypatch: pytest.MonkeyPatch, layers: list[_FakeCrossAttnLayer]) -> None:
-    fake_xray = types.ModuleType("xray")
-    fake_xray.discover_cross_attn_layers = lambda pipe: layers  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "xray", fake_xray)
+class _MockForensicsAdapter:
+    """Protocol-compliant ForensicsBackendAdapter stub for weight profiling tests."""
+
+    def __init__(self, layers: list[_FakeCrossAttnLayer]) -> None:
+        self._layers = layers
+
+    def capabilities(self) -> ForensicsCapabilities:
+        return ForensicsCapabilities(
+            supports_weight_inspection=True,
+            supports_text_encoding=False,
+            supports_vocab_embeddings=False,
+            supports_native_snippets=False,
+            is_video=False,
+            is_hosted=False,
+            latent_channels=16,
+            latent_downsample=8,
+            backend_name="_MockForensicsAdapter",
+        )
+
+    def get_device(self) -> Any:
+        return None
+
+    def get_denoiser(self) -> Any:
+        return None
+
+    def discover_cross_attn_layers(self, text_dim: int | None = None) -> list[_FakeCrossAttnLayer]:
+        return list(self._layers)
+
+    def extract_tokens(self, text: str) -> tuple[list[str], list[bool]]:
+        return [text], [True]
+
+    def extract_tokens_batch(self, texts: list[str]) -> list[tuple[list[str], list[bool]]]:
+        return [([t], [True]) for t in texts]
+
+    def encode_text(self, text: str, device: Any = None) -> Any:
+        raise NotImplementedError
+
+    def encode_text_batch(self, texts: list[str], device: Any = None, max_batch_size: int = 16) -> Any:
+        raise NotImplementedError
+
+    def encode_concepts(self, words: list[str], **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def encode_probe_phrases(self, texts: list[str], **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def extract_raw_vocab_embeddings(self, target_dim: int) -> None:
+        return None
+
+    def render_snippets(self, items: list[dict[str, Any]], **kwargs: Any) -> Any:
+        raise NotImplementedError
 
 
 def _write_minimal_safetensors(path: Path) -> None:
@@ -113,7 +160,8 @@ def test_live_pipe_skips_weight_profiling_when_disabled(monkeypatch: pytest.Monk
 def test_live_pipe_profiles_weights_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """inspect_checkpoint with profile_weights=True and a live pipe must call profile_cross_attn_blocks_from_pipe."""
     layers = _make_mock_layers(num_blocks=10, dim=32, seed=42)
-    _install_fake_xray(monkeypatch, layers)
+    mock_pipe = _MockForensicsAdapter(layers)
+    assert isinstance(mock_pipe, ForensicsBackendAdapter)
 
     called_with: list[Any] = []
     orig_profile = model_forensics.profile_cross_attn_blocks_from_pipe
@@ -124,7 +172,6 @@ def test_live_pipe_profiles_weights_when_enabled(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(model_forensics, "profile_cross_attn_blocks_from_pipe", spy_profile_pipe)
 
-    mock_pipe = object()
     rep = inspect_checkpoint("active_model", profile_weights=True, pipe=mock_pipe, family_hint="anima")
 
     assert called_with == [mock_pipe]
@@ -202,7 +249,7 @@ def test_safetensors_file_profiling_respects_profile_weights_without_pipe(
 def test_gating_live_pipe_avoids_svd_and_is_significantly_faster(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify zero profiler/SVD calls when profile_weights=False and compare elapsed time vs un-gated profiling."""
     layers = _make_mock_layers(num_blocks=24, dim=192, seed=7)
-    _install_fake_xray(monkeypatch, layers)
+    mock_pipe = _MockForensicsAdapter(layers)
 
     profile_calls = 0
     svd_calls = 0
@@ -221,8 +268,6 @@ def test_gating_live_pipe_avoids_svd_and_is_significantly_faster(monkeypatch: py
 
     monkeypatch.setattr(model_forensics, "profile_cross_attn_blocks_from_pipe", counting_profile)
     monkeypatch.setattr(np.linalg, "svd", counting_svd)
-
-    mock_pipe = object()
 
     # Before-fix behavior (un-gated): live pipe profiling executes all block SVDs
     t0 = time.perf_counter()

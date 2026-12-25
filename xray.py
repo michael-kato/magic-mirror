@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import math
 from dataclasses import asdict, dataclass, fields
@@ -14,21 +13,11 @@ import safetensors
 import torch
 from safetensors.torch import save_file as save_safetensors
 
-
-@dataclass
-class CrossAttnLayerInfo:
-    index: int
-    name: str
-    module: torch.nn.Module
-    to_q: torch.nn.Linear | None
-    to_k: torch.nn.Linear
-    to_v: torch.nn.Linear
-    to_k_path: str
-    to_v_path: str
-    num_heads: int
-    head_dim: int
-    in_features: int
-    out_features: int
+from forensics_contract import (
+    CrossAttnLayerInfo,
+    adapt_pipeline,
+    require_capability,
+)
 
 
 @dataclass
@@ -58,7 +47,7 @@ class SuppressionRule:
 
 
 def _get_denoiser(pipe: Any) -> torch.nn.Module | None:
-    return getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+    return adapt_pipeline(pipe).get_denoiser()
 
 
 def _get_module_device_and_dtype(mod: torch.nn.Module) -> tuple[torch.device, torch.dtype]:
@@ -171,72 +160,13 @@ def _svd_from_factors(
 
 
 def _extract_tokens(pipe: Any, text: str) -> tuple[list[str], list[bool]]:
-    tokenizer = getattr(pipe, "tokenizer", None)
-    if tokenizer is None:
-        words = text.split() or ["<empty>"]
-        return words, [True] * len(words)
-    try:
-        enc = tokenizer(
-            text,
-            padding="max_length",
-            max_length=min(getattr(tokenizer, "model_max_length", 77), 256),
-            truncation=True,
-            return_tensors="pt",
-        )
-        ids = enc["input_ids"][0].tolist()
-        special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
-        raw_tokens = tokenizer.convert_ids_to_tokens(ids)
-        clean_tokens: list[str] = []
-        valid_mask: list[bool] = []
-        for tid, tok in zip(ids, raw_tokens):
-            tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
-            is_special = tid in special_ids or tok_str in ("", "<|endoftext|>", "<|startoftext|>", "<pad>", "</s>", "<s>")
-            clean_tokens.append(tok_str if tok_str else str(tok))
-            valid_mask.append(not is_special)
-        return clean_tokens, valid_mask
-    except Exception:
-        words = text.split() or ["<empty>"]
-        return words, [True] * len(words)
+    return adapt_pipeline(pipe).extract_tokens(text)
 
 
 def _extract_tokens_batch(pipe: Any, texts: list[str]) -> list[tuple[list[str], list[bool]]]:
     if not texts:
         return []
-    tokenizer = getattr(pipe, "tokenizer", None)
-    if tokenizer is None:
-        return [
-            (words, [True] * len(words))
-            for words in (t.split() or ["<empty>"] for t in texts)
-        ]
-    try:
-        enc = tokenizer(
-            texts,
-            padding="max_length",
-            max_length=min(getattr(tokenizer, "model_max_length", 77), 256),
-            truncation=True,
-            return_tensors="pt",
-        )
-        batch_ids = enc["input_ids"]
-        if batch_ids.ndim == 1:
-            batch_ids = batch_ids.unsqueeze(0)
-        if batch_ids.shape[0] != len(texts):
-            raise ValueError("Tokenizer batch output size mismatch")
-        special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
-        results: list[tuple[list[str], list[bool]]] = []
-        for row in batch_ids:
-            ids = row.tolist()
-            raw_tokens = tokenizer.convert_ids_to_tokens(ids)
-            clean_tokens: list[str] = []
-            valid_mask: list[bool] = []
-            for tid, tok in zip(ids, raw_tokens):
-                tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
-                is_special = tid in special_ids or tok_str in ("", "<|endoftext|>", "<|startoftext|>", "<pad>", "</s>", "<s>")
-                clean_tokens.append(tok_str if tok_str else str(tok))
-                valid_mask.append(not is_special)
-            results.append((clean_tokens, valid_mask))
-        return results
-    except Exception:
-        return [_extract_tokens(pipe, t) for t in texts]
+    return adapt_pipeline(pipe).extract_tokens_batch(texts)
 
 
 @torch.inference_mode()
@@ -246,36 +176,9 @@ def encode_text_embeddings(
     device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, list[str], list[bool]]:
     """Universally encode a text string across SD 1.5, SDXL, Wan 2.x, PixArt, Sana, SD3, FLUX."""
-    if not hasattr(pipe, "encode_prompt"):
-        raise ValueError(f"{pipe.__class__.__name__} has no text encoder (encode_prompt).")
-
-    sig = inspect.signature(pipe.encode_prompt).parameters
-    kwargs: dict[str, Any] = {"prompt": text}
-    if "device" in sig and device is not None:
-        kwargs["device"] = torch.device(device)
-    if "num_images_per_prompt" in sig:
-        kwargs["num_images_per_prompt"] = 1
-    if "num_videos_per_prompt" in sig:
-        kwargs["num_videos_per_prompt"] = 1
-    if "do_classifier_free_guidance" in sig:
-        kwargs["do_classifier_free_guidance"] = False
-    if "max_sequence_length" in sig:
-        kwargs["max_sequence_length"] = min(256, int(sig["max_sequence_length"].default or 256))
-
-    out = pipe.encode_prompt(**kwargs)
-    embeds = out[0] if isinstance(out, tuple) else out
-    if embeds.ndim == 2:
-        embeds = embeds.unsqueeze(0)
-
-    tokens, valid_mask = _extract_tokens(pipe, text)
-    seq_len = embeds.shape[1]
-    if len(tokens) < seq_len:
-        tokens = tokens + [""] * (seq_len - len(tokens))
-        valid_mask = valid_mask + [False] * (seq_len - len(valid_mask))
-    else:
-        tokens = tokens[:seq_len]
-        valid_mask = valid_mask[:seq_len]
-    return embeds.detach(), tokens, valid_mask
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
+    return adapter.encode_text(text, device=device)
 
 
 @torch.inference_mode()
@@ -292,141 +195,16 @@ def encode_text_embeddings_batch(
     """
     if not texts:
         return []
-    if not hasattr(pipe, "encode_prompt"):
-        raise ValueError(f"{pipe.__class__.__name__} has no text encoder (encode_prompt).")
-
-    sig = inspect.signature(pipe.encode_prompt).parameters
-    base_kwargs: dict[str, Any] = {}
-    if "device" in sig and device is not None:
-        base_kwargs["device"] = torch.device(device)
-    if "num_images_per_prompt" in sig:
-        base_kwargs["num_images_per_prompt"] = 1
-    if "num_videos_per_prompt" in sig:
-        base_kwargs["num_videos_per_prompt"] = 1
-    if "do_classifier_free_guidance" in sig:
-        base_kwargs["do_classifier_free_guidance"] = False
-    if "max_sequence_length" in sig:
-        default_msl = sig["max_sequence_length"].default
-        if default_msl is inspect.Parameter.empty or default_msl is None:
-            default_msl = 256
-        base_kwargs["max_sequence_length"] = min(256, int(default_msl))
-
-    chunk_size = max(1, int(max_batch_size))
-    results: list[tuple[torch.Tensor, list[str], list[bool]]] = []
-    batched_ok = True
-
-    for start in range(0, len(texts), chunk_size):
-        chunk = texts[start : start + chunk_size]
-        if batched_ok:
-            try:
-                out = pipe.encode_prompt(prompt=chunk, **base_kwargs)
-                embeds = out[0] if isinstance(out, tuple) else out
-                if isinstance(embeds, torch.Tensor) and embeds.ndim == 2 and len(chunk) == 1:
-                    embeds = embeds.unsqueeze(0)
-                if not isinstance(embeds, torch.Tensor) or embeds.ndim != 3 or embeds.shape[0] != len(chunk):
-                    raise RuntimeError(
-                        f"Unexpected batched encode_prompt output shape for batch size {len(chunk)}"
-                    )
-                embeds = embeds.detach()
-                tok_batch = _extract_tokens_batch(pipe, chunk)
-                seq_len = embeds.shape[1]
-                for i, (tokens, valid_mask) in enumerate(tok_batch):
-                    if len(tokens) < seq_len:
-                        tokens = tokens + [""] * (seq_len - len(tokens))
-                        valid_mask = valid_mask + [False] * (seq_len - len(valid_mask))
-                    else:
-                        tokens = tokens[:seq_len]
-                        valid_mask = valid_mask[:seq_len]
-                    results.append((embeds[i : i + 1], tokens, valid_mask))
-                continue
-            except Exception:
-                batched_ok = False
-
-        for text in chunk:
-            results.append(encode_text_embeddings(pipe, text, device=device))
-
-    return results
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
+    return adapter.encode_text_batch(texts, device=device, max_batch_size=max_batch_size)
 
 
 def discover_cross_attn_layers(pipe: Any, text_dim: int | None = None) -> list[CrossAttnLayerInfo]:
     """Find every text cross-attention block (UNet attn2, Wan/PixArt/Sana attn2, MMDiT add_k/v_proj)."""
-    denoiser = _get_denoiser(pipe)
-    if denoiser is None:
-        return []
-
-    found: list[CrossAttnLayerInfo] = []
-    for name, mod in denoiser.named_modules():
-        # Case A: Classic cross-attention (SD 1.5, SDXL, Wan 2.1/2.2, PixArt, Sana, AuraFlow, Hunyuan)
-        # Case B: MMDiT (SD3 / FLUX) joint attention (add_k_proj, add_v_proj)
-        # Case C: Cosmos DiT cross_attn (k_proj, v_proj, q_proj, n_heads)
-        # Case D: Krea 2 single-stream MMDiT (wk, wv, wq, kvheads/heads)
-        leaf = name.split(".")[-1]
-        is_explicit_cross = leaf in ("attn2", "cross_attn") or ".attn2" in leaf
-        to_k = getattr(mod, "to_k", None)
-        to_v = getattr(mod, "to_v", None)
-        to_q = getattr(mod, "to_q", None)
-        add_k = getattr(mod, "add_k_proj", None)
-        add_v = getattr(mod, "add_v_proj", None)
-        k_proj = getattr(mod, "k_proj", None)
-        v_proj = getattr(mod, "v_proj", None)
-        q_proj = getattr(mod, "q_proj", None)
-        wk = getattr(mod, "wk", None)
-        wv = getattr(mod, "wv", None)
-        wq = getattr(mod, "wq", None)
-
-        k_mod: torch.nn.Linear | None = None
-        v_mod: torch.nn.Linear | None = None
-        q_mod: torch.nn.Linear | None = to_q if isinstance(to_q, torch.nn.Linear) else None
-        k_suffix = ""
-        v_suffix = ""
-
-        if isinstance(add_k, torch.nn.Linear) and isinstance(add_v, torch.nn.Linear):
-            if text_dim is None or add_k.in_features == text_dim:
-                k_mod, v_mod = add_k, add_v
-                k_suffix, v_suffix = "add_k_proj", "add_v_proj"
-        elif isinstance(to_k, torch.nn.Linear) and isinstance(to_v, torch.nn.Linear):
-            if is_explicit_cross or (text_dim is not None and to_k.in_features == text_dim and getattr(mod, "is_cross_attention", False)):
-                if text_dim is None or to_k.in_features == text_dim:
-                    k_mod, v_mod = to_k, to_v
-                    k_suffix, v_suffix = "to_k", "to_v"
-        elif is_explicit_cross and isinstance(k_proj, torch.nn.Linear) and isinstance(v_proj, torch.nn.Linear):
-            if text_dim is None or k_proj.in_features == text_dim:
-                k_mod, v_mod = k_proj, v_proj
-                q_mod = q_proj if isinstance(q_proj, torch.nn.Linear) else None
-                k_suffix, v_suffix = "k_proj", "v_proj"
-        elif isinstance(wk, torch.nn.Linear) and isinstance(wv, torch.nn.Linear):
-            if text_dim is None or wk.in_features == text_dim:
-                k_mod, v_mod = wk, wv
-                q_mod = wq if isinstance(wq, torch.nn.Linear) else None
-                k_suffix, v_suffix = "wk", "wv"
-
-        if k_mod is None or v_mod is None:
-            continue
-
-        num_heads = int(getattr(mod, "kvheads", None) or getattr(mod, "n_heads", None) or getattr(mod, "heads", None) or 8)
-        out_f = int(k_mod.out_features)
-        if out_f % num_heads != 0:
-            num_heads = 8 if out_f % 8 == 0 else 4 if out_f % 4 == 0 else 1
-        head_dim = out_f // num_heads
-
-        short = name.replace("transformer_blocks.", "B").replace("blocks.", "B").replace("down_blocks.", "D").replace("mid_block.", "M.").replace("up_blocks.", "U")
-        found.append(
-            CrossAttnLayerInfo(
-                index=len(found),
-                name=short,
-                module=mod,
-                to_q=q_mod,
-                to_k=k_mod,
-                to_v=v_mod,
-                to_k_path=f"{name}.{k_suffix}",
-                to_v_path=f"{name}.{v_suffix}",
-                num_heads=num_heads,
-                head_dim=head_dim,
-                in_features=int(k_mod.in_features),
-                out_features=out_f,
-            )
-        )
-    return found
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "weight_inspection")
+    return adapter.discover_cross_attn_layers(text_dim=text_dim)
 
 
 @torch.inference_mode()

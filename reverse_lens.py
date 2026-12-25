@@ -10,7 +10,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from xray import discover_cross_attn_layers, encode_text_embeddings
+from forensics_contract import adapt_pipeline, require_capability
+from xray import discover_cross_attn_layers
 
 # Broad, balanced visual concept atlas (objects, colors, materials, lighting, moods,
 # styles, environments, camera/composition, and common unwanted artifacts) encoded through
@@ -122,60 +123,10 @@ def _extract_raw_vocab_embeddings(pipe: Any, target_dim: int) -> tuple[list[str]
     Pull the text encoder's native input token embedding table (e.g. 49k CLIP or 151k Qwen tokens)
     when its dimensionality matches `target_dim`.
     """
-    te = getattr(pipe, "text_encoder", None)
-    tok = getattr(pipe, "tokenizer", None)
-
-    # Also check ComfyUI facade clip
-    if te is None and hasattr(pipe, "clip") and pipe.clip is not None:
-        csm = getattr(pipe.clip, "cond_stage_model", None)
-        if csm is not None:
-            for sub in csm.modules():
-                if hasattr(sub, "get_input_embeddings"):
-                    te = sub
-                    break
-
-    if te is None or tok is None or not hasattr(te, "get_input_embeddings"):
+    adapter = adapt_pipeline(pipe)
+    if not adapter.capabilities().supports_vocab_embeddings:
         return None
-
-    emb_layer = te.get_input_embeddings()
-    if emb_layer is None or not hasattr(emb_layer, "weight"):
-        return None
-
-    W_emb = emb_layer.weight.detach().float().cpu()  # [V, D]
-    if W_emb.ndim != 2 or W_emb.shape[1] != target_dim:
-        return None
-
-    try:
-        vocab = tok.get_vocab()  # token_str -> id
-    except Exception:
-        return None
-
-    seen_lower: set[str] = set()
-    words: list[str] = []
-    indices: list[int] = []
-    for raw_tok, tid in vocab.items():
-        if tid < 0 or tid >= W_emb.shape[0]:
-            continue
-        s = str(raw_tok)
-        # Prefer whole-word tokens (CLIP end-of-word </w> or SentencePiece/Qwen leading ▁/Ġ)
-        is_whole = s.endswith("</w>") or s.startswith("▁") or s.startswith("Ġ")
-        clean = s.replace("</w>", "").replace("▁", "").replace("Ġ", "").strip()
-        if not is_whole or not _CLEAN_WORD_RE.match(clean):
-            continue
-        low = clean.lower()
-        if low in seen_lower:
-            continue
-        seen_lower.add(low)
-        words.append(low)
-        indices.append(int(tid))
-
-    if len(words) < 64:
-        return None
-
-    mat = W_emb[torch.tensor(indices, dtype=torch.long)]  # [N, D]
-    mat = mat - mat.mean(dim=0, keepdim=True)
-    mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-    return words, mat
+    return adapter.extract_raw_vocab_embeddings(target_dim)
 
 
 @torch.inference_mode()
@@ -188,71 +139,11 @@ def _build_concept_atlas_embeddings(
     Encode the curated Visual Concept Atlas (+ optional user words) through the model's own
     text encoder so the resulting embeddings live in the exact output space read by W_K and W_V.
     """
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
     words = list(dict.fromkeys([w.strip() for w in (VISUAL_CONCEPT_ATLAS + (extra_words or [])) if w.strip()]))
-
-    # Fast batched path when pipe has standard tokenizer + text_encoder (SD 1.5 / CLIP)
-    tok = getattr(pipe, "tokenizer", None)
-    te = getattr(pipe, "text_encoder", None)
-    te2 = getattr(pipe, "text_encoder_2", None)
-
-    vecs: list[torch.Tensor] = []
-    used_fast = False
-
-    if tok is not None and te is not None and te2 is None and hasattr(te, "device"):
-        try:
-            te_dev = next(te.parameters()).device
-            batch_sz = 64
-            all_pooled: list[torch.Tensor] = []
-            special_ids = set(getattr(tok, "all_special_ids", []) or [])
-            for start in range(0, len(words), batch_sz):
-                chunk = words[start : start + batch_sz]
-                enc = tok(
-                    chunk,
-                    padding=True,
-                    truncation=True,
-                    max_length=min(getattr(tok, "model_max_length", 77), 32),
-                    return_tensors="pt",
-                )
-                input_ids = enc["input_ids"].to(te_dev)
-                out = te(input_ids=input_ids)
-                hidden = out[0].float()  # [B, L, D]
-                ids_cpu = enc["input_ids"]
-                for bi in range(hidden.shape[0]):
-                    valid = [j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids]
-                    if not valid:
-                        valid = [min(1, hidden.shape[1] - 1)]
-                    all_pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
-            vecs = all_pooled
-            used_fast = True
-        except Exception:
-            used_fast = False
-
-    if not used_fast and hasattr(pipe, "encode_concept_batch") and not getattr(pipe, "is_video_model", False):
-        try:
-            mat_b, _ = pipe.encode_concept_batch(words)
-            if isinstance(mat_b, torch.Tensor) and mat_b.ndim == 2 and mat_b.shape[0] == len(words):
-                mat = mat_b.detach().float().cpu()
-                mat = mat - mat.mean(dim=0, keepdim=True)
-                mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-                return words, mat
-        except Exception:
-            used_fast = False
-
-    if not used_fast:
-        # Universal fallback using pipe.encode_prompt (works for SDXL, Wan, Cosmos, Krea2, PixArt, Sana, FLUX!).
-        # Pick 64 diverse core concepts spanning all 7 visual categories so slow CPU T5 encoders
-        # finish quickly instead of stalling for minutes.
-        if len(words) > 64:
-            step = max(1, len(words) // 64)
-            words = words[::step][:64]
-        for w in words:
-            emb, _, mask = encode_text_embeddings(pipe, w, device=device)
-            valid = [i for i, ok in enumerate(mask) if ok]
-            if not valid:
-                valid = [min(1, emb.shape[1] - 1)]
-            vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
-
-    mat = torch.stack(vecs, dim=0)  # [N, D]
+    words, raw_mat = adapter.encode_concepts(words, device=device, max_fallback_words=64)
+    mat = raw_mat.detach().float().cpu()
     mat = mat - mat.mean(dim=0, keepdim=True)
     mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
     return words, mat
@@ -413,6 +304,9 @@ def decode_model_dictionary(
     Reverse-map the model's internal attention heads & weights back into vocabulary words
     (what each head knows, in the model's own language — no prompt required!).
     """
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "weight_inspection", feature="Reverse Lens")
+    require_capability(adapter, "text_encoding", feature="Reverse Lens")
     layers = discover_cross_attn_layers(pipe)
     if not layers:
         raise ValueError(f"No cross-attention layers discovered in {pipe.__class__.__name__}.")
