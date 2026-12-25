@@ -17,12 +17,38 @@ export PYTHONDONTWRITEBYTECODE=1
 
 ENTRY="magic_mirror.py"
 ARGS=()
-for arg in "$@"; do
-    if [[ "$arg" == "--classic" ]]; then
-        echo "Warning: --classic (viewer.py) is deprecated and has been unified into magic_mirror.py. Launching magic_mirror.py..." >&2
-    else
-        ARGS+=("$arg")
-    fi
+while [[ $# -gt 0 ]]; do
+    arg="$1"
+    case "$arg" in
+        --classic)
+            echo "Warning: --classic (viewer.py) is deprecated and has been unified into magic_mirror.py. Launching magic_mirror.py..." >&2
+            shift
+            ;;
+        --cpu)
+            export MAGIC_MIRROR_DEVICE="cpu"
+            ARGS+=("--cpu")
+            shift
+            ;;
+        --device)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --device requires a value (auto|cpu|cuda|mps)." >&2
+                exit 2
+            fi
+            export MAGIC_MIRROR_DEVICE="$2"
+            ARGS+=("--device" "$2")
+            shift 2
+            ;;
+        --device=*)
+            dev_val="${arg#--device=}"
+            export MAGIC_MIRROR_DEVICE="$dev_val"
+            ARGS+=("$arg")
+            shift
+            ;;
+        *)
+            ARGS+=("$arg")
+            shift
+            ;;
+    esac
 done
 
 if [[ -x ".venv/bin/python" ]]; then

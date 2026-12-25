@@ -32,7 +32,7 @@ import random
 import sys
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from device_config import parse_device_cli_args
 from engine import DiffusionEngine, GenerateRequest
 from error_recovery import RecoveryInfo, map_exception_to_recovery
 from hosted_backend import is_hosted_model_id
@@ -443,6 +444,7 @@ class MirrorWorker(QObject):
                 family=str(st.get("family") or "custom"),
                 use_cache=False,
                 status_cb=lambda m: self.status_msg.emit(m),
+                device=self.engine.device,
             )
             self.probe_done.emit(rep)
         except Exception as exc:
@@ -494,16 +496,16 @@ class MagicMirrorWindow(QMainWindow):
     sig_guard_abort = Signal(str, object)  # (reason, ResourceSnapshot)
     sig_ui_exception = Signal(str, str)    # (exc_type, sanitized_message)
 
-    def __init__(self) -> None:
+    def __init__(self, device: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle("Magic Mirror — Diffusion Studio & 3D Model Viewer")
         self.resize(1520, 920)
         self.setMinimumSize(1160, 720)
 
-        self.guard = ResourceGuard(GuardPolicy())
-        apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
-
-        self.engine = DiffusionEngine()
+        self.engine = DiffusionEngine(device=device)
+        self.guard = ResourceGuard(GuardPolicy(), execution_device=self.engine.device)
+        if self.engine.device == "cuda":
+            apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
         self._local_assets: dict[str, Any] = {
             "models": [],
             "text_encoders": [],
@@ -567,6 +569,7 @@ class MagicMirrorWindow(QMainWindow):
         self._setup_toast()
         self._setup_shortcuts()
         self._refresh_hw_pill()
+        self._on_telemetry_snapshot(self.guard.latest())
         self._set_status_text("Scanning local models…")
 
         # Discover local models, text encoders, and VAEs off the UI thread
@@ -636,6 +639,18 @@ class MagicMirrorWindow(QMainWindow):
         )
         self.btn_get_models.clicked.connect(lambda: self._show_model_hub_dialog(ModelHubDialog.TAB_QUICK_DOWNLOAD))
 
+        self.combo_device = QComboBox()
+        self.combo_device.setObjectName("DeviceSelector")
+        self.combo_device.addItem("GPU", "auto")
+        self.combo_device.addItem("CPU", "cpu")
+        self.combo_device.setFixedWidth(78)
+        self.combo_device.setToolTip(
+            "Switch full compute execution between GPU (CUDA/ROCm/MPS) and CPU Mode. "
+            "Unloads any loaded model cleanly while idle."
+        )
+        self._sync_device_selector()
+        self.combo_device.currentIndexChanged.connect(self._on_device_selector_changed)
+
         self.pill_health = QPushButton("🛡 Guard Active ▾")
         self.pill_health.setObjectName("GuardPillBtn")
         self.pill_health.setToolTip(
@@ -674,6 +689,7 @@ class MagicMirrorWindow(QMainWindow):
         tl.addSpacing(12)
         tl.addWidget(self.lbl_active_model, 1)
         tl.addWidget(self.btn_get_models)
+        tl.addWidget(self.combo_device)
         tl.addWidget(self.pill_health)
         tl.addWidget(self.btn_evict_vram)
         tl.addWidget(self.pill_status)
@@ -965,30 +981,91 @@ class MagicMirrorWindow(QMainWindow):
     # Busy & Status Coordination
     # ------------------------------------------------------------------
 
+    def _sync_device_selector(self) -> None:
+        if not hasattr(self, "combo_device"):
+            return
+        target = "cpu" if getattr(self.engine, "device", "cpu") == "cpu" else "auto"
+        idx = self.combo_device.findData(target)
+        if idx >= 0 and self.combo_device.currentIndex() != idx:
+            self.combo_device.blockSignals(True)
+            try:
+                self.combo_device.setCurrentIndex(idx)
+            finally:
+                self.combo_device.blockSignals(False)
+
+    def _on_device_selector_changed(self, _index: int = -1) -> None:
+        if self._busy:
+            self._sync_device_selector()
+            return
+        requested = str(self.combo_device.currentData() or "auto")
+        cur_device = getattr(self.engine, "device", "cpu")
+        if requested == "cpu" and cur_device == "cpu":
+            return
+        if requested == "auto" and cur_device in ("cuda", "mps"):
+            return
+
+        had_model = getattr(self.engine, "pipe", None) is not None or bool(getattr(self.engine, "model_id", None))
+        try:
+            st = self.engine.set_device(requested)
+        except Exception as exc:
+            self._sync_device_selector()
+            self._show_toast(f"Cannot switch device right now: {exc}", duration_ms=4200)
+            return
+
+        new_device = str(st.get("device") or self.engine.device)
+        self.guard.set_execution_device(new_device)
+        if new_device == "cuda":
+            apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
+
+        self._sync_device_selector()
+        if had_model:
+            self.lbl_active_model.setText("No model loaded yet")
+        self._refresh_hw_pill(st)
+        self._on_telemetry_snapshot(self.guard.sample_now())
+
+        if requested == "auto" and new_device == "cpu":
+            self._show_toast("No GPU detected — staying in CPU Mode", duration_ms=4000)
+        elif new_device == "cpu":
+            msg = "Switched to CPU Mode (model unloaded · RAM-only safety guard)" if had_model else "Switched to CPU Mode (RAM-only safety guard)"
+            self._show_toast(msg, duration_ms=4000)
+        else:
+            dev_name = str(st.get("device_name") or new_device.upper())
+            msg = f"Switched to GPU Mode: {dev_name} (model unloaded)" if had_model else f"Switched to GPU Mode: {dev_name}"
+            self._show_toast(msg, duration_ms=4000)
+
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         self.guard.set_job_active(busy)
+        if hasattr(self, "combo_device"):
+            self.combo_device.setEnabled(not busy)
         for spec in self._tab_specs:
             spec.widget.on_busy_changed(busy)
 
     @Slot(object)
     def _on_telemetry_snapshot(self, snap: ResourceSnapshot) -> None:
         icon = "🟢" if snap.health == "ok" else ("🟠" if snap.health == "warn" else "🔴")
+        is_cpu = getattr(self.engine, "device", "cpu") == "cpu" or getattr(snap, "execution_device", "auto") == "cpu"
         self.pill_health.setText(f"{icon} {snap.compact_label()} ▾")
         if snap.health == "critical":
             self.pill_health.setStyleSheet(
                 "background-color:#381620; border:1px solid #ef5369; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffd0d7; font-weight:700;"
             )
-            self.btn_evict_vram.setStyleSheet(
-                "background-color:#381620; border:1px solid #ef5369; color:#ffd0d7; font-weight:700;"
-            )
+            if not is_cpu:
+                self.btn_evict_vram.setStyleSheet(
+                    "background-color:#381620; border:1px solid #ef5369; color:#ffd0d7; font-weight:700;"
+                )
+            else:
+                self.btn_evict_vram.setStyleSheet("")
         elif snap.health == "warn":
             self.pill_health.setStyleSheet(
                 "background-color:#2f2414; border:1px solid #e6a84c; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffe2a8; font-weight:600;"
             )
-            self.btn_evict_vram.setStyleSheet(
-                "background-color:#2f2414; border:1px solid #e6a84c; color:#ffe2a8; font-weight:600;"
-            )
+            if not is_cpu:
+                self.btn_evict_vram.setStyleSheet(
+                    "background-color:#2f2414; border:1px solid #e6a84c; color:#ffe2a8; font-weight:600;"
+                )
+            else:
+                self.btn_evict_vram.setStyleSheet("")
         else:
             self.pill_health.setStyleSheet("")
             self.btn_evict_vram.setStyleSheet("")
@@ -999,7 +1076,10 @@ class MagicMirrorWindow(QMainWindow):
     def _on_guard_emergency_abort(self, reason: str, _snap: ResourceSnapshot) -> None:
         self._cancel_active()
         self.viewer_tab.clear_pending_resolving()
-        self._set_status_text("🛡 Safety Abort — freed GPU")
+        if getattr(self.engine, "device", "cpu") == "cpu":
+            self._set_status_text("🛡 Safety Abort — low System RAM")
+        else:
+            self._set_status_text("🛡 Safety Abort — freed GPU")
         self._show_toast(f"🛡 Safety Guard aborted run to prevent PC freeze: {reason}", duration_ms=5000)
 
     def _preflight_or_notify(self, action: str, is_background: bool = False, **kwargs: Any) -> bool:
@@ -1007,6 +1087,7 @@ class MagicMirrorWindow(QMainWindow):
             action,
             model_loaded=(getattr(self.engine, "pipe", None) is not None),
             is_background=is_background,
+            execution_device=getattr(self.engine, "device", "auto"),
             **kwargs,
         )
         if dec.allowed:
@@ -1135,6 +1216,13 @@ class MagicMirrorWindow(QMainWindow):
             self.pill_status.setText(f"☁ {short}  ·  Free Cloud")
             return True
         snap = self.guard.latest() if self.guard is not None else None
+        if str(st.get("device") or getattr(self.engine, "device", "")).lower() == "cpu":
+            short = Path(str(mid)).stem[:18] if mid else "Idle"
+            if snap is not None and snap.ram_total_gb > 0:
+                self.pill_status.setText(f"● CPU Mode · {short} · RAM {snap.ram_avail_gb:.0f}G free")
+            else:
+                self.pill_status.setText(f"● CPU Mode · {short}")
+            return True
         vram_used = snap.vram_used_gb if snap is not None else None
         vram_total = snap.vram_total_gb if snap is not None else None
         if vram_used is None or vram_total is None:
@@ -1589,14 +1677,16 @@ class MagicMirrorWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    cli_device, qt_extra_args = parse_device_cli_args(raw_args)
     protect_host_from_oom()
     configure_logging()
     install_qt_log_handler()
-    app = QApplication(sys.argv)
+    app = QApplication([sys.argv[0], *qt_extra_args])
     app.setApplicationName("Magic Mirror")
     app.setStyleSheet(MAGIC_MIRROR_STYLE)
-    win = MagicMirrorWindow()
+    win = MagicMirrorWindow(device=cli_device)
     win.show()
     return app.exec()
 

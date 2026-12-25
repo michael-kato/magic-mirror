@@ -94,6 +94,25 @@ QGroupBox::title {
     border-color: #46e0cd;
     color: #e9fffb;
 }
+#DeviceSelector {
+    background-color: #141c2e;
+    border: 1px solid #2b385a;
+    border-radius: 12px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #d7e3ff;
+}
+#DeviceSelector:hover:enabled {
+    background-color: #1a263e;
+    border-color: #46e0cd;
+    color: #ffffff;
+}
+#DeviceSelector:disabled {
+    background-color: #101524;
+    border-color: #1e2740;
+    color: #6b7694;
+}
 #BoosterChip {
     background-color: #141a2b;
     border: 1px solid #25304d;

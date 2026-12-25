@@ -384,9 +384,10 @@ class VideoGenTab(BaseWorkspaceTab):
             self.combo_vae.addItem(v["name"], v["path"])
 
         self.combo_decoder = QComboBox()
-        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", "latent_rgb")
-        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU Decode)", "latent_rgb")
+        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", "tiny_cpu")
         self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        self.combo_decoder.setToolTip("Selects the latent decoder only (use the top-bar device toggle for full CPU execution).")
 
         dl.addWidget(QLabel("Seed"), 0, 0)
         dl.addWidget(self.spin_seed, 0, 1)

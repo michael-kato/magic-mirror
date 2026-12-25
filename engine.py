@@ -58,6 +58,7 @@ try:
 except Exception:
     WanImageToVideoPipeline = None  # type: ignore[assignment,misc]
 
+from device_config import resolve_compute_device
 from hosted_backend import (
     HOSTED_MODEL_PRESETS,
     HostedPipelineFacade,
@@ -340,14 +341,8 @@ class GenerateRequest:
     crisp_stages: bool = True
 
 
-def _detect_device() -> tuple[str, torch.dtype, bool, str]:
-    if torch.cuda.is_available():
-        name = torch.cuda.get_device_name(0)
-        bf16_ok = bool(torch.cuda.is_bf16_supported())
-        return "cuda", torch.float16, bf16_ok, name
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return "mps", torch.float16, False, "Apple Silicon MPS"
-    return "cpu", torch.float32, False, "CPU"
+def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtype, bool, str]:
+    return resolve_compute_device(requested_device)
 
 
 def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
@@ -461,8 +456,10 @@ def _should_enable_attention_slicing(device: str, is_rocm: bool) -> bool:
 class DiffusionEngine:
     _MAX_CACHED_RUN_VIDEOS: int = 4
 
-    def __init__(self) -> None:
-        self.device, self.default_fp16, self.bf16_ok, self.device_name = _detect_device()
+    def __init__(self, device: str | None = None) -> None:
+        self.device, self.default_fp16, self.bf16_ok, self.device_name = (
+            _detect_device() if device is None else _detect_device(device)
+        )
         self.dtype: torch.dtype = self.default_fp16
         self.pipe: Any = None
         self._img2img_pipe: Any = None
@@ -473,7 +470,7 @@ class DiffusionEngine:
         self.model_id: str | None = None
         self.family: str = "sd15"
         self.offload_mode: str = "auto"
-        self.active_offload: str = "gpu"
+        self.active_offload: str = "cpu" if self.device == "cpu" else "gpu"
         self.text_encoder_path: str | None = None
         self.vae_path: str | None = None
         self.capabilities: dict[str, Any] = {}
@@ -758,11 +755,33 @@ class DiffusionEngine:
                         torch.cuda.ipc_collect()
                 except Exception:
                     pass
-            self.status_message = "Model unloaded · VRAM freed"
+            self.status_message = "Model unloaded · RAM freed" if self.device == "cpu" else "Model unloaded · VRAM freed"
             st = self.get_status()
             if emit:
                 emit({"type": "status", "message": self.status_message, "status": st})
             return st
+
+    def set_device(self, device: str | None) -> dict[str, Any]:
+        """Switch compute device cleanly while idle, unloading any active model first."""
+        if self.loading or self.generating:
+            raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
+        if self.pipe is not None or self.model_id is not None:
+            self.unload_model()
+        with self._lock:
+            if self.loading or self.generating:
+                raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
+            self.device, self.default_fp16, self.bf16_ok, self.device_name = (
+                _detect_device() if device is None else _detect_device(device)
+            )
+            self.dtype = self.default_fp16
+            self.active_offload = "cpu" if self.device == "cpu" else "gpu"
+            self._cached_vram_gb = (None, None)
+            self.status_message = (
+                "CPU Mode · Idle — select a model and enter a prompt"
+                if self.device == "cpu"
+                else f"{self.device_name} · Idle — select a model and enter a prompt"
+            )
+            return self.get_status(query_cuda=(self.device == "cuda"))
 
     def load_model(
         self,
@@ -845,8 +864,9 @@ class DiffusionEngine:
                             text_encoder_path=text_encoder_path,
                             vae_path=vae_path,
                             emit=emit,
+                            device=self.device,
                         )
-                        offload_tag = "native_auto"
+                        offload_tag = "cpu" if self.device == "cpu" else "native_auto"
                     else:
                         # Optional fallback for non-native quantized checkpoints (e.g. Krea2 convrot_w4a4, Wan FP8, SDXL)
                         from ext_backend import load_external_local_model

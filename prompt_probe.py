@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 
+from device_config import resolve_device_name
 from xray import CrossAttnLayerInfo, discover_cross_attn_layers, encode_text_embeddings
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
@@ -498,6 +499,7 @@ def probe_model_text_activations(
     family: str = "custom",
     use_cache: bool = True,
     status_cb: Callable[[str], None] | None = None,
+    device: str | torch.device | None = None,
 ) -> ModelActivationReport:
     """
     Inspect the loaded model's cross-attention weights + text encoder to discover:
@@ -528,7 +530,18 @@ def probe_model_text_activations(
         )
         return rep
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device is not None:
+        req_dev = device.type if isinstance(device, torch.device) else str(device)
+        resolved_dev = torch.device(resolve_device_name(req_dev))
+    else:
+        pipe_dev = getattr(pipe, "device", None)
+        if isinstance(pipe_dev, torch.device):
+            resolved_dev = pipe_dev
+        elif isinstance(pipe_dev, str) and pipe_dev.strip():
+            resolved_dev = torch.device(resolve_device_name(pipe_dev))
+        else:
+            resolved_dev = torch.device(resolve_device_name(None))
+    device = resolved_dev
     pos_bank = POSITIVE_PROBES_VIDEO if is_video else POSITIVE_PROBES_IMAGE
 
     if status_cb:

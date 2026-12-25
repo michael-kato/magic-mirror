@@ -273,9 +273,10 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_fast_dec = QComboBox()
         self.combo_fast_dec.addItem("Fast RGB Stream", "latent_rgb")
-        self.combo_fast_dec.addItem("Tiny CPU (No GPU)", "tiny_cpu")
+        self.combo_fast_dec.addItem("Tiny CPU Decode", "tiny_cpu")
         self.combo_fast_dec.addItem("Full VAE (Slower)", "vae")
-        self.combo_fast_dec.setFixedWidth(148)
+        self.combo_fast_dec.setToolTip("Selects the latent preview/final decoder only (use the top-bar device toggle for full CPU execution).")
+        self.combo_fast_dec.setFixedWidth(160)
         self.combo_fast_dec.currentIndexChanged.connect(self._on_fast_dec_changed)
 
         sl_row.addWidget(self.lbl_steps_val)
@@ -474,9 +475,10 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_decoder = QComboBox()
         self.combo_decoder.addItem("Fast Preview (Latent RGB)", "latent_rgb")
-        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
+        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", "tiny_cpu")
         self.combo_decoder.addItem("Crisp Preview (TAESD)", "taesd")
         self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        self.combo_decoder.setToolTip("Selects the latent decoder only (use the top-bar device toggle for full CPU execution).")
 
         self.combo_sampler = QComboBox()
         self.combo_sampler.addItem("Euler · simple (Default)", "euler")
