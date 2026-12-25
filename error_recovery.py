@@ -1,8 +1,9 @@
 """Shared plain-language error recovery mapping and diagnostic sanitization for Magic Mirror."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 from logging_utils import format_diagnostics_summary, sanitize_message
 

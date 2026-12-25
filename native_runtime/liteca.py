@@ -29,8 +29,9 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 import torch
 
@@ -58,7 +59,7 @@ class LiteCaConfig:
         *,
         is_video: bool = False,
         rank: int | None = None,
-    ) -> "LiteCaConfig":
+    ) -> LiteCaConfig:
         m = str(mode or "balanced").strip().lower()
         if m in ("fast", "aggressive", "2x"):
             return cls(
@@ -230,7 +231,7 @@ class LiteCaSchedule:
         keep_gate_mean: bool = False,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> "LiteCaSchedule":
+    ) -> LiteCaSchedule:
         """
         Precompute rank-K AdaLN gate SVD for a CosmosImageDiT.
         Evaluates only t_embedder + adaln_modulation_* linear layers (zero attention/MLP FLOPs).

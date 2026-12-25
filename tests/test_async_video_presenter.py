@@ -73,7 +73,7 @@ class _FakePinnedBuffer(torch.Tensor):
             alloc_log.append(tuple(shape))
         return obj
 
-    def copy_(self, src: Any, non_blocking: bool = False) -> "_FakePinnedBuffer":  # type: ignore[override]
+    def copy_(self, src: Any, non_blocking: bool = False) -> _FakePinnedBuffer:  # type: ignore[override]
         self.copy_calls.append(non_blocking)  # type: ignore[attr-defined]
         if isinstance(src, _FakeCudaTensor):
             super().copy_(src._data, non_blocking=False)
