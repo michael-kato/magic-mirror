@@ -1,6 +1,6 @@
 # Magic Mirror Architecture
 
-This document maps all 17 root Python modules and the five supporting directories (`assets/`, `tabs/`, `native_runtime/`, `tests/`, and `scripts/`) in `magic-mirror`.
+This document maps all 19 root Python modules and the five supporting directories (`assets/`, `tabs/`, `native_runtime/`, `tests/`, and `scripts/`) in `magic-mirror`.
 
 ## High-Level Data Flow
 
@@ -11,9 +11,9 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
         ├── tabs/      (5 workspace tabs + shared widgets, export service, drawers & Model Hub dialog)
         ├── help_guide.py
         ├── model_hub.py (free no-sign-up model catalog & streaming downloader)
-        ├── device_config.py / resource_guard.py / error_recovery.py / logging_utils.py / gpu_accel.py
+        ├── device_config.py / resource_guard.py / vram_eviction.py / error_recovery.py / logging_utils.py / gpu_accel.py
         ├── brain3d.py (3D interactive canvas embedded in Model Viewer tab)
-        ├── xray.py / reverse_lens.py / model_atlas.py / model_forensics.py / prompt_probe.py
+        ├── xray.py / lora_sculptor.py / reverse_lens.py / model_atlas.py / model_forensics.py / prompt_probe.py
         └── engine.py  (DiffusionEngine, GenerateRequest, CATALOG_MODEL_PRESETS)
               ├── diffusers pipelines (HF models, live scheduler/transformer hooks)
               ├── native_runtime/ (pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, tiny CPU decode)
@@ -23,7 +23,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 
 ---
 
-## Root Modules by Domain (17 Modules)
+## Root Modules by Domain (19 Modules)
 
 ### 1. UI Entry Point
 
@@ -44,7 +44,8 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 
 | Module | Responsibility |
 | --- | --- |
-| `xray.py` | Cross-attention interpretability and sculpting: `discover_cross_attn_layers`, `encode_text_embeddings`, `scan_concept_xray` (Brain X-Ray), `SpatialAttentionCapture` (live token attention heatmaps), and `NegativeLoRASculptor` (closed-form negative concept LoRA `.safetensors` builder and head dampening). |
+| `xray.py` | Cross-attention interpretability: `discover_cross_attn_layers`, `encode_text_embeddings`, `scan_concept_xray` (Brain X-Ray), `SpatialAttentionCapture` (live token attention heatmaps), low-rank SVD math, and compatibility re-export of `NegativeLoRASculptor`. |
+| `lora_sculptor.py` | Closed-form negative concept LoRA sculpting and head dampening: `NegativeLoRASculptor` (Woodbury UCE orthogonal subspace projection, forward hooks, and `.safetensors` export/load). |
 | `reverse_lens.py` | Weight-space Reverse Model Dictionary: `VISUAL_CONCEPT_ATLAS`, `decode_model_dictionary` (SVD decoding of cross-attention `W_K`/`W_V` axes into visual concepts), `categorize_concept_word`, and `compute_3d_galaxy_layout`. |
 | `model_atlas.py` | 3D `EmbeddingAtlas` builder and disk cache: encodes semantic concept banks in the loaded model's text-encoder space, scores denoiser weight response energy, and computes real-time word-search heatmaps and progressive image snippet previews. |
 | `model_forensics.py` | Zero-VRAM `.safetensors` header/metadata inspector and streaming per-block cross-attention energy/effective-rank profiler (CLI and in-app) for Anima, Krea 2, SDXL/Illustrious/Pony, Cosmos, Wan, and FLUX checkpoints. |
@@ -69,7 +70,8 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `device_config.py` | Centralized execution device mode resolution (`auto`, `cpu`, `cuda`, `mps`) across CLI flags (`--cpu`, `--device`), `MAGIC_MIRROR_DEVICE`, and UI toggles. |
 | `gpu_accel.py` | Cross-vendor GPU auto-configuration for AMD ROCm (AOTriton SDPA, hipBLASLt, FAST MIOpen) and NVIDIA CUDA (TF32, cuDNN autotuning, Flash/cuDNN SDPA). `configure_gpu_env()` must run before importing `torch`; `configure_torch_backends(torch)` runs after. |
 | `logging_utils.py` | Central logging configuration and in-memory diagnostic ring buffer that keeps `diffusers`, `transformers`, `huggingface_hub`, `torch`, and Qt output concise without writing automatic disk logs. |
-| `resource_guard.py` | Low-overhead cross-platform (Linux sysfs/`/proc/meminfo` & Windows telemetry) watchdog monitoring system-wide GPU VRAM, GTT spillover, temperature, and host RAM with CPU-mode bypass and shared guard singleton. |
+| `resource_guard.py` | Low-overhead cross-platform (Linux sysfs/`/proc/meminfo` & Windows telemetry) watchdog monitoring system-wide GPU VRAM, GTT spillover, temperature, and host RAM with CPU-mode bypass, shared guard singleton, and compatibility re-exports for `vram_eviction.py`. |
+| `vram_eviction.py` | Per-process GPU VRAM scanner and safe eviction engine (`VramProcess`, `EvictResult`, `list_vram_processes`, `evict_vram_processes`, `evict_vram_process`) combining AMD ROCm KFD sysfs, Linux DRM fdinfo, and optional `nvidia-smi` with compositor/ancestor protection. |
 | `error_recovery.py` | Shared plain-language error recovery mapping, action guards, and diagnostic sanitization surfaced in the UI recovery banner. |
 
 ---
@@ -81,15 +83,18 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | File | Responsibility |
 | --- | --- |
 | `assets/__init__.py` | Cached UTF-8 text asset loader (`load_text_asset`). |
-| `assets/magic_mirror.qss` | Tokenized dark-studio Qt Style Sheet template rendered with `THEME_TOKENS` by `tabs/common.py`. |
+| `assets/magic_mirror.qss` | Tokenized dark-studio Qt Style Sheet template rendered with `THEME_TOKENS` by `tabs/theme.py` (re-exported via `tabs/common.py`). |
 | `assets/help/*` | Extracted help CSS (`help.css`) and HTML content (`model_cheat_sheet.html`, `prompt_blueprints.html`, `inspection_tools.html`, `about.html`). |
 
-### `tabs/` — Modular PySide6 Workspace Tabs (12 Modules)
+### `tabs/` — Modular PySide6 Workspace Tabs (15 Modules)
 
 | Module | Responsibility |
 | --- | --- |
 | `tabs/__init__.py` | Package exports and tab registry for `magic_mirror.py`. |
-| `tabs/common.py` | Centralized `THEME_TOKENS` + `build_magic_mirror_style()`, `UiTaskRunner` Qt thread-pool async I/O runner, `PictureTile` widget (cached scaling, coalesced updates, morph clock), `BaseWorkspaceTab`, and image/metadata helpers. |
+| `tabs/common.py` | Compatibility facade re-exporting `tabs/theme.py`, `tabs/task_runner.py`, and `tabs/tile_widgets.py`, plus `BaseWorkspaceTab`, `pil_to_qpixmap`, `blend_attention`, `is_video_model_meta`, `safe_open_image`, and `safe_save_image`. |
+| `tabs/theme.py` | Centralized dark-studio `THEME_TOKENS`, `BUTTON_ID_SELECTORS`, `build_magic_mirror_style()`, and `MAGIC_MIRROR_STYLE`. |
+| `tabs/task_runner.py` | Shared Qt thread-pool async UI I/O runner (`UiTaskRunner` and `get_shared_ui_task_runner()`) with generation tokens and widget lifetime guards. |
+| `tabs/tile_widgets.py` | Streaming `PictureTile` widget (cached scaling, coalesced updates, context actions), `_SharedMorphClock` / `get_shared_morph_clock()`, `TILE_ACTIONS`, and inline `RecoveryBanner`. |
 | `tabs/export_service.py` | Shared export service handling PNG metadata embedding (`build_png_info`), batch image/video/report export paths, and output folder persistence. |
 | `tabs/widgets.py` | Shared interactive visual widgets: `MaskCanvasWidget`, `EmptyStateOverlay`, `InfernoLegendBar`, and `XRayHeatmapWidget`. |
 | `tabs/image_tab.py` | **Tab 1 — Image Generation**: Full-canvas live streaming image diffusion studio (1×1..N×N grid, img2img, inpaint mask, A/B compare, `CATALOG_MODEL_PRESETS`, `HOSTED_MODEL_PRESETS`, and local models). |
