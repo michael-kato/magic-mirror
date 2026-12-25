@@ -25,6 +25,8 @@ import magic_mirror as mm
 import tabs.common as tc
 from tabs.common import BaseWorkspaceTab, PictureTile, get_shared_morph_clock, pil_to_qpixmap
 import tabs.video_tab as vt
+import tabs.widgets as tw
+from tabs.widgets import MaskCanvasWidget
 
 
 @pytest.fixture(scope="session")
@@ -606,4 +608,236 @@ def test_video_tab_1280x704_steady_state_tick_latency(
 
     tab.stop_timers()
     tab.deleteLater()
+    qapp.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# Requirement 9: MaskCanvasWidget scaled base pixmap & display mask overlay
+# ---------------------------------------------------------------------------
+
+def test_mask_canvas_caches_base_pixmap_and_avoids_expensive_stroke_repaints(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pil_calls = 0
+    scale_calls = 0
+    extrema_calls = 0
+    orig_tw_conv = tw.pil_to_qpixmap
+    orig_scaled = QPixmap.scaled
+    orig_getextrema = Image.Image.getextrema
+
+    def counting_tw_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_tw_conv(img)
+
+    def counting_scaled(self: QPixmap, *args, **kwargs):
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scaled(self, *args, **kwargs)
+
+    def counting_getextrema(self: Image.Image):
+        nonlocal extrema_calls
+        extrema_calls += 1
+        return orig_getextrema(self)
+
+    monkeypatch.setattr(tw, "pil_to_qpixmap", counting_tw_conv)
+    monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
+    monkeypatch.setattr(Image.Image, "getextrema", counting_getextrema)
+
+    canvas = MaskCanvasWidget()
+    canvas.resize(260, 140)
+    canvas.set_image(_make_img((1024, 1024), (40, 120, 200)))
+    assert pil_calls == 1
+    assert scale_calls == 0
+    assert extrema_calls == 0
+
+    # First paint scales base pixmap once; repeated paints hit cache
+    _force_paint(canvas)
+    assert pil_calls == 1
+    assert scale_calls == 1
+    assert extrema_calls == 0
+    _force_paint(canvas)
+    _force_paint(canvas)
+    assert scale_calls == 1
+
+    # Paint, overlapping paint, and erase strokes must trigger zero pil_to_qpixmap,
+    # zero QPixmap.scaled, and zero getextrema calls during repaints
+    for _ in range(5):
+        canvas._stamp_stroke((300.0, 300.0), (700.0, 700.0), 255)
+        _force_paint(canvas)
+    canvas._stamp_stroke((300.0, 300.0), (450.0, 450.0), 0)
+    _force_paint(canvas)
+    assert pil_calls == 1
+    assert scale_calls == 1
+    assert extrema_calls == 0
+
+    # Overlapping paint strokes must not compound alpha past 140 (~55%)
+    assert canvas._mask_overlay is not None
+    ow, oh = canvas._mask_overlay.width(), canvas._mask_overlay.height()
+    px_overlap = canvas._mask_overlay.pixelColor(int(ow * 0.65), int(oh * 0.65))
+    assert px_overlap.alpha() == 140
+
+    # clear_mask preserves scaled base pixmap without rescaling
+    canvas.clear_mask()
+    _force_paint(canvas)
+    assert pil_calls == 1
+    assert scale_calls == 1
+    assert extrema_calls == 0
+
+    # Resizing invalidates and rebuilds scaled cache once
+    old_size = canvas.size()
+    canvas.resize(320, 150)
+    QCoreApplication.sendEvent(canvas, QResizeEvent(QSize(320, 150), old_size))
+    _force_paint(canvas)
+    assert pil_calls == 1
+    assert scale_calls == 2
+    assert extrema_calls == 0
+    _force_paint(canvas)
+    assert scale_calls == 2
+
+    canvas.deleteLater()
+    qapp.processEvents()
+
+
+def test_mask_canvas_paint_erase_clear_resize_and_edge_cases(qapp: QApplication) -> None:
+    canvas = MaskCanvasWidget()
+
+    # Empty state & set_image(None)
+    canvas.set_image(None)
+    _force_paint(canvas)
+    assert canvas._display_rect.isEmpty()
+    assert canvas.has_mask_strokes() is False
+    assert canvas.get_mask_pil() is None
+    assert canvas.get_image_pil() is None
+
+    # Zero-size and tiny initial rects before first layout must defer cache allocation safely
+    img = _make_img((1024, 1024), (30, 90, 150))
+    canvas.resize(0, 0)
+    canvas.set_image(img)
+    _force_paint(canvas)
+    assert canvas._scaled_base_pix is None
+    assert canvas._mask_overlay is None
+    assert canvas._display_rect.isEmpty()
+
+    canvas.resize(6, 6)
+    _force_paint(canvas)
+    assert canvas._scaled_base_pix is None
+    assert canvas._mask_overlay is None
+
+    # Valid resize builds display caches and exports unchanged full-res base image
+    canvas.resize(260, 140)
+    QCoreApplication.sendEvent(canvas, QResizeEvent(QSize(260, 140), QSize(6, 6)))
+    _force_paint(canvas)
+    assert canvas._scaled_base_pix is not None
+    assert canvas._mask_overlay is not None
+    assert not canvas._display_rect.isEmpty()
+    exported_base = canvas.get_image_pil()
+    assert exported_base is not None and exported_base.size == (1024, 1024)
+
+    # Paint stroke at center updates both full-res mask_pil and display-res overlay
+    canvas.brush_radius = 24
+    canvas._stamp_stroke((512.0, 512.0), (512.0, 512.0), 255)
+    _force_paint(canvas)
+    assert canvas.has_mask_strokes() is True
+    mask_pil = canvas.get_mask_pil()
+    assert mask_pil is not None
+    assert mask_pil.size == (1024, 1024)
+    assert mask_pil.mode == "L"
+    assert mask_pil.getpixel((512, 512)) == 255
+    assert mask_pil.getpixel((0, 0)) == 0
+
+    ow, oh = canvas._mask_overlay.width(), canvas._mask_overlay.height()
+    assert canvas._mask_overlay.pixelColor(ow // 2, oh // 2).alpha() == 140
+    assert canvas._mask_overlay.pixelColor(0, 0).alpha() == 0
+
+    # Resize rebuilds overlay from mask_pil so existing stroke stays aligned at center
+    old_size = canvas.size()
+    canvas.resize(340, 150)
+    QCoreApplication.sendEvent(canvas, QResizeEvent(QSize(340, 150), old_size))
+    _force_paint(canvas)
+    assert canvas._mask_overlay is not None
+    ow2, oh2 = canvas._mask_overlay.width(), canvas._mask_overlay.height()
+    assert (ow2, oh2) != (ow, oh)
+    assert canvas._mask_overlay.pixelColor(ow2 // 2, oh2 // 2).alpha() > 100
+    assert canvas._mask_overlay.pixelColor(0, 0).alpha() == 0
+
+    # Erase stroke clears center on both full-res mask_pil and overlay
+    canvas.brush_radius = 36
+    canvas._stamp_stroke((512.0, 512.0), (512.0, 512.0), 0)
+    _force_paint(canvas)
+    assert canvas.mask_pil is not None
+    assert canvas.mask_pil.getpixel((512, 512)) == 0
+    assert canvas._mask_overlay.pixelColor(ow2 // 2, oh2 // 2).alpha() == 0
+
+    # Paint again then clear_mask resets both mask_pil and overlay
+    canvas._stamp_stroke((256.0, 256.0), (768.0, 768.0), 255)
+    assert canvas.has_mask_strokes() is True
+    canvas.clear_mask()
+    _force_paint(canvas)
+    assert canvas.has_mask_strokes() is False
+    assert canvas.get_mask_pil() is None
+    assert canvas._mask_overlay.pixelColor(ow2 // 2, oh2 // 2).alpha() == 0
+
+    # set_image(None) clears all caches cleanly
+    canvas.set_image(None)
+    _force_paint(canvas)
+    assert canvas._base_pix is None
+    assert canvas._scaled_base_pix is None
+    assert canvas._mask_overlay is None
+    assert canvas._display_rect.isEmpty()
+
+    canvas.deleteLater()
+    qapp.processEvents()
+
+
+def test_mask_canvas_2048x2048_stroke_repaint_latency(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pil_calls = 0
+    scale_calls = 0
+    extrema_calls = 0
+    orig_tw_conv = tw.pil_to_qpixmap
+    orig_scaled = QPixmap.scaled
+    orig_getextrema = Image.Image.getextrema
+
+    def counting_tw_conv(img: Image.Image) -> QPixmap:
+        nonlocal pil_calls
+        pil_calls += 1
+        return orig_tw_conv(img)
+
+    def counting_scaled(self: QPixmap, *args, **kwargs):
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scaled(self, *args, **kwargs)
+
+    def counting_getextrema(self: Image.Image):
+        nonlocal extrema_calls
+        extrema_calls += 1
+        return orig_getextrema(self)
+
+    monkeypatch.setattr(tw, "pil_to_qpixmap", counting_tw_conv)
+    monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
+    monkeypatch.setattr(Image.Image, "getextrema", counting_getextrema)
+
+    canvas = MaskCanvasWidget()
+    canvas.resize(260, 140)
+    canvas.set_image(_make_img((2048, 2048), (40, 120, 200)))
+    _force_paint(canvas)
+    canvas._stamp_stroke((200.0, 200.0), (1800.0, 1800.0), 255)
+    assert pil_calls == 1
+    assert scale_calls == 1
+    assert extrema_calls == 0
+
+    n_paints = 50
+    t0 = time.perf_counter()
+    for _ in range(n_paints):
+        _force_paint(canvas)
+    avg_ms = ((time.perf_counter() - t0) * 1000.0) / n_paints
+
+    assert pil_calls == 1
+    assert scale_calls == 1
+    assert extrema_calls == 0
+    assert avg_ms < 5.0
+
+    canvas.deleteLater()
     qapp.processEvents()
