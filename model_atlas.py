@@ -346,8 +346,8 @@ def _encode_concept_bank_raw(
         except Exception:
             pass
 
-    # Path 3: Universal fallback (SDXL, FLUX, Wan, Cosmos OldT5-XXL on CPU)
-    # Keep count brisk for very heavy CPU encoders like OldT5-XXL
+    # Path 3: Universal fallback (SDXL, FLUX, Wan UMT5-XXL on CPU)
+    # Keep count brisk for very heavy CPU encoders like UMT5-XXL
     cap = 72 if getattr(pipe, "is_video_model", False) else 128
     if len(words) > cap:
         step = max(1, len(words) // cap)

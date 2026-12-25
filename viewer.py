@@ -2244,6 +2244,7 @@ class MainWindow(QMainWindow):
         self.combo_decoder = QComboBox()
         self.combo_decoder.addItem("TAESD", "taesd")
         self.combo_decoder.addItem("Latent RGB", "latent_rgb")
+        self.combo_decoder.addItem("Tiny CPU", "tiny_cpu")
         self.combo_decoder.addItem("Full VAE", "vae")
         self.combo_decoder.setFixedWidth(104)
 

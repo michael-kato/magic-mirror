@@ -1,4 +1,4 @@
-"""Video Generation Tab — Dedicated temporal diffusion studio (Cosmos-Predict2, Wan 2.x, I2V/T2V)."""
+"""Video Generation Tab — Dedicated temporal diffusion studio (Wan 2.x, I2V/T2V)."""
 from __future__ import annotations
 
 import random
@@ -200,7 +200,7 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_fps.setObjectName("MutedText")
         self.spin_fps = QSpinBox()
         self.spin_fps.setRange(6, 30)
-        self.spin_fps.setValue(16)
+        self.spin_fps.setValue(24)
         self.spin_fps.setFixedWidth(58)
 
         lbl_res = QLabel("Resolution")
@@ -210,8 +210,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.combo_res.addItem(f"{w} × {h}", (w, h))
         self.combo_res.setCurrentIndex(1)  # default 832 × 480
         self.combo_res.setToolTip(
-            "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride); "
-            "Cosmos 720p needs >=832×480 (13–17f) or 1024×576 (9f)."
+            "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride)."
         )
         self.combo_res.setFixedWidth(116)
 
@@ -227,19 +226,13 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_cfg = QDoubleSpinBox()
         self.spin_cfg.setRange(0.0, 15.0)
         self.spin_cfg.setSingleStep(0.5)
-        self.spin_cfg.setValue(6.5)
+        self.spin_cfg.setValue(5.0)
         self.spin_cfg.setFixedWidth(66)
 
         self.chk_half_step = QCheckBox("½-Step")
         self.chk_half_step.setChecked(True)
         self.chk_half_step.setToolTip(
             "Lossless live preview: shows the positive-pass preview halfway through each full CFG step."
-        )
-        self.chk_teacache = QCheckBox("LiteCa Cache (Exp)")
-        self.chk_teacache.setChecked(False)
-        self.chk_teacache.setToolTip(
-            "Experimental opt-in speed cache (OFF by default for maximum quality & motion fidelity). "
-            "Low-rank AdaLN gate caching + online TTC (~160 MB cache VRAM)."
         )
 
         vrow.addWidget(lbl_fr)
@@ -253,7 +246,6 @@ class VideoGenTab(BaseWorkspaceTab):
         vrow.addWidget(lbl_cfg)
         vrow.addWidget(self.spin_cfg)
         vrow.addWidget(self.chk_half_step)
-        vrow.addWidget(self.chk_teacache)
         vrow.addStretch(1)
         p_outer.addLayout(vrow)
 
@@ -390,10 +382,10 @@ class VideoGenTab(BaseWorkspaceTab):
         for v in self._local_assets.get("vaes") or []:
             self.combo_vae.addItem(v["name"], v["path"])
 
-        self.combo_liteca_mode = QComboBox()
-        self.combo_liteca_mode.addItem("LiteCa Balanced (K=2)", "balanced")
-        self.combo_liteca_mode.addItem("LiteCa Fast (K=2, 2× skip)", "fast")
-        self.combo_liteca_mode.setToolTip("Select LiteCa caching aggressiveness when LiteCa Cache is enabled.")
+        self.combo_decoder = QComboBox()
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", "latent_rgb")
+        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
+        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
 
         dl.addWidget(QLabel("Seed"), 0, 0)
         dl.addWidget(self.spin_seed, 0, 1)
@@ -404,13 +396,23 @@ class VideoGenTab(BaseWorkspaceTab):
         dl.addWidget(self.combo_te, 1, 1, 1, 2)
         dl.addWidget(QLabel("VAE"), 1, 3)
         dl.addWidget(self.combo_vae, 1, 4, 1, 2)
-        dl.addWidget(QLabel("LiteCa Mode"), 2, 0)
-        dl.addWidget(self.combo_liteca_mode, 2, 1, 1, 2)
+        dl.addWidget(QLabel("Decoder"), 2, 0)
+        dl.addWidget(self.combo_decoder, 2, 1, 1, 2)
         root.addWidget(self.drawer)
 
     # ------------------------------------------------------------------
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Auto-select Tiny CPU decode on GPU-less devices."""
+        if not status.get("cpu_decode_default"):
+            return
+        idx = self.combo_decoder.findData("tiny_cpu")
+        if idx >= 0:
+            self.combo_decoder.blockSignals(True)
+            self.combo_decoder.setCurrentIndex(idx)
+            self.combo_decoder.blockSignals(False)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
         prev_mid = self.selected_model_id()
@@ -583,17 +585,15 @@ class VideoGenTab(BaseWorkspaceTab):
         self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
-        family = str(preset.get("family", "cosmos_video"))
+        family = str(preset.get("family", "wan"))
         fam_presets = get_family_presets(family)
         if preset:
             self.spin_frames.setValue(int(preset.get("default_frames", 25)))
-            self.spin_fps.setValue(int(preset.get("default_fps", 16)))
+            self.spin_fps.setValue(int(preset.get("default_fps", 24)))
             self.spin_steps.setValue(int(preset.get("default_steps", 24)))
-            self.spin_cfg.setValue(float(preset.get("default_cfg", 6.5)))
-            if "default_teacache" in preset:
-                self.chk_teacache.setChecked(bool(preset["default_teacache"]))
-            dw = int(preset.get("default_width", 640))
-            dh = int(preset.get("default_height", 384))
+            self.spin_cfg.setValue(float(preset.get("default_cfg", 5.0)))
+            dw = int(preset.get("default_width", 832))
+            dh = int(preset.get("default_height", 480))
             for i in range(self.combo_res.count()):
                 if self.combo_res.itemData(i) == (dw, dh):
                     self.combo_res.setCurrentIndex(i)
@@ -623,9 +623,9 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _show_motion_presets_menu(self) -> None:
         mid = self.selected_model_id()
-        family = str((self._preset_by_id.get(mid) or {}).get("family", "cosmos_video"))
+        family = str((self._preset_by_id.get(mid) or {}).get("family", "wan"))
         fam_presets = get_family_presets(family)
-        m_list = fam_presets.get("motion_presets") or get_family_presets("cosmos_video")["motion_presets"]
+        m_list = fam_presets.get("motion_presets") or get_family_presets("wan")["motion_presets"]
         menu = QMenu(self)
         for label, cfg in m_list:
             act = menu.addAction(label)
@@ -646,8 +646,6 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps.setValue(int(cfg["steps"]))
         if "cfg" in cfg:
             self.spin_cfg.setValue(float(cfg["cfg"]))
-        if "teacache" in cfg:
-            self.chk_teacache.setChecked(bool(cfg["teacache"]))
         self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
 
     def _on_browse_model(self) -> None:
@@ -692,7 +690,9 @@ class VideoGenTab(BaseWorkspaceTab):
         if not self.edit_prompt.text().strip() and self._input_pil is None:
             self.edit_prompt.setFocus()
             return
-        w, h = self.combo_res.currentData() or (640, 384)
+        w, h = self.combo_res.currentData() or (832, 480)
+        mid = self.selected_model_id()
+        preset = self._preset_by_id.get(mid) or {}
         kw = {
             "run_id": uuid.uuid4().hex[:10],
             "prompt": self.edit_prompt.text().strip(),
@@ -705,17 +705,17 @@ class VideoGenTab(BaseWorkspaceTab):
             "num_frames": int(self.spin_frames.value()),
             "fps": int(self.spin_fps.value()),
             "seed": int(self.spin_seed.value()),
-            "preview_decoder": "latent_rgb",
+            "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
             "preview_stage": "x0",
-            "scheduler": "res_multistep",
-            "model_id": self.selected_model_id(),
+            "scheduler": str(preset.get("default_scheduler") or "euler"),
+            "model_id": mid,
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
             "input_image_pil": self._input_pil,
             "capture_spatial_attn": False,
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
-            "teacache": bool(self.chk_teacache.isChecked()),
-            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
+            "teacache": False,
+            "liteca_mode": "off",
             "crisp_stages": True,
         }
         self.generate_requested.emit(kw)

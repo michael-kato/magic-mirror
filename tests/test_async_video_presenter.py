@@ -1,6 +1,6 @@
 """
 Unit and regression tests for TAEW21Decoder.decode_video_to_uint8_gpu,
-_AsyncVideoFramePresenter, and _run_cosmos_video_stream async preview pipeline.
+_AsyncVideoFramePresenter, and _run_wan22_video_stream async preview pipeline.
 """
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ import torch
 from PIL import Image
 
 from native_runtime import backend as backend_mod
-from native_runtime.backend import _AsyncVideoFramePresenter, _run_cosmos_video_stream
-from native_runtime.cosmos_video import CosmosPredict2VideoDiT
+from native_runtime.backend import _AsyncVideoFramePresenter, _run_wan22_video_stream
 from native_runtime.sampler import CancelledError
 from native_runtime.taew21 import TAEW21Decoder
+from native_runtime.wan22_dit import Wan22TI2VDiT
 
 
 # ---------------------------------------------------------------------------
@@ -272,12 +272,12 @@ def test_presenter_coalescing_drops_stale_and_recycles_pinned_buffers() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. _run_cosmos_video_stream integration & regression tests
+# 3. _run_wan22_video_stream integration & regression tests
 # ---------------------------------------------------------------------------
 
 
-class _DummyVideoDiT(CosmosPredict2VideoDiT):
-    """Minimal subclass satisfying isinstance(facade.dit, CosmosPredict2VideoDiT)."""
+class _DummyVideoDiT(Wan22TI2VDiT):
+    """Minimal subclass satisfying isinstance(facade.dit, Wan22TI2VDiT)."""
 
     def __init__(self) -> None:
         torch.nn.Module.__init__(self)
@@ -291,23 +291,24 @@ class _DummyLatentFmt:
         return x
 
 
-class _DummyWanVAE:
+class _DummyWan22VAE:
     def decode(self, z: torch.Tensor) -> torch.Tensor:
-        # Deterministic decode: (B, 16, T_lat, H, W) -> (B, 3, T_lat, 8H, 8W) in [-1, 1]
+        # Deterministic decode: (B, 48, T_lat, H, W) -> (B, 3, T_lat, 16H, 16W) in [-1, 1]
         b, _c, t_l, h, w = z.shape
-        out = torch.zeros((b, 3, t_l, h * 8, w * 8), dtype=torch.float32)
-        out[:, 0] = z[:, 0].clamp(-1.0, 1.0).repeat_interleave(8, dim=-2).repeat_interleave(8, dim=-1)
+        out = torch.zeros((b, 3, t_l, h * 16, w * 16), dtype=torch.float32)
+        out[:, 0] = z[:, 0].clamp(-1.0, 1.0).repeat_interleave(16, dim=-2).repeat_interleave(16, dim=-1)
         return out
 
 
 class _DummyFacade:
-    def __init__(self, *, tae: Any, device: Any = None) -> None:
+    def __init__(self, *, device: Any = None) -> None:
         self.is_video_model = True
+        self.is_wan22_video = True
         self.device = device if device is not None else torch.device("cpu")
         self.dtype = torch.float32
         self.dit = _DummyVideoDiT()
-        self.vae = _DummyWanVAE()
-        self.tae = tae
+        self.vae = _DummyWan22VAE()
+        self.tae = None
         self.latent_fmt = _DummyLatentFmt()
 
     def encode_prompt_cached(self, prompt: str) -> torch.Tensor:
@@ -355,34 +356,27 @@ def _make_req(*, steps: int = 3, num_frames: int = 9) -> SimpleNamespace:
         run_id="run-test-1",
         steps=steps,
         num_frames=num_frames,
-        guidance_scale=3.0,
+        guidance_scale=5.0,
         half_step_cfg=True,
-        teacache=False,
-        liteca_mode="off",
         negative_prompt="",
-        scheduler="res_multistep",
+        scheduler="euler",
     )
 
 
-def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None:
+def test_run_wan22_video_stream_async_no_sync_cpu_on_denoising_thread() -> None:
     """
-    Regression test: when tae is present on CUDA, _emit_video_preview must NOT call
-    .cpu() synchronously on the denoising thread.
+    Regression test: on CUDA, _emit_video_preview must NOT call .cpu() synchronously
+    on the denoising thread.
     """
     emitted: list[dict[str, Any]] = []
     fake_tensors: list[_FakeCudaTensor] = []
 
-    class _FakeCudaTAE:
-        def decode_video_to_uint8_gpu(self, z_5d: torch.Tensor) -> _FakeCudaTensor:
-            b, _c, t_l, h, w = z_5d.shape
-            t_out = max(1, 4 * t_l - 3)
-            raw = torch.full((b, t_out, h * 8, w * 8, 3), 123, dtype=torch.uint8)
-            ft = _FakeCudaTensor(raw, forbid_cpu=True)
-            fake_tensors.append(ft)
-            return ft
-
-        def decode_video_to_pils(self, z_5d: torch.Tensor) -> list[list[Image.Image]]:
-            raise AssertionError("Synchronous decode_video_to_pils must not be called!")
+    def _fake_latent_preview(z_5d: torch.Tensor, cw: int, ch: int, max_preview_side: int = 320) -> _FakeCudaTensor:
+        b, _c, t_l, _h, _w = z_5d.shape
+        raw = torch.full((b, t_l, 32, 32, 3), 123, dtype=torch.uint8)
+        ft = _FakeCudaTensor(raw, forbid_cpu=True)
+        fake_tensors.append(ft)
+        return ft
 
     class _FakeCudaTensorInput(torch.Tensor):
         """Tensor whose .to(device=cuda) stays on CPU while preserving requested dtype."""
@@ -393,17 +387,17 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
                 args = args[1:]
             return super().to(*args, **kwargs)
 
-    facade = _DummyFacade(tae=_FakeCudaTAE(), device=_FakeCudaDevice())
+    facade = _DummyFacade(device=_FakeCudaDevice())
     facade.encode_prompt_cached = lambda p: torch.zeros((1, 4, 8), dtype=torch.float32).as_subclass(_FakeCudaTensorInput)  # type: ignore[assignment]
     facade.dit.to = lambda *a, **kw: facade.dit  # type: ignore[assignment]
 
     def _fake_sampler(**kwargs: Any) -> torch.Tensor:
         emit_cb = kwargs["emit_video_preview"]
-        lat = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32).as_subclass(_FakeCudaTensorInput)
+        lat = torch.zeros((1, 48, 3, 2, 2), dtype=torch.float32).as_subclass(_FakeCudaTensorInput)
         emit_cb(lat, 0, "noise", 32, 32)
-        emit_cb(lat, 0.5, "vid·½", 32, 32)
-        emit_cb(lat, 1, "vid·tae", 32, 32)
-        return torch.full((1, 16, 2, 4, 4), 0.5, dtype=torch.float32).as_subclass(_FakeCudaTensorInput)
+        emit_cb(lat, 0.5, "cfg½", 32, 32)
+        emit_cb(lat, 1, "x0", 32, 32)
+        return torch.full((1, 48, 3, 2, 2), 0.5, dtype=torch.float32).as_subclass(_FakeCudaTensorInput)
 
     def _fake_empty(shape: tuple[int, ...], *, dtype: Any = None, pin_memory: bool = False) -> _FakePinnedBuffer:
         return _FakePinnedBuffer(shape)
@@ -415,13 +409,14 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
         patch.object(backend_mod, "apply_safe_vram_ceiling"),
         patch.object(backend_mod, "protect_host_from_oom", return_value=True),
         patch.object(backend_mod, "ResourceGuard") as mock_guard,
-        patch.object(backend_mod, "sample_cosmos_video_streaming", side_effect=_fake_sampler),
+        patch.object(backend_mod, "latent_video_to_rgb_48ch_u8_gpu", side_effect=_fake_latent_preview),
+        patch.object(backend_mod, "sample_wan22_video_streaming", side_effect=_fake_sampler),
         patch.object(backend_mod.torch, "empty", side_effect=_fake_empty),
         patch.object(backend_mod.torch.cuda, "Event", side_effect=lambda: _FakeCudaEvent([])),
         patch.object(backend_mod.torch.cuda, "empty_cache"),
     ):
         mock_guard.return_value.check_preflight.return_value = SimpleNamespace(allowed=True, reason="", suggestion="")
-        final_videos, done_steps = _run_cosmos_video_stream(
+        final_videos, done_steps = _run_wan22_video_stream(
             facade=facade,  # type: ignore[arg-type]
             caps={},
             req=req,
@@ -437,8 +432,8 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
 
     assert done_steps == 2
     assert len(final_videos) == 1
-    assert len(final_videos[0]) == 2
-    assert len(fake_tensors) == 2
+    assert len(final_videos[0]) == 3
+    assert len(fake_tensors) == 3
     assert all(not ft.cpu_called for ft in fake_tensors)
     assert len(emitted) >= 1
     required_keys = {"type", "run_id", "step", "total_steps", "stage", "decoder", "elapsed_ms", "step_ms", "is_video", "pil_videos"}
@@ -449,7 +444,7 @@ def test_run_cosmos_video_stream_async_no_sync_cpu_on_denoising_thread() -> None
         assert ev["is_video"] is True
 
 
-def test_run_cosmos_video_stream_cancellation_flushes_cleanly_and_emits_no_stale() -> None:
+def test_run_wan22_video_stream_cancellation_flushes_cleanly_and_emits_no_stale() -> None:
     emitted: list[dict[str, Any]] = []
     cancel_event = threading.Event()
     gate = threading.Event()
@@ -461,15 +456,14 @@ def test_run_cosmos_video_stream_cancellation_flushes_cleanly_and_emits_no_stale
             gate.wait(timeout=5.0)
         emitted.append(ev)
 
-    dec = TAEW21Decoder(latent_channels=16).eval()
-    facade = _DummyFacade(tae=dec, device=torch.device("cpu"))
+    facade = _DummyFacade(device=torch.device("cpu"))
 
     def _cancelling_sampler(**kwargs: Any) -> torch.Tensor:
         emit_cb = kwargs["emit_video_preview"]
-        lat = torch.randn((1, 16, 2, 4, 4), dtype=torch.float32)
+        lat = torch.randn((1, 48, 3, 2, 2), dtype=torch.float32)
         emit_cb(lat, 0, "noise", 32, 32)
         assert step0_entered.wait(timeout=2.0)
-        emit_cb(lat, 0.5, "vid·½", 32, 32)
+        emit_cb(lat, 0.5, "cfg½", 32, 32)
         cancel_event.set()
         gate.set()
         raise CancelledError("Cancelled")
@@ -477,9 +471,9 @@ def test_run_cosmos_video_stream_cancellation_flushes_cleanly_and_emits_no_stale
     req = _make_req(steps=4, num_frames=9)
     with (
         patch.object(backend_mod, "protect_host_from_oom", return_value=True),
-        patch.object(backend_mod, "sample_cosmos_video_streaming", side_effect=_cancelling_sampler),
+        patch.object(backend_mod, "sample_wan22_video_streaming", side_effect=_cancelling_sampler),
     ):
-        final_videos, done_steps = _run_cosmos_video_stream(
+        final_videos, done_steps = _run_wan22_video_stream(
             facade=facade,  # type: ignore[arg-type]
             caps={},
             req=req,
@@ -509,26 +503,26 @@ def test_presenter_double_flush_and_submit_after_flush() -> None:
     assert len(presenter._pinned_pool) == 0
 
 
-def test_run_cosmos_video_stream_final_wanvae_output_bit_exact() -> None:
+def test_run_wan22_video_stream_final_wanvae_output_bit_exact() -> None:
     torch.manual_seed(99)
-    final_latent = torch.randn((1, 16, 2, 4, 4), dtype=torch.float32)
+    final_latent = torch.randn((1, 48, 3, 2, 2), dtype=torch.float32)
 
-    facade = _DummyFacade(tae=TAEW21Decoder(latent_channels=16).eval(), device=torch.device("cpu"))
+    facade = _DummyFacade(device=torch.device("cpu"))
     baseline_dec = facade.vae.decode(facade.latent_fmt.process_out(final_latent))
     baseline_videos = backend_mod._vae_video_to_pils(baseline_dec)
 
     def _fake_sampler(**kwargs: Any) -> torch.Tensor:
         emit_cb = kwargs["emit_video_preview"]
         emit_cb(final_latent, 0, "noise", 32, 32)
-        emit_cb(final_latent, 1, "vid·tae", 32, 32)
+        emit_cb(final_latent, 1, "x0", 32, 32)
         return final_latent.clone()
 
     emitted: list[dict[str, Any]] = []
     with (
         patch.object(backend_mod, "protect_host_from_oom", return_value=True),
-        patch.object(backend_mod, "sample_cosmos_video_streaming", side_effect=_fake_sampler),
+        patch.object(backend_mod, "sample_wan22_video_streaming", side_effect=_fake_sampler),
     ):
-        actual_videos, done_steps = _run_cosmos_video_stream(
+        actual_videos, done_steps = _run_wan22_video_stream(
             facade=facade,  # type: ignore[arg-type]
             caps={},
             req=_make_req(steps=2, num_frames=9),

@@ -25,6 +25,7 @@ from native_runtime.gguf_loader import (
     load_gguf_tensor_raw,
     read_gguf_header,
 )
+from native_runtime.umt5 import FP8Linear, T5LayerNorm
 from native_runtime.wan22_dit import (
     Wan22TI2VDiT,
     build_wan22_sigmas,
@@ -210,7 +211,7 @@ def test_wan22_vae_helpers_and_sigmas() -> None:
     assert float(sigs[-1]) == 0.0
     assert torch.all(sigs[:-1] > sigs[1:])
 
-    # Wan 2.2 uses 32px spatial stride -> 4x fewer tokens than 16px Cosmos
+    # Wan 2.2 uses 32px spatial stride -> 4x fewer tokens than 16px stride
     assert compute_video_token_count(832, 480, 25, spatial_stride=32) == 7 * (480 // 32) * (832 // 32)
     assert compute_video_token_count(1280, 704, 25, spatial_stride=32) == 7 * 22 * 40
 
@@ -250,3 +251,19 @@ def test_flat_models_root_discovers_wan22_gguf_and_companions(tmp_path: Path, mo
     assert m["default_vae"] == str(flat_root / "wan2.2_vae.safetensors")
     assert [te["name"] for te in assets["text_encoders"]] == ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"]
     assert [v["name"] for v in assets["vaes"]] == ["wan2.2_vae.safetensors"]
+
+
+def test_umt5_fp8_linear_and_layer_norm() -> None:
+    lin = FP8Linear(8, 4)
+    w = torch.randn(4, 8, dtype=torch.float32)
+    lin.weight = torch.nn.Parameter(w.to(torch.float8_e4m3fn), requires_grad=False)
+    lin.register_buffer("scale_weight", torch.tensor(0.5, dtype=torch.float32), persistent=False)
+    x = torch.randn(2, 3, 8, dtype=torch.float32)
+    out = lin(x)
+    ref = torch.nn.functional.linear(x, lin.weight.float() * 0.5)
+    assert torch.allclose(out, ref, atol=1e-5)
+
+    norm = T5LayerNorm(8)
+    y = norm(x)
+    assert y.shape == x.shape
+    assert torch.isfinite(y).all()

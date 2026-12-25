@@ -26,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from native_runtime import backend
-from native_runtime.t5_old import find_oldt5_path
+from native_runtime.umt5 import find_umt5_path
 
 
 def _write_synthetic_safetensors(path: Path, keys: list[str], num_dummy_keys: int = 250) -> None:
@@ -66,8 +66,8 @@ def _build_fixture(root: Path, n_models: int = 100, n_te: int = 20, n_vae: int =
             )
         elif mod == 1:
             _write_synthetic_safetensors(
-                diff_dir / f"cosmos_vid_{i:03d}.safetensors",
-                ["net.x_embedder.proj.1.weight", "net.blocks.0.mlp.layer1.weight"],
+                diff_dir / f"wan22_vid_{i:03d}.safetensors",
+                ["model.diffusion_model.patch_embedding.weight"],
             )
         elif mod == 2:
             _write_synthetic_safetensors(diff_dir / f"krea2_{i:03d}.safetensors", ["krea.blocks.0.weight"])
@@ -78,7 +78,7 @@ def _build_fixture(root: Path, n_models: int = 100, n_te: int = 20, n_vae: int =
 
     for i in range(n_te):
         target_dir = te_dir1 if i < n_te // 2 else te_dir2
-        name = "oldt5_xxl_fp8.safetensors" if i == 0 else ("qwen_3_06b.safetensors" if i == 1 else f"te_{i:02d}.safetensors")
+        name = "umt5_xxl_fp8.safetensors" if i == 0 else ("qwen_3_06b.safetensors" if i == 1 else f"te_{i:02d}.safetensors")
         (target_dir / name).write_bytes(b"te")
 
     for i in range(n_vae):
@@ -112,8 +112,6 @@ def _baseline_discover(model_dirs: list[Path], te_dirs: list[Path], vae_dirs: li
             return None
         if any(k.endswith("llm_adapter.blocks.0.cross_attn.q_proj.weight") for k in keys):
             return "cosmos_image"
-        if any(k.endswith("blocks.0.mlp.layer1.weight") for k in keys):
-            return "cosmos_video"
         return None
 
     seen: set[str] = set()
@@ -129,17 +127,14 @@ def _baseline_discover(model_dirs: list[Path], te_dirs: list[Path], vae_dirs: li
             seen.add(f.name)
             nl = f.name.lower()
             arch = _orig_detect(f)
-            if arch == "cosmos_video" or "cosmos" in nl:
-                find_oldt5_path(te_dirs)
-                _orig_find(vae_dirs, ["wan_2.1_vae", "wan2.1_vae", "wan", "qwen_image_vae", "qwen_image_hdr_vae"])
-            elif arch == "cosmos_image":
+            if arch == "cosmos_image":
                 _orig_find(te_dirs, ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"])
                 _orig_find(vae_dirs, ["qwen_image_vae", "qwen_image_hdr_vae", "wan"])
             elif "krea" in nl:
                 _orig_find(te_dirs, ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"])
                 _orig_find(vae_dirs, ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"])
             elif "wan" in nl:
-                _orig_find(te_dirs, ["umt5", "t5", "qwen"])
+                find_umt5_path(te_dirs)
                 _orig_find(vae_dirs, ["wan", "qwen_image_vae"])
             else:
                 _orig_find(te_dirs, ["qwen", "t5", "clip"])

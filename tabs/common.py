@@ -532,7 +532,7 @@ def is_video_model_meta(meta: dict[str, Any]) -> bool:
     if meta.get("modality") == "image":
         return False
     blob = " ".join(str(meta.get(k, "")).lower() for k in ("id", "name", "family"))
-    return any(tok in blob for tok in ("cosmos", "video", "wan", "t2v", "i2v", "ti2v"))
+    return any(tok in blob for tok in ("video", "wan", "t2v", "i2v", "ti2v"))
 
 
 class _SharedMorphClock:

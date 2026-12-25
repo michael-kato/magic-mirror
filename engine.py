@@ -314,7 +314,7 @@ class GenerateRequest:
     num_frames: int = 17
     fps: int = 16
     seed: int = -1
-    preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae"
+    preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
     scheduler: str = "default"
     variation_mode: str = "seeds"  # "seeds" | "lenses"
@@ -500,6 +500,7 @@ class DiffusionEngine:
             "family": self.family,
             "active_offload": self.active_offload,
             "taesd_loaded": self.taesd is not None,
+            "cpu_decode_default": bool(self.capabilities.get("cpu_decode_default", self.device != "cuda")),
             "loading": self.loading,
             "generating": self.generating,
             "status_message": self.status_message,
@@ -710,6 +711,47 @@ class DiffusionEngine:
         if self.bf16_ok and any(h in mid for h in dit_hints):
             return torch.bfloat16
         return torch.float16
+
+    def unload_model(
+        self,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Unload any active model/pipelines and release PyTorch CUDA/ROCm VRAM cache."""
+        self.cancel()
+        with self._lock:
+            self.sculptor.clear_hooks()
+            if self.pipe is not None and hasattr(self.pipe, "unload"):
+                try:
+                    self.pipe.unload()
+                except Exception:
+                    log_warning("pipe.unload() failed during model unload")
+            for attr in ("pipe", "_img2img_pipe", "_inpaint_pipe", "_i2v_pipe", "taesd"):
+                obj = getattr(self, attr, None)
+                if obj is not None:
+                    del obj
+                    setattr(self, attr, None)
+            self._fallback_rgb_cache.clear()
+            self.taesd_id = None
+            self.model_id = None
+            self.family = None
+            self.text_encoder_path = None
+            self.vae_path = None
+            self.capabilities = {}
+            self.default_scheduler_cls = None
+            self.default_scheduler_config = None
+            gc.collect()
+            if self.device == "cuda" and torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                    if hasattr(torch.cuda, "ipc_collect"):
+                        torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+            self.status_message = "Model unloaded · VRAM freed"
+            st = self.get_status()
+            if emit:
+                emit({"type": "status", "message": self.status_message, "status": st})
+            return st
 
     def load_model(
         self,
@@ -1165,7 +1207,7 @@ class DiffusionEngine:
         prev_h = max(32, int(round(height * scale)))
 
         mode = decoder_mode
-        if mode == "taesd":
+        if mode in ("taesd", "tiny_cpu"):
             mode = "latent_rgb"
 
         vae = getattr(active_pipe, "vae", None)
@@ -1230,6 +1272,8 @@ class DiffusionEngine:
             return _tensor_to_pils(rgb)
 
         mode = decoder_mode
+        if mode == "tiny_cpu":
+            mode = "latent_rgb"
         if mode == "taesd" and self.taesd is None:
             mode = "latent_rgb"
 

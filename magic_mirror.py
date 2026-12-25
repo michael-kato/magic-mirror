@@ -624,9 +624,16 @@ class MagicMirrorWindow(QMainWindow):
         self.pill_health = QPushButton("🛡 Guard Active ▾")
         self.pill_health.setObjectName("GuardPillBtn")
         self.pill_health.setToolTip(
-            "Click to open System Guard & Diagnostics (live VRAM/RAM reserves, cache stats, and engine status)"
+            "Click to open VRAM Manager & System Guard (evict GPU programs, VRAM/RAM reserves, diagnostics)"
         )
         self.pill_health.clicked.connect(self._show_guard_dialog)
+
+        self.btn_evict_vram = QPushButton("🧹 Free VRAM")
+        self.btn_evict_vram.setObjectName("GhostBtn")
+        self.btn_evict_vram.setToolTip(
+            "Inspect programs holding GPU VRAM, unload Magic Mirror's model, or evict other GPU apps"
+        )
+        self.btn_evict_vram.clicked.connect(self._show_guard_dialog)
 
         self.pill_status = QLabel("Local-only · Ready")
         self.pill_status.setObjectName("StatusPill")
@@ -647,6 +654,7 @@ class MagicMirrorWindow(QMainWindow):
         tl.addSpacing(12)
         tl.addWidget(self.lbl_active_model, 1)
         tl.addWidget(self.pill_health)
+        tl.addWidget(self.btn_evict_vram)
         tl.addWidget(self.pill_status)
         tl.addWidget(self.btn_help)
         root.addWidget(top)
@@ -874,8 +882,29 @@ class MagicMirrorWindow(QMainWindow):
     def _show_shortcuts_dialog(self) -> None:
         self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT)
 
+    def _unload_current_model(self) -> dict[str, Any] | None:
+        if self._busy:
+            self._cancel_active()
+            if getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
+                raise RuntimeError("A generation or model load is still winding down. Wait a moment and try again.")
+        st = self.engine.unload_model()
+        self.lbl_active_model.setText("No model loaded yet")
+        self._refresh_hw_pill()
+        return st
+
+    def _on_vram_evicted(self, summary: str) -> None:
+        self._refresh_hw_pill()
+        if summary:
+            self._show_toast(f"🧹 {summary}", duration_ms=4200)
+
     def _show_guard_dialog(self) -> None:
-        dlg = SystemGuardDialog(self.engine, self.guard, parent=self)
+        dlg = SystemGuardDialog(
+            self.engine,
+            self.guard,
+            parent=self,
+            unload_model_cb=self._unload_current_model,
+        )
+        dlg.vram_changed.connect(self._on_vram_evicted)
         self._guard_dialog = dlg
         try:
             dlg.exec()
@@ -900,12 +929,19 @@ class MagicMirrorWindow(QMainWindow):
             self.pill_health.setStyleSheet(
                 "background-color:#381620; border:1px solid #ef5369; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffd0d7; font-weight:700;"
             )
+            self.btn_evict_vram.setStyleSheet(
+                "background-color:#381620; border:1px solid #ef5369; color:#ffd0d7; font-weight:700;"
+            )
         elif snap.health == "warn":
             self.pill_health.setStyleSheet(
                 "background-color:#2f2414; border:1px solid #e6a84c; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffe2a8; font-weight:600;"
             )
+            self.btn_evict_vram.setStyleSheet(
+                "background-color:#2f2414; border:1px solid #e6a84c; color:#ffe2a8; font-weight:600;"
+            )
         else:
             self.pill_health.setStyleSheet("")
+            self.btn_evict_vram.setStyleSheet("")
         if self._guard_dialog is not None:
             self._guard_dialog.update_telemetry(snap)
 

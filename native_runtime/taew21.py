@@ -158,7 +158,7 @@ class TAEW21Decoder(nn.Module):
     @torch.inference_mode()
     def decode_video(self, z_5d: torch.Tensor) -> torch.Tensor:
         """
-        Fast parallel multi-frame video decode for Wan2.1 / Cosmos-Predict2 latents.
+        Fast parallel multi-frame video decode for Wan2.1 latents.
         Input:  (B, 16, T_lat, H, W) in process_in space.
         Output: (B, 4*T_lat - 3, 3, 8*H, 8*W) RGB in [0, 1].
         """

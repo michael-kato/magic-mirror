@@ -270,8 +270,9 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_fast_dec = QComboBox()
         self.combo_fast_dec.addItem("Fast RGB Stream", "latent_rgb")
+        self.combo_fast_dec.addItem("Tiny CPU (No GPU)", "tiny_cpu")
         self.combo_fast_dec.addItem("Full VAE (Slower)", "vae")
-        self.combo_fast_dec.setFixedWidth(142)
+        self.combo_fast_dec.setFixedWidth(148)
         self.combo_fast_dec.currentIndexChanged.connect(self._on_fast_dec_changed)
 
         sl_row.addWidget(self.lbl_steps_val)
@@ -436,6 +437,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_decoder = QComboBox()
         self.combo_decoder.addItem("Fast Preview (Latent RGB)", "latent_rgb")
+        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
         self.combo_decoder.addItem("Crisp Preview (TAESD)", "taesd")
         self.combo_decoder.addItem("Full VAE (Exact)", "vae")
 
@@ -1039,6 +1041,20 @@ class ImageGenTab(BaseWorkspaceTab):
                 self.combo_fast_dec.setCurrentIndex(i)
                 self.combo_fast_dec.blockSignals(False)
                 break
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Auto-select Tiny CPU decode on GPU-less devices unless the user saved a model override."""
+        if not status.get("cpu_decode_default"):
+            return
+        mid = str(status.get("model_id") or self.selected_model_id() or "")
+        if mid and mid in self._model_settings and "decoder" in self._model_settings[mid]:
+            return
+        for combo in (self.combo_decoder, self.combo_fast_dec):
+            idx = combo.findData("tiny_cpu")
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
 
     def _rebuild_tiles(self, grid: int, ab_mode: bool = False) -> None:
         while self.tile_grid.count():
