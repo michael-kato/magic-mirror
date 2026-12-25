@@ -64,6 +64,8 @@ _OP_TITLES: dict[str, str] = {
     "load_lora": "Couldn't load Negative LoRA",
     "export_video": "Video export failed",
     "generate_comic": "Comic panel run paused",
+    "scan_xray_2d": "2D Brain X-Ray failed",
+    "decode_dictionary": "Model Dictionary decode failed",
     "probe_activations": "Prompt activation probe failed",
     "open_image": "Couldn't open image file",
     "save_image": "Couldn't save image file",

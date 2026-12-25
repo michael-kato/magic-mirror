@@ -1028,3 +1028,23 @@ class BaseWorkspaceTab(QWidget):
 
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
+
+    def trigger_primary_action(self) -> bool:
+        """Run this tab's primary Ctrl+Return action (e.g. generate or search). Returns True if handled."""
+        return False
+
+    def trigger_next_seed(self) -> bool:
+        """Run this tab's Ctrl+R next-seed action. Returns True if handled."""
+        return False
+
+    def trigger_save(self) -> bool:
+        """Run this tab's Ctrl+S save/export action. Returns True if handled."""
+        return False
+
+    def focus_search(self) -> bool:
+        """Focus this tab's search input for Ctrl+F. Returns True if handled."""
+        return False
+
+    def prompt_redaction_texts(self) -> list[str]:
+        """Return active prompt strings (>= 3 chars) to redact from copied diagnostic reports."""
+        return []

@@ -980,11 +980,32 @@ class ImageGenTab(BaseWorkspaceTab):
     def trigger_generate(self) -> None:
         self._on_generate_clicked()
 
+    def trigger_primary_action(self) -> bool:
+        self.trigger_generate()
+        return True
+
     def trigger_compare(self) -> None:
         self._on_compare_clicked()
 
     def trigger_next_seeds(self) -> None:
         self._on_next_seeds()
+
+    def trigger_next_seed(self) -> bool:
+        self.trigger_next_seeds()
+        return True
+
+    def trigger_save(self) -> bool:
+        self.save_png()
+        return True
+
+    def prompt_redaction_texts(self) -> list[str]:
+        texts: list[str] = []
+        for widget in (getattr(self, "edit_prompt", None), getattr(self, "edit_neg", None)):
+            if widget is not None and hasattr(widget, "text"):
+                txt = str(widget.text() or "").strip()
+                if len(txt) >= 3:
+                    texts.append(txt)
+        return texts
 
     def apply_preset_index(self, idx: int) -> None:
         if 0 <= idx < len(self._WORKFLOW_PRESETS):

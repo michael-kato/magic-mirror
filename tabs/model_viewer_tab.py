@@ -1144,6 +1144,15 @@ class ModelViewerTab(BaseWorkspaceTab):
     def _on_search_typed(self, text: str) -> None:
         self.canvas.set_search_text(text)
 
+    def trigger_primary_action(self) -> bool:
+        self._on_search_submit()
+        return True
+
+    def focus_search(self) -> bool:
+        self.edit_search.setFocus()
+        self.edit_search.selectAll()
+        return True
+
     def _on_search_submit(self) -> None:
         q = self.edit_search.text().strip()
         mode = str(self.combo_heat_mode.currentData() or "combined")

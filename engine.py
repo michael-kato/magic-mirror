@@ -593,6 +593,84 @@ class DiffusionEngine:
             except Exception:
                 pass
 
+    def resolve_spatial_stride(self, model_id: str | None = None, *, is_video: bool = False) -> int:
+        """Return the latent spatial stride (16 or 32) for preflight token/memory checks."""
+        caps = getattr(self, "capabilities", None) or {}
+        stride = int(caps.get("spatial_stride", 16))
+        if is_video and stride == 16:
+            mid = str(model_id or self.model_id or "").lower()
+            if "wan2.2" in mid or "ti2v" in mid:
+                return 32
+        return stride
+
+    def generate_comic(
+        self,
+        kw: dict[str, Any],
+        *,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[Image.Image]:
+        """Generate consistent multi-panel comic sheets with engine-owned cancellation and final decoder selection."""
+        from types import SimpleNamespace
+
+        from native_runtime.backend import _get_facade_cpu_decoder, _resolve_native_cpu_decode
+        from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
+
+        self._cancel_event.clear()
+        pipe = getattr(self, "pipe", None)
+        if pipe is None:
+            raise RuntimeError("Load a native Cosmos Image model first.")
+        if getattr(pipe, "is_hosted", False):
+            raise RuntimeError(
+                "Comic & Sheet requires a local native Cosmos Image model and cannot run on a remote hosted model."
+            )
+
+        preview_decoder = kw.get("preview_decoder")
+        run_meta: dict[str, Any] = {}
+        self.generating = True
+        try:
+            final_pils = run_consistent_cosmos_panels(
+                pipe,
+                config=ConsistentPanelConfig(
+                    panel_prompts=tuple(kw["panel_prompts"]),
+                    character_prompt=str(kw.get("character_prompt", "")),
+                    negative_prompt=str(kw.get("negative_prompt", "")),
+                    seeds=tuple(kw["seeds"]),
+                    width=int(kw.get("width", 512)),
+                    height=int(kw.get("height", 512)),
+                    steps=int(kw.get("steps", 16)),
+                    cfg=float(kw.get("cfg", 4.5)),
+                    consistency=float(kw.get("consistency", 0.65)),
+                    style=str(kw.get("style", "concat_rope")),
+                    chunk_size=2,
+                    run_id=str(kw.get("run_id", "comic")),
+                ),
+                reference_pil=kw.get("reference_pil"),
+                preview_decoder=preview_decoder,
+                result_meta=run_meta,
+                cancel_event=self._cancel_event,
+                emit=emit,
+            )
+            if final_pils and not self._cancel_event.is_set() and emit is not None:
+                if "decoder" in run_meta:
+                    final_decoder = str(run_meta["decoder"])
+                elif _resolve_native_cpu_decode(pipe, SimpleNamespace(preview_decoder=preview_decoder)):
+                    final_decoder = _get_facade_cpu_decoder(pipe, family="wan21").active_tier_name
+                else:
+                    final_decoder = "vae"
+                emit({
+                    "type": "step",
+                    "run_id": str(kw.get("run_id", "comic")),
+                    "step": int(kw.get("steps", 16)),
+                    "total_steps": int(kw.get("steps", 16)),
+                    "stage": "final",
+                    "decoder": final_decoder,
+                    "step_ms": 0,
+                    "pil_images": final_pils,
+                })
+            return final_pils
+        finally:
+            self.generating = False
+
     def _infer_family(self, pipe: Any, model_id: str) -> tuple[str, str | None, bool]:
         cls_name = pipe.__class__.__name__.lower()
         mid = model_id.lower()

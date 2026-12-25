@@ -369,6 +369,10 @@ class SculptTab(BaseWorkspaceTab):
         self.engine.sculptor.global_lora_scale = val / 100.0
         self.lbl_scale.setText(f"Global Erase Strength: {val}%")
 
+    def trigger_save(self) -> bool:
+        self._on_save_clicked()
+        return True
+
     def _on_save_clicked(self) -> None:
         model_stem = Path(str(getattr(self.engine, "model_id", "") or "")).stem
         rules = getattr(getattr(self.engine, "sculptor", None), "rules", None) or []
