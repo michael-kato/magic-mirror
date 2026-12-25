@@ -34,3 +34,8 @@ torchvision = { index = "pytorch-rocm", marker = "sys_platform == 'linux'" }
 [[tool.uv.index]]
 name = "pytorch-rocm"
 url = "https://download.pytorch.org/whl/rocm6.4"
+
+[tool.pytest.ini_options]
+filterwarnings = [
+    "default",
+]
