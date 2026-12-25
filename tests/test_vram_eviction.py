@@ -12,7 +12,7 @@ from typing import Any
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEventLoop, Qt
 from PySide6.QtWidgets import QApplication, QPushButton
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -300,6 +300,13 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
         fake_engine.model_id = None
         return {"model_id": None}
 
+    def _wait_until(predicate: Any, timeout_s: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while not predicate():
+            if time.monotonic() >= deadline:
+                raise AssertionError("Timed out waiting for async SystemGuardDialog update")
+            app.processEvents(QEventLoop.ProcessEventsFlag.WaitForMoreEvents, 10)
+
     dlg = SystemGuardDialog(
         fake_engine,
         guard,
@@ -309,16 +316,19 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
         confirm_evict=False,
     )
     try:
+        _wait_until(lambda: dlg.tbl_vram_procs.rowCount() == 3 and dlg.btn_refresh_vram.isEnabled())
         assert dlg.tbl_vram_procs.rowCount() == 3
         # Protected row checkbox must not be checkable/enabled
         assert dlg.tbl_vram_procs.item(2, 0).flags() == Qt.ItemFlag.NoItemFlags
         # Evictable row checkbox is enabled; select it and click Evict Selected
         dlg.tbl_vram_procs.item(0, 0).setCheckState(Qt.CheckState.Checked)
         dlg.btn_evict_selected.click()
+        _wait_until(lambda: evicted_pids == [7001] and dlg.btn_evict_selected.isEnabled())
         assert evicted_pids == [7001]
 
         # Clicking Unload Mirror Model calls unload callback
         dlg.btn_unload_mirror.click()
         assert unloaded_mirror["called"] is True
+        _wait_until(lambda: dlg.btn_refresh_vram.isEnabled() and dlg.btn_refresh_stats.isEnabled())
     finally:
         dlg.close()
