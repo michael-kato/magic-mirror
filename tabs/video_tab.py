@@ -491,6 +491,13 @@ class VideoGenTab(BaseWorkspaceTab):
             return self.edit_custom_model.text().strip()
         return data
 
+    def select_model_by_id(self, model_id: str) -> bool:
+        idx = self.combo_model.findData(model_id)
+        if idx >= 0:
+            self.combo_model.setCurrentIndex(idx)
+            return True
+        return False
+
     def allow_online_download(self) -> bool:
         if not self.chk_online_presets.isChecked():
             return False

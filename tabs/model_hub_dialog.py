@@ -1,0 +1,614 @@
+"""Model Hub & Downloader Dialog — Free no-sign-up downloads and hosting site links."""
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from model_hub import (
+    CURATED_FREE_MODELS,
+    MODEL_HOSTING_SITES,
+    DownloadCancelledError,
+    DownloadTarget,
+    default_models_dir,
+    execute_download,
+    normalize_download_target,
+)
+from tabs.common import MAGIC_MIRROR_STYLE
+
+
+class _ModelDownloadThread(QThread):
+    """Background worker thread streaming anonymous model downloads off the UI thread."""
+
+    progress = Signal(int, str)       # (percent 0..100 or -1 indeterminate, status text)
+    finished_ok = Signal(str)         # local saved file or folder path
+    failed = Signal(str)              # plain-language error message
+    cancelled = Signal()
+
+    def __init__(
+        self,
+        target: DownloadTarget,
+        dest_dir: Path,
+        *,
+        allow_patterns: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._target = target
+        self._dest_dir = Path(dest_dir)
+        self._allow_patterns = allow_patterns
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            def _on_prog(done: int, total: int, msg: str) -> None:
+                if total > 0:
+                    pct = max(0, min(100, int(round(done * 100 / total))))
+                else:
+                    pct = -1
+                self.progress.emit(pct, msg)
+
+            saved = execute_download(
+                self._target,
+                self._dest_dir,
+                allow_patterns=self._allow_patterns,
+                cancel_event=self._cancel_event,
+                progress_cb=_on_prog,
+            )
+            self.finished_ok.emit(str(saved))
+        except DownloadCancelledError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ModelHubDialog(QDialog):
+    """In-app free model downloader & directory of no-sign-up model hosting sites."""
+
+    TAB_QUICK_DOWNLOAD = 0
+    TAB_URL_DOWNLOAD = 1
+    TAB_SITES = 2
+
+    models_changed = Signal(str)        # emitted with newly downloaded path (or "" on manual rescan)
+    use_hosted_requested = Signal(str)  # emitted with hosted model ID (e.g. "hosted:pollinations:flux")
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        initial_tab: int = TAB_QUICK_DOWNLOAD,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Get Free Models & Hosting Links — Magic Mirror")
+        self.resize(860, 660)
+        self.setMinimumSize(720, 520)
+        self.setStyleSheet(MAGIC_MIRROR_STYLE)
+
+        self._dest_root: Path = default_models_dir()
+        self._dl_thread: _ModelDownloadThread | None = None
+        self._dl_buttons: list[QPushButton] = []
+        self._catalog_filter: str = "all"
+
+        self._build_ui()
+        if 0 <= initial_tab < self.tabs.count():
+            self.tabs.setCurrentIndex(initial_tab)
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # Header + Instant Free Hosted Cloud shortcut
+        hdr = QFrame()
+        hdr.setObjectName("TopBar")
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(14, 10, 14, 10)
+        hl.setSpacing(10)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        lbl_title = QLabel("⬇ Get Free Models & Free Hosted Cloud")
+        lbl_title.setObjectName("CardTitle")
+        lbl_sub = QLabel(
+            "100% free & no sign-up required. Download open weights into ~/models for offline use, "
+            "or try a free hosted model right now."
+        )
+        lbl_sub.setObjectName("CardSub")
+        lbl_sub.setWordWrap(True)
+        title_col.addWidget(lbl_title)
+        title_col.addWidget(lbl_sub)
+
+        self.btn_try_hosted = QPushButton("☁ Use Free Hosted Model")
+        self.btn_try_hosted.setObjectName("TealBtn")
+        self.btn_try_hosted.setToolTip("Start generating immediately with Pollinations Flux (free, no sign-up)")
+        self.btn_try_hosted.clicked.connect(self._on_use_hosted_clicked)
+
+        hl.addLayout(title_col, 1)
+        hl.addWidget(self.btn_try_hosted)
+        root.addWidget(hdr)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("MainTabs")
+        self.tabs.addTab(self._build_quick_download_tab(), "📦 Quick Download (Free)")
+        self.tabs.addTab(self._build_url_download_tab(), "🔗 Paste URL / Repo ID")
+        self.tabs.addTab(self._build_sites_tab(), "🌐 Free Hosting Sites")
+        root.addWidget(self.tabs, 1)
+
+        # Download Progress & Action Footer
+        footer = QFrame()
+        footer.setObjectName("BottomBar")
+        fl = QVBoxLayout(footer)
+        fl.setContentsMargins(12, 8, 12, 8)
+        fl.setSpacing(6)
+
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
+        self.lbl_dl_status = QLabel(f"Models folder: {self._dest_root}")
+        self.lbl_dl_status.setObjectName("MutedText")
+        self.lbl_dl_status.setWordWrap(True)
+
+        self.btn_cancel_dl = QPushButton("Cancel Download")
+        self.btn_cancel_dl.setObjectName("StopBtn")
+        self.btn_cancel_dl.setVisible(False)
+        self.btn_cancel_dl.clicked.connect(self._on_cancel_download)
+
+        self.btn_open_folder = QPushButton("📂 Open Models Folder")
+        self.btn_open_folder.setObjectName("GhostBtn")
+        self.btn_open_folder.clicked.connect(self._on_open_models_folder)
+
+        self.btn_rescan = QPushButton("🔄 Rescan Local")
+        self.btn_rescan.setObjectName("GhostBtn")
+        self.btn_rescan.clicked.connect(self._on_rescan_clicked)
+
+        self.btn_close = QPushButton("Close")
+        self.btn_close.setObjectName("GhostBtn")
+        self.btn_close.clicked.connect(self.accept)
+
+        prog_row.addWidget(self.lbl_dl_status, 1)
+        prog_row.addWidget(self.btn_cancel_dl)
+        prog_row.addWidget(self.btn_open_folder)
+        prog_row.addWidget(self.btn_rescan)
+        prog_row.addWidget(self.btn_close)
+        fl.addLayout(prog_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(10)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setVisible(False)
+        fl.addWidget(self.progress_bar)
+
+        root.addWidget(footer)
+
+    # ------------------------------------------------------------------
+    # Tab 1: Quick Download Curated Un-Gated Models
+    # ------------------------------------------------------------------
+
+    def _build_quick_download_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(6, 8, 6, 4)
+        lay.setSpacing(8)
+
+        # Filter + Destination folder bar
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+
+        self._filter_btns: dict[str, QPushButton] = {}
+        for key, label in (("all", "All Models"), ("image", "🖼 Image"), ("video", "🎬 Video")):
+            btn = QPushButton(label)
+            btn.setObjectName("ChipBtn")
+            btn.setCheckable(True)
+            btn.setChecked(key == "all")
+            btn.clicked.connect(lambda _c=False, k=key: self._set_catalog_filter(k))
+            self._filter_btns[key] = btn
+            top_row.addWidget(btn)
+
+        top_row.addStretch(1)
+        lbl_dest = QLabel("Save to:")
+        lbl_dest.setObjectName("MutedText")
+        self.edit_dest_dir = QLineEdit(str(self._dest_root))
+        self.edit_dest_dir.setReadOnly(True)
+        self.edit_dest_dir.setMinimumWidth(220)
+        btn_pick_dest = QPushButton("Change…")
+        btn_pick_dest.setObjectName("GhostBtn")
+        btn_pick_dest.clicked.connect(self._on_pick_dest_dir)
+
+        top_row.addWidget(lbl_dest)
+        top_row.addWidget(self.edit_dest_dir)
+        top_row.addWidget(btn_pick_dest)
+        lay.addLayout(top_row)
+
+        self._catalog_scroll = QScrollArea()
+        self._catalog_scroll.setWidgetResizable(True)
+        self._catalog_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._catalog_box = QWidget()
+        self._catalog_lay = QVBoxLayout(self._catalog_box)
+        self._catalog_lay.setContentsMargins(2, 2, 6, 2)
+        self._catalog_lay.setSpacing(8)
+        self._catalog_scroll.setWidget(self._catalog_box)
+        lay.addWidget(self._catalog_scroll, 1)
+
+        self._rebuild_catalog_cards()
+        return page
+
+    def _set_catalog_filter(self, key: str) -> None:
+        self._catalog_filter = key
+        for k, b in self._filter_btns.items():
+            b.blockSignals(True)
+            b.setChecked(k == key)
+            b.blockSignals(False)
+        self._rebuild_catalog_cards()
+
+    def _rebuild_catalog_cards(self) -> None:
+        while self._catalog_lay.count():
+            item = self._catalog_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._dl_buttons = [b for b in self._dl_buttons if b is self.btn_url_download] if hasattr(self, "btn_url_download") else []
+
+        busy = self._dl_thread is not None and self._dl_thread.isRunning()
+        for entry in CURATED_FREE_MODELS:
+            if self._catalog_filter != "all" and entry.get("modality") != self._catalog_filter:
+                continue
+            card = QFrame()
+            card.setObjectName("MetaCard")
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(10)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(3)
+
+            mod_icon = "🎬" if entry.get("modality") == "video" else "🖼"
+            name_lbl = QLabel(f"{mod_icon} {entry['name']}")
+            name_lbl.setObjectName("CardTitle")
+
+            meta_lbl = QLabel(
+                f"{entry.get('host', 'Hugging Face')} · {entry.get('size_label', '')} · Free · No Sign-Up"
+            )
+            meta_lbl.setObjectName("MutedText")
+
+            desc_lbl = QLabel(str(entry.get("description") or ""))
+            desc_lbl.setObjectName("CardSub")
+            desc_lbl.setWordWrap(True)
+
+            info_col.addWidget(name_lbl)
+            info_col.addWidget(meta_lbl)
+            info_col.addWidget(desc_lbl)
+
+            btn_col = QVBoxLayout()
+            btn_col.setSpacing(6)
+            btn_dl = QPushButton("⬇ Download")
+            btn_dl.setObjectName("PrimaryBtn")
+            btn_dl.setMinimumWidth(116)
+            btn_dl.setEnabled(not busy)
+            btn_dl.clicked.connect(lambda _c=False, e=entry: self._start_curated_download(e))
+            self._dl_buttons.append(btn_dl)
+
+            btn_open = QPushButton("Open Page ↗")
+            btn_open.setObjectName("GhostBtn")
+            btn_open.setMinimumWidth(116)
+            btn_open.clicked.connect(lambda _c=False, u=str(entry.get("page_url", "")): self._open_url(u))
+
+            btn_col.addWidget(btn_dl)
+            btn_col.addWidget(btn_open)
+            btn_col.addStretch(1)
+
+            cl.addLayout(info_col, 1)
+            cl.addLayout(btn_col)
+            self._catalog_lay.addWidget(card)
+
+        self._catalog_lay.addStretch(1)
+
+    # ------------------------------------------------------------------
+    # Tab 2: Paste Any URL or Hugging Face Repo ID
+    # ------------------------------------------------------------------
+
+    def _build_url_download_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 12, 10, 8)
+        lay.setSpacing(10)
+
+        intro = QLabel(
+            "Paste a Hugging Face repo ID (e.g. <code>stabilityai/sd-turbo</code>), a Hugging Face "
+            "<code>/blob/</code> or <code>/resolve/</code> file link, a ModelScope link, or any direct "
+            "public <code>.safetensors</code> / <code>.ckpt</code> / <code>.gguf</code> download URL "
+            "(Civitai, OpenModelDB, GitHub Releases, etc.). No account or API token required."
+        )
+        intro.setObjectName("CardSub")
+        intro.setTextFormat(Qt.TextFormat.RichText)
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        card = QFrame()
+        card.setObjectName("MetaCard")
+        fl = QVBoxLayout(card)
+        fl.setContentsMargins(14, 12, 14, 12)
+        fl.setSpacing(8)
+
+        lbl_url = QLabel("Model URL or Hugging Face Repo ID")
+        lbl_url.setObjectName("SectionTitle")
+        self.edit_url_input = QLineEdit()
+        self.edit_url_input.setPlaceholderText(
+            "e.g. stabilityai/sd-turbo  or  https://huggingface.co/.../resolve/main/model.safetensors"
+        )
+        self.edit_url_input.textChanged.connect(self._update_url_preview)
+
+        lbl_file = QLabel("Optional File Path inside Repo (leave blank to download full Diffusers repo or direct URL)")
+        lbl_file.setObjectName("MutedText")
+        self.edit_url_filename = QLineEdit()
+        self.edit_url_filename.setPlaceholderText("Optional: e.g. sd_xl_turbo_1.0_fp16.safetensors")
+        self.edit_url_filename.textChanged.connect(self._update_url_preview)
+
+        dest_row = QHBoxLayout()
+        dest_row.setSpacing(8)
+        lbl_sub = QLabel("Destination Subfolder")
+        lbl_sub.setObjectName("MutedText")
+        self.combo_url_subdir = QComboBox()
+        self.combo_url_subdir.addItem("~/models  (Diffusers repos & general models)", "")
+        self.combo_url_subdir.addItem("~/models/checkpoints  (SD 1.5 / SDXL checkpoints)", "checkpoints")
+        self.combo_url_subdir.addItem("~/models/diffusion_models  (Cosmos / Wan / Flux DiTs)", "diffusion_models")
+        self.combo_url_subdir.addItem("~/models/text_encoders  (Qwen / UMT5 / CLIP)", "text_encoders")
+        self.combo_url_subdir.addItem("~/models/vae  (VAE files)", "vae")
+        dest_row.addWidget(lbl_sub)
+        dest_row.addWidget(self.combo_url_subdir, 1)
+
+        self.lbl_url_preview = QLabel("Paste a URL or repo ID above to preview the resolved download target.")
+        self.lbl_url_preview.setObjectName("MutedText")
+        self.lbl_url_preview.setWordWrap(True)
+
+        action_row = QHBoxLayout()
+        action_row.addStretch(1)
+        self.btn_url_download = QPushButton("⬇ Download to Local Models")
+        self.btn_url_download.setObjectName("PrimaryBtn")
+        self.btn_url_download.clicked.connect(self._start_url_download)
+        self._dl_buttons.append(self.btn_url_download)
+        action_row.addWidget(self.btn_url_download)
+
+        fl.addWidget(lbl_url)
+        fl.addWidget(self.edit_url_input)
+        fl.addWidget(lbl_file)
+        fl.addWidget(self.edit_url_filename)
+        fl.addLayout(dest_row)
+        fl.addWidget(self.lbl_url_preview)
+        fl.addLayout(action_row)
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return page
+
+    def _update_url_preview(self) -> None:
+        raw = self.edit_url_input.text().strip()
+        if not raw:
+            self.lbl_url_preview.setText("Paste a URL or repo ID above to preview the resolved download target.")
+            return
+        try:
+            target = normalize_download_target(raw, self.edit_url_filename.text())
+            kind_lbl = "Diffusers repo (anonymous)" if target.kind == "hf_repo" else "Direct file download"
+            self.lbl_url_preview.setText(
+                f"✓ {target.host} · {kind_lbl} → saves as '{target.suggested_name}'"
+            )
+        except ValueError as exc:
+            self.lbl_url_preview.setText(f"⚠ {exc}")
+
+    # ------------------------------------------------------------------
+    # Tab 3: Free Model Hosting Sites Directory (External Links)
+    # ------------------------------------------------------------------
+
+    def _build_sites_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(6, 8, 6, 4)
+        lay.setSpacing(8)
+
+        note = QLabel(
+            "Browse open-weight image and video models on these free platforms (no sign-up required for "
+            "public models). Drop any downloaded .safetensors/.ckpt/.gguf file into ~/models and click Rescan."
+        )
+        note.setObjectName("CardSub")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(2, 2, 6, 2)
+        bl.setSpacing(8)
+
+        for site in MODEL_HOSTING_SITES:
+            card = QFrame()
+            card.setObjectName("MetaCard")
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(10)
+
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            t_lbl = QLabel(site["name"])
+            t_lbl.setObjectName("CardTitle")
+            tag_lbl = QLabel(f"{site['tag']}  ·  {site['url']}")
+            tag_lbl.setObjectName("MutedText")
+            d_lbl = QLabel(site["description"])
+            d_lbl.setObjectName("CardSub")
+            d_lbl.setWordWrap(True)
+            col.addWidget(t_lbl)
+            col.addWidget(tag_lbl)
+            col.addWidget(d_lbl)
+
+            btns = QVBoxLayout()
+            btns.setSpacing(5)
+            btn_open = QPushButton("Open Site ↗")
+            btn_open.setObjectName("TealBtn")
+            btn_open.setMinimumWidth(104)
+            btn_open.clicked.connect(lambda _c=False, u=site["url"]: self._open_url(u))
+            btn_copy = QPushButton("Copy Link")
+            btn_copy.setObjectName("GhostBtn")
+            btn_copy.setMinimumWidth(104)
+            btn_copy.clicked.connect(lambda _c=False, u=site["url"]: self._copy_url(u))
+            btns.addWidget(btn_open)
+            btns.addWidget(btn_copy)
+            btns.addStretch(1)
+
+            cl.addLayout(col, 1)
+            cl.addLayout(btns)
+            bl.addWidget(card)
+
+        bl.addStretch(1)
+        scroll.setWidget(box)
+        lay.addWidget(scroll, 1)
+        return page
+
+    # ------------------------------------------------------------------
+    # Download Orchestration & Actions
+    # ------------------------------------------------------------------
+
+    def _set_downloading(self, active: bool) -> None:
+        for b in self._dl_buttons:
+            try:
+                b.setEnabled(not active)
+            except RuntimeError:
+                pass
+        self.btn_cancel_dl.setVisible(active)
+        self.progress_bar.setVisible(active)
+        if active:
+            self.progress_bar.setRange(0, 0)  # indeterminate until bytes arrive
+
+    def _start_curated_download(self, entry: dict[str, Any]) -> None:
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            return
+        subdir = str(entry.get("dest_subdir") or "").strip()
+        dest_dir = self._dest_root / subdir if subdir else self._dest_root
+        if entry["kind"] == "hf_repo":
+            target = DownloadTarget(
+                kind="hf_repo",
+                source=str(entry["id"]),
+                suggested_name=str(entry.get("folder_name") or entry["id"].split("/")[-1]),
+                host=str(entry.get("host") or "Hugging Face"),
+            )
+        else:
+            target = DownloadTarget(
+                kind="file_url",
+                source=str(entry["url"]),
+                suggested_name=str(entry.get("filename") or "model.safetensors"),
+                host=str(entry.get("host") or "Direct URL"),
+            )
+        self._launch_download(target, dest_dir, allow_patterns=entry.get("allow_patterns"))
+
+    def _start_url_download(self) -> None:
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            return
+        try:
+            target = normalize_download_target(self.edit_url_input.text(), self.edit_url_filename.text())
+        except ValueError as exc:
+            self.lbl_dl_status.setText(f"⚠ {exc}")
+            return
+        subdir = str(self.combo_url_subdir.currentData() or "").strip()
+        dest_dir = self._dest_root / subdir if subdir else self._dest_root
+        self._launch_download(target, dest_dir)
+
+    def _launch_download(
+        self,
+        target: DownloadTarget,
+        dest_dir: Path,
+        *,
+        allow_patterns: list[str] | None = None,
+    ) -> None:
+        self._set_downloading(True)
+        self.lbl_dl_status.setText(f"Starting download from {target.host} (no sign-up)…")
+        th = _ModelDownloadThread(target, dest_dir, allow_patterns=allow_patterns, parent=self)
+        th.progress.connect(self._on_dl_progress)
+        th.finished_ok.connect(self._on_dl_finished)
+        th.failed.connect(self._on_dl_failed)
+        th.cancelled.connect(self._on_dl_cancelled)
+        self._dl_thread = th
+        th.start()
+
+    def _on_dl_progress(self, pct: int, msg: str) -> None:
+        if pct < 0:
+            if self.progress_bar.maximum() != 0:
+                self.progress_bar.setRange(0, 0)
+        else:
+            if self.progress_bar.maximum() != 100:
+                self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(pct)
+        self.lbl_dl_status.setText(msg)
+
+    def _on_dl_finished(self, saved_path: str) -> None:
+        self._set_downloading(False)
+        self.lbl_dl_status.setText(f"✓ Downloaded and ready offline: {saved_path}")
+        self.models_changed.emit(saved_path)
+
+    def _on_dl_failed(self, err: str) -> None:
+        self._set_downloading(False)
+        self.lbl_dl_status.setText(f"⚠ Download failed: {err}")
+
+    def _on_dl_cancelled(self) -> None:
+        self._set_downloading(False)
+        self.lbl_dl_status.setText("Download cancelled.")
+
+    def _on_cancel_download(self) -> None:
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            self._dl_thread.cancel()
+            self.lbl_dl_status.setText("Cancelling download…")
+
+    def _on_pick_dest_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Models Folder", str(self._dest_root))
+        if chosen:
+            self._dest_root = Path(chosen)
+            self.edit_dest_dir.setText(str(self._dest_root))
+            self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
+
+    def _on_open_models_folder(self) -> None:
+        self._dest_root.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._dest_root)))
+
+    def _on_rescan_clicked(self) -> None:
+        self.models_changed.emit("")
+        self.lbl_dl_status.setText("Rescanned local model folders.")
+
+    def _on_use_hosted_clicked(self) -> None:
+        self.use_hosted_requested.emit("hosted:pollinations:flux")
+        self.accept()
+
+    def _open_url(self, url: str) -> None:
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _copy_url(self, url: str) -> None:
+        if url:
+            QApplication.clipboard().setText(url)
+            self.lbl_dl_status.setText(f"Copied link: {url}")
+
+    def closeEvent(self, event: Any) -> None:
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            self._dl_thread.cancel()
+            self._dl_thread.wait(2000)
+        super().closeEvent(event)

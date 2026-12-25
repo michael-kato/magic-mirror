@@ -58,6 +58,13 @@ try:
 except Exception:
     WanImageToVideoPipeline = None  # type: ignore[assignment,misc]
 
+from hosted_backend import (
+    HOSTED_MODEL_PRESETS,
+    HostedPipelineFacade,
+    is_hosted_model_id,
+    load_hosted_model,
+    run_hosted_stream,
+)
 from native_runtime import (
     NativeLocalPipelineFacade,
     discover_local_models,
@@ -808,6 +815,27 @@ class DiffusionEngine:
                 gc.collect()
                 if self.device == "cuda":
                     torch.cuda.empty_cache()
+
+                if is_hosted_model_id(model_id):
+                    if not allow_online:
+                        raise ValueError(
+                            f"External/remote model loading is disabled. Select a local model or explicitly "
+                            f"allow online hosted models (got: {model_id})."
+                        )
+                    facade, caps = load_hosted_model(model_id, emit=emit)
+                    self.pipe = facade
+                    self.model_id = model_id
+                    self.family = "hosted"
+                    self.offload_mode = offload_mode
+                    self.active_offload = "hosted"
+                    self.text_encoder_path = None
+                    self.vae_path = None
+                    self.capabilities = caps
+                    self.default_scheduler_cls = None
+                    self.default_scheduler_config = None
+                    self.loading = False
+                    self.status_message = f"Ready — {facade.short_name} (Free Hosted · No Sign-Up)"
+                    return self.get_status(query_cuda=False)
 
                 model_path = Path(model_id)
                 if model_path.is_file() and model_path.suffix.lower() in (".safetensors", ".ckpt"):
@@ -1571,15 +1599,96 @@ class DiffusionEngine:
                 offload_mode=req.offload_mode,
                 text_encoder_path=req.text_encoder_path,
                 vae_path=req.vae_path,
+                allow_online=is_hosted_model_id(req.model_id),
             )
         elif self.pipe is None:
             raise ValueError(
-                "No model loaded yet. Select a local .safetensors/.ckpt model and click Load Model."
+                "No model loaded yet. Select a local model, a Free Hosted model (no sign-up), "
+                "or open Get Models to download one."
             )
 
         with self._lock:
             self._cancel_event.clear()
             self.generating = True
+
+            if isinstance(self.pipe, HostedPipelineFacade):
+                grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
+                    req,
+                    default_size=int(self.capabilities.get("default_size", 768)),
+                    align=64,
+                    min_dim=256,
+                    max_dim=1024,
+                )
+                base_prompt = req.prompt.strip()
+                try:
+                    if not base_prompt:
+                        raise ValueError("Enter a prompt to generate with the free hosted model.")
+                    if batch_size > 1 and req.variation_mode == "lenses":
+                        lenses = STYLE_LENSES[:batch_size]
+                        prompts = [tpl.format(prompt=base_prompt) for _, tpl in lenses]
+                        labels = [name for name, _ in lenses]
+                    else:
+                        prompts = [base_prompt] * batch_size
+                        labels = [f"Seed {s}" for s in seeds]
+                except Exception as exc:
+                    self._abort_setup_error(emit, req.run_id, exc)
+                    return
+
+                self.status_message = f"{self.pipe.short_name}: generating…"
+                t_start = time.perf_counter()
+                self._emit_run_start(
+                    emit,
+                    req,
+                    display_prompt=base_prompt,
+                    grid=grid,
+                    batch_size=batch_size,
+                    total_steps=batch_size,
+                    width=width,
+                    height=height,
+                    is_video=False,
+                    seeds=seeds,
+                    labels=labels,
+                )
+                try:
+                    final_pils, total_actual = run_hosted_stream(
+                        self.pipe,
+                        self.capabilities,
+                        req,
+                        prompts,
+                        labels,
+                        seeds,
+                        width,
+                        height,
+                        self._cancel_event,
+                        emit,
+                    )
+                    if self._cancel_event.is_set():
+                        self._emit_cancelled(emit, req.run_id, t_start)
+                        return
+                    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                    self._finalize_stream_run(
+                        emit,
+                        req,
+                        is_video=False,
+                        media=final_pils,
+                        total_steps=total_actual,
+                        elapsed_ms=elapsed_ms,
+                        step_ms=0,
+                        seeds=seeds,
+                        labels=labels,
+                        stage="hosted",
+                        token_maps=None,
+                    )
+                except InterruptedError:
+                    self._emit_cancelled(emit, req.run_id, t_start)
+                except Exception as exc:
+                    self._handle_stream_exception(emit, req.run_id, exc, t_start)
+                finally:
+                    self._finish_stream_status(
+                        emit,
+                        f"Ready — {self.pipe.short_name} (Free Hosted · No Sign-Up)",
+                    )
+                return
 
             if isinstance(self.pipe, NativeLocalPipelineFacade) or type(self.pipe).__name__ == "ExternalPipelineFacade":
                 grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(

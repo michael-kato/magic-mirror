@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from engine import MODEL_PRESETS
+from hosted_backend import HOSTED_MODEL_PRESETS, is_hosted_model_id
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
@@ -64,6 +65,7 @@ class ImageGenTab(BaseWorkspaceTab):
     cancel_requested = Signal()
     send_frame_to_video_requested = Signal(object, str)  # (PIL, label)
     probe_model_requested = Signal()
+    get_models_requested = Signal()
     toast_requested = Signal(str)
 
     _SIZE_STEPS = (256, 512, 640, 768, 1024)
@@ -107,6 +109,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._active_attn_token: int | None = None
         self._input_pil: Image.Image | None = None
         self._pending_live_regen = False
+        self._no_local_banner_dismissed = False
 
         self._replay_timer = QTimer(self)
         self._replay_timer.setInterval(180)
@@ -328,6 +331,40 @@ class ImageGenTab(BaseWorkspaceTab):
         p_outer.addLayout(rt_row)
 
         root.addWidget(pbar)
+
+        # 1.5) Onboarding Banner (only visible when zero local models are found on disk)
+        self.no_local_banner = QFrame()
+        self.no_local_banner.setObjectName("MetaCard")
+        self.no_local_banner.setVisible(False)
+        nl_lay = QHBoxLayout(self.no_local_banner)
+        nl_lay.setContentsMargins(12, 7, 12, 7)
+        nl_lay.setSpacing(8)
+
+        lbl_nl = QLabel(
+            "☁ No local models found in ~/models — generate right away with a Free Hosted model "
+            "(no sign-up), or download free local models from Hugging Face, ModelScope, Civitai & more."
+        )
+        lbl_nl.setObjectName("CardSub")
+        lbl_nl.setWordWrap(True)
+
+        self.btn_banner_use_hosted = QPushButton("☁ Use Free Hosted")
+        self.btn_banner_use_hosted.setObjectName("TealBtn")
+        self.btn_banner_use_hosted.clicked.connect(self._on_use_default_hosted_clicked)
+
+        self.btn_banner_get_models = QPushButton("⬇ Get Models & Links…")
+        self.btn_banner_get_models.setObjectName("PrimaryBtn")
+        self.btn_banner_get_models.clicked.connect(self.get_models_requested.emit)
+
+        self.btn_banner_dismiss = QPushButton("✕")
+        self.btn_banner_dismiss.setObjectName("GhostBtn")
+        self.btn_banner_dismiss.setFixedWidth(28)
+        self.btn_banner_dismiss.clicked.connect(self._on_dismiss_no_local_banner)
+
+        nl_lay.addWidget(lbl_nl, 1)
+        nl_lay.addWidget(self.btn_banner_use_hosted)
+        nl_lay.addWidget(self.btn_banner_get_models)
+        nl_lay.addWidget(self.btn_banner_dismiss)
+        root.addWidget(self.no_local_banner)
 
         # 2) Full-Width Hero Image Grid Canvas + Collapsible Inline Model Insights Side Drawer
         self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -574,11 +611,14 @@ class ImageGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        was_loaded = self._assets_loaded
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
         self._local_assets = local_assets
         self._assets_loaded = True
+        if not was_loaded and is_hosted_model_id(prev_mid) and (local_assets.get("models") or []):
+            prev_mid = ""
 
         self.combo_te.blockSignals(True)
         self.combo_te.clear()
@@ -604,8 +644,8 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self._populate_models(preserve_selection=prev_mid)
 
-    def _populate_models(self, preserve_selection: str = "") -> None:
-        prev_id = preserve_selection or self.selected_model_id()
+    def _populate_models(self, preserve_selection: str | None = None) -> None:
+        prev_id = self.selected_model_id() if preserve_selection is None else preserve_selection
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         self._preset_by_id.clear()
@@ -617,6 +657,16 @@ class ImageGenTab(BaseWorkspaceTab):
         for m in manual_extra + img_models + vid_models:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
+
+        # Free no-sign-up hosted models (added once local discovery finishes so startup stays empty until ready,
+        # and listed below local models so local models always remain the default when present)
+        if self._assets_loaded or self.chk_online_presets.isChecked():
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for hpreset in HOSTED_MODEL_PRESETS:
+                self._preset_by_id[hpreset["id"]] = hpreset
+                self.combo_model.addItem(hpreset["name"], hpreset["id"])
+
         if self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
@@ -626,6 +676,11 @@ class ImageGenTab(BaseWorkspaceTab):
                 self._preset_by_id[preset["id"]] = preset
                 self.combo_model.addItem(f"[HF] {preset['name']}", preset["id"])
             self.combo_model.addItem("Custom HuggingFace Repo ID...", "__custom__")
+
+        has_any_local = bool(manual_extra or img_models or vid_models)
+        self.no_local_banner.setVisible(
+            self._assets_loaded and not has_any_local and not self._no_local_banner_dismissed
+        )
 
         restored = False
         if prev_id:
@@ -643,6 +698,21 @@ class ImageGenTab(BaseWorkspaceTab):
         else:
             self.edit_custom_model.setVisible(False)
 
+    def _on_dismiss_no_local_banner(self) -> None:
+        self._no_local_banner_dismissed = True
+        self.no_local_banner.setVisible(False)
+
+    def _on_use_default_hosted_clicked(self) -> None:
+        if self.select_model_by_id("hosted:pollinations:flux"):
+            self._on_load_clicked()
+
+    def select_model_by_id(self, model_id: str) -> bool:
+        idx = self.combo_model.findData(model_id)
+        if idx >= 0:
+            self.combo_model.setCurrentIndex(idx)
+            return True
+        return False
+
     def _on_online_presets_toggled(self, checked: bool) -> None:
         if not checked:
             self.edit_custom_model.setVisible(False)
@@ -655,9 +725,11 @@ class ImageGenTab(BaseWorkspaceTab):
         return data
 
     def allow_online_download(self) -> bool:
+        data = str(self.combo_model.currentData() or "")
+        if is_hosted_model_id(data):
+            return True
         if not self.chk_online_presets.isChecked():
             return False
-        data = str(self.combo_model.currentData() or "")
         if data == "__custom__":
             return True
         return any(p["id"] == data for p in MODEL_PRESETS)

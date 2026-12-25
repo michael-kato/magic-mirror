@@ -546,17 +546,112 @@ def _is_flat_aux_asset(name_l: str) -> bool:
     return ("wav2vec" in name_l) or ("whisper" in name_l)
 
 
+def _classify_local_diffusers_dir(path: Path) -> dict[str, Any]:
+    """Classify a local Diffusers model directory (containing model_index.json)."""
+    name = path.name.strip()
+    name_l = name.lower()
+    cls_name = ""
+    try:
+        idx_data = json.loads((path / "model_index.json").read_text(encoding="utf-8"))
+        if isinstance(idx_data, dict):
+            cls_name = str(idx_data.get("_class_name") or "")
+    except Exception:
+        cls_name = ""
+    cls_l = cls_name.lower()
+
+    is_video = ("wan" in cls_l) or ("video" in cls_l) or ("wan" in name_l and ("t2v" in name_l or "i2v" in name_l or "ti2v" in name_l))
+    is_turbo = "turbo" in name_l or "schnell" in name_l
+    if is_video:
+        family = "wan"
+        default_steps = 20
+        default_cfg = 5.0
+        default_size = 512
+        default_width = 640
+        default_height = 384
+    elif "flux" in cls_l or "flux" in name_l:
+        family = "flux"
+        default_steps = 4 if is_turbo else 20
+        default_cfg = 0.0 if is_turbo else 3.5
+        default_size = 512
+        default_width = 512
+        default_height = 512
+    elif "xl" in cls_l or "sdxl" in name_l:
+        family = "sdxl"
+        default_steps = 6 if is_turbo else 24
+        default_cfg = 0.0 if is_turbo else 5.5
+        default_size = 512 if is_turbo else 1024
+        default_width = default_size
+        default_height = default_size
+    elif "pixart" in cls_l or "pixart" in name_l:
+        family = "pixart"
+        default_steps = 20
+        default_cfg = 4.5
+        default_size = 512
+        default_width = 512
+        default_height = 512
+    elif "sana" in cls_l or "sana" in name_l:
+        family = "sana"
+        default_steps = 18
+        default_cfg = 4.5
+        default_size = 512
+        default_width = 512
+        default_height = 512
+    elif "sd3" in cls_l or "stablediffusion3" in cls_l or "sd3" in name_l:
+        family = "sd3"
+        default_steps = 24
+        default_cfg = 4.5
+        default_size = 512
+        default_width = 512
+        default_height = 512
+    else:
+        family = "sd15"
+        default_steps = 6 if is_turbo else 20
+        default_cfg = 0.0 if is_turbo else 7.5
+        default_size = 512
+        default_width = 512
+        default_height = 512
+
+    return {
+        "id": str(path),
+        "name": f"[Local Diffusers] {name}",
+        "family": family,
+        "native_supported": False,
+        "local_kind": "diffusers_dir",
+        "input_kind": "video" if is_video else "text",
+        "modality": "video" if is_video else "image",
+        "default_text_encoder": None,
+        "default_vae": None,
+        "default_steps": default_steps,
+        "default_cfg": default_cfg,
+        "default_size": default_size,
+        "default_width": default_width,
+        "default_height": default_height,
+        "default_frames": 17 if is_video else 1,
+        "default_fps": 16,
+        "default_teacache": False,
+        "default_scheduler": "default",
+        "notes": f"Local Diffusers folder ({cls_name or family}).",
+    }
+
+
 def discover_local_models() -> dict[str, Any]:
     te_files = _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _ASSET_FILE_EXTS)
     vae_files = _scan_asset_files(LOCAL_VAE_DIRS, _ASSET_FILE_EXTS)
     flat_roots = {_USER_MODELS_ROOT, _APP_DIR / "models"}
     seen_names: set[str] = set()
     candidate_models: list[Path] = []
+    candidate_diffusers_dirs: list[Path] = []
     for d in LOCAL_MODEL_DIRS:
         if not d.is_dir():
             continue
         is_flat_root = d in flat_roots
         for f in sorted(d.iterdir()):
+            if f.is_dir() and not f.name.startswith(".") and (f / "model_index.json").is_file():
+                dir_key = f"dir:{f.name}"
+                if dir_key not in seen_names:
+                    seen_names.add(dir_key)
+                    candidate_diffusers_dirs.append(f)
+                continue
             if not f.is_file() or f.suffix.lower() not in (".safetensors", ".ckpt", ".pt", ".gguf"):
                 continue
             if is_flat_root:
@@ -583,6 +678,7 @@ def discover_local_models() -> dict[str, Any]:
         )
         for f in candidate_models
     ]
+    models.extend(_classify_local_diffusers_dir(d) for d in candidate_diffusers_dirs)
     flush_arch_cache()
     # Put native zero-dependency models first so startup defaults straight to native PyTorch!
     models.sort(key=lambda m: (0 if m.get("native_supported") else 1, m["name"].lower()))
