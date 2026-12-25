@@ -186,7 +186,7 @@ def blend_attention_heatmap(
 
     map_u8 = (arr * 255.0).round().astype(np.uint8)
     map_resized = np.asarray(
-        Image.fromarray(map_u8, mode="L").resize((w, h), Image.Resampling.BICUBIC),
+        Image.fromarray(map_u8).resize((w, h), Image.Resampling.BICUBIC),
         dtype=np.uint8,
     )
     heat_rgb = INFERNO_LUT[map_resized].astype(np.float32)
@@ -196,7 +196,7 @@ def blend_attention_heatmap(
     intensity = map_resized.astype(np.float32) / 255.0
     alpha = np.clip(opacity * (0.18 + 0.82 * np.power(intensity, 0.75)), 0.0, 0.92)[..., None]
     blended = np.clip(base_rgb * (1.0 - alpha) + heat_rgb * alpha, 0, 255).astype(np.uint8)
-    return Image.fromarray(blended, mode="RGB")
+    return Image.fromarray(blended)
 
 
 def save_frames_as_gif(frames: list[Image.Image], out_path: str, fps: int = 16) -> str:
@@ -1148,7 +1148,7 @@ class MaskCanvasWidget(QWidget):
             m_arr = (np.asarray(self.mask_pil, dtype=np.float32) / 255.0)[..., None]
             tint = np.array([152.0, 128.0, 255.0], dtype=np.float32)
             comp = np.clip(base_arr * (1.0 - 0.55 * m_arr) + tint * (0.55 * m_arr), 0, 255).astype(np.uint8)
-            vis = Image.fromarray(comp, mode="RGB")
+            vis = Image.fromarray(comp)
 
         pix = pil_to_qpixmap(vis)
         inner = rect.adjusted(4, 4, -4, -4)
@@ -1857,6 +1857,7 @@ class MainWindow(QMainWindow):
         self.combo_decoder = QComboBox()
         self.combo_decoder.addItem("TAESD", "taesd")
         self.combo_decoder.addItem("Latent RGB", "latent_rgb")
+        self.combo_decoder.addItem("Tiny CPU", "tiny_cpu")
         self.combo_decoder.addItem("Full VAE", "vae")
         self.combo_decoder.setFixedWidth(104)
 

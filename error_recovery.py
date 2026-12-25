@@ -1,8 +1,9 @@
 """Shared plain-language error recovery mapping and diagnostic sanitization for Magic Mirror."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 from logging_utils import format_diagnostics_summary, sanitize_message
 
@@ -131,7 +132,7 @@ def map_exception_to_recovery(
     ):
         return RecoveryInfo(
             title="No model loaded yet",
-            guidance="Load a model from the Image or Video tab, then try this action again.",
+            guidance="Load a local model, pick a Free Hosted model (no sign-up), or open Get Models from the Image or Video tab.",
             category="model_missing",
             retry_label="Open Image Tab",
             help_tab=HELP_TAB_CHEAT_SHEET,
@@ -211,6 +212,24 @@ def map_exception_to_recovery(
             title="Model or asset file not found",
             guidance="Check that the local checkpoint path still exists, then retry.",
             category="model_load",
+            retry_label="Retry",
+            help_tab=HELP_TAB_CHEAT_SHEET,
+            details=sanitized_details,
+            operation=op,
+        )
+
+    # 6.5) Free hosted provider temporary error / rate limit
+    if (
+        "pollinations" in lower
+        or "ai horde" in lower
+        or "aihorde" in lower
+        or "rate-limited" in lower
+        or "rate limit" in lower
+    ):
+        return RecoveryInfo(
+            title="Free hosted model temporarily unavailable",
+            guidance="Retry shortly, switch between Pollinations and AI Horde, or download a local model via Get Models.",
+            category="hosted_unavailable",
             retry_label="Retry",
             help_tab=HELP_TAB_CHEAT_SHEET,
             details=sanitized_details,

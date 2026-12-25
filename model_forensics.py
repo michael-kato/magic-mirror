@@ -259,14 +259,7 @@ def _detect_architecture(
             sub += " (Stylized/Detailed)"
         return ("Anima DiT (Cosmos-Predict2 + Qwen3 LLMAdapter)", "anima", sub, "FLOW (Rectified Flow, shift=3.0)", n_blk, dim, quant)
 
-    # 2) Cosmos Predict2 Video2World
-    if x_emb_k and _find_key("blocks.0.mlp.layer1.weight"):
-        dim = int(tensors[x_emb_k]["shape"][0])
-        block_ids = {int(k.split("blocks.")[1].split(".")[0]) for k in keys if "blocks." in k and k.split("blocks.")[1].split(".")[0].isdigit()}
-        n_blk = (max(block_ids) + 1) if block_ids else 28
-        return ("Cosmos-Predict2 Video2World DiT", "cosmos_video", "Video2World 2B", "FLOW (Cosmos RFlow)", n_blk, dim, quant)
-
-    # 3) Krea 2 (single-stream MMDiT with wk/wv/wq or krea in filename)
+    # 2) Krea 2 (single-stream MMDiT with wk/wv/wq or krea in filename)
     has_wk_wv = any(k.endswith(".wk.weight") for k in keys) and any(k.endswith(".wv.weight") for k in keys)
     if "krea" in name_l or has_wk_wv:
         block_ids = {
@@ -328,8 +321,6 @@ def _detect_architecture(
             return ("Krea 2 Single-Stream MMDiT (Loaded Pipeline)", "krea2", "Turbo / Distilled (CFG=1.0)", "FLOW (Distilled CFG=1.0)", 32, 3072, quant)
         if "sdxl" in fh:
             return ("SDXL UNet + Dual CLIP (Loaded Pipeline)", "sdxl", "SDXL 1.0 Fine-Tune", "Epsilon (eps)", 70, 2048, quant)
-        if "cosmos" in fh:
-            return ("Cosmos-Predict2 Video2World DiT (Loaded Pipeline)", "cosmos_video", "Video2World 2B", "FLOW (Cosmos RFlow)", 28, 2048, quant)
         if "wan" in fh:
             return ("Wan 2.x Video DiT (Loaded Pipeline)", "wan", "Wan 2.1/2.2", "FLOW", 30, 1536, quant)
         if "flux" in fh:
@@ -368,7 +359,7 @@ def profile_cross_attn_blocks_from_file(path: Path, family: str, max_blocks: int
         keys = list(sf.keys())
         pairs: list[tuple[int, str, str, str]] = []
 
-        if family in ("anima", "cosmos_video"):
+        if family == "anima":
             for k in keys:
                 if "llm_adapter" in k:
                     continue
@@ -580,7 +571,7 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
         rep.negative_template = "blurry, lowres, bad anatomy, deformed, artifacts, watermark, text"
 
     # Compute SLG candidate blocks from per-block stats if available (DiTs only)
-    if rep.block_stats and fam in ("anima", "cosmos_video", "wan", "flux"):
+    if rep.block_stats and fam in ("anima", "wan", "flux"):
         n = len(rep.block_stats)
         # Candidate SLG blocks live in the middle semantic region [25%..65%], choosing lowest cross-attn energy
         mid = [b for b in rep.block_stats if int(n * 0.22) <= b.block_idx <= int(n * 0.65)]
