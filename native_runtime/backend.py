@@ -26,6 +26,7 @@ from PIL import Image
 # Ensure AMD MIOpen never launches exhaustive 3D-conv autotuning that can wedge RDNA3 MES queues
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
+from device_config import resolve_device_name
 from logging_utils import log_warning
 from prompt_probe import get_family_presets
 from resource_guard import (
@@ -917,7 +918,8 @@ class NativeLocalPipelineFacade:
             max_batch_size=max_batch_size,
         )
         self.text_encoder.to("cpu")
-        torch.cuda.empty_cache()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
         self.dit.llm_adapter.to(self.device)
         adapter_buckets: dict[tuple[int, int], list[int]] = {}
@@ -963,7 +965,7 @@ class NativeLocalPipelineFacade:
         self.tae = None
         self.cpu_decoder = None  # type: ignore[assignment]
         gc.collect()
-        if torch.cuda.is_available():
+        if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
 
@@ -972,6 +974,7 @@ def load_native_local_model(
     text_encoder_path: str | None = None,
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
+    device: str | torch.device | None = None,
 ) -> tuple[NativeLocalPipelineFacade, dict[str, Any]]:
     protect_host_from_oom()
     assert_memory_safe("load_native_local_model", min_ram_avail_gb=6.0, check_gpu=False)
@@ -983,9 +986,16 @@ def load_native_local_model(
     is_wan22_vid = meta.get("family") == "wan22_video"
     is_vid = is_wan22_vid
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    use_cpu_decode = should_use_tiny_cpu_decode(device.type)
+    req_dev = device.type if isinstance(device, torch.device) else device
+    resolved_dev_name = resolve_device_name(req_dev)
+    dev = torch.device(resolved_dev_name)
+    if dev.type == "cuda":
+        dtype = torch.bfloat16
+    elif dev.type == "mps":
+        dtype = torch.float16
+    else:
+        dtype = torch.float32
+    use_cpu_decode = should_use_tiny_cpu_decode(dev.type)
 
     v_path = vae_path or meta.get("default_vae")
     if is_wan22_vid and (not v_path or not Path(v_path).is_file()):
@@ -1053,7 +1063,7 @@ def load_native_local_model(
                 try:
                     if emit:
                         emit({"type": "status", "message": f"[Native PyTorch] Loading fast preview {Path(tae_path).name}…"})
-                    tae = load_taew21(tae_path, dtype=dtype).to(device)
+                    tae = load_taew21(tae_path, dtype=dtype).to(dev)
                 except Exception:
                     log_warning("preview decoder unavailable")
                     tae = None
@@ -1067,7 +1077,7 @@ def load_native_local_model(
         meta,
         str(te_path) if te_path else None,
         str(v_path) if has_vae_file and v_path else None,
-        device,
+        dev,
         dtype,
         tae=tae,
         tae_path=tae_path,
@@ -1075,7 +1085,7 @@ def load_native_local_model(
         cpu_decode_default=use_cpu_decode,
     )
     # Optional driver-agnostic torch.compile (set MAGIC_MIRROR_COMPILE=1 to fuse norms/RoPE/AdaLN via Triton)
-    if device.type == "cuda" and os.environ.get("MAGIC_MIRROR_COMPILE", "0") == "1" and hasattr(dit, "enable_compile"):
+    if dev.type == "cuda" and os.environ.get("MAGIC_MIRROR_COMPILE", "0") == "1" and hasattr(dit, "enable_compile"):
         try:
             dit.enable_compile(mode=os.environ.get("MAGIC_MIRROR_COMPILE_MODE", "default"), dynamic=True)
         except Exception:
@@ -1357,7 +1367,7 @@ class _AsyncVideoFramePresenter:
         self._thread.join(timeout=10.0)
         if self._thread.is_alive():
             return
-        if torch.cuda.is_available():
+        if hasattr(torch.cuda, "is_initialized") and torch.cuda.is_initialized():
             try:
                 torch.cuda.synchronize()
             except Exception:

@@ -75,8 +75,13 @@ class ResourceSnapshot:
     health: str = "ok"  # "ok" | "warn" | "critical"
     warnings: list[str] = field(default_factory=list)
     source: str = "sysfs"
+    execution_device: str = "auto"
 
     def compact_label(self) -> str:
+        if self.execution_device == "cpu":
+            if self.ram_total_gb > 0:
+                return f"CPU Mode  ·  RAM {self.ram_avail_gb:.1f}/{self.ram_total_gb:.0f}G free"
+            return f"CPU Mode  ·  RAM {self.ram_avail_gb:.0f}G free"
         parts: list[str] = []
         if self.vram_used_gb is not None and self.vram_total_gb is not None:
             parts.append(f"VRAM {self.vram_used_gb:.1f}/{self.vram_total_gb:.0f}G")
@@ -113,6 +118,7 @@ class PreflightParams:
     snippet_count: int = 1
     use_liteca: bool = False
     spatial_stride: int = 16
+    execution_device: str | None = None
 
 
 @dataclass
@@ -249,10 +255,11 @@ class ResourceGuard:
     Centralized resource monitor, pre-flight admission gate, and mid-run emergency watchdog.
     """
 
-    def __init__(self, policy: GuardPolicy | None = None) -> None:
+    def __init__(self, policy: GuardPolicy | None = None, execution_device: str = "auto") -> None:
         self.policy = policy or GuardPolicy()
         self._gpu_dev, self._temp_file = _discover_drm_gpu_device()
         self._lock = threading.Lock()
+        self._execution_device: str = self._normalize_execution_device(execution_device)
         self._latest: ResourceSnapshot = self.sample_now()
         self._strike_count: int = 0
         self._emergency_reason: str = ""
@@ -261,6 +268,29 @@ class ResourceGuard:
         self._snapshot_callbacks: list[Callable[[ResourceSnapshot], None]] = []
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _normalize_execution_device(device: str | None) -> str:
+        norm = str(device or "auto").strip().lower()
+        return norm or "auto"
+
+    @property
+    def execution_device(self) -> str:
+        with self._lock:
+            return self._execution_device
+
+    def is_cpu_mode(self, execution_device: str | None = None) -> bool:
+        if execution_device is not None:
+            return self._normalize_execution_device(execution_device) == "cpu"
+        with self._lock:
+            return self._execution_device == "cpu"
+
+    def set_execution_device(self, device: str) -> None:
+        with self._lock:
+            self._execution_device = self._normalize_execution_device(device)
+            self._strike_count = 0
+            self._emergency_reason = ""
+        self.sample_now()
 
     def set_job_active(self, active: bool) -> None:
         with self._lock:
@@ -312,9 +342,15 @@ class ResourceGuard:
         with self._lock:
             return self._emergency_reason
 
-    def sample_now(self) -> ResourceSnapshot:
+    def sample_now(self, execution_device: str | None = None) -> ResourceSnapshot:
         """Read current VRAM, GTT, GPU busy %, temp, and System RAM with zero GPU context overhead."""
         now = time.time()
+        eff_device = (
+            self._normalize_execution_device(execution_device)
+            if execution_device is not None
+            else self.execution_device
+        )
+        cpu_mode = eff_device == "cpu"
         mem = _read_proc_meminfo()
         ram_total = mem.get("MemTotal", 0.0)
         ram_avail = mem.get("MemAvailable", mem.get("MemFree", 0.0))
@@ -331,7 +367,7 @@ class ResourceGuard:
         gpu_temp: float | None = None
         source = "sysfs"
 
-        if self._gpu_dev is not None:
+        if not cpu_mode and self._gpu_dev is not None:
             vt_b = _read_int_file(self._gpu_dev / "mem_info_vram_total")
             vu_b = _read_int_file(self._gpu_dev / "mem_info_vram_used")
             gt_b = _read_int_file(self._gpu_dev / "mem_info_gtt_total")
@@ -366,22 +402,23 @@ class ResourceGuard:
         warnings: list[str] = []
         health = "ok"
 
-        if vram_free is not None:
-            if vram_free < p.emergency_vram_free_gb:
-                health = "critical"
-                warnings.append(f"Critical VRAM: only {vram_free:.2f} GB free")
-            elif vram_free < p.min_vram_free_gb:
-                health = "warn"
-                warnings.append(f"Low VRAM headroom: {vram_free:.2f} GB free")
-
-        if gtt_used is not None and vram_free is not None:
-            if gtt_used >= p.emergency_gtt_spill_gb and vram_free < (p.min_vram_free_gb + 0.5):
-                health = "critical"
-                warnings.append(f"Heavy GPU→RAM GTT spillover ({gtt_used:.1f} GB)")
-            elif gtt_used >= 2.5 and vram_free < p.min_vram_free_gb:
-                if health == "ok":
+        if not cpu_mode:
+            if vram_free is not None:
+                if vram_free < p.emergency_vram_free_gb:
+                    health = "critical"
+                    warnings.append(f"Critical VRAM: only {vram_free:.2f} GB free")
+                elif vram_free < p.min_vram_free_gb:
                     health = "warn"
-                warnings.append(f"GTT spillover rising ({gtt_used:.1f} GB)")
+                    warnings.append(f"Low VRAM headroom: {vram_free:.2f} GB free")
+
+            if gtt_used is not None and vram_free is not None:
+                if gtt_used >= p.emergency_gtt_spill_gb and vram_free < (p.min_vram_free_gb + 0.5):
+                    health = "critical"
+                    warnings.append(f"Heavy GPU→RAM GTT spillover ({gtt_used:.1f} GB)")
+                elif gtt_used >= 2.5 and vram_free < p.min_vram_free_gb:
+                    if health == "ok":
+                        health = "warn"
+                    warnings.append(f"GTT spillover rising ({gtt_used:.1f} GB)")
 
         if ram_total > 0:
             if ram_avail < p.emergency_ram_avail_gb:
@@ -409,9 +446,11 @@ class ResourceGuard:
             health=health,
             warnings=warnings,
             source=source,
+            execution_device=eff_device,
         )
-        with self._lock:
-            self._latest = snap
+        if execution_device is None:
+            with self._lock:
+                self._latest = snap
         return snap
 
     def _evaluate_watchdog(self, snap: ResourceSnapshot) -> None:
@@ -423,10 +462,25 @@ class ResourceGuard:
             if not self._job_active:
                 self._strike_count = 0
                 return
-            if snap.health == "critical":
+            cpu_mode = self._execution_device == "cpu"
+            if cpu_mode:
+                ram_critical = (
+                    snap.ram_total_gb > 0 and snap.ram_avail_gb < self.policy.emergency_ram_avail_gb
+                )
+                is_critical = ram_critical
+                default_reason = (
+                    f"Critical System RAM: only {snap.ram_avail_gb:.1f} GB available"
+                    if ram_critical
+                    else "Critical System RAM pressure"
+                )
+            else:
+                is_critical = snap.health == "critical"
+                default_reason = "; ".join(snap.warnings) or "Critical VRAM/RAM pressure"
+
+            if is_critical:
                 self._strike_count += 1
                 if self._strike_count >= self.policy.emergency_strikes and not self._emergency_reason:
-                    reason = "; ".join(snap.warnings) or "Critical VRAM/RAM pressure"
+                    reason = default_reason
                     self._emergency_reason = reason
                     should_abort = True
             else:
@@ -459,6 +513,7 @@ class ResourceGuard:
         snippet_count: int = _UNSET,
         use_liteca: bool = _UNSET,
         spatial_stride: int = _UNSET,
+        execution_device: str | None = _UNSET,
     ) -> PreflightDecision:
         """
         Estimate VRAM & System RAM needed for `action` and compare against live system headroom.
@@ -476,6 +531,7 @@ class ResourceGuard:
             "snippet_count": snippet_count,
             "use_liteca": use_liteca,
             "spatial_stride": spatial_stride,
+            "execution_device": execution_device,
         }
         provided = {k: v for k, v in legacy_args.items() if v is not _UNSET}
         if params is not None:
@@ -500,7 +556,9 @@ class ResourceGuard:
         snippet_count = resolved.snippet_count
         use_liteca = resolved.use_liteca
         spatial_stride = resolved.spatial_stride
-        snap = self.sample_now()
+        execution_device = resolved.execution_device
+        cpu_mode = self.is_cpu_mode(execution_device)
+        snap = self.sample_now(execution_device="cpu" if cpu_mode else execution_device)
         p = self.policy
         if not p.enabled:
             return PreflightDecision(True, "ok", "Safety Guard disabled", snapshot=snap)
@@ -512,6 +570,42 @@ class ResourceGuard:
                 "block",
                 f"Blocked: System RAM is too low ({snap.ram_avail_gb:.1f} GB available, safety floor {p.min_ram_avail_gb:.1f} GB).",
                 suggestion="Close other memory-heavy apps or free RAM before running.",
+                snapshot=snap,
+            )
+
+        # CPU mode enforces System RAM limits only and bypasses DRM sysfs VRAM, GTT, and GPU-busy gates
+        if cpu_mode:
+            if action == "load_model":
+                file_gb = 4.0
+                if model_path:
+                    mp = Path(model_path)
+                    if mp.is_file():
+                        file_gb = mp.stat().st_size / (1024.0**3)
+                est_ram = max(2.5, file_gb * 1.35 + 2.0)
+                if snap.ram_total_gb > 0 and (snap.ram_avail_gb - est_ram) < p.min_ram_avail_gb:
+                    return PreflightDecision(
+                        False,
+                        "block",
+                        f"Blocked model load: needs ~{est_ram:.1f} GB RAM, only {snap.ram_avail_gb:.1f} GB available.",
+                        suggestion="Free system RAM before loading this checkpoint.",
+                        estimated_vram_gb=0.0,
+                        estimated_ram_gb=est_ram,
+                        snapshot=snap,
+                    )
+                return PreflightDecision(
+                    True,
+                    "ok",
+                    "Preflight OK (CPU mode)",
+                    estimated_vram_gb=0.0,
+                    estimated_ram_gb=est_ram,
+                    snapshot=snap,
+                )
+            return PreflightDecision(
+                True,
+                "ok",
+                "Preflight OK (CPU mode)",
+                estimated_vram_gb=0.0,
+                estimated_ram_gb=0.0,
                 snapshot=snap,
             )
 

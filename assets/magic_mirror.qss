@@ -51,6 +51,28 @@ QGroupBox::title {
     border-color: ${guard_hover_border};
     color: ${guard_hover_fg};
 }
+#DeviceSelector {
+    background-color: ${guard_bg};
+    border: 1px solid ${border_menu};
+    border-radius: 12px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    color: ${text_section};
+}
+#DeviceSelector:hover:enabled {
+    background-color: ${guard_hover_bg};
+    border-color: ${accent_teal};
+    color: ${text_bright};
+}
+#DeviceSelector:focus {
+    border: 2px solid ${focus_ring};
+}
+#DeviceSelector:disabled {
+    background-color: ${surface_disabled};
+    border-color: ${border_disabled};
+    color: ${text_disabled};
+}
 #BoosterChip {
     background-color: ${booster_bg};
     border: 1px solid ${booster_border};
