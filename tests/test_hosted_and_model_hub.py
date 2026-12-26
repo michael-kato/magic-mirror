@@ -611,6 +611,10 @@ def test_model_hub_dialog_close_detaches_slow_cancelling_thread(
     assert worker_thread is not None
     assert worker_thread.isRunning()
 
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_a, **_kw: QMessageBox.StandardButton.Yes))
+
     t0 = time.monotonic()
     if close_mode == "accept":
         dlg.btn_close.click()
@@ -675,10 +679,14 @@ def test_custom_model_root_registration_persistence_labels_and_discovery(
         dlg._on_pick_dest_dir()
         qapp.processEvents()
 
-        # Tab 2 labels updated dynamically to custom_root
+        # Tab 2 labels, header subtitle, and Sites tab note updated dynamically to custom_root
         assert str(custom_root) in dlg.combo_url_subdir.itemText(0)
         assert f"{custom_root}/checkpoints" in dlg.combo_url_subdir.itemText(1)
         assert "~/models" not in dlg.combo_url_subdir.itemText(0)
+        assert str(custom_root) in dlg.lbl_header_sub.text()
+        assert "~/models" not in dlg.lbl_header_sub.text()
+        assert str(custom_root) in dlg.lbl_sites_note.text()
+        assert "~/models" not in dlg.lbl_sites_note.text()
 
         # In-place list updates preserved list identity
         assert native_backend.LOCAL_MODEL_DIRS is model_dirs
@@ -1069,3 +1077,396 @@ def test_all_tabs_gate_hosted_capabilities_and_reset_cpu_resolution_defaults(
                 assert ctrl.isEnabled() is True
         finally:
             win.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Model Hub Overwrite Guards, Disk-Space Preflight, Installed Badges & Close Confirmations
+# ---------------------------------------------------------------------------
+
+
+def test_download_overwrite_guards_protect_existing_files_and_folders(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import huggingface_hub
+
+    # 1) download_file_url with overwrite=False raises without modifying existing file
+    existing_file = tmp_path / "existing.safetensors"
+    existing_file.write_bytes(b"ORIGINAL_WEIGHTS")
+    network_calls: list[str] = []
+
+    def fake_get(url: str, **_kwargs: Any) -> _FakeResponse:
+        network_calls.append(url)
+        return _FakeResponse(
+            status_code=200,
+            content=b"NEW_WEIGHTS",
+            headers={"Content-Length": "11"},
+        )
+
+    monkeypatch.setattr(model_hub.requests, "get", fake_get)
+
+    with pytest.raises(FileExistsError):
+        model_hub.download_file_url(
+            "https://example.com/existing.safetensors",
+            tmp_path,
+            filename="existing.safetensors",
+            overwrite=False,
+        )
+    assert existing_file.read_bytes() == b"ORIGINAL_WEIGHTS"
+    assert network_calls == []
+
+    # With overwrite=True, replaces cleanly
+    saved_file = model_hub.download_file_url(
+        "https://example.com/existing.safetensors",
+        tmp_path,
+        filename="existing.safetensors",
+        overwrite=True,
+    )
+    assert saved_file == existing_file
+    assert existing_file.read_bytes() == b"NEW_WEIGHTS"
+
+    # 2) download_hf_repo with overwrite=False raises without deleting existing folder and restores HF_HUB_OFFLINE
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    existing_dir = tmp_path / "sd-turbo"
+    existing_dir.mkdir()
+    sentinel = existing_dir / "keep_me.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    class _FakeHfApi:
+        def __init__(self, token: Any = None) -> None:
+            self.token = token
+
+        def model_info(self, repo_id: str, files_metadata: bool = True, token: Any = None) -> Any:
+            return SimpleNamespace(
+                siblings=[SimpleNamespace(rfilename="model_index.json", size=32)]
+            )
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi)
+
+    with pytest.raises(FileExistsError):
+        model_hub.download_hf_repo("stabilityai/sd-turbo", tmp_path, overwrite=False)
+    assert sentinel.is_file()
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert os.environ.get("HF_HUB_OFFLINE") == "1"
+
+    # With overwrite=True, replaces folder and still restores HF_HUB_OFFLINE
+    saved_dir = model_hub.download_hf_repo("stabilityai/sd-turbo", tmp_path, overwrite=True)
+    assert saved_dir == existing_dir
+    assert (saved_dir / "model_index.json").is_file()
+    assert not sentinel.exists()
+    assert os.environ.get("HF_HUB_OFFLINE") == "1"
+
+
+def test_download_disk_space_preflight_blocks_before_transfer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import huggingface_hub
+
+    low_usage = SimpleNamespace(total=10 * 1024**3, used=9_900_000_000, free=100 * 1024**2)
+    monkeypatch.setattr(model_hub.shutil, "disk_usage", lambda _p: low_usage)
+
+    # 1) download_file_url blocks before writing .part file
+    iterated = False
+
+    class _TrackingResponse(_FakeResponse):
+        def iter_content(self, chunk_size: int = 8192):
+            nonlocal iterated
+            iterated = True
+            yield from super().iter_content(chunk_size=chunk_size)
+
+    monkeypatch.setattr(
+        model_hub.requests,
+        "get",
+        lambda *_a, **_kw: _TrackingResponse(
+            status_code=200,
+            content=b"X" * 1024,
+            headers={"Content-Length": str(2 * 1024**3)},
+        ),
+    )
+    with pytest.raises(model_hub.InsufficientDiskSpaceError, match="Not enough free disk space"):
+        model_hub.download_file_url("https://example.com/big.safetensors", tmp_path, filename="big.safetensors")
+    assert iterated is False
+    assert not (tmp_path / "big.safetensors").exists()
+    assert not (tmp_path / ".big.safetensors.part").exists()
+
+    # 2) download_hf_repo blocks before creating tmp_dir or downloading files
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    file_gets: list[str] = []
+    monkeypatch.setattr(model_hub.requests, "get", lambda url, **_kw: file_gets.append(url))
+
+    class _BigHfApi:
+        def __init__(self, token: Any = None) -> None:
+            self.token = token
+
+        def model_info(self, repo_id: str, files_metadata: bool = True, token: Any = None) -> Any:
+            return SimpleNamespace(
+                siblings=[SimpleNamespace(rfilename="model.safetensors", size=3 * 1024**3)]
+            )
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _BigHfApi)
+    with pytest.raises(model_hub.InsufficientDiskSpaceError, match="Not enough free disk space"):
+        model_hub.download_hf_repo("stabilityai/sd-turbo", tmp_path)
+    assert file_gets == []
+    assert not (tmp_path / ".sd-turbo.downloading").exists()
+    assert os.environ.get("HF_HUB_OFFLINE") == "1"
+
+
+def test_model_hub_installed_badges_refresh_and_overwrite_confirmation(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QPushButton
+    from tabs import model_hub_dialog as mhd
+    from tabs.settings_store import AppSettingsStore
+
+    models_dir_a = tmp_path / "models_a"
+    models_dir_b = tmp_path / "models_b"
+    models_dir_a.mkdir()
+    models_dir_b.mkdir()
+    # Pre-install sd-turbo in models_dir_a
+    sd_turbo_dir = models_dir_a / "sd-turbo"
+    sd_turbo_dir.mkdir()
+    (sd_turbo_dir / "model_index.json").write_text("{}", encoding="utf-8")
+
+    store = AppSettingsStore(path=tmp_path / "settings.json", migrate_legacy=False)
+    store.set_model_hub_dest_dir(models_dir_a)
+
+    monkeypatch.setattr(native_backend, "_MODEL_ROOTS_PATH", tmp_path / "model_roots.json")
+    monkeypatch.setattr(native_backend, "_BASE_ROOTS", list(native_backend._BASE_ROOTS))
+    monkeypatch.setattr(native_backend, "LOCAL_MODEL_DIRS", list(native_backend.LOCAL_MODEL_DIRS))
+    monkeypatch.setattr(native_backend, "LOCAL_TEXT_ENCODER_DIRS", list(native_backend.LOCAL_TEXT_ENCODER_DIRS))
+    monkeypatch.setattr(native_backend, "LOCAL_VAE_DIRS", list(native_backend.LOCAL_VAE_DIRS))
+
+    dlg = ModelHubDialog(settings_store=store)
+    try:
+        dlg.show()
+        qapp.processEvents()
+
+        # Header subtitle and Sites tab note reflect models_dir_a immediately on open
+        assert str(models_dir_a) in dlg.lbl_header_sub.text()
+        assert str(models_dir_a) in dlg.lbl_sites_note.text()
+        assert "~/models" not in dlg.lbl_header_sub.text()
+        assert "~/models" not in dlg.lbl_sites_note.text()
+
+        # SD-Turbo card shows Installed badge and Re-download button
+        labels = [lbl.text() for lbl in dlg._catalog_box.findChildren(QLabel)]
+        assert any("Installed" in t for t in labels)
+        buttons = dlg._catalog_box.findChildren(QPushButton)
+        redl_btns = [b for b in buttons if "Re-download" in b.text()]
+        assert len(redl_btns) == 1
+        assert "SD-Turbo" in redl_btns[0].accessibleName()
+
+        # Clicking Re-download when user declines leaves existing folder untouched and starts no thread
+        prompts: list[str] = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            staticmethod(lambda _p, title, text, *_a, **_kw: (prompts.append(text), QMessageBox.StandardButton.No)[1]),
+        )
+        launched_calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            mhd,
+            "execute_download",
+            lambda target, dest_dir, **kw: (launched_calls.append({"target": target, "kw": kw}), dest_dir / target.suggested_name)[1],
+        )
+
+        redl_btns[0].click()
+        qapp.processEvents()
+        assert len(prompts) == 1
+        assert "sd-turbo" in prompts[0]
+        assert dlg._dl_thread is None
+        assert launched_calls == []
+        assert (sd_turbo_dir / "model_index.json").is_file()
+
+        # URL tab overwrite confirmation when file exists: declining keeps file untouched
+        existing_url_file = models_dir_a / "demo.safetensors"
+        existing_url_file.write_bytes(b"KEEP")
+        dlg.edit_url_input.setText("https://example.com/demo.safetensors")
+        qapp.processEvents()
+        dlg._start_url_download()
+        qapp.processEvents()
+        assert len(prompts) == 2
+        assert "demo.safetensors" in prompts[1]
+        assert dlg._dl_thread is None
+        assert existing_url_file.read_bytes() == b"KEEP"
+
+        # Confirming overwrite passes overwrite=True to execute_download
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            staticmethod(lambda *_a, **_kw: QMessageBox.StandardButton.Yes),
+        )
+        dlg._start_url_download()
+        assert dlg._dl_thread is not None
+        assert dlg._dl_thread.wait(2000)
+        qapp.processEvents()
+        assert len(launched_calls) == 1
+        assert launched_calls[0]["kw"].get("overwrite") is True
+
+        # Picking models_dir_b (empty) updates labels and clears Installed badges
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *_a, **_kw: str(models_dir_b)))
+        dlg._on_pick_dest_dir()
+        qapp.processEvents()
+        assert str(models_dir_b) in dlg.lbl_header_sub.text()
+        assert str(models_dir_b) in dlg.lbl_sites_note.text()
+        assert not any("Re-download" in b.text() for b in dlg._catalog_box.findChildren(QPushButton))
+
+        # Creating sd-turbo in models_dir_b and clicking Rescan refreshes Installed badge
+        (models_dir_b / "sd-turbo").mkdir()
+        dlg._on_rescan_clicked()
+        qapp.processEvents()
+        assert any("Re-download" in b.text() for b in dlg._catalog_box.findChildren(QPushButton))
+
+        # Download completion in _on_dl_finished refreshes cards and keeps buttons enabled
+        (models_dir_b / "sdxl-turbo").mkdir()
+        dlg._on_dl_finished(str(models_dir_b / "sdxl-turbo"))
+        qapp.processEvents()
+        redl_after = [b for b in dlg._catalog_box.findChildren(QPushButton) if "Re-download" in b.text()]
+        assert len(redl_after) == 2
+        assert all(b.isEnabled() for b in redl_after)
+    finally:
+        dlg.close()
+
+
+def test_model_hub_dialog_low_disk_space_blocks_download_in_ui(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from tabs.settings_store import AppSettingsStore
+
+    store = AppSettingsStore(path=tmp_path / "settings.json", migrate_legacy=False)
+    store.set_model_hub_dest_dir(tmp_path / "models")
+    (tmp_path / "models").mkdir()
+
+    low_usage = SimpleNamespace(total=20 * 1024**3, used=19_800_000_000, free=200 * 1024**2)
+    monkeypatch.setattr(model_hub.shutil, "disk_usage", lambda _p: low_usage)
+
+    dlg = ModelHubDialog(settings_store=store)
+    try:
+        dlg.show()
+        qapp.processEvents()
+
+        dlg._start_curated_download(model_hub.CURATED_FREE_MODELS[0])
+        qapp.processEvents()
+        assert dlg._dl_thread is None
+        status = dlg.lbl_dl_status.text()
+        assert "Not enough free disk space" in status
+        assert "GB" in status and "MB" in status
+    finally:
+        dlg.close()
+
+
+@pytest.mark.parametrize("action", ["btn_close", "reject", "close_event", "use_builtin", "use_hosted"])
+def test_model_hub_dialog_prompts_before_cancelling_active_download(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    action: str,
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+    from tabs import model_hub_dialog as mhd
+    from tabs.settings_store import AppSettingsStore
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_download(
+        target: model_hub.DownloadTarget,
+        dest_dir: Path,
+        *,
+        allow_patterns: list[str] | None = None,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Any = None,
+    ) -> Path:
+        started.set()
+        release.wait(timeout=5.0)
+        if cancel_event is not None and cancel_event.is_set():
+            raise model_hub.DownloadCancelledError("cancelled")
+        return dest_dir / "done.safetensors"
+
+    monkeypatch.setattr(mhd, "execute_download", slow_download)
+    monkeypatch.setattr(native_backend, "_MODEL_ROOTS_PATH", tmp_path / "model_roots.json")
+    monkeypatch.setattr(native_backend, "_BASE_ROOTS", list(native_backend._BASE_ROOTS))
+    monkeypatch.setattr(native_backend, "LOCAL_MODEL_DIRS", list(native_backend.LOCAL_MODEL_DIRS))
+    monkeypatch.setattr(native_backend, "LOCAL_TEXT_ENCODER_DIRS", list(native_backend.LOCAL_TEXT_ENCODER_DIRS))
+    monkeypatch.setattr(native_backend, "LOCAL_VAE_DIRS", list(native_backend.LOCAL_VAE_DIRS))
+
+    store = AppSettingsStore(path=tmp_path / "settings.json", migrate_legacy=False)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    store.set_model_hub_dest_dir(models_dir)
+
+    dlg = ModelHubDialog(settings_store=store)
+    builtin_signals: list[str] = []
+    hosted_signals: list[str] = []
+    dlg.use_builtin_requested.connect(builtin_signals.append)
+    dlg.use_hosted_requested.connect(hosted_signals.append)
+
+    dlg.show()
+    qapp.processEvents()
+
+    target = model_hub.DownloadTarget(
+        kind="file_url",
+        source="https://example.com/demo.safetensors",
+        suggested_name="demo.safetensors",
+        host="Direct URL",
+    )
+    dlg._launch_download(target, models_dir)
+    assert started.wait(timeout=2.0)
+    worker = dlg._dl_thread
+    assert worker is not None and worker.isRunning()
+
+    def _trigger() -> None:
+        if action == "btn_close":
+            dlg.btn_close.click()
+        elif action == "reject":
+            dlg.reject()
+        elif action == "close_event":
+            dlg.close()
+        elif action == "use_builtin":
+            dlg.btn_try_builtin.click()
+        else:
+            dlg.btn_try_hosted.click()
+
+    # 1) Declining keeps dialog open, keeps download running, and suppresses quick-start signals
+    prompt_count = 0
+
+    def _decline(*_a: Any, **_kw: Any) -> QMessageBox.StandardButton:
+        nonlocal prompt_count
+        prompt_count += 1
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(_decline))
+    _trigger()
+    qapp.processEvents()
+    assert prompt_count == 1
+    assert dlg.isVisible() is True
+    assert dlg._dl_thread is worker
+    assert worker.isRunning() is True
+    assert builtin_signals == []
+    assert hosted_signals == []
+
+    # 2) Confirming prompts once, cancels download, and emits quick-start signal when applicable
+    prompt_count = 0
+
+    def _confirm(*_a: Any, **_kw: Any) -> QMessageBox.StandardButton:
+        nonlocal prompt_count
+        prompt_count += 1
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(_confirm))
+    release.set()
+    _trigger()
+    qapp.processEvents()
+    assert prompt_count == 1
+    assert dlg._dl_thread is None
+    assert worker.wait(2000)
+    if action == "use_builtin":
+        assert builtin_signals == ["builtin:nanoflow"]
+    elif action == "use_hosted":
+        assert hosted_signals == ["hosted:pollinations:flux"]
+    dlg.deleteLater()
+    qapp.processEvents()

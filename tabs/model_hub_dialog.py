@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -29,9 +30,14 @@ from model_hub import (
     MODEL_HOSTING_SITES,
     DownloadCancelledError,
     DownloadTarget,
+    check_disk_space,
     default_models_dir,
     execute_download,
+    format_bytes,
     normalize_download_target,
+    parse_size_label_bytes,
+    resolve_curated_entry_path,
+    sanitize_filename,
 )
 from native_runtime.backend import register_model_root
 from tabs.common import MAGIC_MIRROR_STYLE, shutdown_qthread
@@ -56,12 +62,14 @@ class _ModelDownloadThread(QThread):
         dest_dir: Path,
         *,
         allow_patterns: list[str] | None = None,
+        overwrite: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._target = target
         self._dest_dir = Path(dest_dir)
         self._allow_patterns = allow_patterns
+        self._overwrite = bool(overwrite)
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -76,12 +84,17 @@ class _ModelDownloadThread(QThread):
                     pct = -1
                 self.progress.emit(pct, msg)
 
+            dl_kwargs: dict[str, Any] = {
+                "allow_patterns": self._allow_patterns,
+                "cancel_event": self._cancel_event,
+                "progress_cb": _on_prog,
+            }
+            if self._overwrite:
+                dl_kwargs["overwrite"] = True
             saved = execute_download(
                 self._target,
                 self._dest_dir,
-                allow_patterns=self._allow_patterns,
-                cancel_event=self._cancel_event,
-                progress_cb=_on_prog,
+                **dl_kwargs,
             )
             self.finished_ok.emit(str(saved))
         except DownloadCancelledError:
@@ -122,6 +135,7 @@ class ModelHubDialog(QDialog):
         self._dl_thread: _ModelDownloadThread | None = None
         self._dl_buttons: list[QPushButton] = []
         self._catalog_filter: str = "all"
+        self._cancel_confirmed: bool = False
 
         self._build_ui()
         if 0 <= initial_tab < self.tabs.count():
@@ -143,14 +157,11 @@ class ModelHubDialog(QDialog):
         title_col.setSpacing(2)
         lbl_title = QLabel("⬇ Get Free Models & Free Hosted Cloud")
         lbl_title.setObjectName("CardTitle")
-        lbl_sub = QLabel(
-            "100% free & no sign-up required. Download open weights into ~/models for offline use, "
-            "or try a free hosted model right now."
-        )
-        lbl_sub.setObjectName("CardSub")
-        lbl_sub.setWordWrap(True)
+        self.lbl_header_sub = QLabel("")
+        self.lbl_header_sub.setObjectName("CardSub")
+        self.lbl_header_sub.setWordWrap(True)
         title_col.addWidget(lbl_title)
-        title_col.addWidget(lbl_sub)
+        title_col.addWidget(self.lbl_header_sub)
 
         self.btn_try_builtin = QPushButton("⚡ Use Built-in CPU (Offline)")
         self.btn_try_builtin.setObjectName("PrimaryBtn")
@@ -230,6 +241,7 @@ class ModelHubDialog(QDialog):
         fl.addWidget(self.progress_bar)
 
         root.addWidget(footer)
+        self._refresh_dest_labels()
 
     # ------------------------------------------------------------------
     # Tab 1: Quick Download Curated Un-Gated Models
@@ -299,18 +311,21 @@ class ModelHubDialog(QDialog):
             b.blockSignals(False)
         self._rebuild_catalog_cards()
 
-    def _rebuild_catalog_cards(self) -> None:
+    def _rebuild_catalog_cards(self, *, busy: bool | None = None) -> None:
         while self._catalog_lay.count():
             item = self._catalog_lay.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.setParent(None)
                 w.deleteLater()
         self._dl_buttons = [b for b in self._dl_buttons if b is self.btn_url_download] if hasattr(self, "btn_url_download") else []
 
-        busy = self._dl_thread is not None and self._dl_thread.isRunning()
+        if busy is None:
+            busy = self._is_downloading()
         for entry in CURATED_FREE_MODELS:
             if self._catalog_filter != "all" and entry.get("modality") != self._catalog_filter:
                 continue
+            installed = resolve_curated_entry_path(entry, self._dest_root).exists()
             card = QFrame()
             card.setObjectName("MetaCard")
             cl = QHBoxLayout(card)
@@ -320,9 +335,17 @@ class ModelHubDialog(QDialog):
             info_col = QVBoxLayout()
             info_col.setSpacing(3)
 
+            title_row = QHBoxLayout()
+            title_row.setSpacing(6)
             mod_icon = "🎬" if entry.get("modality") == "video" else "🖼"
             name_lbl = QLabel(f"{mod_icon} {entry['name']}")
             name_lbl.setObjectName("CardTitle")
+            title_row.addWidget(name_lbl)
+            if installed:
+                installed_badge = QLabel("✓ Installed")
+                installed_badge.setObjectName("StatusPill")
+                title_row.addWidget(installed_badge)
+            title_row.addStretch(1)
 
             meta_lbl = QLabel(
                 f"{entry.get('host', 'Hugging Face')} · {entry.get('size_label', '')} · Free · No Sign-Up"
@@ -333,15 +356,20 @@ class ModelHubDialog(QDialog):
             desc_lbl.setObjectName("CardSub")
             desc_lbl.setWordWrap(True)
 
-            info_col.addWidget(name_lbl)
+            info_col.addLayout(title_row)
             info_col.addWidget(meta_lbl)
             info_col.addWidget(desc_lbl)
 
             btn_col = QVBoxLayout()
             btn_col.setSpacing(6)
-            btn_dl = QPushButton("⬇ Download")
-            btn_dl.setObjectName("PrimaryBtn")
-            btn_dl.setAccessibleName(f"Download {entry['name']}")
+            if installed:
+                btn_dl = QPushButton("↻ Re-download")
+                btn_dl.setObjectName("GhostBtn")
+                btn_dl.setAccessibleName(f"Re-download {entry['name']}")
+            else:
+                btn_dl = QPushButton("⬇ Download")
+                btn_dl.setObjectName("PrimaryBtn")
+                btn_dl.setAccessibleName(f"Download {entry['name']}")
             btn_dl.setMinimumWidth(116)
             btn_dl.setEnabled(not busy)
             btn_dl.clicked.connect(lambda _c=False, e=entry: self._start_curated_download(e))
@@ -468,6 +496,20 @@ class ModelHubDialog(QDialog):
             path_lbl = f"{base_lbl}/{subdir}" if subdir else base_lbl
             self.combo_url_subdir.setItemText(idx, f"{path_lbl}  {desc}")
 
+    def _refresh_dest_labels(self) -> None:
+        dest_lbl = self._display_dest_root()
+        if hasattr(self, "lbl_header_sub"):
+            self.lbl_header_sub.setText(
+                f"100% free & no sign-up required. Download open weights into {dest_lbl} for offline use, "
+                "or try a free hosted model right now."
+            )
+        if hasattr(self, "lbl_sites_note"):
+            self.lbl_sites_note.setText(
+                "Browse open-weight image and video models on these free platforms (no sign-up required for "
+                f"public models). Drop any downloaded .safetensors/.ckpt/.gguf file into {dest_lbl} and click Rescan."
+            )
+        self._refresh_url_subdir_labels()
+
     def _is_downloading(self) -> bool:
         return self._dl_thread is not None and self._dl_thread.isRunning()
 
@@ -502,13 +544,10 @@ class ModelHubDialog(QDialog):
         lay.setContentsMargins(6, 8, 6, 4)
         lay.setSpacing(8)
 
-        note = QLabel(
-            "Browse open-weight image and video models on these free platforms (no sign-up required for "
-            "public models). Drop any downloaded .safetensors/.ckpt/.gguf file into ~/models and click Rescan."
-        )
-        note.setObjectName("CardSub")
-        note.setWordWrap(True)
-        lay.addWidget(note)
+        self.lbl_sites_note = QLabel("")
+        self.lbl_sites_note.setObjectName("CardSub")
+        self.lbl_sites_note.setWordWrap(True)
+        lay.addWidget(self.lbl_sites_note)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -580,6 +619,34 @@ class ModelHubDialog(QDialog):
         elif hasattr(self, "edit_url_input"):
             self._update_url_preview()
 
+    def _resolve_target_path(self, target: DownloadTarget, dest_dir: Path) -> Path:
+        if target.kind == "hf_repo":
+            return dest_dir / sanitize_filename(target.suggested_name, fallback="hf_model")
+        return dest_dir / sanitize_filename(target.suggested_name)
+
+    def _confirm_overwrite(self, target_path: Path) -> bool:
+        kind = "folder" if target_path.is_dir() else "file"
+        ans = QMessageBox.question(
+            self,
+            "Overwrite Existing Model?",
+            f"The target {kind} '{target_path.name}' already exists in:\n{target_path.parent}\n\n"
+            f"Replace the existing {kind} and re-download?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def _confirm_cancel_active_download(self) -> bool:
+        ans = QMessageBox.question(
+            self,
+            "Cancel Active Download?",
+            "A model download is currently in progress.\n\n"
+            "Stop the active download and discard partial progress?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
     def _start_curated_download(self, entry: dict[str, Any]) -> None:
         if self._dl_thread is not None and self._dl_thread.isRunning():
             return
@@ -599,7 +666,13 @@ class ModelHubDialog(QDialog):
                 suggested_name=str(entry.get("filename") or "model.safetensors"),
                 host=str(entry.get("host") or "Direct URL"),
             )
-        self._launch_download(target, dest_dir, allow_patterns=entry.get("allow_patterns"))
+        expected_bytes = parse_size_label_bytes(str(entry.get("size_label") or ""))
+        self._launch_download(
+            target,
+            dest_dir,
+            allow_patterns=entry.get("allow_patterns"),
+            expected_bytes=expected_bytes,
+        )
 
     def _start_url_download(self) -> None:
         if self._dl_thread is not None and self._dl_thread.isRunning():
@@ -611,7 +684,7 @@ class ModelHubDialog(QDialog):
             return
         subdir = str(self.combo_url_subdir.currentData() or "").strip()
         dest_dir = self._dest_root / subdir if subdir else self._dest_root
-        self._launch_download(target, dest_dir)
+        self._launch_download(target, dest_dir, expected_bytes=0)
 
     def _launch_download(
         self,
@@ -619,11 +692,34 @@ class ModelHubDialog(QDialog):
         dest_dir: Path,
         *,
         allow_patterns: list[str] | None = None,
+        expected_bytes: int = 0,
     ) -> None:
+        ok, free_bytes, needed_bytes = check_disk_space(dest_dir, expected_bytes)
+        if not ok:
+            self.lbl_dl_status.setText(
+                f"⚠ Not enough free disk space in {dest_dir}: need at least {format_bytes(needed_bytes)}, "
+                f"only {format_bytes(free_bytes)} available."
+            )
+            return
+
+        target_path = self._resolve_target_path(target, dest_dir)
+        overwrite = False
+        if target_path.exists():
+            if not self._confirm_overwrite(target_path):
+                self.lbl_dl_status.setText(f"Kept existing model: {target_path.name}.")
+                return
+            overwrite = True
+
         register_model_root(self._dest_root)
         self._set_downloading(True)
         self.lbl_dl_status.setText(f"Starting download from {target.host} (no sign-up)…")
-        th = _ModelDownloadThread(target, dest_dir, allow_patterns=allow_patterns, parent=self)
+        th = _ModelDownloadThread(
+            target,
+            dest_dir,
+            allow_patterns=allow_patterns,
+            overwrite=overwrite,
+            parent=self,
+        )
         th.progress.connect(self._on_dl_progress)
         th.finished_ok.connect(self._on_dl_finished)
         th.failed.connect(self._on_dl_failed)
@@ -643,6 +739,7 @@ class ModelHubDialog(QDialog):
 
     def _on_dl_finished(self, saved_path: str) -> None:
         self._set_downloading(False)
+        self._rebuild_catalog_cards(busy=False)
         self.lbl_dl_status.setText(f"✓ Downloaded and ready offline: {saved_path}")
         self.models_changed.emit(saved_path)
 
@@ -665,7 +762,8 @@ class ModelHubDialog(QDialog):
             self._dest_root = Path(chosen)
             register_model_root(self._dest_root)
             self.edit_dest_dir.setText(str(self._dest_root))
-            self._refresh_url_subdir_labels()
+            self._refresh_dest_labels()
+            self._rebuild_catalog_cards()
             if self._settings_store.set_model_hub_dest_dir(self._dest_root):
                 self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
             else:
@@ -677,14 +775,35 @@ class ModelHubDialog(QDialog):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._dest_root)))
 
     def _on_rescan_clicked(self) -> None:
+        self._rebuild_catalog_cards()
         self.models_changed.emit("")
         self.lbl_dl_status.setText("Rescanned local model folders.")
 
     def _on_use_builtin_clicked(self) -> None:
+        if self._is_downloading():
+            if not self._confirm_cancel_active_download():
+                return
+            self._cancel_confirmed = True
+            try:
+                self.use_builtin_requested.emit("builtin:nanoflow")
+                self.accept()
+            finally:
+                self._cancel_confirmed = False
+            return
         self.use_builtin_requested.emit("builtin:nanoflow")
         self.accept()
 
     def _on_use_hosted_clicked(self) -> None:
+        if self._is_downloading():
+            if not self._confirm_cancel_active_download():
+                return
+            self._cancel_confirmed = True
+            try:
+                self.use_hosted_requested.emit("hosted:pollinations:flux")
+                self.accept()
+            finally:
+                self._cancel_confirmed = False
+            return
         self.use_hosted_requested.emit("hosted:pollinations:flux")
         self.accept()
 
@@ -724,9 +843,24 @@ class ModelHubDialog(QDialog):
                     _DETACHED_DOWNLOAD_THREADS.discard(th)
 
     def done(self, result: int) -> None:
-        self._teardown_download_thread()
-        super().done(result)
+        if self._is_downloading() and not self._cancel_confirmed:
+            if not self._confirm_cancel_active_download():
+                return
+        self._cancel_confirmed = True
+        try:
+            self._teardown_download_thread()
+            super().done(result)
+        finally:
+            self._cancel_confirmed = False
 
     def closeEvent(self, event: Any) -> None:
-        self._teardown_download_thread()
-        super().closeEvent(event)
+        if self._is_downloading() and not self._cancel_confirmed:
+            if not self._confirm_cancel_active_download():
+                event.ignore()
+                return
+        self._cancel_confirmed = True
+        try:
+            self._teardown_download_thread()
+            super().closeEvent(event)
+        finally:
+            self._cancel_confirmed = False

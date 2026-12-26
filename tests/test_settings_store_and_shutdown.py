@@ -384,11 +384,16 @@ def test_model_hub_dialog_close_event_detaches_slow_download_thread(
     dlg._dl_thread = slow_dl  # type: ignore[assignment]
     try:
         # Trigger real closeEvent with short timeout by patching shutdown_qthread timeout arg
+        from PySide6.QtWidgets import QMessageBox
+
         orig_shutdown = shutdown_qthread
-        with patch(
-            "tabs.model_hub_dialog.shutdown_qthread",
-            side_effect=lambda th, _ms, cancel_fn=None: orig_shutdown(th, 30, cancel_fn=cancel_fn),
-        ) as spy_shutdown:
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch(
+                "tabs.model_hub_dialog.shutdown_qthread",
+                side_effect=lambda th, _ms, cancel_fn=None: orig_shutdown(th, 30, cancel_fn=cancel_fn),
+            ) as spy_shutdown,
+        ):
             dlg.close()
         spy_shutdown.assert_called_once()
         assert slow_dl.cancelled is True
