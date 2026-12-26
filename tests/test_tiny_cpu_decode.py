@@ -493,3 +493,165 @@ def test_tiled_int8_weight_cache_reuse_bit_exact_and_cleanup() -> None:
     fp32_u8 = fp32_tae.decode_image_u8(z_multi, normalized=True)
     assert fp32_u8.shape == (1, 192, 160, 3)
 
+
+def _max_pil_list_abs_diff(frames_a: list[Image.Image], frames_b: list[Image.Image]) -> int:
+    assert len(frames_a) == len(frames_b)
+    max_diff = 0
+    for im_a, im_b in zip(frames_a, frames_b, strict=True):
+        assert im_a.size == im_b.size
+        assert im_a.mode == im_b.mode == "RGB"
+        arr_a = np.asarray(im_a, dtype=np.int16)
+        arr_b = np.asarray(im_b, dtype=np.int16)
+        diff = int(np.max(np.abs(arr_a - arr_b)))
+        if diff > max_diff:
+            max_diff = diff
+    return max_diff
+
+
+@pytest.mark.parametrize("channels", [16, 48])
+@pytest.mark.parametrize("normalized", [True, False])
+@pytest.mark.parametrize("enhance", [True, False])
+@pytest.mark.parametrize("temporal_expand", [True, False])
+def test_micro_pure_video_pillow_float_plane_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    channels: int,
+    normalized: bool,
+    enhance: bool,
+    temporal_expand: bool,
+) -> None:
+    """Pillow float-plane pure-Python video decode matches scalar reference within 1 LSB across all modes."""
+    from native_runtime.tiny_cpu_decode import micro_decoder as md
+
+    rng = np.random.default_rng(1000 + channels * 10 + int(normalized) * 4 + int(enhance) * 2 + int(temporal_expand))
+    # Use std=1.5 so enhance=True exercises both in-range and >soft_knee tanh compression pixels
+    lat_np = rng.normal(0.0, 1.5, size=(1, channels, 4, 6, 8)).astype(np.float32)
+    if not normalized:
+        mean = np.asarray(WAN21_LATENTS_MEAN if channels == 16 else WAN22_LATENTS_MEAN, dtype=np.float32).reshape(
+            1, channels, 1, 1, 1
+        )
+        std = np.asarray(WAN21_LATENTS_STD if channels == 16 else WAN22_LATENTS_STD, dtype=np.float32).reshape(
+            1, channels, 1, 1, 1
+        )
+        lat_np = lat_np * std + mean
+
+    dec = MicroCPUColorDecoder(family="auto", enhance=enhance)
+    expected_frames = 13 if temporal_expand else 4
+    spatial_scale = 8 if channels == 16 else 16
+    expected_size = (8 * spatial_scale, 6 * spatial_scale)
+
+    monkeypatch.setattr(md, "np", None)
+    got_vids = dec.decode_video_pils(
+        lat_np,
+        temporal_expand=temporal_expand,
+        normalized=normalized,
+        enhance=enhance,
+    )
+    with monkeypatch.context() as m_ref:
+        m_ref.setattr(md, "_imagemath_available", lambda: False)
+        ref_vids = dec.decode_video_pils(
+            lat_np,
+            temporal_expand=temporal_expand,
+            normalized=normalized,
+            enhance=enhance,
+        )
+
+    assert len(got_vids) == 1
+    assert len(got_vids[0]) == expected_frames
+    assert got_vids[0][0].size == expected_size
+    assert _max_pil_list_abs_diff(got_vids[0], ref_vids[0]) <= 1
+
+
+def test_micro_pure_image_pillow_float_plane_parity_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pillow float-plane pure-Python image decode (3D/4D/5D) and Pillow 10.0-10.2 eval fallback stay within 1 LSB."""
+    from native_runtime.tiny_cpu_decode import micro_decoder as md
+
+    rng = np.random.default_rng(2026)
+    dec = MicroCPUColorDecoder(family="auto", enhance=True)
+    monkeypatch.setattr(md, "np", None)
+
+    for shape in ((16, 6, 8), (2, 16, 6, 8), (1, 48, 3, 4, 6)):
+        lat_np = rng.normal(0.0, 1.2, size=shape).astype(np.float32)
+        for normalized in (True, False):
+            got = dec.decode_image_pils(lat_np, normalized=normalized, enhance=True)
+            with monkeypatch.context() as m_ref:
+                m_ref.setattr(md, "_imagemath_available", lambda: False)
+                ref = dec.decode_image_pils(lat_np, normalized=normalized, enhance=True)
+            assert _max_pil_list_abs_diff(got, ref) <= 1
+
+    # Verify Pillow 10.0-10.2 ImageMath.eval fallback when lambda_eval is absent
+    vid_np = rng.normal(0.0, 0.8, size=(1, 48, 4, 4, 6)).astype(np.float32)
+    got_lambda = dec.decode_video_pils(vid_np, temporal_expand=True, normalized=True, enhance=True)
+
+    eval_calls = 0
+
+    def _fake_imagemath_eval(expr: str, **kw: Any) -> Image.Image:
+        nonlocal eval_calls
+        eval_calls += 1
+        # Evaluate the simple addition expression using Pillow 10.3+ lambda_eval under the hood
+        keys = [part.strip() for part in expr.split("+")]
+
+        def _fn(a: dict[str, Any]) -> Any:
+            acc = a[keys[0]]
+            for k in keys[1:]:
+                acc = acc + a[k]
+            return acc
+
+        return orig_lambda_eval(_fn, **kw)
+
+    orig_lambda_eval = md.ImageMath.lambda_eval
+    with monkeypatch.context() as m_eval:
+        m_eval.delattr(md.ImageMath, "lambda_eval")
+        m_eval.setattr(md.ImageMath, "eval", _fake_imagemath_eval, raising=False)
+        got_eval = dec.decode_video_pils(vid_np, temporal_expand=True, normalized=True, enhance=True)
+
+    assert eval_calls > 0
+    assert _max_pil_list_abs_diff(got_lambda[0], got_eval[0]) == 0
+
+
+def test_micro_pure_video_keyframe_bypass_and_no_per_pixel_round(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exact keyframes (frac == 0.0) bypass interpolation and builtins.round is not called per pixel."""
+    import builtins
+
+    from native_runtime.tiny_cpu_decode import micro_decoder as md
+
+    rng = np.random.default_rng(77)
+    # Small amplitude keeps all projected planes inside [-soft_knee, soft_knee] to also test extrema skip
+    lat_np = rng.normal(0.0, 0.15, size=(1, 48, 4, 6, 8)).astype(np.float32)
+    dec = MicroCPUColorDecoder(family="wan22", enhance=True)
+    monkeypatch.setattr(md, "np", None)
+
+    blend4_calls = 0
+    orig_blend4 = md._im_blend4
+
+    def _counting_blend4(*args: Any, **kwargs: Any) -> Image.Image:
+        nonlocal blend4_calls
+        blend4_calls += 1
+        return orig_blend4(*args, **kwargs)
+
+    round_calls = 0
+    orig_round = builtins.round
+
+    def _counting_round(*args: Any, **kwargs: Any) -> Any:
+        nonlocal round_calls
+        round_calls += 1
+        return orig_round(*args, **kwargs)
+
+    with (
+        monkeypatch.context() as m,
+    ):
+        m.setattr(md, "_im_blend4", _counting_blend4)
+        m.setattr(builtins, "round", _counting_round)
+        vids_expanded = dec.decode_video_pils(lat_np, temporal_expand=True, normalized=True, enhance=True)
+
+    # T_lat=4 -> out_t=13 has 4 exact keyframes (0, 4, 8, 12) and 9 interpolated frames * 3 RGB planes = 27 blend4 calls
+    assert len(vids_expanded[0]) == 13
+    assert blend4_calls == 9 * 3
+    assert round_calls == 0
+
+    # Keyframes 0, 4, 8, 12 must match non-expanded projected keyframes identically
+    vids_keyframes = dec.decode_video_pils(lat_np, temporal_expand=False, normalized=True, enhance=True)
+    assert len(vids_keyframes[0]) == 4
+    for kf_idx, out_idx in enumerate((0, 4, 8, 12)):
+        assert _max_pil_list_abs_diff([vids_expanded[0][out_idx]], [vids_keyframes[0][kf_idx]]) == 0
+
+

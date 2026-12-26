@@ -10,7 +10,7 @@ try:
 except ImportError:  # pragma: no cover - numpy-free sandbox fallback
     np = None  # type: ignore[assignment]
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageMath
 
 from .buffers import (
     _compute_target_size,
@@ -19,6 +19,127 @@ from .buffers import (
     _to_pure_f32,
 )
 from .specs import _FAMILY_SPECS
+
+
+def _imagemath_available() -> bool:
+    """Return True if Pillow ImageMath supports lambda_eval (10.3+) or eval (10.0-10.2)."""
+    return hasattr(ImageMath, "lambda_eval") or hasattr(ImageMath, "eval")
+
+
+def _im_sum4(
+    s0: Image.Image,
+    s1: Image.Image,
+    s2: Image.Image,
+    s3: Image.Image,
+) -> Image.Image:
+    lambda_eval = getattr(ImageMath, "lambda_eval", None)
+    if lambda_eval is not None:
+        return lambda_eval(
+            lambda a: a["s0"] + a["s1"] + a["s2"] + a["s3"],
+            s0=s0,
+            s1=s1,
+            s2=s2,
+            s3=s3,
+        )
+    return ImageMath.eval(  # type: ignore[attr-defined]
+        "s0 + s1 + s2 + s3",
+        s0=s0,
+        s1=s1,
+        s2=s2,
+        s3=s3,
+    )
+
+
+def _im_lincomb4_bias(
+    p0: Image.Image,
+    p1: Image.Image,
+    p2: Image.Image,
+    p3: Image.Image,
+    w0: float,
+    w1: float,
+    w2: float,
+    w3: float,
+    bias: float,
+) -> Image.Image:
+    s0 = p0.point(lambda x: x * w0 + bias)
+    s1 = p1.point(lambda x: x * w1)
+    s2 = p2.point(lambda x: x * w2)
+    s3 = p3.point(lambda x: x * w3)
+    return _im_sum4(s0, s1, s2, s3)
+
+
+def _im_lincomb4_acc(
+    acc: Image.Image,
+    p0: Image.Image,
+    p1: Image.Image,
+    p2: Image.Image,
+    p3: Image.Image,
+    w0: float,
+    w1: float,
+    w2: float,
+    w3: float,
+) -> Image.Image:
+    s0 = p0.point(lambda x: x * w0)
+    s1 = p1.point(lambda x: x * w1)
+    s2 = p2.point(lambda x: x * w2)
+    s3 = p3.point(lambda x: x * w3)
+    lambda_eval = getattr(ImageMath, "lambda_eval", None)
+    if lambda_eval is not None:
+        return lambda_eval(
+            lambda a: a["acc"] + a["s0"] + a["s1"] + a["s2"] + a["s3"],
+            acc=acc,
+            s0=s0,
+            s1=s1,
+            s2=s2,
+            s3=s3,
+        )
+    return ImageMath.eval(  # type: ignore[attr-defined]
+        "acc + s0 + s1 + s2 + s3",
+        acc=acc,
+        s0=s0,
+        s1=s1,
+        s2=s2,
+        s3=s3,
+    )
+
+
+def _im_lincomb1_acc(acc: Image.Image, p0: Image.Image, w0: float) -> Image.Image:
+    s0 = p0.point(lambda x: x * w0)
+    lambda_eval = getattr(ImageMath, "lambda_eval", None)
+    if lambda_eval is not None:
+        return lambda_eval(lambda a: a["acc"] + a["s0"], acc=acc, s0=s0)
+    return ImageMath.eval("acc + s0", acc=acc, s0=s0)  # type: ignore[attr-defined]
+
+
+def _im_blend2(
+    p1: Image.Image,
+    p2: Image.Image,
+    w1: float,
+    w2: float,
+) -> Image.Image:
+    s1 = p1.point(lambda x: x * w1)
+    s2 = p2.point(lambda x: x * w2)
+    lambda_eval = getattr(ImageMath, "lambda_eval", None)
+    if lambda_eval is not None:
+        return lambda_eval(lambda a: a["s1"] + a["s2"], s1=s1, s2=s2)
+    return ImageMath.eval("s1 + s2", s1=s1, s2=s2)  # type: ignore[attr-defined]
+
+
+def _im_blend4(
+    p0: Image.Image,
+    p1: Image.Image,
+    p2: Image.Image,
+    p3: Image.Image,
+    w0: float,
+    w1: float,
+    w2: float,
+    w3: float,
+) -> Image.Image:
+    s0 = p0.point(lambda x: x * w0)
+    s1 = p1.point(lambda x: x * w1)
+    s2 = p2.point(lambda x: x * w2)
+    s3 = p3.point(lambda x: x * w3)
+    return _im_sum4(s0, s1, s2, s3)
 
 
 class MicroCPUColorDecoder:
@@ -214,6 +335,128 @@ class MicroCPUColorDecoder:
                 buf[idx] = scaled
         return bytes(buf)
 
+    @staticmethod
+    def _prepare_pure_projection_weights(
+        spec: dict[str, Any],
+        channels: int,
+        *,
+        normalized: bool,
+    ) -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...], float, float, float]:
+        """Compute effective per-channel weights and biases, folding mean/inv_std when normalized=False."""
+        mat_r = spec["mat_r"]
+        mat_g = spec["mat_g"]
+        mat_b = spec["mat_b"]
+        bias_r, bias_g, bias_b = spec["bias_py"]
+        if normalized:
+            return mat_r, mat_g, mat_b, bias_r, bias_g, bias_b
+
+        mean_vals = spec["mean_py"]
+        inv_std_vals = spec["inv_std_py"]
+        eff_r = tuple(inv_std_vals[ch] * mat_r[ch] for ch in range(channels))
+        eff_g = tuple(inv_std_vals[ch] * mat_g[ch] for ch in range(channels))
+        eff_b = tuple(inv_std_vals[ch] * mat_b[ch] for ch in range(channels))
+        adj_bias_r = bias_r - sum(mean_vals[ch] * eff_r[ch] for ch in range(channels))
+        adj_bias_g = bias_g - sum(mean_vals[ch] * eff_g[ch] for ch in range(channels))
+        adj_bias_b = bias_b - sum(mean_vals[ch] * eff_b[ch] for ch in range(channels))
+        return eff_r, eff_g, eff_b, adj_bias_r, adj_bias_g, adj_bias_b
+
+    def _apply_soft_knee_plane(self, plane: Image.Image) -> Image.Image:
+        """Apply smooth tanh shoulder compression only when a float32 plane exceeds [-soft_knee, soft_knee]."""
+        lo, hi = plane.getextrema()
+        knee = self.soft_knee
+        if lo >= -knee and hi <= knee:
+            return plane
+        headroom = 1.0 - knee
+        inv_headroom = 1.0 / headroom
+        tanh_fn = math.tanh
+        buf = array.array("f")
+        buf.frombytes(plane.tobytes())
+        for idx, val in enumerate(buf):
+            if val > knee:
+                buf[idx] = knee + headroom * tanh_fn((val - knee) * inv_headroom)
+            elif val < -knee:
+                buf[idx] = -(knee + headroom * tanh_fn((-val - knee) * inv_headroom))
+        return Image.frombytes("F", plane.size, buf.tobytes())
+
+    def _project_chw_planes_f32(
+        self,
+        byte_view: memoryview,
+        base_offset: int,
+        ch_stride: int,
+        channels: int,
+        w: int,
+        h: int,
+        eff_r: tuple[float, ...],
+        eff_g: tuple[float, ...],
+        eff_b: tuple[float, ...],
+        bias_r: float,
+        bias_g: float,
+        bias_b: float,
+        *,
+        enhance: bool,
+    ) -> tuple[Image.Image, Image.Image, Image.Image]:
+        """Project one (C, H, W) float32 slice directly to three Pillow 'F' RGB planes via ImageMath."""
+        size = (w, h)
+        plane_bytes = w * h * 4
+        frombuffer = Image.frombuffer
+
+        r_im: Image.Image | None = None
+        g_im: Image.Image | None = None
+        b_im: Image.Image | None = None
+
+        ch = 0
+        while ch + 4 <= channels:
+            o0 = (base_offset + ch * ch_stride) * 4
+            o1 = (base_offset + (ch + 1) * ch_stride) * 4
+            o2 = (base_offset + (ch + 2) * ch_stride) * 4
+            o3 = (base_offset + (ch + 3) * ch_stride) * 4
+            p0 = frombuffer("F", size, byte_view[o0 : o0 + plane_bytes], "raw", "F", 0, 1)
+            p1 = frombuffer("F", size, byte_view[o1 : o1 + plane_bytes], "raw", "F", 0, 1)
+            p2 = frombuffer("F", size, byte_view[o2 : o2 + plane_bytes], "raw", "F", 0, 1)
+            p3 = frombuffer("F", size, byte_view[o3 : o3 + plane_bytes], "raw", "F", 0, 1)
+            if r_im is None:
+                r_im = _im_lincomb4_bias(p0, p1, p2, p3, eff_r[ch], eff_r[ch + 1], eff_r[ch + 2], eff_r[ch + 3], bias_r)
+                g_im = _im_lincomb4_bias(p0, p1, p2, p3, eff_g[ch], eff_g[ch + 1], eff_g[ch + 2], eff_g[ch + 3], bias_g)
+                b_im = _im_lincomb4_bias(p0, p1, p2, p3, eff_b[ch], eff_b[ch + 1], eff_b[ch + 2], eff_b[ch + 3], bias_b)
+            else:
+                assert g_im is not None and b_im is not None
+                r_im = _im_lincomb4_acc(r_im, p0, p1, p2, p3, eff_r[ch], eff_r[ch + 1], eff_r[ch + 2], eff_r[ch + 3])
+                g_im = _im_lincomb4_acc(g_im, p0, p1, p2, p3, eff_g[ch], eff_g[ch + 1], eff_g[ch + 2], eff_g[ch + 3])
+                b_im = _im_lincomb4_acc(b_im, p0, p1, p2, p3, eff_b[ch], eff_b[ch + 1], eff_b[ch + 2], eff_b[ch + 3])
+            ch += 4
+
+        if r_im is None:
+            r_im = Image.new("F", size, bias_r)
+            g_im = Image.new("F", size, bias_g)
+            b_im = Image.new("F", size, bias_b)
+
+        assert g_im is not None and b_im is not None
+        while ch < channels:
+            o0 = (base_offset + ch * ch_stride) * 4
+            p0 = frombuffer("F", size, byte_view[o0 : o0 + plane_bytes], "raw", "F", 0, 1)
+            r_im = _im_lincomb1_acc(r_im, p0, eff_r[ch])
+            g_im = _im_lincomb1_acc(g_im, p0, eff_g[ch])
+            b_im = _im_lincomb1_acc(b_im, p0, eff_b[ch])
+            ch += 1
+
+        if enhance:
+            r_im = self._apply_soft_knee_plane(r_im)
+            g_im = self._apply_soft_knee_plane(g_im)
+            b_im = self._apply_soft_knee_plane(b_im)
+        return r_im, g_im, b_im
+
+    @staticmethod
+    def _rgb_planes_to_pil(
+        r_im: Image.Image,
+        g_im: Image.Image,
+        b_im: Image.Image,
+    ) -> Image.Image:
+        """Quantize three [-1, 1] Pillow 'F' planes to an RGB uint8 PIL.Image in C."""
+        r_l = r_im.point(lambda x: x * 127.5 + 128.0).convert("L")
+        g_l = g_im.point(lambda x: x * 127.5 + 128.0).convert("L")
+        b_l = b_im.point(lambda x: x * 127.5 + 128.0).convert("L")
+        return Image.merge("RGB", (r_l, g_l, b_l))
+
     def _decode_image_pils_pure(
         self,
         latents: Any,
@@ -241,7 +484,34 @@ class MicroCPUColorDecoder:
         use_enh = self.enhance if enhance is None else bool(enhance)
         tw, th = _compute_target_size(h, w, spec["spatial_scale"], width, height, max_side)
         plane_size = h * w
+        ch_stride = t_dim * plane_size
+        batch_stride = c * ch_stride
         pils: list[Image.Image] = []
+
+        if _imagemath_available():
+            eff_r, eff_g, eff_b, bias_r, bias_g, bias_b = self._prepare_pure_projection_weights(
+                spec, c, normalized=normalized
+            )
+            byte_view = memoryview(flat_data).cast("B")
+            for bi in range(b):
+                r_im, g_im, b_im = self._project_chw_planes_f32(
+                    byte_view,
+                    bi * batch_stride,
+                    ch_stride,
+                    c,
+                    w,
+                    h,
+                    eff_r,
+                    eff_g,
+                    eff_b,
+                    bias_r,
+                    bias_g,
+                    bias_b,
+                    enhance=use_enh,
+                )
+                im = self._rgb_planes_to_pil(r_im, g_im, b_im)
+                pils.append(self._upscale_pil_image(im, tw, th, enhance=use_enh))
+            return pils
 
         for bi in range(b):
             if t_dim == 1:
@@ -252,8 +522,6 @@ class MicroCPUColorDecoder:
             else:
                 # Extract t=0 slice from (B, C, T, H, W)
                 t0_buf = array.array("f")
-                batch_stride = c * t_dim * plane_size
-                ch_stride = t_dim * plane_size
                 for ch in range(c):
                     start = bi * batch_stride + ch * ch_stride
                     t0_buf.extend(flat_data[start : start + plane_size])
@@ -418,6 +686,83 @@ class MicroCPUColorDecoder:
         batch_stride = c * ch_stride
         videos: list[list[Image.Image]] = []
 
+        if _imagemath_available():
+            eff_r, eff_g, eff_b, bias_r, bias_g, bias_b = self._prepare_pure_projection_weights(
+                spec, c, normalized=normalized
+            )
+            byte_view = memoryview(flat_data).cast("B")
+            for bi in range(b):
+                frame_planes: list[tuple[Image.Image, Image.Image, Image.Image]] = [
+                    self._project_chw_planes_f32(
+                        byte_view,
+                        bi * batch_stride + ti * plane_size,
+                        ch_stride,
+                        c,
+                        w,
+                        h,
+                        eff_r,
+                        eff_g,
+                        eff_b,
+                        bias_r,
+                        bias_g,
+                        bias_b,
+                        enhance=use_enh,
+                    )
+                    for ti in range(t_lat)
+                ]
+
+                if out_t != t_lat and t_lat > 1 and out_t > 1:
+                    expanded_planes: list[tuple[Image.Image, Image.Image, Image.Image]] = []
+                    step = float(t_lat - 1) / float(out_t - 1)
+                    for oi in range(out_t):
+                        pos = oi * step
+                        i1 = min(t_lat - 1, int(math.floor(pos)))
+                        frac = pos - i1
+                        i2 = min(t_lat - 1, i1 + 1)
+                        if frac == 0.0 or i1 == i2:
+                            expanded_planes.append(frame_planes[i1])
+                        elif not use_enh or t_lat < 4:
+                            w1 = 1.0 - frac
+                            f1 = frame_planes[i1]
+                            f2 = frame_planes[i2]
+                            expanded_planes.append(
+                                (
+                                    _im_blend2(f1[0], f2[0], w1, frac),
+                                    _im_blend2(f1[1], f2[1], w1, frac),
+                                    _im_blend2(f1[2], f2[2], w1, frac),
+                                )
+                            )
+                        else:
+                            i0 = max(0, i1 - 1)
+                            i3 = min(t_lat - 1, i1 + 2)
+                            t2 = frac * frac
+                            t3 = t2 * frac
+                            w0 = 0.5 * (-frac + 2.0 * t2 - t3)
+                            w1 = 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3)
+                            w2 = 0.5 * (frac + 4.0 * t2 - 3.0 * t3)
+                            w3 = 0.5 * (-t2 + t3)
+                            p0, p1, p2, p3 = (
+                                frame_planes[i0],
+                                frame_planes[i1],
+                                frame_planes[i2],
+                                frame_planes[i3],
+                            )
+                            expanded_planes.append(
+                                (
+                                    _im_blend4(p0[0], p1[0], p2[0], p3[0], w0, w1, w2, w3),
+                                    _im_blend4(p0[1], p1[1], p2[1], p3[1], w0, w1, w2, w3),
+                                    _im_blend4(p0[2], p1[2], p2[2], p3[2], w0, w1, w2, w3),
+                                )
+                            )
+                    frame_planes = expanded_planes
+
+                frames: list[Image.Image] = []
+                for r_im, g_im, b_im in frame_planes:
+                    im = self._rgb_planes_to_pil(r_im, g_im, b_im)
+                    frames.append(self._upscale_pil_image(im, tw, th, enhance=use_enh, post_sharpen=False))
+                videos.append(frames)
+            return videos
+
         for bi in range(b):
             frame_rgbs: list[list[float]] = []
             for ti in range(t_lat):
@@ -440,7 +785,9 @@ class MicroCPUColorDecoder:
                     i1 = min(t_lat - 1, int(math.floor(pos)))
                     frac = pos - i1
                     i2 = min(t_lat - 1, i1 + 1)
-                    if not use_enh or t_lat < 4:
+                    if frac == 0.0 or i1 == i2:
+                        expanded.append(frame_rgbs[i1])
+                    elif not use_enh or t_lat < 4:
                         w1 = 1.0 - frac
                         f1 = frame_rgbs[i1]
                         f2 = frame_rgbs[i2]
@@ -450,14 +797,13 @@ class MicroCPUColorDecoder:
                         i3 = min(t_lat - 1, i1 + 2)
                         t2 = frac * frac
                         t3 = t2 * frac
+                        w0 = 0.5 * (-frac + 2.0 * t2 - t3)
+                        w1 = 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3)
+                        w2 = 0.5 * (frac + 4.0 * t2 - 3.0 * t3)
+                        w3 = 0.5 * (-t2 + t3)
                         p0, p1, p2, p3 = frame_rgbs[i0], frame_rgbs[i1], frame_rgbs[i2], frame_rgbs[i3]
                         interp = [
-                            0.5 * (
-                                (2.0 * p1[k])
-                                + (-p0[k] + p2[k]) * frac
-                                + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t2
-                                + (-p0[k] + 3.0 * p1[k] - 3.0 * p2[k] + p3[k]) * t3
-                            )
+                            p0[k] * w0 + p1[k] * w1 + p2[k] * w2 + p3[k] * w3
                             for k in range(num_vals)
                         ]
                         expanded.append(interp)
