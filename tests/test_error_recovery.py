@@ -5,6 +5,7 @@ import importlib.util
 import os
 import stat
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -90,9 +91,22 @@ from tabs.common import (
     TILE_ACTION_SEND_VIDEO,
     PictureTile,
     RecoveryBanner,
+    get_shared_ui_task_runner,
     safe_open_image,
     safe_save_image,
 )
+
+
+def _drain_ui_tasks(app: QApplication, timeout_s: float = 5.0) -> None:
+    from PySide6.QtCore import QEventLoop
+
+    runner = get_shared_ui_task_runner()
+    deadline = time.monotonic() + timeout_s
+    while runner.active_count() > 0:
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for async UI task")
+        app.processEvents(QEventLoop.ProcessEventsFlag.WaitForMoreEvents, 10)
+    app.processEvents()
 
 
 @pytest.fixture(scope="session")
@@ -302,7 +316,7 @@ def test_comic_tab_implements_all_five_picture_tile_actions(qapp: QApplication, 
     from tabs.comic_tab import ComicTab
 
     eng = _make_mock_engine()
-    tab = ComicTab(eng, {"models": []}, {}, lambda: None)
+    tab = ComicTab(eng, {"models": []})
     img = Image.new("RGB", (64, 64), (100, 150, 200))
     tab._final_pils = [img, img.copy()]
 
@@ -316,6 +330,7 @@ def test_comic_tab_implements_all_five_picture_tile_actions(qapp: QApplication, 
     out_png = tmp_path / "panel1.png"
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(out_png), "PNG (*.png)")):
         tab._on_tile_context(0, TILE_ACTION_SAVE)
+    _drain_ui_tasks(qapp)
     assert out_png.is_file()
 
     tab._on_tile_context(0, TILE_ACTION_COPY)
@@ -346,38 +361,43 @@ def test_tab_file_errors_emit_recovery_instead_of_silent_failure(qapp: QApplicat
     bad_img.write_bytes(b"corrupt")
 
     # ImageGenTab open & save errors
-    img_tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    img_tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     img_errors: list[RecoveryInfo] = []
     img_tab.recovery_requested.connect(lambda info, _cb: img_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
         img_tab._on_pick_input_image()
+    _drain_ui_tasks(qapp)
     assert len(img_errors) == 1 and img_errors[0].category == "file_read"
 
     img_tab._history = [{"pil_images": [Image.new("RGB", (16, 16), (0, 0, 0))]}]
     img_tab._step_idx = 0
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(tmp_path / "no_dir" / "x.png"), "")):
         img_tab.save_png()
+    _drain_ui_tasks(qapp)
     assert len(img_errors) == 2
 
     # VideoGenTab open error
-    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     vid_errors: list[RecoveryInfo] = []
     vid_tab.recovery_requested.connect(lambda info, _cb: vid_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
         vid_tab._on_pick_start_frame()
+    _drain_ui_tasks(qapp)
     assert len(vid_errors) == 1 and vid_errors[0].category == "file_read"
 
     # ComicTab open & save errors
-    comic_tab = ComicTab(eng, {"models": []}, {}, lambda: None)
+    comic_tab = ComicTab(eng, {"models": []})
     comic_errors: list[RecoveryInfo] = []
     comic_tab.recovery_requested.connect(lambda info, _cb: comic_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
         comic_tab._on_pick_ref()
+    _drain_ui_tasks(qapp)
     assert len(comic_errors) == 1 and comic_errors[0].category == "file_read"
 
     comic_tab._final_pils = [Image.new("RGB", (16, 16), (0, 0, 0))]
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(tmp_path / "no_dir" / "page.png"), "")):
         comic_tab._on_save_page()
+    _drain_ui_tasks(qapp)
     assert len(comic_errors) == 2
 
 
@@ -407,6 +427,7 @@ def test_sculpt_tab_requires_loaded_model(qapp: QApplication) -> None:
 
 
 def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> None:
+    import app_worker
     import magic_mirror
 
     eng = _make_mock_engine(pipe=object())
@@ -416,8 +437,7 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
     eng.sculptor.save_lora.side_effect = PermissionError("Permission denied")
     eng.sculptor.load_lora.side_effect = RuntimeError("invalid header safetensors")
     eng.export_video.side_effect = RuntimeError("ffmpeg failed")
-    eng._cancel_event = MagicMock()
-    eng._cancel_event.is_set.return_value = False
+    eng.generate_comic.side_effect = RuntimeError("CUDA out of memory")
 
     guard = MagicMock()
     worker = magic_mirror.MirrorWorker(eng, guard)
@@ -428,11 +448,11 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
     worker.generate("image_gen", {"prompt": "test"})
     worker.compare_ab({"prompt": "test"})
 
-    with patch.object(magic_mirror, "build_or_load_embedding_atlas", side_effect=RuntimeError("scan boom")):
+    with patch.object(app_worker, "build_or_load_embedding_atlas", side_effect=RuntimeError("scan boom")):
         worker.scan_3d()
 
     worker.active_atlas = MagicMock()
-    with patch.object(magic_mirror, "query_embedding_atlas", side_effect=RuntimeError("heat boom")):
+    with patch.object(app_worker, "query_embedding_atlas", side_effect=RuntimeError("heat boom")):
         worker.search_heatmap("cat", "concept")
 
     with patch.object(worker.resolver, "resolve_items", side_effect=RuntimeError("snippet boom")):
@@ -443,18 +463,20 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
     worker.load_lora("/missing/x.safetensors")
     worker.export_video("run1", 0, "/tmp/out.mp4", 16)
 
-    with patch.object(
-        magic_mirror, "run_consistent_cosmos_panels", side_effect=RuntimeError("CUDA out of memory")
-    ) as mock_panels:
-        worker.generate_comic({"panel_prompts": ["a"], "seeds": [1]})
-        assert mock_panels.call_args.args == (worker.engine.pipe,)
-        assert isinstance(mock_panels.call_args.kwargs.get("config"), magic_mirror.ConsistentPanelConfig)
-        assert tuple(mock_panels.call_args.kwargs["config"].panel_prompts) == ("a",)
+    worker.generate_comic({"panel_prompts": ["a"], "seeds": [1]})
+    assert eng.generate_comic.call_count == 1
+    assert eng.generate_comic.call_args.args == ({"panel_prompts": ["a"], "seeds": [1]},)
 
-    with patch.object(magic_mirror, "probe_model_text_activations", side_effect=RuntimeError("probe boom")):
+    with patch.object(app_worker, "scan_concept_xray", side_effect=RuntimeError("xray boom")):
+        worker.scan_xray_2d("cat", "")
+
+    with patch.object(app_worker, "decode_model_dictionary", side_effect=RuntimeError("dict boom")):
+        worker.decode_dictionary("concept_atlas")
+
+    with patch.object(app_worker, "probe_model_text_activations", side_effect=RuntimeError("probe boom")):
         worker.probe_activations()
 
-    assert len(emitted) == 12
+    assert len(emitted) == 14
     assert all(isinstance(item, RecoveryInfo) for item in emitted)
     ops = [item.operation for item in emitted]
     assert ops == [
@@ -469,6 +491,8 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
         "load_lora",
         "export_video",
         "generate_comic",
+        "scan_xray_2d",
+        "decode_dictionary",
         "probe_activations",
     ]
 

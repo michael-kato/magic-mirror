@@ -5,6 +5,7 @@ import importlib.util
 import json
 import re
 import sys
+import time
 import types
 from datetime import datetime
 from pathlib import Path
@@ -101,6 +102,19 @@ def isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> QSetti
     qs = QSettings(str(ini_path), QSettings.Format.IniFormat)
     monkeypatch.setattr(export_service, "_get_settings", lambda settings=None: settings or qs)
     return qs
+
+
+def _drain_ui_tasks(app: QApplication, timeout_s: float = 5.0) -> None:
+    from PySide6.QtCore import QEventLoop
+    from tabs.common import get_shared_ui_task_runner
+
+    runner = get_shared_ui_task_runner()
+    deadline = time.monotonic() + timeout_s
+    while runner.active_count() > 0:
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for async UI task")
+        app.processEvents(QEventLoop.ProcessEventsFlag.WaitForMoreEvents, 10)
+    app.processEvents()
 
 
 def _make_mock_engine(pipe: Any = None) -> MagicMock:
@@ -221,7 +235,7 @@ def test_image_tab_save_png_metadata_and_remembered_dir(
     from tabs.image_tab import ImageGenTab
 
     eng = _make_mock_engine()
-    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     tab.edit_prompt.setText("Glowing forest temple")
     tab.edit_neg.setText("lowres")
     tab.spin_steps.setValue(20)
@@ -243,6 +257,7 @@ def test_image_tab_save_png_metadata_and_remembered_dir(
 
     with patch.object(QFileDialog, "getSaveFileName", side_effect=_fake_save_dialog):
         tab.save_png()
+    _drain_ui_tasks(qapp)
 
     assert target.is_file()
     assert "glowing_forest_temple" in Path(captured_defaults[0]).name
@@ -267,7 +282,7 @@ def test_image_tab_save_all_batch_and_partial_failure_recovery(
     from tabs.image_tab import ImageGenTab
 
     eng = _make_mock_engine()
-    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     tab.edit_prompt.setText("Cyberpunk skyline")
     tab._active_seeds = [101, 202, 303]
     tab._history = [
@@ -290,6 +305,7 @@ def test_image_tab_save_all_batch_and_partial_failure_recovery(
     batch_dir.mkdir()
     with patch.object(QFileDialog, "getExistingDirectory", return_value=str(batch_dir)):
         tab.btn_save_all.click()
+    _drain_ui_tasks(qapp)
 
     saved_files = sorted(batch_dir.glob("*.png"))
     assert len(saved_files) == 3
@@ -328,6 +344,7 @@ def test_image_tab_save_all_batch_and_partial_failure_recovery(
         patch("tabs.image_tab.safe_save_image", side_effect=_flaky_save),
     ):
         tab.save_all_pngs()
+    _drain_ui_tasks(qapp)
 
     assert len(recoveries) == 1
     assert recoveries[0].category == "file_write"
@@ -344,7 +361,7 @@ def test_comic_tab_panel_and_page_metadata_and_paths(
     from tabs.comic_tab import ComicTab
 
     eng = _make_mock_engine()
-    tab = ComicTab(eng, {"models": []}, {}, lambda: None)
+    tab = ComicTab(eng, {"models": []})
     tab.edit_char.setText("Silver haired detective")
     tab._panel_edits[0].setText("rainy alley closeup")
     tab._panel_edits[1].setText("rooftop chase")
@@ -366,6 +383,7 @@ def test_comic_tab_panel_and_page_metadata_and_paths(
 
     with patch.object(QFileDialog, "getSaveFileName", side_effect=_capture_save(panel_out)):
         tab._save_panel(0)
+    _drain_ui_tasks(qapp)
 
     assert panel_out.is_file()
     assert "panel1" in Path(defaults[0]).name
@@ -379,6 +397,7 @@ def test_comic_tab_panel_and_page_metadata_and_paths(
 
     with patch.object(QFileDialog, "getSaveFileName", side_effect=_capture_save(page_out)):
         tab._on_save_page()
+    _drain_ui_tasks(qapp)
 
     assert page_out.is_file()
     assert Path(defaults[1]).parent == comic_dir
@@ -402,7 +421,7 @@ def test_video_and_sculpt_tabs_propose_timestamped_paths_in_remembered_dirs(
     vdir = tmp_path / "vid_out"
     vdir.mkdir()
     export_service.set_export_dir(export_service.CATEGORY_VIDEOS, vdir)
-    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     vid_tab._active_run_id = "run123"
     vid_tab._active_seeds = [9001]
     vid_tab.edit_prompt.setText("Ocean waves at sunset")
@@ -620,6 +639,7 @@ def test_model_insights_drawer_copy_and_export_report(
 
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(rep_file), "Text Report (*.txt)")):
         drawer.btn_export_report.click()
+    _drain_ui_tasks(qapp)
 
     assert rep_file.is_file()
     assert "my_ckpt.safetensors" in rep_file.read_text(encoding="utf-8")
@@ -631,4 +651,5 @@ def test_model_insights_drawer_copy_and_export_report(
     bad_path = tmp_path / "missing_dir" / "fail.txt"
     with patch.object(QFileDialog, "getSaveFileName", return_value=(str(bad_path), "Text Report (*.txt)")):
         drawer._on_export_report()
+    _drain_ui_tasks(qapp)
     assert len(recoveries) == 1

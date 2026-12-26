@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import logging
 import os
 import shutil
 import signal
@@ -27,6 +28,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from domain_types import PreflightAction
+
+_logger = logging.getLogger(__name__)
+_VALID_PREFLIGHT_ACTIONS: frozenset[str] = frozenset(PreflightAction)
 
 
 class MemorySafetyError(RuntimeError):
@@ -95,12 +101,7 @@ class ResourceSnapshot:
         return "  ·  ".join(parts)
 
 
-class _UnsetType:
-    def __repr__(self) -> str:
-        return "<UNSET>"
-
-
-_UNSET: Any = _UnsetType()
+from stream_contracts import _UNSET, _UnsetType
 
 
 @dataclass(frozen=True)
@@ -390,12 +391,13 @@ class ResourceGuard:
                     gpu_temp = t_mc / 1000.0
         else:
             source = "win32" if sys.platform == "win32" else "proc"
-            t_total, t_used, t_free = _read_torch_vram_gb()
-            if t_total is not None:
-                vram_total = t_total
-                vram_used = t_used
-                vram_free = t_free
-                source = f"{source}+torch"
+            if not cpu_mode:
+                t_total, t_used, t_free = _read_torch_vram_gb()
+                if t_total is not None:
+                    vram_total = t_total
+                    vram_used = t_used
+                    vram_free = t_free
+                    source = f"{source}+torch"
 
         # Classify health state
         p = self.policy
@@ -517,8 +519,14 @@ class ResourceGuard:
     ) -> PreflightDecision:
         """
         Estimate VRAM & System RAM needed for `action` and compare against live system headroom.
-        actions: "load_model" | "image_gen" | "video_gen" | "scan_3d" | "resolve_snippets" | "rebuild_lora"
+        Valid actions are defined by ``domain_types.PreflightAction``.
         """
+        if action not in _VALID_PREFLIGHT_ACTIONS:
+            _logger.warning(
+                "Unrecognized preflight action %r; falling back to permissive PreflightDecision (valid: %s)",
+                action,
+                ", ".join(a.value for a in PreflightAction),
+            )
         legacy_args = {
             "model_path": model_path,
             "model_loaded": model_loaded,
@@ -578,7 +586,7 @@ class ResourceGuard:
 
         # CPU mode enforces System RAM limits only and bypasses DRM sysfs VRAM, GTT, and GPU-busy gates
         if cpu_mode:
-            if action == "load_model":
+            if action == PreflightAction.LOAD_MODEL:
                 file_gb = 4.0
                 if model_path:
                     mp = Path(model_path)
@@ -650,7 +658,7 @@ class ResourceGuard:
         est_vram = 0.0
         est_ram = 0.0
 
-        if action == "load_model":
+        if action == PreflightAction.LOAD_MODEL:
             file_gb = 4.0
             if model_path:
                 mp = Path(model_path)
@@ -685,7 +693,7 @@ class ResourceGuard:
                     )
             return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, estimated_ram_gb=est_ram, snapshot=snap)
 
-        if action == "image_gen":
+        if action == PreflightAction.IMAGE_GEN:
             batch = max(1, int(grid) * int(grid))
             mpix = (max(64, int(width)) * max(64, int(height))) / (1024.0 * 1024.0)
             # Activation + attention + VAE decode footprint for batch at (width, height)
@@ -703,7 +711,7 @@ class ResourceGuard:
                 )
             return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
 
-        if action == "video_gen":
+        if action == PreflightAction.VIDEO_GEN:
             frames = max(1, int(num_frames))
             tokens = compute_video_token_count(width, height, frames, spatial_stride=spatial_stride)
             max_toks = get_safe_video_token_limit(snap.vram_total_gb, default_16g=p.max_safe_video_tokens_16g)
@@ -736,8 +744,8 @@ class ResourceGuard:
                 )
             return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
 
-        if action in ("scan_3d", "resolve_snippets", "rebuild_lora"):
-            est_vram = 0.8 if action != "resolve_snippets" else (0.7 + 0.35 * min(2, max(1, snippet_count)))
+        if action in (PreflightAction.SCAN_3D, PreflightAction.RESOLVE_SNIPPETS, PreflightAction.REBUILD_LORA):
+            est_vram = 0.8 if action != PreflightAction.RESOLVE_SNIPPETS else (0.7 + 0.35 * min(2, max(1, snippet_count)))
             if snap.vram_free_gb is not None and (snap.vram_free_gb - est_vram) < p.min_vram_free_gb:
                 return PreflightDecision(
                     False,
@@ -863,17 +871,37 @@ def protect_host_from_oom(oom_score_adj: int = 500) -> bool:
     return False
 
 
-def emergency_release_memory() -> None:
+def emergency_release_memory(
+    cpu_mode: bool | None = None,
+    *,
+    execution_device: str | None = None,
+) -> None:
     """Best-effort immediate release of Python & GPU caching allocator memory."""
     try:
         gc.collect()
     except Exception:
         pass
+    if cpu_mode is not None:
+        is_cpu = bool(cpu_mode)
+    elif execution_device is not None:
+        is_cpu = ResourceGuard._normalize_execution_device(execution_device) == "cpu"
+    else:
+        shared = _SHARED_GUARD
+        is_cpu = shared.is_cpu_mode() if shared is not None else False
+    if is_cpu:
+        return
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            return
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is None:
+            return
+        is_init = getattr(cuda_mod, "is_initialized", None)
+        if callable(is_init) and not is_init():
+            return
+        if cuda_mod.is_available():
+            cuda_mod.empty_cache()
     except Exception:
         pass
 
@@ -906,7 +934,7 @@ def assert_memory_safe(
         ram_floor = max(ram_floor, 4.0)
 
     if snap.ram_total_gb > 0 and snap.ram_avail_gb < ram_floor:
-        emergency_release_memory()
+        emergency_release_memory(execution_device=g.execution_device)
         raise MemorySafetyError(
             f"OOM safeguard aborted{ctx}: System RAM critically low "
             f"({snap.ram_avail_gb:.2f} GB available < {ram_floor:.1f} GB floor; swap={snap.swap_total_gb:.1f} GB)."
@@ -916,7 +944,7 @@ def assert_memory_safe(
         vram_floor = float(min_vram_free_gb if min_vram_free_gb is not None else p.emergency_vram_free_gb)
         gtt_cap = float(max_gtt_used_gb if max_gtt_used_gb is not None else p.emergency_gtt_spill_gb)
         if snap.vram_free_gb is not None and snap.vram_free_gb < vram_floor:
-            emergency_release_memory()
+            emergency_release_memory(execution_device=g.execution_device)
             raise MemorySafetyError(
                 f"OOM safeguard aborted{ctx}: GPU VRAM critically low "
                 f"({snap.vram_free_gb:.2f} GB free < {vram_floor:.2f} GB reserve; used={snap.vram_used_gb:.2f} GB)."
@@ -924,7 +952,7 @@ def assert_memory_safe(
         if snap.gtt_used_gb is not None and snap.gtt_used_gb >= gtt_cap:
             # GTT spillover >= cap means AMD ROCm is spilling VRAM into System RAM
             if snap.vram_free_gb is None or snap.vram_free_gb < (p.min_vram_free_gb + 0.5):
-                emergency_release_memory()
+                emergency_release_memory(execution_device=g.execution_device)
                 raise MemorySafetyError(
                     f"OOM safeguard aborted{ctx}: Heavy AMD GTT GPU→RAM spillover "
                     f"({snap.gtt_used_gb:.2f} GB >= {gtt_cap:.1f} GB cap, VRAM free={snap.vram_free_gb or 0.0:.2f} GB)."
@@ -934,7 +962,7 @@ def assert_memory_safe(
 
 def assert_ram_for_file(
     path: str | Path,
-    context: str = "load_model",
+    context: str = PreflightAction.LOAD_MODEL,
     *,
     multiplier: float = 1.6,
     min_ram_avail_gb: float = 6.0,
@@ -1063,7 +1091,7 @@ class MemoryWatchdogContext:
             self._thread.join(timeout=1.0)
             self._thread = None
         if exc_type is not None:
-            emergency_release_memory()
+            emergency_release_memory(execution_device=self._resolve_guard().execution_device)
         return False
 
 

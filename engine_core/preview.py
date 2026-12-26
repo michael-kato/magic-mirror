@@ -10,27 +10,18 @@ import numpy as np
 import torch
 from PIL import Image
 
+from domain_types import ModelFamily, PreviewDecoder
 from engine_core.catalog import (
     LATENT_RGB_FLUX,
     LATENT_RGB_SD3,
     LATENT_RGB_SD15,
     LATENT_RGB_SDXL,
 )
+from native_runtime.torch_primitives import tensor_to_pils
 
 
 def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
-    arr = (
-        tensor.detach()
-        .float()
-        .clamp(0.0, 1.0)
-        .mul(255.0)
-        .round()
-        .to(torch.uint8)
-        .permute(0, 2, 3, 1)
-        .cpu()
-        .numpy()
-    )
-    return [Image.fromarray(frame) for frame in arr]
+    return tensor_to_pils(tensor, layout="nchw", value_range="zero_one", round_values=True)  # type: ignore[return-value]
 
 
 def _frame_to_pil(frame: Any) -> Image.Image:
@@ -197,10 +188,14 @@ def get_latent_rgb_matrix(
     fallback_cache: dict[int, torch.Tensor],
 ) -> torch.Tensor:
     if channels == 4:
-        vals = LATENT_RGB_SDXL if family in ("sdxl", "pixart", "auraflow", "hunyuan") else LATENT_RGB_SD15
+        vals = (
+            LATENT_RGB_SDXL
+            if family in (ModelFamily.SDXL, ModelFamily.PIXART, ModelFamily.AURAFLOW, ModelFamily.HUNYUAN)
+            else LATENT_RGB_SD15
+        )
         return torch.tensor(vals, device=device, dtype=torch.float32)
     if channels == 16:
-        vals = LATENT_RGB_FLUX if family == "flux" else LATENT_RGB_SD3
+        vals = LATENT_RGB_FLUX if family == ModelFamily.FLUX else LATENT_RGB_SD3
         return torch.tensor(vals, device=device, dtype=torch.float32)
     # Deterministic orthogonal projection for arbitrary channel DiTs (e.g. 32-ch Sana DC-AE)
     cached = fallback_cache.get(channels)
@@ -265,9 +260,9 @@ def decode_video_preview(
     prev_w = max(32, int(round(width * scale)))
     prev_h = max(32, int(round(height * scale)))
 
-    mode = "latent_rgb" if decoder_mode in ("taesd", "tiny_cpu") else decoder_mode
+    mode = PreviewDecoder.LATENT_RGB if decoder_mode in (PreviewDecoder.TAESD, PreviewDecoder.TINY_CPU) else decoder_mode
     vae = getattr(active_pipe, "vae", None)
-    if mode == "vae" and vae is not None:
+    if mode == PreviewDecoder.VAE and vae is not None:
         return _decode_video_with_vae(vae, latents, device=device, dtype=dtype)
 
     # Fast per-frame latent -> RGB projection for Wan 2.x temporal latents
@@ -366,10 +361,14 @@ def decode_preview(
     if vae is None and latents.shape[1] == 3:
         return _tensor_to_pils((latents.float() / 2.0 + 0.5).clamp(0.0, 1.0))
 
-    mode = "latent_rgb" if decoder_mode == "tiny_cpu" or (decoder_mode == "taesd" and taesd is None) else decoder_mode
-    if mode == "latent_rgb":
+    mode = (
+        PreviewDecoder.LATENT_RGB
+        if decoder_mode == PreviewDecoder.TINY_CPU or (decoder_mode == PreviewDecoder.TAESD and taesd is None)
+        else decoder_mode
+    )
+    if mode == PreviewDecoder.LATENT_RGB:
         return _decode_latents_with_rgb(latents, family=family, fallback_cache=fallback_cache, size=(height, width))
-    if mode == "taesd" and taesd is not None:
+    if mode == PreviewDecoder.TAESD and taesd is not None:
         decoded = _decode_latents_with_taesd(taesd, latents)
         if decoded is not None:
             return decoded

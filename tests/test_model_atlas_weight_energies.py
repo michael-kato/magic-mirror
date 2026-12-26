@@ -287,7 +287,7 @@ def test_unseen_query_produces_nonzero_atlas_scaled_energy(
     )
     monkeypatch.setattr(model_atlas, "discover_cross_attn_layers", lambda pipe, text_dim=None: layers)
 
-    atlas = build_or_load_embedding_atlas(object(), model_key="test-model", device="cpu")
+    atlas = build_or_load_embedding_atlas(types.SimpleNamespace(encode_prompt=lambda *a, **kw: None), model_key="test-model", device="cpu")
     assert atlas.energy_bounds is not None
     lo, hi = atlas.energy_bounds
     assert hi > lo > 0.0
@@ -323,7 +323,7 @@ def test_atlas_cache_persists_bounds_and_loads_legacy_cache(
     monkeypatch.setattr(model_atlas, "discover_cross_attn_layers", lambda pipe, text_dim=None: layers)
 
     # 1) Build fresh atlas and verify cache file persists energy_bounds
-    atlas_fresh = build_or_load_embedding_atlas(object(), model_key="cache-test", device="cpu")
+    atlas_fresh = build_or_load_embedding_atlas(types.SimpleNamespace(encode_prompt=lambda *a, **kw: None), model_key="cache-test", device="cpu")
     assert atlas_fresh.energy_bounds is not None
     cache_files = list(tmp_path.glob("atlas_*.pt"))
     assert len(cache_files) == 1
@@ -337,7 +337,7 @@ def test_atlas_cache_persists_bounds_and_loads_legacy_cache(
         "_encode_concept_bank_raw",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should load from disk cache")),
     )
-    atlas_loaded = build_or_load_embedding_atlas(object(), model_key="cache-test", device="cpu")
+    atlas_loaded = build_or_load_embedding_atlas(types.SimpleNamespace(encode_prompt=lambda *a, **kw: None), model_key="cache-test", device="cpu")
     assert atlas_loaded.energy_bounds == pytest.approx(atlas_fresh.energy_bounds)
     np.testing.assert_allclose(atlas_loaded.weight_energy, atlas_fresh.weight_energy, atol=1e-6)
 
@@ -345,7 +345,7 @@ def test_atlas_cache_persists_bounds_and_loads_legacy_cache(
     legacy_blob = {k: v for k, v in saved_blob.items() if k != "energy_bounds"}
     torch.save(legacy_blob, str(cache_files[0]))
 
-    atlas_legacy = build_or_load_embedding_atlas(object(), model_key="cache-test", device="cpu")
+    atlas_legacy = build_or_load_embedding_atlas(types.SimpleNamespace(encode_prompt=lambda *a, **kw: None), model_key="cache-test", device="cpu")
     assert atlas_legacy.energy_bounds is None
     assert len(atlas_legacy.words) == len(words)
 
@@ -403,7 +403,7 @@ def test_query_embedding_atlas_cuda_unseen_query_moves_only_single_delta(
 
     monkeypatch.setattr(torch.Tensor, "to", _intercept_to)
 
-    atlas = build_or_load_embedding_atlas(object(), model_key="cuda-live-test", device="cuda")
+    atlas = build_or_load_embedding_atlas(types.SimpleNamespace(encode_prompt=lambda *a, **kw: None), model_key="cuda-live-test", device="cuda")
     # Reset tracker before unseen query
     tracker.h2d_shapes.clear()
     tracker.d2h_shapes.clear()

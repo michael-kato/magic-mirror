@@ -13,6 +13,8 @@ from typing import Any
 
 import torch
 
+from backend_contracts import BackendCapabilities, build_backend_capabilities
+from domain_types import ModelFamily, StreamEventType
 from logging_utils import log_warning
 
 _PREFERRED_CLASS_EXAMPLES = (
@@ -27,30 +29,37 @@ _PREFERRED_CLASS_EXAMPLES = (
 )
 
 _DIT_DTYPE_HINTS = (
-    "wan",
-    "flux",
-    "sd3",
+    ModelFamily.WAN,
+    ModelFamily.FLUX,
+    ModelFamily.SD3,
     "stable-diffusion-3",
-    "pixart",
-    "sana",
-    "auraflow",
-    "lumina",
+    ModelFamily.PIXART,
+    ModelFamily.SANA,
+    ModelFamily.AURAFLOW,
+    ModelFamily.LUMINA,
     "cogview",
     "qwen",
-    "dit",
+    ModelFamily.DIT,
 )
 
 _FAMILY_SUBSTRING_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str, str | None], ...] = (
-    (("wan",), ("wan",), "wan", None),
-    (("flux",), ("flux",), "flux", "madebyollin/taef1"),
-    (("stablediffusion3",), ("sd3", "stable-diffusion-3"), "sd3", "madebyollin/taesd3"),
-    (("pixart",), ("pixart",), "pixart", "madebyollin/taesdxl"),
-    (("sana",), ("sana",), "sana", None),
-    (("auraflow",), ("auraflow",), "auraflow", "madebyollin/taesdxl"),
-    (("hunyuan",), ("hunyuan",), "hunyuan", "madebyollin/taesdxl"),
+    (("wan",), ("wan",), ModelFamily.WAN, None),
+    (("flux",), ("flux",), ModelFamily.FLUX, "madebyollin/taef1"),
+    (("stablediffusion3",), ("sd3", "stable-diffusion-3"), ModelFamily.SD3, "madebyollin/taesd3"),
+    (("pixart",), ("pixart",), ModelFamily.PIXART, "madebyollin/taesdxl"),
+    (("sana",), ("sana",), ModelFamily.SANA, None),
+    (("auraflow",), ("auraflow",), ModelFamily.AURAFLOW, "madebyollin/taesdxl"),
+    (("hunyuan",), ("hunyuan",), ModelFamily.HUNYUAN, "madebyollin/taesdxl"),
 )
 
-_FLOW_OR_NATIVE_SCHEDULER_FAMILIES = ("wan", "sd3", "flux", "sana", "auraflow", "lumina")
+_FLOW_OR_NATIVE_SCHEDULER_FAMILIES = (
+    ModelFamily.WAN,
+    ModelFamily.SD3,
+    ModelFamily.FLUX,
+    ModelFamily.SANA,
+    ModelFamily.AURAFLOW,
+    ModelFamily.LUMINA,
+)
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,8 @@ class LoaderDeps:
     dpmpp_scheduler_cls: Any
     euler_a_scheduler_cls: Any
     euler_scheduler_cls: Any
+    is_builtin_model_id: Callable[[str], bool]
+    load_builtin_model: Callable[..., Any]
     is_hosted_model_id: Callable[[str], bool]
     load_hosted_model: Callable[..., Any]
     is_native_supported: Callable[[str], bool]
@@ -139,18 +150,18 @@ def infer_family(pipe: Any, model_id: str) -> tuple[str, str | None, bool]:
         if any(tok in cls_name for tok in cls_tokens) or any(tok in mid for tok in id_tokens):
             return fam, tae, True
     if "dit" in cls_name and "hunyuan" not in cls_name:
-        return "dit", "madebyollin/taesd", True
+        return ModelFamily.DIT, "madebyollin/taesd", True
     for cls_tokens, id_tokens, fam, tae in _FAMILY_SUBSTRING_RULES[3:]:
         if any(tok in cls_name for tok in cls_tokens) or any(tok in mid for tok in id_tokens):
             return fam, tae, True
     if "lumina" in cls_name or "lumina" in mid:
-        return "lumina", ("madebyollin/taef1" if latent_ch == 16 else "madebyollin/taesdxl"), True
+        return ModelFamily.LUMINA, ("madebyollin/taef1" if latent_ch == 16 else "madebyollin/taesdxl"), True
     if "cogview" in cls_name or "qwen" in cls_name or has_transformer:
         return _infer_transformer_family(latent_ch)
     if "xl" in cls_name or "sdxl" in mid:
-        return "sdxl", "madebyollin/taesdxl", False
+        return ModelFamily.SDXL, "madebyollin/taesdxl", False
     if latent_ch == 4:
-        return "sd15", "madebyollin/taesd", False
+        return ModelFamily.SD15, "madebyollin/taesd", False
     return "other", None, has_transformer
 
 
@@ -176,11 +187,11 @@ def _inspect_auto_variants(
 ) -> tuple[bool, bool]:
     can_auto_img2img = native_img2img
     can_auto_inpaint = native_inpaint
-    if not native_img2img and family == "wan":
+    if not native_img2img and family == ModelFamily.WAN:
         can_auto_img2img = wan_i2v_cls is not None and hasattr(wan_i2v_cls, "from_pipe")
     elif not native_img2img and "prompt" in params:
         can_auto_img2img = hasattr(auto_img2img_cls, "from_pipe")
-    if not native_inpaint and "prompt" in params and family != "wan":
+    if not native_inpaint and "prompt" in params and family != ModelFamily.WAN:
         can_auto_inpaint = hasattr(auto_inpaint_cls, "from_pipe")
     return can_auto_img2img, can_auto_inpaint
 
@@ -217,12 +228,12 @@ def inspect_capabilities(
     wan_i2v_cls: Any = None,
     auto_img2img_cls: Any = None,
     auto_inpaint_cls: Any = None,
-) -> dict[str, Any]:
+) -> BackendCapabilities:
     params = get_call_params(pipe)
     latent_ch = _infer_latent_channels(pipe)
     sched_name = pipe.scheduler.__class__.__name__ if getattr(pipe, "scheduler", None) else ""
     is_flow_match = "flowmatch" in sched_name.lower() or "rectified" in sched_name.lower()
-    is_video = bool("num_frames" in params or "wan" in family)
+    is_video = bool("num_frames" in params or ModelFamily.WAN in family)
 
     native_img2img = "image" in params or "input_images" in params
     native_inpaint = "mask_image" in params
@@ -238,33 +249,33 @@ def inspect_capabilities(
     )
     class_count, class_examples = _extract_class_examples(getattr(pipe, "labels", None))
 
-    return {
-        "pipeline_class": pipe.__class__.__name__,
-        "is_dit": is_dit,
-        "is_video": is_video,
-        "arch": "Video DiT" if is_video else ("DiT" if is_dit else "UNet"),
-        "family": family,
-        "latent_channels": latent_ch,
-        "scheduler_class": sched_name,
-        "is_flow_match": is_flow_match,
-        "supports_prompt": "prompt" in params,
-        "supports_negative_prompt": "negative_prompt" in params,
-        "supports_class_labels": "class_labels" in params,
-        "supports_image": native_img2img or can_auto_img2img,
-        "native_image": native_img2img,
-        "supports_mask": native_inpaint or can_auto_inpaint,
-        "native_mask": native_inpaint,
-        "supports_control_image": native_control,
-        "supports_strength": "strength" in params or can_auto_img2img,
-        "supports_guidance_scale": "guidance_scale" in params,
-        "supports_size": "width" in params and "height" in params,
-        "default_size": _infer_default_size(pipe),
-        "default_frames": 17,
-        "default_fps": 16,
-        "class_count": class_count,
-        "class_examples": class_examples,
-        "call_params": sorted(params),
-    }
+    return build_backend_capabilities(
+        pipeline_class=pipe.__class__.__name__,
+        is_dit=is_dit,
+        is_video=is_video,
+        arch="Video DiT" if is_video else ("DiT" if is_dit else "UNet"),
+        family=family,
+        latent_channels=latent_ch,
+        scheduler_class=sched_name,
+        is_flow_match=is_flow_match,
+        supports_prompt="prompt" in params,
+        supports_negative_prompt="negative_prompt" in params,
+        supports_class_labels="class_labels" in params,
+        supports_image=native_img2img or can_auto_img2img,
+        native_image=native_img2img,
+        supports_mask=native_inpaint or can_auto_inpaint,
+        native_mask=native_inpaint,
+        supports_control_image=native_control,
+        supports_strength="strength" in params or can_auto_img2img,
+        supports_guidance_scale="guidance_scale" in params,
+        supports_size="width" in params and "height" in params,
+        default_size=_infer_default_size(pipe),
+        default_frames=17,
+        default_fps=16,
+        class_count=class_count,
+        class_examples=class_examples,
+        call_params=sorted(params),
+    )
 
 
 def _get_or_create_pipe_view(
@@ -306,7 +317,7 @@ def get_active_pipeline(
     if has_image:
         if "image" in params or "input_images" in params:
             return pipe
-        if engine.family == "wan" and deps.wan_i2v_cls is not None:
+        if engine.family == ModelFamily.WAN and deps.wan_i2v_cls is not None:
             return _get_or_create_pipe_view(engine, "_i2v_pipe", pipe, deps.wan_i2v_cls, "image-to-video")
         return _get_or_create_pipe_view(engine, "_img2img_pipe", pipe, deps.auto_img2img_cls, "image input")
 
@@ -369,6 +380,29 @@ def _reset_engine_before_load(engine: Any) -> None:
         torch.cuda.empty_cache()
 
 
+def _load_builtin_into_engine(
+    engine: Any,
+    model_id: str,
+    emit: Callable[[dict[str, Any]], None] | None,
+    offload_mode: str,
+    deps: LoaderDeps,
+) -> dict[str, Any]:
+    facade, caps = deps.load_builtin_model(model_id, emit=emit)
+    engine.pipe = facade
+    engine.model_id = model_id
+    engine.family = "nanoflow"
+    engine.offload_mode = offload_mode
+    engine.active_offload = "cpu"
+    engine.text_encoder_path = None
+    engine.vae_path = None
+    engine.capabilities = caps
+    engine.default_scheduler_cls = None
+    engine.default_scheduler_config = None
+    engine.loading = False
+    engine.status_message = f"Ready — {facade.short_name} (Offline CPU)"
+    return engine.get_status(query_cuda=False)
+
+
 def _load_hosted_into_engine(
     engine: Any,
     model_id: str,
@@ -385,7 +419,7 @@ def _load_hosted_into_engine(
     facade, caps = deps.load_hosted_model(model_id, emit=emit)
     engine.pipe = facade
     engine.model_id = model_id
-    engine.family = "hosted"
+    engine.family = ModelFamily.HOSTED
     engine.offload_mode = offload_mode
     engine.active_offload = "hosted"
     engine.text_encoder_path = None
@@ -426,8 +460,9 @@ def _load_local_checkpoint_into_engine(
             text_encoder_path=text_encoder_path,
             vae_path=vae_path,
             emit=emit,
+            device=engine.device,
         )
-        offload_tag = "ext_fallback"
+        offload_tag = "cpu" if engine.device == "cpu" else "ext_fallback"
 
     engine.pipe = facade
     engine.model_id = model_id
@@ -441,13 +476,13 @@ def _load_local_checkpoint_into_engine(
     engine.default_scheduler_config = None
 
     engine.sculptor.clear_hooks()
-    engine.sculptor.lora_weights.clear()
+    engine.sculptor.clear_lora_weights()
     engine.sculptor.reset_head_scales()
     engine.sculptor.attach(facade)
 
     engine.loading = False
     engine.status_message = f"Ready — {model_path.name} ({caps['arch']})"
-    return engine.get_status(query_cuda=True)
+    return engine.get_status(query_cuda=(engine.device == "cuda"))
 
 
 def _load_diffusers_from_pretrained(
@@ -535,7 +570,7 @@ def _configure_diffusers_optimizations(
     deps: LoaderDeps,
 ) -> None:
     # SDXL VAE overflows in fp16; upcast VAE to fp32
-    if family == "sdxl" and getattr(pipe, "vae", None) is not None and target_dtype == torch.float16:
+    if family == ModelFamily.SDXL and getattr(pipe, "vae", None) is not None and target_dtype == torch.float16:
         pipe.vae.to(dtype=torch.float32)
 
     # Keep Diffusers default AttnProcessor2_0 fused SDPA active when CUDA SDPA or ROCm AOTriton is enabled;
@@ -563,7 +598,7 @@ def _load_optional_taesd(
         return
     engine.status_message = f"Loading live preview decoder ({taesd_id})..."
     if emit:
-        emit({"type": "status", "message": engine.status_message, "status": engine.get_status()})
+        emit({"type": StreamEventType.STATUS, "message": engine.status_message, "status": engine.get_status()})
     try:
         taesd = deps.autoencoder_tiny_cls.from_pretrained(taesd_id, dtype=target_dtype, local_files_only=True)
         engine.taesd = taesd.to(engine.device)
@@ -627,7 +662,7 @@ def _load_diffusers_into_engine(
     engine.capabilities = engine._inspect_capabilities(pipe, family, is_dit)
 
     engine.sculptor.clear_hooks()
-    engine.sculptor.lora_weights.clear()
+    engine.sculptor.clear_lora_weights()
     engine.sculptor.reset_head_scales()
     engine.sculptor.attach(engine.pipe)
     if getattr(pipe, "scheduler", None) is not None:
@@ -685,7 +720,7 @@ def unload_model_from_engine(
         )
         st = engine.get_status()
         if emit:
-            emit({"type": "status", "message": engine.status_message, "status": st})
+            emit({"type": StreamEventType.STATUS, "message": engine.status_message, "status": st})
         return st
 
 
@@ -694,11 +729,13 @@ def set_engine_device(
     device: str | None,
     *,
     detect_device: Callable[..., tuple[str, torch.dtype, bool, str]],
+    hosted_facade_cls: type,
 ) -> dict[str, Any]:
-    """Switch compute device cleanly while idle, unloading any active model first."""
+    """Switch compute device cleanly while idle, unloading any active local model first."""
     if engine.loading or engine.generating:
         raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
-    if engine.pipe is not None or engine.model_id is not None:
+    keep_hosted = isinstance(engine.pipe, hosted_facade_cls)
+    if not keep_hosted and (engine.pipe is not None or engine.model_id is not None):
         engine.unload_model()
     with engine._lock:
         if engine.loading or engine.generating:
@@ -707,13 +744,17 @@ def set_engine_device(
             detect_device() if device is None else detect_device(device)
         )
         engine.dtype = engine.default_fp16
-        engine.active_offload = "cpu" if engine.device == "cpu" else "gpu"
         engine._cached_vram_gb = (None, None)
-        engine.status_message = (
-            "CPU Mode · Idle — select a model and enter a prompt"
-            if engine.device == "cpu"
-            else f"{engine.device_name} · Idle — select a model and enter a prompt"
-        )
+        if keep_hosted and isinstance(engine.pipe, hosted_facade_cls):
+            engine.active_offload = "hosted"
+            engine.status_message = f"Ready — {engine.pipe.short_name} (Free Hosted · No Sign-Up)"
+        else:
+            engine.active_offload = "cpu" if engine.device == "cpu" else "gpu"
+            engine.status_message = (
+                "CPU Mode · Idle — select a model and enter a prompt"
+                if engine.device == "cpu"
+                else f"{engine.device_name} · Idle — select a model and enter a prompt"
+            )
         return engine.get_status(query_cuda=(engine.device == "cuda"))
 
 
@@ -743,10 +784,12 @@ def load_model_into_engine(
         engine.loading = True
         engine.status_message = f"Loading {model_id}..."
         if emit:
-            emit({"type": "status", "message": engine.status_message, "status": engine.get_status()})
+            emit({"type": StreamEventType.STATUS, "message": engine.status_message, "status": engine.get_status()})
 
         try:
             _reset_engine_before_load(engine)
+            if deps.is_builtin_model_id(model_id):
+                return _load_builtin_into_engine(engine, model_id, emit, offload_mode, deps)
             if deps.is_hosted_model_id(model_id):
                 return _load_hosted_into_engine(engine, model_id, emit, offload_mode, allow_online, deps)
 
@@ -780,4 +823,4 @@ def load_model_into_engine(
         finally:
             engine.loading = False
             if emit:
-                emit({"type": "status", "message": engine.status_message, "status": engine.get_status()})
+                emit({"type": StreamEventType.STATUS, "message": engine.status_message, "status": engine.get_status()})

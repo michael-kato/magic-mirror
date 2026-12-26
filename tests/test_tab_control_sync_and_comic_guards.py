@@ -71,8 +71,7 @@ def _make_image_tab(
     return ImageGenTab(
         engine=SimpleNamespace(),
         local_assets=local_assets if local_assets is not None else _sample_local_assets(),
-        model_settings=model_settings if model_settings is not None else {},
-        save_settings_cb=lambda: None,
+        settings_store=model_settings if model_settings is not None else {},
     )
 
 
@@ -83,8 +82,7 @@ def _make_video_tab(
     return VideoGenTab(
         engine=SimpleNamespace(),
         local_assets=local_assets if local_assets is not None else _sample_local_assets(),
-        model_settings=model_settings if model_settings is not None else {},
-        save_settings_cb=lambda: None,
+        settings_store=model_settings if model_settings is not None else {},
     )
 
 
@@ -92,8 +90,7 @@ def _make_comic_tab(local_assets: dict[str, Any] | None = None) -> ComicTab:
     return ComicTab(
         engine=SimpleNamespace(),
         local_assets=local_assets if local_assets is not None else _sample_local_assets(),
-        model_settings={},
-        save_settings_cb=lambda: None,
+        settings_store={},
     )
 
 

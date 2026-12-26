@@ -13,10 +13,12 @@ from typing import Any
 import torch
 from PIL import Image
 
+from domain_types import PreviewDecoder, StreamEventType
 from engine_core.catalog import STYLE_LENSES, GenerateRequest
 from engine_core.loader import get_call_params
 from engine_core.preview import _normalize_video_frames
 from logging_utils import log_warning
+from stream_contracts import _UNSET
 
 
 class _GenerationCancelled(Exception):
@@ -24,11 +26,62 @@ class _GenerationCancelled(Exception):
 
 
 @dataclass(frozen=True)
+class StreamRunMetadata:
+    """Immutable metadata describing the start of a streaming generation run."""
+
+    display_prompt: str
+    grid: int
+    batch_size: int
+    total_steps: int
+    width: int
+    height: int
+    is_video: bool
+    seeds: list[int]
+    labels: list[str]
+    num_frames: int | None = None
+
+
+@dataclass(frozen=True)
+class StreamStepEvent:
+    """Immutable payload fields for an intermediate or final streaming step event."""
+
+    run_id: str
+    step: int
+    total_steps: int
+    stage: str
+    decoder: str
+    elapsed_ms: int
+    step_ms: int
+    is_video: bool
+    media: Any
+    fps: int | None = None
+
+
+@dataclass(frozen=True)
+class StreamRunResult:
+    """Immutable summary of a completed streaming generation run."""
+
+    is_video: bool
+    media: Any
+    total_steps: int
+    elapsed_ms: int
+    step_ms: int
+    seeds: list[int]
+    labels: list[str]
+    stage: str
+    token_maps: list[dict[str, Any]] | None = None
+    decoder: str = "vae"
+
+
+@dataclass(frozen=True)
 class StreamDeps:
     is_hosted_model_id: Callable[[str], bool]
+    builtin_facade_cls: type
+    run_builtin_stream: Callable[..., Any]
     hosted_facade_cls: type
     run_hosted_stream: Callable[..., Any]
     native_facade_cls: type
+    local_facade_cls: type
     run_native_stream: Callable[..., Any]
     stream_dispatch_request_cls: type
     spatial_attention_capture_cls: type
@@ -64,41 +117,94 @@ def abort_setup_error(
     exc: Exception,
 ) -> None:
     engine.generating = False
-    emit({"type": "error", "run_id": run_id, "message": str(exc)})
-    emit({"type": "status", "message": engine.status_message, "status": engine.get_status()})
+    emit({"type": StreamEventType.ERROR, "run_id": run_id, "message": str(exc)})
+    emit({"type": StreamEventType.STATUS, "message": engine.status_message, "status": engine.get_status()})
+
+
+def _validate_legacy_or_obj(
+    obj: Any,
+    expected_cls: type,
+    obj_name: str,
+    legacy_label: str,
+    fn_name: str,
+    legacy: dict[str, Any],
+    optional_keys: tuple[str, ...] = (),
+) -> Any | None:
+    if obj is not None:
+        if not isinstance(obj, expected_cls):
+            raise TypeError(f"{obj_name} must be a {expected_cls.__name__} instance, got {type(obj).__name__}")
+        provided = [k for k, v in legacy.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both '{obj_name}' and legacy {legacy_label} argument(s): {', '.join(provided)}"
+            )
+        return obj
+    missing = [k for k, v in legacy.items() if k not in optional_keys and v is _UNSET]
+    if missing:
+        raise TypeError(f"{fn_name}() missing required argument(s): {', '.join(missing)}")
+    return None
 
 
 def emit_run_start(
     engine: Any,
     emit: Callable[[dict[str, Any]], None],
     req: GenerateRequest,
+    metadata: StreamRunMetadata | None = None,
     *,
-    display_prompt: str,
-    grid: int,
-    batch_size: int,
-    total_steps: int,
-    width: int,
-    height: int,
-    is_video: bool,
-    seeds: list[int],
-    labels: list[str],
-    num_frames: int | None = None,
+    display_prompt: str = _UNSET,
+    grid: int = _UNSET,
+    batch_size: int = _UNSET,
+    total_steps: int = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    is_video: bool = _UNSET,
+    seeds: list[int] = _UNSET,
+    labels: list[str] = _UNSET,
+    num_frames: int | None = _UNSET,
 ) -> None:
+    legacy: dict[str, Any] = {
+        "display_prompt": display_prompt,
+        "grid": grid,
+        "batch_size": batch_size,
+        "total_steps": total_steps,
+        "width": width,
+        "height": height,
+        "is_video": is_video,
+        "seeds": seeds,
+        "labels": labels,
+        "num_frames": num_frames,
+    }
+    resolved = _validate_legacy_or_obj(
+        metadata, StreamRunMetadata, "metadata", "run-start", "_emit_run_start", legacy, optional_keys=("num_frames",)
+    )
+    if resolved is None:
+        resolved = StreamRunMetadata(
+            display_prompt=display_prompt,
+            grid=grid,
+            batch_size=batch_size,
+            total_steps=total_steps,
+            width=width,
+            height=height,
+            is_video=is_video,
+            seeds=seeds,
+            labels=labels,
+            num_frames=(None if num_frames is _UNSET else num_frames),
+        )
     emit(
         {
-            "type": "run_start",
+            "type": StreamEventType.RUN_START,
             "run_id": req.run_id,
-            "prompt": display_prompt,
-            "grid": grid,
-            "batch_size": batch_size,
-            "total_steps": total_steps,
-            "width": width,
-            "height": height,
-            "is_video": is_video,
-            "num_frames": int(req.num_frames) if num_frames is None else num_frames,
+            "prompt": resolved.display_prompt,
+            "grid": resolved.grid,
+            "batch_size": resolved.batch_size,
+            "total_steps": resolved.total_steps,
+            "width": resolved.width,
+            "height": resolved.height,
+            "is_video": resolved.is_video,
+            "num_frames": int(req.num_frames) if resolved.num_frames is None else resolved.num_frames,
             "fps": int(req.fps),
-            "seeds": seeds,
-            "labels": labels,
+            "seeds": resolved.seeds,
+            "labels": resolved.labels,
             "model_id": engine.model_id,
             "decoder": req.preview_decoder,
             "stage": req.preview_stage,
@@ -108,19 +214,25 @@ def emit_run_start(
 
 @contextmanager
 def sculptor_context(engine: Any, pipe: Any, *, bypass: bool) -> Iterator[None]:
-    prev_lora_enabled = engine.sculptor.lora_enabled
-    prev_dampen_enabled = engine.sculptor.dampen_enabled
-    if bypass:
-        engine.sculptor.lora_enabled = False
-        engine.sculptor.dampen_enabled = False
-    engine.sculptor.attach(pipe)
+    with engine.sculptor._lock:
+        if bypass:
+            prev_lora_enabled, prev_dampen_enabled = engine.sculptor.set_enabled_flags(
+                lora_enabled=False,
+                dampen_enabled=False,
+            )
+        else:
+            prev_lora_enabled, prev_dampen_enabled = engine.sculptor.set_enabled_flags()
+        engine.sculptor.attach(pipe)
     try:
         yield
     finally:
         if bypass:
-            engine.sculptor.lora_enabled = prev_lora_enabled
-            engine.sculptor.dampen_enabled = prev_dampen_enabled
-            engine.sculptor.attach(pipe)
+            with engine.sculptor._lock:
+                engine.sculptor.set_enabled_flags(
+                    lora_enabled=prev_lora_enabled,
+                    dampen_enabled=prev_dampen_enabled,
+                )
+                engine.sculptor.attach(pipe)
 
 
 def spatial_attention_context(
@@ -138,20 +250,20 @@ def spatial_attention_context(
 
 
 def build_step_payload(
+    event: StreamStepEvent | None = None,
     *,
-    run_id: str,
-    step: int,
-    total_steps: int,
-    stage: str,
-    decoder: str,
-    elapsed_ms: int,
-    step_ms: int,
-    is_video: bool,
-    media: Any,
-    fps: int | None = None,
+    run_id: str = _UNSET,
+    step: int = _UNSET,
+    total_steps: int = _UNSET,
+    stage: str = _UNSET,
+    decoder: str = _UNSET,
+    elapsed_ms: int = _UNSET,
+    step_ms: int = _UNSET,
+    is_video: bool = _UNSET,
+    media: Any = _UNSET,
+    fps: int | None = _UNSET,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "type": "step",
+    legacy: dict[str, Any] = {
         "run_id": run_id,
         "step": step,
         "total_steps": total_steps,
@@ -160,13 +272,42 @@ def build_step_payload(
         "elapsed_ms": elapsed_ms,
         "step_ms": step_ms,
         "is_video": is_video,
+        "media": media,
+        "fps": fps,
     }
-    if is_video:
-        if fps is not None:
-            payload["fps"] = int(fps)
-        payload["pil_videos"] = media
+    resolved = _validate_legacy_or_obj(
+        event, StreamStepEvent, "event", "step", "_build_step_payload", legacy, optional_keys=("fps",)
+    )
+    if resolved is None:
+        resolved = StreamStepEvent(
+            run_id=run_id,
+            step=step,
+            total_steps=total_steps,
+            stage=stage,
+            decoder=decoder,
+            elapsed_ms=elapsed_ms,
+            step_ms=step_ms,
+            is_video=is_video,
+            media=media,
+            fps=(None if fps is _UNSET else fps),
+        )
+    payload: dict[str, Any] = {
+        "type": StreamEventType.STEP,
+        "run_id": resolved.run_id,
+        "step": resolved.step,
+        "total_steps": resolved.total_steps,
+        "stage": resolved.stage,
+        "decoder": resolved.decoder,
+        "elapsed_ms": resolved.elapsed_ms,
+        "step_ms": resolved.step_ms,
+        "is_video": resolved.is_video,
+    }
+    if resolved.is_video:
+        if resolved.fps is not None:
+            payload["fps"] = int(resolved.fps)
+        payload["pil_videos"] = resolved.media
     else:
-        payload["pil_images"] = media
+        payload["pil_images"] = resolved.media
     return payload
 
 
@@ -174,50 +315,83 @@ def finalize_stream_run(
     engine: Any,
     emit: Callable[[dict[str, Any]], None],
     req: GenerateRequest,
+    result: StreamRunResult | None = None,
     *,
-    is_video: bool,
-    media: Any,
-    total_steps: int,
-    elapsed_ms: int,
-    step_ms: int,
-    seeds: list[int],
-    labels: list[str],
-    stage: str,
-    token_maps: list[dict[str, Any]] | None,
+    is_video: bool = _UNSET,
+    media: Any = _UNSET,
+    total_steps: int = _UNSET,
+    elapsed_ms: int = _UNSET,
+    step_ms: int = _UNSET,
+    seeds: list[int] = _UNSET,
+    labels: list[str] = _UNSET,
+    stage: str = _UNSET,
+    token_maps: list[dict[str, Any]] | None = _UNSET,
+    decoder: str = _UNSET,
 ) -> None:
-    if is_video:
-        engine._last_run_videos[req.run_id] = media
+    legacy: dict[str, Any] = {
+        "is_video": is_video,
+        "media": media,
+        "total_steps": total_steps,
+        "elapsed_ms": elapsed_ms,
+        "step_ms": step_ms,
+        "seeds": seeds,
+        "labels": labels,
+        "stage": stage,
+        "token_maps": token_maps,
+        "decoder": decoder,
+    }
+    resolved = _validate_legacy_or_obj(
+        result, StreamRunResult, "result", "finalize", "_finalize_stream_run", legacy, optional_keys=("decoder",)
+    )
+    if resolved is None:
+        resolved = StreamRunResult(
+            is_video=is_video,
+            media=media,
+            total_steps=total_steps,
+            elapsed_ms=elapsed_ms,
+            step_ms=step_ms,
+            seeds=seeds,
+            labels=labels,
+            stage=stage,
+            token_maps=token_maps,
+            decoder=("vae" if decoder is _UNSET else decoder),
+        )
+
+    if resolved.is_video:
+        engine._last_run_videos[req.run_id] = resolved.media
         while len(engine._last_run_videos) > engine._MAX_CACHED_RUN_VIDEOS:
             del engine._last_run_videos[next(iter(engine._last_run_videos))]
 
     emit(
         build_step_payload(
-            run_id=req.run_id,
-            step=total_steps,
-            total_steps=total_steps,
-            stage="final",
-            decoder="vae",
-            elapsed_ms=elapsed_ms,
-            step_ms=step_ms,
-            is_video=is_video,
-            media=media,
-            fps=int(req.fps) if is_video else None,
+            StreamStepEvent(
+                run_id=req.run_id,
+                step=resolved.total_steps,
+                total_steps=resolved.total_steps,
+                stage="final",
+                decoder=resolved.decoder or PreviewDecoder.VAE,
+                elapsed_ms=resolved.elapsed_ms,
+                step_ms=resolved.step_ms,
+                is_video=resolved.is_video,
+                media=resolved.media,
+                fps=int(req.fps) if resolved.is_video else None,
+            )
         )
     )
 
     complete_payload: dict[str, Any] = {
-        "type": "run_complete",
+        "type": StreamEventType.RUN_COMPLETE,
         "run_id": req.run_id,
-        "total_steps": total_steps,
-        "elapsed_ms": elapsed_ms,
-        "seeds": seeds,
-        "labels": labels,
-        "stage": stage,
-        "is_video": is_video,
+        "total_steps": resolved.total_steps,
+        "elapsed_ms": resolved.elapsed_ms,
+        "seeds": resolved.seeds,
+        "labels": resolved.labels,
+        "stage": resolved.stage,
+        "is_video": resolved.is_video,
         "fps": int(req.fps),
     }
-    if token_maps is not None:
-        complete_payload["token_maps"] = token_maps
+    if resolved.token_maps is not None:
+        complete_payload["token_maps"] = resolved.token_maps
     emit(complete_payload)
 
 
@@ -228,7 +402,7 @@ def emit_cancelled(
 ) -> None:
     emit(
         {
-            "type": "cancelled",
+            "type": StreamEventType.CANCELLED,
             "run_id": run_id,
             "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
         }
@@ -251,7 +425,7 @@ def handle_stream_exception(
     else:
         emit(
             {
-                "type": "error",
+                "type": StreamEventType.ERROR,
                 "run_id": run_id,
                 "message": str(exc),
             }
@@ -265,7 +439,7 @@ def finish_stream_status(
 ) -> None:
     engine.generating = False
     engine.status_message = status_message
-    emit({"type": "status", "message": engine.status_message, "status": engine.get_status()})
+    emit({"type": StreamEventType.STATUS, "message": engine.status_message, "status": engine.get_status()})
 
 
 def _build_prompt_variations(
@@ -292,12 +466,109 @@ def _needs_model_reload(engine: Any, req: GenerateRequest) -> bool:
     )
 
 
+def _run_builtin_generation(
+    engine: Any,
+    req: GenerateRequest,
+    emit: Callable[[dict[str, Any]], None],
+    deps: StreamDeps,
+) -> None:
+    grid, batch_size, steps, width, height, seeds = prepare_grid_and_seeds(
+        engine,
+        req,
+        default_size=int(engine.capabilities.get("default_size", 128)),
+        align=8,
+        min_dim=64,
+        max_dim=256,
+    )
+    base_prompt = req.prompt.strip()
+    try:
+        if not base_prompt:
+            raise ValueError("Enter a prompt to generate with Built-in NanoFlow CPU.")
+        prompts, labels = _build_prompt_variations(base_prompt, batch_size, req.variation_mode, seeds)
+    except Exception as exc:
+        abort_setup_error(engine, emit, req.run_id, exc)
+        return
+
+    engine.status_message = f"{engine.pipe.short_name}: generating offline on CPU…"
+    t_start = time.perf_counter()
+    emit_run_start(
+        engine,
+        emit,
+        req,
+        StreamRunMetadata(
+            display_prompt=base_prompt,
+            grid=grid,
+            batch_size=batch_size,
+            total_steps=steps * batch_size,
+            width=width,
+            height=height,
+            is_video=False,
+            seeds=seeds,
+            labels=labels,
+        ),
+    )
+    try:
+        final_pils, total_actual = deps.run_builtin_stream(
+            engine.pipe,
+            engine.capabilities,
+            req,
+            prompts,
+            labels,
+            seeds,
+            width,
+            height,
+            steps,
+            engine._cancel_event,
+            emit,
+        )
+        if engine._cancel_event.is_set():
+            emit_cancelled(emit, req.run_id, t_start)
+            return
+        elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+        step_ms = int(elapsed_ms / max(1, total_actual))
+        finalize_stream_run(
+            engine,
+            emit,
+            req,
+            StreamRunResult(
+                is_video=False,
+                media=final_pils,
+                total_steps=total_actual,
+                elapsed_ms=elapsed_ms,
+                step_ms=step_ms,
+                seeds=seeds,
+                labels=labels,
+                stage="nanoflow",
+                token_maps=None,
+                decoder="tiny_cpu",
+            ),
+        )
+    except InterruptedError:
+        emit_cancelled(emit, req.run_id, t_start)
+    except Exception as exc:
+        handle_stream_exception(engine, emit, req.run_id, exc, t_start)
+    finally:
+        finish_stream_status(engine, emit, f"Ready — {engine.pipe.short_name} (Offline CPU)")
+
+
 def _run_hosted_generation(
     engine: Any,
     req: GenerateRequest,
     emit: Callable[[dict[str, Any]], None],
     deps: StreamDeps,
 ) -> None:
+    if bool(getattr(req, "is_video", False)):
+        abort_setup_error(
+            engine,
+            emit,
+            req.run_id,
+            ValueError(
+                "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) "
+                "and cannot run on a free hosted image model. Download a local video model "
+                "via '⬇ Get Models' or select one in the Video tab."
+            ),
+        )
+        return
     grid, batch_size, _steps, width, height, seeds = prepare_grid_and_seeds(
         engine,
         req,
@@ -321,29 +592,34 @@ def _run_hosted_generation(
         engine,
         emit,
         req,
-        display_prompt=base_prompt,
-        grid=grid,
-        batch_size=batch_size,
-        total_steps=batch_size,
-        width=width,
-        height=height,
-        is_video=False,
-        seeds=seeds,
-        labels=labels,
+        StreamRunMetadata(
+            display_prompt=base_prompt,
+            grid=grid,
+            batch_size=batch_size,
+            total_steps=batch_size,
+            width=width,
+            height=height,
+            is_video=False,
+            seeds=seeds,
+            labels=labels,
+        ),
     )
     try:
-        final_pils, total_actual = deps.run_hosted_stream(
-            engine.pipe,
-            engine.capabilities,
-            req,
-            prompts,
-            labels,
-            seeds,
-            width,
-            height,
-            engine._cancel_event,
-            emit,
+        dispatch = deps.stream_dispatch_request_cls(
+            facade=engine.pipe,
+            caps=engine.capabilities,
+            req=req,
+            prompts=prompts,
+            labels=labels,
+            seeds=seeds,
+            width=width,
+            height=height,
+            input_pil=None,
+            mask_pil=None,
+            cancel_event=engine._cancel_event,
+            emit=emit,
         )
+        final_pils, total_actual = deps.run_hosted_stream(dispatch)
         if engine._cancel_event.is_set():
             emit_cancelled(emit, req.run_id, t_start)
             return
@@ -352,15 +628,17 @@ def _run_hosted_generation(
             engine,
             emit,
             req,
-            is_video=False,
-            media=final_pils,
-            total_steps=total_actual,
-            elapsed_ms=elapsed_ms,
-            step_ms=0,
-            seeds=seeds,
-            labels=labels,
-            stage="hosted",
-            token_maps=None,
+            StreamRunResult(
+                is_video=False,
+                media=final_pils,
+                total_steps=total_actual,
+                elapsed_ms=elapsed_ms,
+                step_ms=0,
+                seeds=seeds,
+                labels=labels,
+                stage="hosted",
+                token_maps=None,
+            ),
         )
     except InterruptedError:
         emit_cancelled(emit, req.run_id, t_start)
@@ -1083,12 +1361,191 @@ def generate_stream_for_engine(
         engine._cancel_event.clear()
         engine.generating = True
 
+        if isinstance(engine.pipe, deps.builtin_facade_cls):
+            _run_builtin_generation(engine, req, emit, deps)
+            return
+
         if isinstance(engine.pipe, deps.hosted_facade_cls):
             _run_hosted_generation(engine, req, emit, deps)
             return
 
-        if isinstance(engine.pipe, deps.native_facade_cls) or type(engine.pipe).__name__ == "ExternalPipelineFacade":
+        if isinstance(engine.pipe, deps.native_facade_cls) or isinstance(engine.pipe, deps.local_facade_cls):
             _run_native_or_external_generation(engine, req, emit, deps)
             return
 
         _run_diffusers_generation(engine, req, emit, deps)
+
+
+def _generate_builtin_comic_panels(
+    engine: Any,
+    pipe: Any,
+    kw: dict[str, Any],
+    emit: Callable[[dict[str, Any]], None] | None,
+) -> list[Image.Image]:
+    from native_runtime.sampler import CancelledError
+
+    panel_prompts = tuple(kw["panel_prompts"])
+    seeds = tuple(kw["seeds"])
+    run_id = str(kw.get("run_id", "comic"))
+    w = max(64, min(256, (int(kw.get("width", 128)) // 8) * 8))
+    h = max(64, min(256, (int(kw.get("height", 128)) // 8) * 8))
+    steps = max(1, int(kw.get("steps", 6)))
+    cfg = float(kw.get("cfg", 3.5))
+    neg = str(kw.get("negative_prompt", "") or "")
+    n_panels = len(panel_prompts)
+    total_steps = steps * max(1, n_panels)
+    placeholder = Image.new("RGB", (w, h), (14, 18, 30))
+    panel_pils = [placeholder.copy() for _ in range(n_panels)]
+    engine.generating = True
+    try:
+        for p_idx, p_prompt in enumerate(panel_prompts):
+            if engine._cancel_event.is_set():
+                raise CancelledError("Comic panel run cancelled")
+            if emit is not None:
+                emit({"type": "status", "message": f"NanoFlow CPU: generating panel {p_idx + 1}/{n_panels} offline…"})
+            step_t0 = [time.perf_counter()]
+
+            def _on_panel_step(
+                step_i: int,
+                _panel_steps: int,
+                _sigma: float,
+                _latent: Any,
+                prev_img: Any,
+                *,
+                _p_idx: int = p_idx,
+                _t0: list[float] = step_t0,
+            ) -> None:
+                if engine._cancel_event.is_set():
+                    raise CancelledError("Comic panel run cancelled")
+                now = time.perf_counter()
+                step_ms = int((now - _t0[0]) * 1000)
+                _t0[0] = now
+                if prev_img is not None:
+                    panel_pils[_p_idx] = prev_img
+                if emit is not None:
+                    emit(
+                        {
+                            "type": "step",
+                            "run_id": run_id,
+                            "step": _p_idx * steps + step_i,
+                            "total_steps": total_steps,
+                            "stage": "preview",
+                            "decoder": "tiny_cpu",
+                            "step_ms": step_ms,
+                            "pil_images": list(panel_pils),
+                        }
+                    )
+
+            res = pipe.pipeline.generate(
+                p_prompt,
+                negative_prompt=neg,
+                width=w,
+                height=h,
+                steps=steps,
+                cfg=cfg,
+                seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
+                on_step=_on_panel_step,
+                cancel_event=engine._cancel_event,
+            )
+            if engine._cancel_event.is_set():
+                raise CancelledError("Comic panel run cancelled")
+            panel_pils[p_idx] = res.image
+
+        if panel_pils and not engine._cancel_event.is_set() and emit is not None:
+            emit(
+                {
+                    "type": "step",
+                    "run_id": run_id,
+                    "step": total_steps,
+                    "total_steps": total_steps,
+                    "stage": "final",
+                    "decoder": "tiny_cpu",
+                    "step_ms": 0,
+                    "pil_images": panel_pils,
+                }
+            )
+        return panel_pils
+    finally:
+        engine.generating = False
+
+
+def _generate_native_comic_panels(
+    engine: Any,
+    pipe: Any,
+    kw: dict[str, Any],
+    emit: Callable[[dict[str, Any]], None] | None,
+) -> list[Image.Image]:
+    from types import SimpleNamespace
+
+    from native_runtime.backend import _get_facade_cpu_decoder, _resolve_native_cpu_decode
+    from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
+
+    preview_decoder = kw.get("preview_decoder")
+    run_meta: dict[str, Any] = {}
+    engine.generating = True
+    try:
+        final_pils = run_consistent_cosmos_panels(
+            pipe,
+            config=ConsistentPanelConfig(
+                panel_prompts=tuple(kw["panel_prompts"]),
+                character_prompt=str(kw.get("character_prompt", "")),
+                negative_prompt=str(kw.get("negative_prompt", "")),
+                seeds=tuple(kw["seeds"]),
+                width=int(kw.get("width", 512)),
+                height=int(kw.get("height", 512)),
+                steps=int(kw.get("steps", 16)),
+                cfg=float(kw.get("cfg", 4.5)),
+                consistency=float(kw.get("consistency", 0.65)),
+                style=str(kw.get("style", "concat_rope")),
+                chunk_size=2,
+                run_id=str(kw.get("run_id", "comic")),
+            ),
+            reference_pil=kw.get("reference_pil"),
+            preview_decoder=preview_decoder,
+            result_meta=run_meta,
+            cancel_event=engine._cancel_event,
+            emit=emit,
+        )
+        if final_pils and not engine._cancel_event.is_set() and emit is not None:
+            if "decoder" in run_meta:
+                final_decoder = str(run_meta["decoder"])
+            elif _resolve_native_cpu_decode(pipe, SimpleNamespace(preview_decoder=preview_decoder)):
+                final_decoder = _get_facade_cpu_decoder(pipe, family="wan21").active_tier_name
+            else:
+                final_decoder = "vae"
+            emit(
+                {
+                    "type": "step",
+                    "run_id": str(kw.get("run_id", "comic")),
+                    "step": int(kw.get("steps", 16)),
+                    "total_steps": int(kw.get("steps", 16)),
+                    "stage": "final",
+                    "decoder": final_decoder,
+                    "step_ms": 0,
+                    "pil_images": final_pils,
+                }
+            )
+        return final_pils
+    finally:
+        engine.generating = False
+
+
+def generate_comic_for_engine(
+    engine: Any,
+    kw: dict[str, Any],
+    *,
+    emit: Callable[[dict[str, Any]], None] | None = None,
+) -> list[Image.Image]:
+    """Generate consistent multi-panel comic sheets with engine-owned cancellation and final decoder selection."""
+    engine._cancel_event.clear()
+    pipe = getattr(engine, "pipe", None)
+    if pipe is None:
+        raise RuntimeError("Load a native Cosmos Image or Built-in NanoFlow CPU model first.")
+    if getattr(pipe, "is_hosted", False):
+        raise RuntimeError(
+            "Comic & Sheet requires a local native Cosmos Image model and cannot run on a remote hosted model. "
+            "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
+        )
+    if getattr(pipe, "is_builtin", False):
+        return _generate_builtin_comic_panels(engine, pipe, kw, emit)
+    return _generate_native_comic_panels(engine, pipe, kw, emit)

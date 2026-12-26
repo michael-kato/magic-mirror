@@ -24,8 +24,8 @@ from error_recovery import map_exception_to_recovery
 from logging_utils import record_diagnostic
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
-from .common import get_shared_ui_task_runner
-from .export_service import CATEGORY_REPORTS, build_export_path, set_export_dir
+from .common import get_shared_ui_task_runner, submit_save_text_report
+from .export_service import CATEGORY_REPORTS, ExportNameSpec, build_export_path, set_export_dir
 
 
 def _short_res(forensics: CheckpointForensics | None) -> str:
@@ -339,9 +339,11 @@ class ModelInsightsDrawer(QFrame):
             return
         default_path = build_export_path(
             CATEGORY_REPORTS,
-            self._report_slug_source(),
-            "txt",
-            fallback="model_insights",
+            ExportNameSpec(
+                slug_source=self._report_slug_source(),
+                ext="txt",
+                fallback="model_insights",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -351,15 +353,25 @@ class ModelInsightsDrawer(QFrame):
         )
         if not path:
             return
-        try:
-            Path(path).write_text(text, encoding="utf-8")
-        except Exception as exc:
-            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
-            info = map_exception_to_recovery(exc, operation="save_report", context={"path": str(path)})
-            self.recovery_requested.emit(info, self._on_export_report)
-            return
-        set_export_dir(CATEGORY_REPORTS, path)
-        self.toast_requested.emit(f"Saved report: {Path(path).name}")
+        self.btn_export_report.setEnabled(False)
+
+        def _on_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_REPORTS, dest)
+            self.toast_requested.emit(f"Saved report: {dest.name}")
+
+        submit_save_text_report(
+            path,
+            text,
+            owner=self,
+            key="export_report",
+            on_success=_on_saved,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_export_report),
+            on_finally=self._update_report_actions_enabled,
+        )
+
+    def closeEvent(self, event: Any) -> None:
+        self.on_shutdown()
+        super().closeEvent(event)
 
     def _on_apply_neg(self) -> None:
         if self._recommended_neg:
@@ -382,6 +394,12 @@ class ModelInsightsDrawer(QFrame):
         self._has_valid_report = False
         self.txt_report.setPlainText(f"Failed to inspect {path}:\n{exc}")
         self._update_report_actions_enabled()
+
+    def on_shutdown(self) -> None:
+        """Stop drawer timers and invalidate any in-flight UiTaskRunner callbacks."""
+        if hasattr(self, "_copy_reset_timer"):
+            self._copy_reset_timer.stop()
+        get_shared_ui_task_runner().invalidate_owner(self)
 
     def _on_inspect_safetensors(self) -> None:
         start_dir = self._resolve_inspect_start_dir()

@@ -1,4 +1,4 @@
-"""Regression tests for two-phase DiT/VAE residency in SnippetResolver._resolve_native."""
+"""Regression tests for two-phase DiT/VAE residency in NativeLocalPipelineFacade.render_snippets and SnippetResolver."""
 from __future__ import annotations
 
 import hashlib
@@ -18,7 +18,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import model_atlas
+from forensics_contract import ForensicsBackendAdapter, ForensicsCapabilities
 from model_atlas import SnippetResolver
+from native_runtime.backend import NativeLocalPipelineFacade
 
 
 class _FakeLatentFmt:
@@ -27,22 +29,24 @@ class _FakeLatentFmt:
 
 
 class _FakeVAE:
-    def __init__(self, event_log: list[str], on_decode: Any = None) -> None:
+    def __init__(self, event_log: list[str], *, upsample: int = 8, on_decode: Any = None) -> None:
         self.event_log = event_log
+        self.upsample = upsample
         self.on_decode = on_decode
         self.decode_calls = 0
+        self.seen_shapes: list[tuple[int, ...]] = []
 
     def decode_2d(self, z_4d: torch.Tensor) -> torch.Tensor:
         assert z_4d.ndim == 4, f"Expected 4D tensor (B, C, H, W), got {z_4d.shape}"
         self.decode_calls += 1
+        self.seen_shapes.append(tuple(z_4d.shape))
         self.event_log.append(f"vae_decode:{self.decode_calls}")
         if self.on_decode is not None:
             self.on_decode(self.decode_calls)
         b, _, lh, lw = z_4d.shape
-        # Deterministic 256x256 (8x upsample) RGB output in [-1, 1] derived from latent
         rgb_low = z_4d[:, :3, :, :].float().tanh()
         return torch.nn.functional.interpolate(
-            rgb_low, size=(lh * 8, lw * 8), mode="nearest"
+            rgb_low, size=(lh * self.upsample, lw * self.upsample), mode="nearest"
         )
 
 
@@ -66,49 +70,65 @@ class _FakeGuard:
         return self.emergency
 
 
-class _FakeNativeFacade:
-    def __init__(
-        self,
-        *,
-        tae: Any = None,
-        has_vae: bool = True,
-        is_video_model: bool = False,
-        on_dit_call: Any = None,
-        on_vae_decode: Any = None,
-    ) -> None:
-        self.is_native_local = True
-        self.device = torch.device("cpu")
-        self.dtype = torch.float32
-        self.is_video_model = is_video_model
-        self.tae = tae
-        self.text_encoder = None
-        self.latent_fmt = _FakeLatentFmt()
-        self.move_calls: list[str] = []
-        self.event_log: list[str] = []
-        self.dit_calls = 0
-        self._on_dit_call = on_dit_call
-        self.vae = _FakeVAE(self.event_log, on_decode=on_vae_decode) if has_vae else None
+def _make_test_native_facade(
+    *,
+    tae: Any = None,
+    has_vae: bool = True,
+    is_video_model: bool = False,
+    on_dit_call: Any = None,
+    on_vae_decode: Any = None,
+) -> NativeLocalPipelineFacade:
+    facade = NativeLocalPipelineFacade.__new__(NativeLocalPipelineFacade)
+    facade.is_native_local = True
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.float32
+    facade.is_video_model = is_video_model
+    facade.is_wan22_video = is_video_model
+    facade.tae = tae
+    facade.text_encoder = None
+    facade.tokenizer = None
+    facade.latent_fmt = _FakeLatentFmt()  # type: ignore[assignment]
+    facade._cond_cache = {}
+    facade.move_calls = []  # type: ignore[attr-defined]
+    facade.event_log = []  # type: ignore[attr-defined]
+    facade.dit_calls = 0  # type: ignore[attr-defined]
+    facade.dit_shapes = []  # type: ignore[attr-defined]
+    facade.vae = (
+        _FakeVAE(
+            facade.event_log,  # type: ignore[attr-defined]
+            upsample=16 if is_video_model else 8,
+            on_decode=on_vae_decode,
+        )
+        if has_vae
+        else None
+    )  # type: ignore[assignment]
 
-    def _module_on_gpu(self, _mod: Any) -> bool:
-        return False
+    def _fake_move_only(active: str) -> None:
+        facade.move_calls.append(active)  # type: ignore[attr-defined]
+        facade.event_log.append(f"move:{active}")  # type: ignore[attr-defined]
 
-    def _move_only(self, active: str) -> None:
-        self.move_calls.append(active)
-        self.event_log.append(f"move:{active}")
-
-    def encode_prompt_cached(self, text: str) -> torch.Tensor:
+    def _fake_encode_prompt_cached(text: str) -> torch.Tensor:
         h = int(hashlib.sha1(text.encode("utf-8")).hexdigest()[:8], 16)
         g = torch.Generator(device="cpu").manual_seed(h % (2**31 - 1))
         return torch.randn((1, 4, 8), dtype=torch.float32, generator=g)
 
-    def dit(self, x: torch.Tensor, t_vec: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        self.dit_calls += 1
-        self.event_log.append(f"dit:{self.dit_calls}")
-        if self._on_dit_call is not None:
-            self._on_dit_call(self.dit_calls)
+    def _fake_dit(x: torch.Tensor, t_vec: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        facade.dit_calls += 1  # type: ignore[attr-defined]
+        facade.dit_shapes.append(tuple(x.shape))  # type: ignore[attr-defined]
+        facade.event_log.append(f"dit:{facade.dit_calls}")  # type: ignore[attr-defined]
+        if on_dit_call is not None:
+            on_dit_call(facade.dit_calls)  # type: ignore[attr-defined]
         scale = cond.mean(dim=(1, 2)).view(-1, 1, 1, 1, 1) * 0.05
         t_scale = t_vec.reshape(-1, 1, 1, 1, 1) * 0.1
         return x * (0.2 + t_scale) + scale
+
+    facade._move_only = _fake_move_only  # type: ignore[method-assign]
+    facade.encode_prompt_cached = _fake_encode_prompt_cached  # type: ignore[method-assign]
+    facade.dit = _fake_dit  # type: ignore[assignment]
+    facade.transformer = _fake_dit  # type: ignore[assignment]
+    facade.unet = None
+    assert isinstance(facade, ForensicsBackendAdapter)
+    return facade
 
 
 def _make_items(keys: list[str]) -> list[dict[str, Any]]:
@@ -121,7 +141,20 @@ def test_crisp_batch_four_uses_two_residency_phases_and_preserves_order(
 ) -> None:
     monkeypatch.setattr(model_atlas, "SNIPPET_CACHE_DIR", tmp_path / "snippets")
 
-    facade = _FakeNativeFacade(tae=None, has_vae=True, is_video_model=is_video_model)
+    facade = _make_test_native_facade(tae=None, has_vae=True, is_video_model=is_video_model)
+    caps = facade.capabilities()
+    assert caps == ForensicsCapabilities(
+        supports_weight_inspection=True,
+        supports_text_encoding=False,
+        supports_vocab_embeddings=False,
+        supports_native_snippets=True,
+        supports_concept_batch=False,
+        is_video=is_video_model,
+        is_hosted=False,
+        latent_channels=48 if is_video_model else 16,
+        latent_downsample=16 if is_video_model else 8,
+        backend_name="NativeLocalPipelineFacade",
+    )
     engine = SimpleNamespace(pipe=facade, model_id="wan22-test" if is_video_model else "cosmos-no-tae")
     resolver = SnippetResolver()
 
@@ -164,8 +197,12 @@ def test_crisp_batch_four_uses_two_residency_phases_and_preserves_order(
         assert cached is not None and cached[0] == "crisp"
         assert (cdir / f"{model_atlas._slug(k)}_crisp.png").is_file()
 
+    # Verify architecture-specific latent shapes: (1, 48, 1, 16, 16) for Wan 2.2 vs (1, 16, 1, 32, 32) for Cosmos
+    expected_shape = (1, 48, 1, 16, 16) if is_video_model else (1, 16, 1, 32, 32)
+    assert all(shape == expected_shape for shape in facade.dit_shapes)  # type: ignore[attr-defined]
+
     # Deterministic bit-for-bit parity with single-item resolution
-    single_facade = _FakeNativeFacade(tae=None, has_vae=True, is_video_model=is_video_model)
+    single_facade = _make_test_native_facade(tae=None, has_vae=True, is_video_model=is_video_model)
     single_engine = SimpleNamespace(pipe=single_facade, model_id=f"{engine.model_id}-single")
     single_resolver = SnippetResolver()
     single_res = single_resolver.resolve_items(single_engine, items=[items[2]], tier="crisp")
@@ -177,7 +214,7 @@ def test_crisp_single_item_omits_trailing_dit_reload(
 ) -> None:
     monkeypatch.setattr(model_atlas, "SNIPPET_CACHE_DIR", tmp_path / "snippets")
 
-    facade = _FakeNativeFacade(tae=None, has_vae=True)
+    facade = _make_test_native_facade(tae=None, has_vae=True)
     engine = SimpleNamespace(pipe=facade, model_id="cosmos-single")
     resolver = SnippetResolver()
 
@@ -200,7 +237,7 @@ def test_cancel_mid_denoise_first_item_skips_incomplete_latent_and_vae_move(
         if call_num == 3:
             cancel_ev.set()
 
-    facade = _FakeNativeFacade(tae=None, has_vae=True, on_dit_call=_cancel_on_third_dit_call)
+    facade = _make_test_native_facade(tae=None, has_vae=True, on_dit_call=_cancel_on_third_dit_call)
     engine = SimpleNamespace(pipe=facade, model_id="cancel-denoise")
     resolver = SnippetResolver()
     emitted: list[Any] = []
@@ -231,7 +268,7 @@ def test_guard_emergency_mid_denoise_skips_incomplete_latent_and_vae_move(
         if call_num == 2:
             guard.emergency = True
 
-    facade = _FakeNativeFacade(tae=None, has_vae=True, on_dit_call=_trip_emergency)
+    facade = _make_test_native_facade(tae=None, has_vae=True, on_dit_call=_trip_emergency)
     engine = SimpleNamespace(pipe=facade, model_id="guard-denoise")
     resolver = SnippetResolver()
 
@@ -254,7 +291,7 @@ def test_cancel_mid_decode_stops_remaining_staged_latents(
     monkeypatch.setattr(model_atlas, "SNIPPET_CACHE_DIR", tmp_path / "snippets")
     cancel_ev = threading.Event()
 
-    facade = _FakeNativeFacade(tae=None, has_vae=True)
+    facade = _make_test_native_facade(tae=None, has_vae=True)
     engine = SimpleNamespace(pipe=facade, model_id="cancel-decode")
     resolver = SnippetResolver()
     emitted: list[str] = []
@@ -288,7 +325,7 @@ def test_guard_emergency_mid_decode_stops_remaining_staged_latents(
         if decode_num == 1:
             guard.emergency = True
 
-    facade = _FakeNativeFacade(tae=None, has_vae=True, on_vae_decode=_trip_on_first_decode)
+    facade = _make_test_native_facade(tae=None, has_vae=True, on_vae_decode=_trip_on_first_decode)
     engine = SimpleNamespace(pipe=facade, model_id="guard-decode")
     resolver = SnippetResolver()
 
@@ -312,7 +349,7 @@ def test_fast_tae_and_glimpse_fallback_paths_unchanged(
     # 1) Fast TAEW2.1 path stays single-phase with only ["dit"]
     tae_log: list[str] = []
     tae = _FakeTAE(tae_log)
-    facade_tae = _FakeNativeFacade(tae=tae, has_vae=True)
+    facade_tae = _make_test_native_facade(tae=tae, has_vae=True)
     engine_tae = SimpleNamespace(pipe=facade_tae, model_id="cosmos-tae")
     res_tae = SnippetResolver().resolve_items(engine_tae, items=_make_items(["alpha", "beta"]), tier="crisp")
 
@@ -322,7 +359,7 @@ def test_fast_tae_and_glimpse_fallback_paths_unchanged(
     assert facade_tae.vae is not None and facade_tae.vae.decode_calls == 0
 
     # 2) Glimpse fallback (tier != "crisp", tae is None) stays single-phase with only ["dit"]
-    facade_glimpse = _FakeNativeFacade(tae=None, has_vae=True)
+    facade_glimpse = _make_test_native_facade(tae=None, has_vae=True)
     engine_glimpse = SimpleNamespace(pipe=facade_glimpse, model_id="wan22-glimpse")
     res_glimpse = SnippetResolver().resolve_items(
         engine_glimpse, items=_make_items(["gamma", "delta"]), tier="glimpse"

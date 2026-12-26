@@ -22,29 +22,41 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from error_recovery import map_exception_to_recovery
-from xray import SuppressionRule
+from error_recovery import RecoveryOperation, map_exception_to_recovery
+from hosted_backend import HostedPipelineFacade, is_hosted_status
+from xray import NegativeLoRASculptor, SuppressionRule
 
-from .common import BaseWorkspaceTab
-from .export_service import CATEGORY_LORAS, build_export_path, get_export_dir, set_export_dir
+from .common import BaseWorkspaceTab, WorkspaceTabId
+from .export_service import CATEGORY_LORAS, ExportNameSpec, build_export_path, get_export_dir, set_export_dir
 
 
 class SculptTab(BaseWorkspaceTab):
     """Manage closed-form Negative Concept LoRA rules and strictly-negative attention head dampening."""
 
-    tab_id = "sculpt"
+    tab_id = WorkspaceTabId.SCULPT
     tab_title = "Negative Sculpt"
 
     rebuild_requested = Signal()
     save_lora_requested = Signal(str)
     load_lora_requested = Signal(str)
     compare_in_image_requested = Signal()
+    add_rule_requested = Signal(object)
+    remove_rule_requested = Signal(int)
+    clear_rules_requested = Signal()
+    reset_heads_requested = Signal()
+    global_scale_changed = Signal(float)
     sculpt_changed = Signal()
+
+    _HOSTED_SCULPT_TOOLTIP = (
+        "Negative Sculpt and LoRA editing require a local model — "
+        "download a local model via '⬇ Get Models'."
+    )
 
     def __init__(self, engine: Any, parent: Any = None) -> None:
         super().__init__(parent)
         self.engine = engine
         self._busy = False
+        self._is_hosted = False
         self._build_ui()
         self.refresh_view()
 
@@ -241,26 +253,19 @@ class SculptTab(BaseWorkspaceTab):
         for first, second in zip(tab_chain, tab_chain[1:]):
             self.setTabOrder(first, second)
 
+    def _is_hosted_active(self) -> bool:
+        if self._is_hosted:
+            return True
+        pipe = getattr(self.engine, "pipe", None)
+        return isinstance(pipe, HostedPipelineFacade) or getattr(pipe, "is_hosted", False) is True
+
     def _has_loaded_model(self) -> bool:
-        return getattr(self.engine, "pipe", None) is not None
+        return getattr(self.engine, "pipe", None) is not None and not self._is_hosted_active()
 
     def _update_model_guard_state(self) -> None:
+        hosted = self._is_hosted_active()
         loaded = self._has_loaded_model()
-        if loaded:
-            self.btn_add.setToolTip("Add a suppression rule and rebuild the Negative LoRA")
-            self.btn_rebuild.setToolTip("Rebuild the closed-form Negative LoRA for the active model")
-            self.btn_load.setToolTip("Load a saved .safetensors Negative LoRA into the active model")
-        else:
-            tip = "Load a model from the Image or Video tab first before building or applying a Negative LoRA."
-            self.btn_add.setToolTip(tip)
-            self.btn_rebuild.setToolTip(tip)
-            self.btn_load.setToolTip(tip)
-
-    def on_model_loaded(self, _status: dict[str, Any]) -> None:
-        self._update_model_guard_state()
-
-    def on_busy_changed(self, busy: bool) -> None:
-        self._busy = busy
+        can_use = (not self._busy) and (not hosted)
         for b in (
             self.btn_add,
             self.btn_remove_rule,
@@ -270,19 +275,62 @@ class SculptTab(BaseWorkspaceTab):
             self.btn_save,
             self.btn_load,
             self.btn_compare,
+            self.slider_scale,
         ):
-            b.setEnabled(not busy)
+            b.setEnabled(can_use)
+
+        if hosted:
+            tip = self._HOSTED_SCULPT_TOOLTIP
+            for b in (self.btn_add, self.btn_rebuild, self.btn_load, self.btn_save, self.btn_compare):
+                b.setToolTip(tip)
+        elif loaded:
+            self.btn_add.setToolTip("Add a suppression rule and rebuild the Negative LoRA")
+            self.btn_rebuild.setToolTip("Rebuild the closed-form Negative LoRA for the active model")
+            self.btn_load.setToolTip("Load a saved .safetensors Negative LoRA into the active model")
+            self.btn_save.setToolTip("Save the active Negative LoRA to a .safetensors file")
+            self.btn_compare.setToolTip("Compare Original vs Sculpted side-by-side in the Image tab")
+        else:
+            tip = "Load a model from the Image or Video tab first before building or applying a Negative LoRA."
+            self.btn_add.setToolTip(tip)
+            self.btn_rebuild.setToolTip(tip)
+            self.btn_load.setToolTip(tip)
+            self.btn_save.setToolTip("")
+            self.btn_compare.setToolTip("")
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        self._is_hosted = is_hosted_status(status)
+        self._update_model_guard_state()
+
+    def on_busy_changed(self, busy: bool) -> None:
+        self._busy = busy
+        self._update_model_guard_state()
+
+    def _sculptor_snapshot(self) -> dict[str, Any]:
+        sc = getattr(self.engine, "sculptor", None)
+        if sc is None:
+            return {"rules": [], "head_scales": {}, "global_lora_scale": 1.0}
+        if isinstance(sc, NegativeLoRASculptor):
+            return sc.get_snapshot()
+        return {
+            "rules": list(getattr(sc, "rules", []) or []),
+            "head_scales": dict(getattr(sc, "head_scales", {}) or {}),
+            "global_lora_scale": float(getattr(sc, "global_lora_scale", 1.0)),
+        }
 
     def refresh_view(self) -> None:
         self._update_model_guard_state()
-        sc = self.engine.sculptor
+        snap = self._sculptor_snapshot()
+        rules = snap["rules"]
+        head_scales = snap["head_scales"]
+        global_lora_scale = float(snap["global_lora_scale"])
+
         self.list_rules.clear()
-        if not sc.rules:
+        if not rules:
             it = QListWidgetItem("No suppression rules yet — add one above or click Erase in Model Viewer.")
             it.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_rules.addItem(it)
         else:
-            for idx, r in enumerate(sc.rules):
+            for idx, r in enumerate(rules):
                 name = r.label or r.erase or "carved SVD axis"
                 extra = f" → {r.target}" if r.target else " (neutral)"
                 pres = f" · keep [{r.preserve}]" if r.preserve else ""
@@ -291,33 +339,42 @@ class SculptTab(BaseWorkspaceTab):
                 self.list_rules.addItem(item)
 
         self.list_heads.clear()
-        if not sc.head_scales:
+        if not head_scales:
             it = QListWidgetItem("No attention heads faded — click any layer orb in 3D Layers to fade.")
             it.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_heads.addItem(it)
         else:
-            for (li, hi), val in sorted(sc.head_scales.items()):
+            for (li, hi), val in sorted(head_scales.items()):
                 self.list_heads.addItem(QListWidgetItem(f"Layer {li + 1} · Head #{hi + 1}   →  {int(val * 100)}% strength"))
 
-        pct = int(round(sc.global_lora_scale * 100))
+        pct = int(round(global_lora_scale * 100))
         self.slider_scale.blockSignals(True)
         self.slider_scale.setValue(max(0, min(150, pct)))
         self.slider_scale.blockSignals(False)
         self.lbl_scale.setText(f"Global Erase Strength: {pct}%")
 
-    def _emit_model_required(self, operation: str = "rebuild_lora") -> None:
-        info = map_exception_to_recovery("Load a model first.", operation=operation)
+    def _emit_model_required(self, operation: str = RecoveryOperation.REBUILD_LORA) -> None:
+        if self._is_hosted_active():
+            msg = (
+                "Negative Sculpt requires a local model and cannot run on a remote hosted model. "
+                "Download a free local model via '⬇ Get Models' to build or load a Negative LoRA."
+            )
+        else:
+            msg = "Load a model first."
+        info = map_exception_to_recovery(msg, operation=operation)
         self.recovery_requested.emit(info, None)
 
     def _on_rebuild_clicked(self) -> None:
         if not self._has_loaded_model():
-            self._emit_model_required("rebuild_lora")
+            self._emit_model_required(RecoveryOperation.REBUILD_LORA)
             return
         self.rebuild_requested.emit()
 
     def _on_add_rule(self) -> None:
+        if self._busy:
+            return
         if not self._has_loaded_model():
-            self._emit_model_required("rebuild_lora")
+            self._emit_model_required(RecoveryOperation.REBUILD_LORA)
             return
         erase = self.edit_erase.text().strip()
         if not erase:
@@ -332,47 +389,36 @@ class SculptTab(BaseWorkspaceTab):
             enabled=True,
             label=erase,
         )
-        self.engine.sculptor.rules.append(rule)
         self.edit_erase.clear()
         self.edit_target.clear()
-        self.refresh_view()
-        self.sculpt_changed.emit()
-        self.rebuild_requested.emit()
+        self.add_rule_requested.emit(rule)
 
     def _on_remove_selected(self) -> None:
-        if not self.engine.sculptor.rules:
+        if self._busy or not self._sculptor_snapshot()["rules"]:
             return
         item = self.list_rules.currentItem()
         if item is None:
             return
         idx = item.data(Qt.ItemDataRole.UserRole)
-        if idx is None or not (0 <= idx < len(self.engine.sculptor.rules)):
+        if idx is None or not isinstance(idx, int):
             return
-        self.engine.sculptor.rules.pop(idx)
-        self.refresh_view()
-        self.sculpt_changed.emit()
-        if self._has_loaded_model():
-            self.rebuild_requested.emit()
+        self.remove_rule_requested.emit(idx)
 
     def _on_clear_rules(self) -> None:
-        if not self.engine.sculptor.rules:
+        if self._busy or not self._sculptor_snapshot()["rules"]:
             return
-        self.engine.sculptor.rules.clear()
-        self.refresh_view()
-        self.sculpt_changed.emit()
-        if self._has_loaded_model():
-            self.rebuild_requested.emit()
+        self.clear_rules_requested.emit()
 
     def _on_reset_heads(self) -> None:
-        if self._busy or not self.engine.sculptor.head_scales:
+        if self._busy or not self._sculptor_snapshot()["head_scales"]:
             return
-        self.engine.sculptor.reset_head_scales()
-        self.refresh_view()
-        self.sculpt_changed.emit()
+        self.reset_heads_requested.emit()
 
     def _on_scale_changed(self, val: int) -> None:
-        self.engine.sculptor.global_lora_scale = val / 100.0
         self.lbl_scale.setText(f"Global Erase Strength: {val}%")
+        if self._busy:
+            return
+        self.global_scale_changed.emit(val / 100.0)
 
     def _has_exportable_sculpt(self) -> bool:
         sc = getattr(self.engine, "sculptor", None)
@@ -394,6 +440,10 @@ class SculptTab(BaseWorkspaceTab):
             return True
         return False
 
+    def trigger_save(self) -> bool:
+        self._on_save_clicked()
+        return True
+
     def _on_save_clicked(self) -> None:
         if not self._has_loaded_model():
             self._emit_model_required("save_lora")
@@ -406,20 +456,23 @@ class SculptTab(BaseWorkspaceTab):
             self.recovery_requested.emit(info, None)
             return
         model_stem = Path(str(getattr(self.engine, "model_id", "") or "")).stem
-        rules = getattr(getattr(self.engine, "sculptor", None), "rules", None) or []
+        rules = self._sculptor_snapshot()["rules"]
         rule_slug = ""
         if rules:
             first_rule = rules[0]
             rule_slug = (
                 str(getattr(first_rule, "erase", "") or "").strip()
+                or str(getattr(first_rule, "erase_text", "") or "").strip()
                 or str(getattr(first_rule, "label", "") or "").strip()
             )
         slug_src = rule_slug or model_stem or "magic_mirror_negative"
         default_path = build_export_path(
             CATEGORY_LORAS,
-            slug_src,
-            "safetensors",
-            fallback="magic_mirror_negative",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext="safetensors",
+                fallback="magic_mirror_negative",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Negative LoRA", default_path, "SafeTensors (*.safetensors)"

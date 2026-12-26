@@ -186,23 +186,32 @@ class _ShortcutTestWindow(MagicMirrorWindow):
         ]:
             self.tabs.addTab(tab, label)
 
-        # Mock tab action methods
+        # Mock tab public command hooks
         self.image_tab.trigger_generate = MagicMock()
+        self.image_tab.trigger_primary_action = MagicMock(return_value=True)
         self.image_tab.trigger_next_seeds = MagicMock()
+        self.image_tab.trigger_next_seed = MagicMock(return_value=True)
         self.image_tab.trigger_compare = MagicMock()
         self.image_tab.save_png = MagicMock()
+        self.image_tab.trigger_save = MagicMock(return_value=True)
         self.image_tab.apply_preset_index = MagicMock()
 
-        self.video_tab._on_generate_clicked = MagicMock()
-        self.video_tab._on_next_seed = MagicMock()
-        self.video_tab._export_video = MagicMock()
+        self.video_tab.trigger_primary_action = MagicMock(return_value=True)
+        self.video_tab.trigger_next_seed = MagicMock(return_value=True)
+        self.video_tab.trigger_save = MagicMock(return_value=True)
 
-        self.comic_tab._on_generate_clicked = MagicMock()
-        self.comic_tab._on_save_page = MagicMock()
+        self.comic_tab.trigger_primary_action = MagicMock(return_value=True)
+        self.comic_tab.trigger_save = MagicMock(return_value=True)
 
         self.viewer_tab._on_search_submit = MagicMock()
+        self.viewer_tab.trigger_primary_action = MagicMock(return_value=True)
+        self.viewer_tab.focus_search = lambda: (
+            self.viewer_tab.edit_search.setFocus(),
+            self.viewer_tab.edit_search.selectAll(),
+            True,
+        )[-1]
 
-        self.sculpt_tab._on_save_clicked = MagicMock()
+        self.sculpt_tab.trigger_save = MagicMock(return_value=True)
 
         # Mock window side-effect helpers
         self._sync_sculpt_across_tabs = MagicMock()
@@ -368,49 +377,49 @@ def test_ctrl_z_pops_sculpt_rule_when_focus_in_readonly_labs_plain_text(
 def test_ctrl_r_dispatches_by_active_tab(win: _ShortcutTestWindow, qapp: QApplication) -> None:
     win.tabs.setCurrentWidget(win.image_tab)
     _trigger(win, "Ctrl+R", qapp)
-    win.image_tab.trigger_next_seeds.assert_called_once()
-    win.video_tab._on_next_seed.assert_not_called()
+    win.image_tab.trigger_next_seed.assert_called_once()
+    win.video_tab.trigger_next_seed.assert_not_called()
     assert win.tabs.currentWidget() is win.image_tab
 
-    win.image_tab.trigger_next_seeds.reset_mock()
+    win.image_tab.trigger_next_seed.reset_mock()
     win.tabs.setCurrentWidget(win.video_tab)
     _trigger(win, "Ctrl+R", qapp)
-    win.video_tab._on_next_seed.assert_called_once()
-    win.image_tab.trigger_next_seeds.assert_not_called()
+    win.video_tab.trigger_next_seed.assert_called_once()
+    win.image_tab.trigger_next_seed.assert_not_called()
     assert win.tabs.currentWidget() is win.video_tab
 
-    win.video_tab._on_next_seed.reset_mock()
+    win.video_tab.trigger_next_seed.reset_mock()
     for tab in (win.comic_tab, win.viewer_tab, win.sculpt_tab, win.labs_tab):
         win.tabs.setCurrentWidget(tab)
         _trigger(win, "Ctrl+R", qapp)
         assert win.tabs.currentWidget() is tab
-    win.image_tab.trigger_next_seeds.assert_not_called()
-    win.video_tab._on_next_seed.assert_not_called()
+    win.image_tab.trigger_next_seed.assert_not_called()
+    win.video_tab.trigger_next_seed.assert_not_called()
 
 
 def test_ctrl_s_dispatches_by_active_tab(win: _ShortcutTestWindow, qapp: QApplication) -> None:
     win.tabs.setCurrentWidget(win.image_tab)
     _trigger(win, "Ctrl+S", qapp)
-    win.image_tab.save_png.assert_called_once()
+    win.image_tab.trigger_save.assert_called_once()
 
     win.tabs.setCurrentWidget(win.video_tab)
     _trigger(win, "Ctrl+S", qapp)
-    win.video_tab._export_video.assert_called_once_with("mp4")
+    win.video_tab.trigger_save.assert_called_once()
 
     win.tabs.setCurrentWidget(win.comic_tab)
     _trigger(win, "Ctrl+S", qapp)
-    win.comic_tab._on_save_page.assert_called_once()
+    win.comic_tab.trigger_save.assert_called_once()
 
     win.tabs.setCurrentWidget(win.sculpt_tab)
     _trigger(win, "Ctrl+S", qapp)
-    win.sculpt_tab._on_save_clicked.assert_called_once()
+    win.sculpt_tab.trigger_save.assert_called_once()
 
     # No-op on tabs without a save action and no tab switch
     for m in (
-        win.image_tab.save_png,
-        win.video_tab._export_video,
-        win.comic_tab._on_save_page,
-        win.sculpt_tab._on_save_clicked,
+        win.image_tab.trigger_save,
+        win.video_tab.trigger_save,
+        win.comic_tab.trigger_save,
+        win.sculpt_tab.trigger_save,
     ):
         m.reset_mock()
 
@@ -418,10 +427,10 @@ def test_ctrl_s_dispatches_by_active_tab(win: _ShortcutTestWindow, qapp: QApplic
         win.tabs.setCurrentWidget(tab)
         _trigger(win, "Ctrl+S", qapp)
         assert win.tabs.currentWidget() is tab
-    win.image_tab.save_png.assert_not_called()
-    win.video_tab._export_video.assert_not_called()
-    win.comic_tab._on_save_page.assert_not_called()
-    win.sculpt_tab._on_save_clicked.assert_not_called()
+    win.image_tab.trigger_save.assert_not_called()
+    win.video_tab.trigger_save.assert_not_called()
+    win.comic_tab.trigger_save.assert_not_called()
+    win.sculpt_tab.trigger_save.assert_not_called()
 
 
 def test_ctrl_d_scoped_to_image_tab_and_handoff_preserved(
@@ -485,10 +494,15 @@ def test_global_shortcuts_remain_active_from_any_tab(
         _trigger(win, f"Ctrl+{idx + 1}", qapp)
         assert win.tabs.currentIndex() == idx
 
-    # Ctrl+Return dispatches generate from video_tab
+    # Ctrl+Return dispatches generate from video_tab and primary action from viewer_tab
     win.tabs.setCurrentWidget(win.video_tab)
     _trigger(win, "Ctrl+Return", qapp)
-    win.video_tab._on_generate_clicked.assert_called_once()
+    win.video_tab.trigger_primary_action.assert_called_once()
+
+    win.tabs.setCurrentWidget(win.viewer_tab)
+    _trigger(win, "Ctrl+Return", qapp)
+    win.viewer_tab.trigger_primary_action.assert_called_once()
+    win.viewer_tab._on_search_submit.assert_not_called()
 
     # Escape cancels active busy job from any tab
     win.tabs.setCurrentWidget(win.labs_tab)

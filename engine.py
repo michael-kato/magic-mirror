@@ -22,13 +22,13 @@ from PIL import Image
 _DIFFUSERS_IMPORT_ERROR: Exception | None = None
 try:
     from diffusers import (
+        AutoencoderTiny,
         AutoPipelineForImage2Image,
         AutoPipelineForInpainting,
         AutoPipelineForText2Image,
-        AutoencoderTiny,
         DDIMScheduler,
-        DPMSolverMultistepScheduler,
         DiffusionPipeline,
+        DPMSolverMultistepScheduler,
         EulerAncestralDiscreteScheduler,
         EulerDiscreteScheduler,
     )
@@ -49,64 +49,43 @@ try:
 except Exception:
     WanImageToVideoPipeline = None  # type: ignore[assignment,misc]
 
+from backend_contracts import BackendCapabilities, LocalPipelineFacade, build_backend_capabilities
 from device_config import resolve_compute_device
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine_core.catalog import (
-    CATALOG_MODEL_PRESETS,
-    LATENT_RGB_FLUX,
-    LATENT_RGB_SD3,
-    LATENT_RGB_SD15,
-    LATENT_RGB_SDXL,
-    MODEL_PRESETS,
-    STYLE_LENSES,
-    GenerateRequest,
+    CATALOG_MODEL_PRESETS, LATENT_RGB_FLUX, LATENT_RGB_SD3, LATENT_RGB_SD15,
+    LATENT_RGB_SDXL, MODEL_PRESETS, STYLE_LENSES, GenerateRequest,
 )
-from engine_core.labels import (
-    resolve_class_labels as _resolve_class_labels_impl,
-    search_class_labels as _search_class_labels_impl,
-)
+from engine_core.labels import resolve_class_labels as _resolve_class_labels_impl
+from engine_core.labels import search_class_labels as _search_class_labels_impl
 from engine_core.loader import (
-    LoaderDeps,
-    apply_scheduler as _apply_scheduler_impl,
-    choose_dtype as _choose_dtype_impl,
-    estimate_pipe_vram_gb as _estimate_pipe_vram_gb,
-    get_active_pipeline as _get_active_pipeline_impl,
-    get_call_params as _get_call_params,
-    infer_family as _infer_family_impl,
-    inspect_capabilities as _inspect_capabilities_impl,
-    load_model_into_engine as _load_model_into_engine,
-    set_engine_device as _set_engine_device,
-    should_enable_attention_slicing as _should_enable_attention_slicing,
+    LoaderDeps, apply_scheduler as _apply_scheduler_impl, choose_dtype as _choose_dtype_impl,
+    estimate_pipe_vram_gb as _estimate_pipe_vram_gb, get_active_pipeline as _get_active_pipeline_impl,
+    get_call_params as _get_call_params, infer_family as _infer_family_impl,
+    inspect_capabilities as _inspect_capabilities_impl, load_model_into_engine as _load_model_into_engine,
+    set_engine_device as _set_engine_device, should_enable_attention_slicing as _should_enable_attention_slicing,
     unload_model_from_engine as _unload_model_from_engine,
 )
 from engine_core.preview import (
-    _frame_to_pil,
-    _normalize_video_frames,
-    _tensor_to_pils,
-    decode_preview as _decode_preview_impl,
-    decode_video_preview as _decode_video_preview_impl,
-    export_video_frames as _export_video_frames,
-    get_latent_rgb_matrix as _get_latent_rgb_matrix_impl,
+    _frame_to_pil, _normalize_video_frames, _tensor_to_pils,
+    decode_preview as _decode_preview_impl, decode_video_preview as _decode_video_preview_impl,
+    export_video_frames as _export_video_frames, get_latent_rgb_matrix as _get_latent_rgb_matrix_impl,
     unpack_latents_if_needed as _unpack_latents_if_needed_impl,
 )
 from engine_core.streaming import (
-    StreamDeps,
-    _GenerationCancelled,
+    StreamDeps, StreamRunMetadata, StreamRunResult, StreamStepEvent, _GenerationCancelled,
+    build_step_payload as _build_step_payload_impl, emit_run_start as _emit_run_start_impl,
+    finalize_stream_run as _finalize_stream_run_impl, generate_comic_for_engine as _generate_comic_for_engine,
     generate_stream_for_engine as _generate_stream_for_engine,
 )
 from hosted_backend import (
-    HOSTED_MODEL_PRESETS,
-    HostedPipelineFacade,
-    is_hosted_model_id,
-    load_hosted_model,
-    run_hosted_stream,
+    HOSTED_MODEL_PRESETS, HostedPipelineFacade, is_hosted_model_id, load_hosted_model, run_hosted_stream,
 )
+from model_schema import ModelSpec
 from native_runtime import (
-    NativeLocalPipelineFacade,
-    StreamDispatchRequest,
-    discover_local_models,
-    is_native_supported,
-    load_native_local_model,
-    run_native_stream,
+    NanoFlowPipelineFacade, NativeLocalPipelineFacade, StreamDispatchRequest, discover_local_models,
+    is_builtin_model_id, is_native_supported, load_builtin_model, load_native_local_model,
+    run_builtin_stream, run_native_stream,
 )
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
 
@@ -127,6 +106,8 @@ def _build_loader_deps() -> LoaderDeps:
         dpmpp_scheduler_cls=DPMSolverMultistepScheduler,
         euler_a_scheduler_cls=EulerAncestralDiscreteScheduler,
         euler_scheduler_cls=EulerDiscreteScheduler,
+        is_builtin_model_id=is_builtin_model_id,
+        load_builtin_model=load_builtin_model,
         is_hosted_model_id=is_hosted_model_id,
         load_hosted_model=load_hosted_model,
         is_native_supported=is_native_supported,
@@ -138,9 +119,12 @@ def _build_loader_deps() -> LoaderDeps:
 def _build_stream_deps() -> StreamDeps:
     return StreamDeps(
         is_hosted_model_id=is_hosted_model_id,
+        builtin_facade_cls=NanoFlowPipelineFacade,
+        run_builtin_stream=run_builtin_stream,
         hosted_facade_cls=HostedPipelineFacade,
         run_hosted_stream=run_hosted_stream,
         native_facade_cls=NativeLocalPipelineFacade,
+        local_facade_cls=LocalPipelineFacade,
         run_native_stream=run_native_stream,
         stream_dispatch_request_cls=StreamDispatchRequest,
         spatial_attention_capture_cls=SpatialAttentionCapture,
@@ -162,7 +146,7 @@ class DiffusionEngine:
         self.taesd: AutoencoderTiny | None = None
         self.taesd_id: str | None = None
         self.model_id: str | None = None
-        self.family: str | None = "sd15"
+        self.family: str | None = ModelFamily.SD15
         self.offload_mode: str = "auto"
         self.active_offload: str = "cpu" if self.device == "cpu" else "gpu"
         self.text_encoder_path: str | None = None
@@ -173,9 +157,7 @@ class DiffusionEngine:
         self.loading: bool = False
         self.generating: bool = False
         self.status_message: str = "Idle — select a model and enter a prompt"
-
         self.sculptor = NegativeLoRASculptor()
-
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._last_run_videos: dict[str, list[list[Image.Image]]] = {}
@@ -230,17 +212,31 @@ class DiffusionEngine:
 
     def cancel(self) -> None:
         self._cancel_event.set()
-        pipe = self.pipe
-        if pipe is not None:
+        if self.pipe is not None:
             try:
-                pipe._interrupt = True
+                self.pipe._interrupt = True
             except Exception:
                 pass
+
+    def resolve_spatial_stride(self, model_id: str | None = None, *, is_video: bool = False) -> int:
+        """Return the latent spatial stride (16 or 32) for preflight token/memory checks."""
+        caps = getattr(self, "capabilities", None) or {}
+        stride = int(caps.get("spatial_stride", 16))
+        if is_video and stride == 16:
+            mid = str(model_id or self.model_id or "").lower()
+            if "wan2.2" in mid or "ti2v" in mid:
+                return 32
+        return stride
+
+    def generate_comic(
+        self, kw: dict[str, Any], *, emit: Callable[[dict[str, Any]], None] | None = None
+    ) -> list[Image.Image]:
+        return _generate_comic_for_engine(self, kw, emit=emit)
 
     def _infer_family(self, pipe: Any, model_id: str) -> tuple[str, str | None, bool]:
         return _infer_family_impl(pipe, model_id)
 
-    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> dict[str, Any]:
+    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> BackendCapabilities:
         return _inspect_capabilities_impl(
             pipe,
             family,
@@ -254,12 +250,12 @@ class DiffusionEngine:
         return _choose_dtype_impl(self.device, self.default_fp16, self.bf16_ok, model_id)
 
     def unload_model(self, emit: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
-        """Unload any active model/pipelines and release PyTorch CUDA/ROCm VRAM cache."""
         return _unload_model_from_engine(self, emit=emit)
 
     def set_device(self, device: str | None) -> dict[str, Any]:
-        """Switch compute device cleanly while idle, unloading any active model first."""
-        return _set_engine_device(self, device, detect_device=_detect_device)
+        return _set_engine_device(
+            self, device, detect_device=_detect_device, hosted_facade_cls=HostedPipelineFacade
+        )
 
     def load_model(
         self,
@@ -304,37 +300,34 @@ class DiffusionEngine:
         self, active_pipe: Any, latents: torch.Tensor, decoder_mode: str, width: int, height: int
     ) -> list[list[Image.Image]]:
         return _decode_video_preview_impl(
-            active_pipe,
-            latents,
-            decoder_mode,
-            width,
-            height,
-            device=self.device,
-            dtype=self.dtype,
-            family=self.family,
-            fallback_cache=self._fallback_rgb_cache,
+            active_pipe, latents, decoder_mode, width, height,
+            device=self.device, dtype=self.dtype, family=self.family, fallback_cache=self._fallback_rgb_cache,
         )
 
     def _decode_preview(
         self, active_pipe: Any, latents: torch.Tensor, decoder_mode: str, width: int, height: int
     ) -> list[Image.Image]:
         return _decode_preview_impl(
-            active_pipe,
-            latents,
-            decoder_mode,
-            width,
-            height,
-            taesd=self.taesd,
-            device=self.device,
-            dtype=self.dtype,
-            family=self.family,
-            capabilities=self.capabilities,
-            fallback_cache=self._fallback_rgb_cache,
+            active_pipe, latents, decoder_mode, width, height,
+            taesd=self.taesd, device=self.device, dtype=self.dtype, family=self.family,
+            capabilities=self.capabilities, fallback_cache=self._fallback_rgb_cache,
         )
 
-    def generate_stream(
-        self,
-        req: GenerateRequest,
-        emit: Callable[[dict[str, Any]], None],
+    def _emit_run_start(
+        self, emit: Callable[[dict[str, Any]], None], req: GenerateRequest,
+        metadata: StreamRunMetadata | None = None, **kwargs: Any,
     ) -> None:
+        _emit_run_start_impl(self, emit, req, metadata, **kwargs)
+
+    @staticmethod
+    def _build_step_payload(event: StreamStepEvent | None = None, **kwargs: Any) -> dict[str, Any]:
+        return _build_step_payload_impl(event, **kwargs)
+
+    def _finalize_stream_run(
+        self, emit: Callable[[dict[str, Any]], None], req: GenerateRequest,
+        result: StreamRunResult | None = None, **kwargs: Any,
+    ) -> None:
+        _finalize_stream_run_impl(self, emit, req, result, **kwargs)
+
+    def generate_stream(self, req: GenerateRequest, emit: Callable[[dict[str, Any]], None]) -> None:
         _generate_stream_for_engine(self, req, emit, _build_stream_deps())
