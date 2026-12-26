@@ -619,3 +619,92 @@ def test_encode_ms_512_improves_over_baseline() -> None:
     assert res.image.size == (512, 512)
     assert res.timings_ms["encode_ms"] < 200.0
 
+
+def test_bulk_randn_determinism_parity_zero_length_and_stats_without_numpy_or_torch() -> None:
+    """Bulk randbytes LUT sampling must be deterministic, match across helpers, handle empty shapes, and follow N(0, 1)."""
+    script = (
+        "import array, math\n"
+        "from native_runtime.nano_flow import NanoTensor\n"
+        "from native_runtime.tiny_cpu_decode import _make_seeded_pure_latent, _randn_f32_array\n"
+        "\n"
+        "# Zero-length shapes\n"
+        "for empty_shape in ((0,), (1, 16, 0, 0), (2, 0, 8, 8)):\n"
+        "    t_empty = NanoTensor.randn(empty_shape, seed=7)\n"
+        "    b_empty = _make_seeded_pure_latent(empty_shape, seed=7)\n"
+        "    assert isinstance(t_empty.data, array.array) and t_empty.data.typecode == 'f'\n"
+        "    assert len(t_empty.data) == 0 and len(b_empty.data) == 0\n"
+        "assert len(_randn_f32_array(0, seed=7)) == 0\n"
+        "\n"
+        "# Seeded determinism and parity across single-chunk and multi-chunk shapes\n"
+        "for shape in ((1, 16, 64, 64), (1, 16, 65, 65)):\n"
+        "    t1 = NanoTensor.randn(shape, seed=42)\n"
+        "    t2 = NanoTensor.randn(shape, seed=42)\n"
+        "    t_other = NanoTensor.randn(shape, seed=43)\n"
+        "    b1 = _make_seeded_pure_latent(shape, seed=42)\n"
+        "    assert t1.data == t2.data\n"
+        "    assert t1.data == b1.data\n"
+        "    assert t1.data != t_other.data\n"
+        "\n"
+        "# Standard normal statistics on 65,536-element tensor\n"
+        "sample = NanoTensor.randn((1, 16, 64, 64), seed=123).data\n"
+        "n = len(sample)\n"
+        "assert n == 65536\n"
+        "assert all(math.isfinite(v) for v in sample)\n"
+        "mean = sum(sample) / n\n"
+        "var = sum((v - mean) ** 2 for v in sample) / n\n"
+        "std = math.sqrt(var)\n"
+        "assert abs(mean) < 0.05, f'mean out of range: {mean}'\n"
+        "assert 0.95 <= std <= 1.05, f'std out of range: {std}'\n"
+        "print('BULK_RANDN_OK')\n"
+    )
+    proc = _run_poverty_sandbox_script(script)
+    assert "BULK_RANDN_OK" in proc.stdout
+
+
+def test_bulk_randn_pure_stdlib_fallback_without_pillow() -> None:
+    """_randn_f32_array and _make_seeded_pure_latent must work via pure-stdlib LUT when PIL is absent."""
+    buffers_path = REPO_ROOT / "native_runtime" / "tiny_cpu_decode" / "buffers.py"
+    script = (
+        "import array, importlib.util, math, sys\n"
+        "sys.modules['PIL'] = None\n"
+        "sys.modules['PIL.Image'] = None\n"
+        "sys.modules['PIL.ImageMath'] = None\n"
+        f"spec = importlib.util.spec_from_file_location('buffers_no_pil', {str(buffers_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert mod.Image is None and mod.ImageMath is None\n"
+        "assert len(mod._randn_f32_array(0, seed=1)) == 0\n"
+        "b1 = mod._make_seeded_pure_latent((1, 16, 64, 64), seed=99)\n"
+        "b2 = mod._make_seeded_pure_latent((1, 16, 64, 64), seed=99)\n"
+        "b_other = mod._make_seeded_pure_latent((1, 16, 64, 64), seed=100)\n"
+        "assert isinstance(b1.data, array.array) and b1.data.typecode == 'f'\n"
+        "assert len(b1.data) == 65536\n"
+        "assert b1.data == b2.data and b1.data != b_other.data\n"
+        "assert all(math.isfinite(v) for v in b1.data)\n"
+        "mean = sum(b1.data) / len(b1.data)\n"
+        "std = math.sqrt(sum((v - mean) ** 2 for v in b1.data) / len(b1.data))\n"
+        "assert abs(mean) < 0.05, f'fallback mean out of range: {mean}'\n"
+        "assert 0.95 <= std <= 1.05, f'fallback std out of range: {std}'\n"
+        "print('STDLIB_FALLBACK_OK')\n"
+    )
+    proc = _run_poverty_sandbox_script(script)
+    assert "STDLIB_FALLBACK_OK" in proc.stdout
+
+
+def test_bulk_randn_imagemath_eval_fallback_matches_lambda_eval(monkeypatch: object) -> None:
+    """_randn_f32_array must produce identical output when ImageMath.lambda_eval is absent."""
+    from PIL import ImageMath
+    from native_runtime.tiny_cpu_decode import buffers
+
+    expected = buffers._randn_f32_array(70_000, seed=17)
+
+    class _LegacyImageMath:
+        @staticmethod
+        def eval(expr: str, **kwargs: object) -> object:
+            return ImageMath.unsafe_eval(expr, **kwargs)
+
+    monkeypatch.setattr(buffers, "ImageMath", _LegacyImageMath)  # type: ignore[attr-defined]
+    fallback = buffers._randn_f32_array(70_000, seed=17)
+    assert fallback == expected
+
+

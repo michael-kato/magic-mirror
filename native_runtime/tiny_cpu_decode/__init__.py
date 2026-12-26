@@ -23,6 +23,7 @@ from .buffers import (
     _compute_target_size as _compute_target_size,
     _make_seeded_pure_latent as _make_seeded_pure_latent,
     _normalize_family_name as _normalize_family_name,
+    _randn_f32_array as _randn_f32_array,
     _to_numpy_f32 as _to_numpy_f32,
     _to_pure_f32 as _to_pure_f32,
     env_cpu_decode_enabled,
