@@ -1223,7 +1223,7 @@ class MagicMirrorWindow(QMainWindow):
             selected_comic = self.comic_tab.select_model_by_id(target_path)
             if selected_img or selected_vid or selected_comic:
                 self._show_toast(f"Model ready: {Path(target_path).name}")
-        if not self._busy:
+        if not self._busy and not self.pill_status.property("error"):
             if not self._refresh_hw_pill():
                 n_models = len(assets.get("models") or [])
                 if n_models > 0:
