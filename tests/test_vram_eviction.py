@@ -332,10 +332,11 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
         dlg.btn_unload_mirror.click()
         _wait_until(
             lambda: unloaded_mirror["called"] is True
-            and dlg.btn_unload_mirror.isEnabled()
+            and not dlg._unload_busy
             and dlg.btn_refresh_vram.isEnabled()
             and dlg.btn_refresh_stats.isEnabled()
         )
+        assert not dlg.btn_unload_mirror.isEnabled()
         assert unloaded_mirror["called"] is True
     finally:
         dlg.close()
