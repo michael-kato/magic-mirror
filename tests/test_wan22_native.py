@@ -25,8 +25,11 @@ from native_runtime.wan22_dit import (
     Wan22Block,
     Wan22Head,
     Wan22TI2VDiT,
+    WanFP32LayerNorm,
+    WanRMSNorm,
     _apply_per_frame_gate_residual,
     _apply_per_frame_shift_scale,
+    _apply_wan_rope,
     _batched_cfg_within_memory_budget,
     _should_drain_gpu_ring,
     build_wan22_sigmas,
@@ -274,6 +277,8 @@ def _ref_block_forward(
     freqs_cos: torch.Tensor,
     freqs_sin: torch.Tensor,
     context: torch.Tensor,
+    *,
+    fp32_modulation: bool = False,
 ) -> torch.Tensor:
     seq_len = x.shape[1]
     mod_p = blk.modulation.to(device=x.device, dtype=torch.float32)
@@ -288,16 +293,32 @@ def _ref_block_forward(
     else:
         s0, sc0, g0, s1, sc1, g1 = (mod_p + e.float()).chunk(6, dim=1)
 
-    h = (blk.norm1(x) * (1.0 + sc0) + s0).to(x.dtype)
+    if fp32_modulation:
+        h = (blk.norm1(x).float() * (1.0 + sc0) + s0).to(x.dtype)
+        y = blk.self_attn(h, freqs_cos, freqs_sin)
+        x = (x.float() + y.float() * g0).to(x.dtype)
+        x = x + blk.cross_attn(blk.norm3(x).to(x.dtype), context)
+        h = (blk.norm2(x).float() * (1.0 + sc1) + s1).to(x.dtype)
+        y = blk.ffn(h)
+        return (x.float() + y.float() * g1).to(x.dtype)
+
+    s0, sc0, g0, s1, sc1, g1 = (t.to(dtype=x.dtype) for t in (s0, sc0, g0, s1, sc1, g1))
+    h = blk.norm1(x) * (1.0 + sc0) + s0
     y = blk.self_attn(h, freqs_cos, freqs_sin)
-    x = (x.float() + y.float() * g0).to(x.dtype)
-    x = x + blk.cross_attn(blk.norm3(x).to(x.dtype), context)
-    h = (blk.norm2(x) * (1.0 + sc1) + s1).to(x.dtype)
+    x = x + y * g0
+    x = x + blk.cross_attn(blk.norm3(x), context)
+    h = blk.norm2(x) * (1.0 + sc1) + s1
     y = blk.ffn(h)
-    return (x.float() + y.float() * g1).to(x.dtype)
+    return x + y * g1
 
 
-def _ref_head_forward(head: Wan22Head, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+def _ref_head_forward(
+    head: Wan22Head,
+    x: torch.Tensor,
+    t_emb: torch.Tensor,
+    *,
+    fp32_modulation: bool = False,
+) -> torch.Tensor:
     seq_len = x.shape[1]
     mod_p = head.modulation.to(device=x.device, dtype=torch.float32)
     if t_emb.ndim == 3:
@@ -306,7 +327,10 @@ def _ref_head_forward(head: Wan22Head, x: torch.Tensor, t_emb: torch.Tensor) -> 
         scale = _ref_expand_per_frame_mod(m1, seq_len)
     else:
         shift, scale = (mod_p + t_emb.float().unsqueeze(1)).chunk(2, dim=1)
-    h = (head.norm(x) * (1.0 + scale) + shift).to(x.dtype)
+    if fp32_modulation:
+        h = (head.norm(x).float() * (1.0 + scale) + shift).to(x.dtype)
+    else:
+        h = head.norm(x) * (1.0 + scale.to(dtype=x.dtype)) + shift.to(dtype=x.dtype)
     return head.head(h)
 
 
@@ -315,6 +339,8 @@ def _ref_dit_forward(
     x_lat: torch.Tensor,
     timesteps: torch.Tensor,
     context: torch.Tensor,
+    *,
+    fp32_modulation: bool = False,
 ) -> torch.Tensor:
     from native_runtime.wan22_dit import sinusoidal_embedding_1d
 
@@ -338,10 +364,10 @@ def _ref_dit_forward(
     ctx = dit.text_fc2(
         torch.nn.functional.gelu(dit.text_fc1(context.to(device=x.device, dtype=x.dtype)), approximate="tanh")
     )
-    freqs_cos, freqs_sin = dit._get_rope_3d(ppf, pph, ppw, x.device)
+    freqs_cos, freqs_sin = dit._get_rope_3d(ppf, pph, ppw, x.device, dtype=x.dtype)
     for blk in dit.blocks:
-        x = _ref_block_forward(blk, x, e_proj, freqs_cos, freqs_sin, ctx)
-    out = _ref_head_forward(dit.head, x, t_emb)
+        x = _ref_block_forward(blk, x, e_proj, freqs_cos, freqs_sin, ctx, fp32_modulation=fp32_modulation)
+    out = _ref_head_forward(dit.head, x, t_emb, fp32_modulation=fp32_modulation)
     out = out.view(b, ppf, pph, ppw, pt, ph, pw, dit.out_channels)
     out = out.permute(0, 7, 1, 4, 2, 5, 3, 6).contiguous()
     return out.view(b, dit.out_channels, t_lat, h_lat, w_lat)
@@ -397,20 +423,19 @@ def test_per_frame_broadcast_helpers_equivalence(
     scale = torch.randn(b, t_frames, c, dtype=torch.float32)
     gate = torch.randn(b, t_frames, c, dtype=torch.float32)
 
-    # Shift-scale operates on float32 normalized tokens
-    x_norm = x.float()
-    actual_ss = _apply_per_frame_shift_scale(x_norm, shift, scale).to(dtype)
+    # Shift-scale operates in native x.dtype by default
+    actual_ss = _apply_per_frame_shift_scale(x, shift, scale)
     ref_ss = (
-        x_norm * (1.0 + _ref_expand_per_frame_mod(scale, seq_len))
-        + _ref_expand_per_frame_mod(shift, seq_len)
-    ).to(dtype)
+        x * (1.0 + _ref_expand_per_frame_mod(scale.to(dtype), seq_len))
+        + _ref_expand_per_frame_mod(shift.to(dtype), seq_len)
+    )
     assert actual_ss.shape == ref_ss.shape
     assert actual_ss.dtype == dtype
     assert torch.equal(actual_ss, ref_ss)
 
-    # Residual gate operates in float32 and returns x.dtype
+    # Residual gate operates in native x.dtype by default
     actual_gate = _apply_per_frame_gate_residual(x, y, gate)
-    ref_gate = (x.float() + y.float() * _ref_expand_per_frame_mod(gate, seq_len)).to(dtype)
+    ref_gate = x + y * _ref_expand_per_frame_mod(gate.to(dtype), seq_len)
     assert actual_gate.shape == ref_gate.shape
     assert actual_gate.dtype == dtype
     assert torch.equal(actual_gate, ref_gate)
@@ -427,7 +452,7 @@ def test_wan22_block_head_and_dit_broadcast_equivalence(dtype: torch.dtype) -> N
     seq_len = ppf * pph * ppw
     x_tok = torch.randn(b, seq_len, dit.dim, dtype=dtype)
     ctx_proj = torch.randn(b, 5, dit.dim, dtype=dtype)
-    freqs_cos, freqs_sin = dit._get_rope_3d(ppf, pph, ppw, x_tok.device)
+    freqs_cos, freqs_sin = dit._get_rope_3d(ppf, pph, ppw, x_tok.device, dtype=dtype)
 
     e_uniform = torch.randn(b, 6, dit.dim, dtype=dtype)
     out_blk_u = blk(x_tok, e_uniform, freqs_cos, freqs_sin, ctx_proj)
@@ -554,10 +579,216 @@ def test_wan22_i2v_broadcast_reduces_modulation_allocations() -> None:
             new_out = dit(x_lat, t_i2v, ctx)
 
     assert torch.equal(new_out, ref_out)
-    # Eliminated 6 * num_layers + 2 full-sequence float32 modulation tensors
-    expected_saved_bytes = (6 * num_layers + 2) * seq_len * dim * 4
+    # Eliminated 6 * num_layers + 2 full-sequence modulation tensors in native dtype
+    expected_saved_bytes = (6 * num_layers + 2) * seq_len * dim * x_lat.element_size()
     saved_bytes = ref_counter.total_bytes - new_counter.total_bytes
     assert saved_bytes >= expected_saved_bytes
+
+
+@pytest.mark.parametrize("t_frames", [1, 3, 12])
+def test_wan22_fp32_modulation_env_toggle_restores_fp32_accumulation(
+    t_frames: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch.manual_seed(321)
+    monkeypatch.setenv("MAGIC_MIRROR_WAN22_FP32_MODULATION", "1")
+    b, seq_len, c = 2, 12, 32
+    x = torch.randn(b, seq_len, c, dtype=torch.bfloat16)
+    y = torch.randn(b, seq_len, c, dtype=torch.bfloat16)
+    shift = torch.randn(b, t_frames, c, dtype=torch.float32)
+    scale = torch.randn(b, t_frames, c, dtype=torch.float32)
+    gate = torch.randn(b, t_frames, c, dtype=torch.float32)
+
+    ln_plain = WanFP32LayerNorm(c, affine=False)
+    ln_affine = WanFP32LayerNorm(c, affine=True)
+    with torch.no_grad():
+        ln_affine.weight.copy_(torch.randn(c, dtype=torch.float32))
+        ln_affine.bias.copy_(torch.randn(c, dtype=torch.float32))
+
+    out_ln_plain = ln_plain(x)
+    assert out_ln_plain.dtype == torch.float32
+    assert torch.equal(out_ln_plain, torch.nn.functional.layer_norm(x.float(), (c,), None, None, ln_plain.eps))
+
+    out_ln_affine = ln_affine(x)
+    assert out_ln_affine.dtype == torch.float32
+    assert torch.equal(
+        out_ln_affine,
+        torch.nn.functional.layer_norm(x.float(), (c,), ln_affine.weight.float(), ln_affine.bias.float(), ln_affine.eps),
+    )
+
+    out_ss = _apply_per_frame_shift_scale(x, shift, scale)
+    ref_ss = x.float() * (1.0 + _ref_expand_per_frame_mod(scale, seq_len)) + _ref_expand_per_frame_mod(shift, seq_len)
+    assert out_ss.dtype == torch.float32
+    assert torch.equal(out_ss, ref_ss)
+
+    out_gate = _apply_per_frame_gate_residual(x, y, gate)
+    ref_gate = (x.float() + y.float() * _ref_expand_per_frame_mod(gate, seq_len)).to(torch.bfloat16)
+    assert out_gate.dtype == torch.bfloat16
+    assert torch.equal(out_gate, ref_gate)
+
+    # Full DiT matches FP32-modulation reference bit-for-bit when env flag is enabled
+    dit = _init_toy_wan22_dit(dim=64, ffn_dim=128, num_heads=4, num_layers=2, dtype=torch.bfloat16)
+    x_lat = torch.randn(1, 48, 3, 4, 6, dtype=torch.bfloat16)
+    ctx = torch.randn(1, 5, 64, dtype=torch.bfloat16)
+    t_i2v = torch.tensor([[0.0, 500.0, 500.0]])
+    assert torch.equal(dit(x_lat, t_i2v, ctx), _ref_dit_forward(dit, x_lat, t_i2v, ctx, fp32_modulation=True))
+
+
+def test_wan22_native_dtype_numerical_parity_against_fp32_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(2026)
+    monkeypatch.delenv("MAGIC_MIRROR_WAN22_FP32_MODULATION", raising=False)
+
+    # 1. WanRMSNorm BF16 vs FP32 reference
+    dim = 64
+    x_f32 = torch.randn(2, 16, dim, dtype=torch.float32)
+    x_bf16 = x_f32.to(torch.bfloat16)
+    rmsnorm = WanRMSNorm(dim, eps=1e-6)
+    with torch.no_grad():
+        rmsnorm.weight.copy_(torch.randn(dim, dtype=torch.bfloat16))
+    rms_bf16 = rmsnorm(x_bf16)
+    rms_f32_ref = torch.nn.functional.rms_norm(x_f32, (dim,), rmsnorm.weight.float(), 1e-6)
+    assert rms_bf16.dtype == torch.bfloat16
+    torch.testing.assert_close(rms_bf16.float(), rms_f32_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(rmsnorm(x_f32), rms_f32_ref, rtol=1e-5, atol=1e-5)
+
+    # 2. _get_rope_3d caching per dtype + _apply_wan_rope BF16 vs FP32 reference
+    dit_f32 = _init_toy_wan22_dit(dim=96, ffn_dim=192, num_heads=4, num_layers=2, dtype=torch.float32)
+    cos_f32, sin_f32 = dit_f32._get_rope_3d(3, 2, 3, torch.device("cpu"), dtype=torch.float32)
+    cos_bf16, sin_bf16 = dit_f32._get_rope_3d(3, 2, 3, torch.device("cpu"), dtype=torch.bfloat16)
+    assert cos_f32.dtype == torch.float32 and sin_f32.dtype == torch.float32
+    assert cos_bf16.dtype == torch.bfloat16 and sin_bf16.dtype == torch.bfloat16
+    assert dit_f32._get_rope_3d(3, 2, 3, torch.device("cpu"), dtype=torch.bfloat16)[0] is cos_bf16
+    torch.testing.assert_close(cos_bf16.float(), cos_f32, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(sin_bf16.float(), sin_f32, rtol=2e-2, atol=2e-2)
+
+    q_f32 = torch.randn(2, 18, 4, 24, dtype=torch.float32)
+    rope_bf16 = _apply_wan_rope(q_f32.to(torch.bfloat16), cos_bf16, sin_bf16)
+    rope_f32_ref = _apply_wan_rope(q_f32, cos_f32, sin_f32)
+    assert rope_bf16.dtype == torch.bfloat16
+    torch.testing.assert_close(rope_bf16.float(), rope_f32_ref, rtol=3e-2, atol=3e-2)
+
+    # 3. Single Wan22Block, Wan22Head, and full Wan22TI2VDiT (T2V & I2V): BF16 native vs FP32-modulation reference
+    dit_bf16 = _init_toy_wan22_dit(dim=96, ffn_dim=192, num_heads=4, num_layers=2, dtype=torch.bfloat16)
+    b, ppf, pph, ppw = 2, 3, 2, 3
+    seq_len = ppf * pph * ppw
+    x_tok = torch.randn(b, seq_len, 96, dtype=torch.bfloat16)
+    ctx_proj = torch.randn(b, 5, 96, dtype=torch.bfloat16)
+    e_pf = torch.randn(b, ppf, 6, 96, dtype=torch.bfloat16)
+    t_emb_pf = torch.randn(b, ppf, 96, dtype=torch.bfloat16)
+    cos_b, sin_b = dit_bf16._get_rope_3d(ppf, pph, ppw, x_tok.device, dtype=torch.bfloat16)
+
+    blk_native = dit_bf16.blocks[0](x_tok, e_pf, cos_b, sin_b, ctx_proj)
+    head_native = dit_bf16.head(x_tok, t_emb_pf)
+    x_lat = torch.randn(b, 48, ppf, pph * 2, ppw * 2, dtype=torch.bfloat16)
+    ctx_raw = torch.randn(b, 6, 64, dtype=torch.bfloat16)
+    t_t2v = torch.tensor([500.0, 250.0])
+    t_i2v = torch.tensor([[0.0, 500.0, 500.0], [0.0, 250.0, 750.0]])
+    dit_t2v_native = dit_bf16(x_lat, t_t2v, ctx_raw)
+    dit_i2v_native = dit_bf16(x_lat, t_i2v, ctx_raw)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("MAGIC_MIRROR_WAN22_FP32_MODULATION", "1")
+        blk_fp32_mod = dit_bf16.blocks[0](x_tok, e_pf, cos_b, sin_b, ctx_proj)
+        head_fp32_mod = dit_bf16.head(x_tok, t_emb_pf)
+        dit_t2v_fp32_mod = dit_bf16(x_lat, t_t2v, ctx_raw)
+        dit_i2v_fp32_mod = dit_bf16(x_lat, t_i2v, ctx_raw)
+
+    torch.testing.assert_close(blk_native.float(), blk_fp32_mod.float(), rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(head_native.float(), head_fp32_mod.float(), rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(dit_t2v_native.float(), dit_t2v_fp32_mod.float(), rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(dit_i2v_native.float(), dit_i2v_fp32_mod.float(), rtol=3e-2, atol=3e-2)
+
+
+def test_wan22_bf16_eliminates_full_shape_fp32_intermediates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TorchDispatchMode regression test: BF16 Wan22TI2VDiT.forward must not allocate full-shape FP32 intermediates."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _FullShapeFP32AllocCounter(TorchDispatchMode):
+        _VIEW_OPS = (
+            "view",
+            "reshape",
+            "unsqueeze",
+            "squeeze",
+            "unbind",
+            "transpose",
+            "permute",
+            "slice",
+            "select",
+            "expand",
+            "chunk",
+            "split",
+            "alias",
+            "detach",
+        )
+
+        def __init__(self, min_numel: int) -> None:
+            self.min_numel = min_numel
+            self.fp32_bytes = 0
+            self.fp32_ops: list[tuple[str, tuple[int, ...]]] = []
+
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            out = func(*args, **(kwargs or {}))
+            op_name = func.__name__
+            if not func._schema.is_mutable and not any(v in op_name for v in self._VIEW_OPS):
+                tensors = (
+                    [out]
+                    if isinstance(out, torch.Tensor)
+                    else ([t for t in out if isinstance(t, torch.Tensor)] if isinstance(out, (tuple, list)) else [])
+                )
+                for t in tensors:
+                    if t.dtype == torch.float32 and t.numel() >= self.min_numel:
+                        self.fp32_bytes += t.numel() * t.element_size()
+                        self.fp32_ops.append((op_name, tuple(t.shape)))
+            return out
+
+    torch.manual_seed(77)
+    num_layers = 4
+    dim = 128
+    dit = _init_toy_wan22_dit(dim=dim, ffn_dim=256, num_heads=4, num_layers=num_layers, dtype=torch.bfloat16)
+
+    # T_lat=6, H_lat=8, W_lat=12 -> seq_len = 144, full token activation numel = 144 * 128 = 18432
+    x_lat = torch.randn(1, 48, 6, 8, 12, dtype=torch.bfloat16)
+    ctx = torch.randn(1, 6, 64, dtype=torch.bfloat16)
+    seq_len = 6 * 4 * 6
+    full_seq_numel = seq_len * dim
+
+    # Verify all WanRMSNorm layers use fused cast_mode="native"
+    for blk in dit.blocks:
+        for norm in (blk.self_attn.norm_q, blk.self_attn.norm_k, blk.cross_attn.norm_q, blk.cross_attn.norm_k):
+            assert norm._cast_mode == "native"
+
+    # Measure PyTorch's internal F.rms_norm decomposition overhead on this device
+    # (0 bytes on CUDA/ROCm fused kernels; composite FP32 ops on CPU).
+    sample_tok = torch.randn(1, seq_len, dim, dtype=torch.bfloat16)
+    sample_w = torch.ones(dim, dtype=torch.bfloat16)
+    rms_probe = _FullShapeFP32AllocCounter(min_numel=full_seq_numel)
+    with torch.no_grad(), rms_probe:
+        torch.nn.functional.rms_norm(sample_tok, (dim,), sample_w, 1e-6)
+    # 3 full-sequence WanRMSNorm calls per block (self_attn.norm_q, self_attn.norm_k, cross_attn.norm_q)
+    expected_rms_fp32_bytes = 3 * num_layers * rms_probe.fp32_bytes
+
+    # Warm up RoPE cache once before measuring steady-state forward pass
+    with torch.no_grad():
+        dit(x_lat, torch.tensor([500.0]), ctx)
+
+    monkeypatch.delenv("MAGIC_MIRROR_WAN22_FP32_MODULATION", raising=False)
+    for timesteps in (torch.tensor([500.0]), torch.tensor([[0.0, 500.0, 500.0, 500.0, 500.0, 500.0]])):
+        native_counter = _FullShapeFP32AllocCounter(min_numel=full_seq_numel)
+        with torch.no_grad(), native_counter:
+            out_native = dit(x_lat, timesteps, ctx)
+        assert out_native.dtype == torch.bfloat16
+        assert native_counter.fp32_bytes == expected_rms_fp32_bytes, (
+            f"Unexpected full-shape FP32 allocations in BF16 mode "
+            f"(got {native_counter.fp32_bytes} vs expected {expected_rms_fp32_bytes}): {native_counter.fp32_ops}"
+        )
+
+    # Verify the counter detects FP32 traffic when MAGIC_MIRROR_WAN22_FP32_MODULATION=1 is enabled
+    monkeypatch.setenv("MAGIC_MIRROR_WAN22_FP32_MODULATION", "1")
+    fp32_mod_counter = _FullShapeFP32AllocCounter(min_numel=full_seq_numel)
+    with torch.no_grad(), fp32_mod_counter:
+        dit(x_lat, torch.tensor([[0.0, 500.0, 500.0, 500.0, 500.0, 500.0]]), ctx)
+    # At least 3 LayerNorms + 2 shift-scale + 2 gated-residuals per block + head norm/shift-scale
+    min_expected_extra_fp32_bytes = (num_layers * 7 + 2) * full_seq_numel * 4
+    assert fp32_mod_counter.fp32_bytes - expected_rms_fp32_bytes >= min_expected_extra_fp32_bytes
 
 
 def test_wan22_vae_helpers_and_sigmas() -> None:

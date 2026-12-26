@@ -138,9 +138,8 @@ def test_rmsnorm_bit_for_bit_parity_and_contracts(dtype: torch.dtype) -> None:
     assert wan_norm.eps == 1e-5
     with torch.no_grad():
         wan_norm.weight.copy_(w_init.to(torch.bfloat16))
-    xf = x.float()
-    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
-    ref_wan = (xf * inv).to(x.dtype) * wan_norm.weight.to(device=x.device, dtype=x.dtype)
+    w_wan_ref = wan_norm.weight if wan_norm.weight.dtype == x.dtype else wan_norm.weight.to(dtype=x.dtype)
+    ref_wan = F.rms_norm(x, (x.shape[-1],), w_wan_ref, 1e-5)
     assert torch.equal(wan_norm(x), ref_wan)
 
 

@@ -77,12 +77,18 @@ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
     return torch.cat([torch.cos(angles), torch.sin(angles)], dim=1)
 
 
+def _use_fp32_modulation() -> bool:
+    """Return True when strict FP32 LayerNorm and modulation accumulation is requested via env var."""
+    override = os.environ.get("MAGIC_MIRROR_WAN22_FP32_MODULATION", "").strip().lower()
+    return override in ("1", "true", "yes", "on")
+
+
 class WanRMSNorm(BaseRMSNorm):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__(
             dim,
             eps=eps,
-            cast_mode="fp32_norm_cast_before_weight",
+            cast_mode="native",
             weight_dtype=torch.bfloat16,
             requires_grad=False,
         )
@@ -102,23 +108,41 @@ class WanFP32LayerNorm(nn.Module):
             self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.weight.float().to(x.device) if self.weight is not None else None
-        b = self.bias.float().to(x.device) if self.bias is not None else None
-        return F.layer_norm(x.float(), (self.dim,), w, b, self.eps)
+        if _use_fp32_modulation():
+            w = self.weight.to(device=x.device, dtype=torch.float32) if self.weight is not None else None
+            b = self.bias.to(device=x.device, dtype=torch.float32) if self.bias is not None else None
+            return F.layer_norm(x.float(), (self.dim,), w, b, self.eps)
+        w = (
+            self.weight
+            if (self.weight is not None and self.weight.device == x.device and self.weight.dtype == x.dtype)
+            else (self.weight.to(device=x.device, dtype=x.dtype) if self.weight is not None else None)
+        )
+        b = (
+            self.bias
+            if (self.bias is not None and self.bias.device == x.device and self.bias.dtype == x.dtype)
+            else (self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None)
+        )
+        return F.layer_norm(x, (self.dim,), w, b, self.eps)
 
 
 def _apply_wan_rope(x: torch.Tensor, freqs_cos: torch.Tensor, freqs_sin: torch.Tensor) -> torch.Tensor:
     """
-    Apply Wan 3D RoPE to x of shape (B, S, H, D).
-    freqs_cos / freqs_sin have shape (1, S, 1, D // 2) in float32.
+    Apply Wan 3D RoPE to x of shape (B, S, H, D) in `x.dtype`.
+    freqs_cos / freqs_sin have shape (1, S, 1, D // 2).
     """
-    xf = x.float()
-    x1 = xf[..., 0::2]
-    x2 = xf[..., 1::2]
-    out = torch.empty_like(xf)
-    out[..., 0::2] = x1 * freqs_cos - x2 * freqs_sin
-    out[..., 1::2] = x1 * freqs_sin + x2 * freqs_cos
-    return out.to(x.dtype)
+    cos = (
+        freqs_cos
+        if (freqs_cos.device == x.device and freqs_cos.dtype == x.dtype)
+        else freqs_cos.to(device=x.device, dtype=x.dtype)
+    )
+    sin = (
+        freqs_sin
+        if (freqs_sin.device == x.device and freqs_sin.dtype == x.dtype)
+        else freqs_sin.to(device=x.device, dtype=x.dtype)
+    )
+    x1 = x[..., 0::2]
+    x2 = x[..., 1::2]
+    return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
 
 
 class WanSelfAttention(nn.Module):
@@ -188,21 +212,38 @@ def _apply_per_frame_shift_scale(
     """
     Apply per-frame `(shift, scale)` modulation of shape `(B, T, C)` to `x` of shape
     `(B, seq_len, C)` via 4D broadcasting over `(B, T, S_spatial, C)` without
-    materializing full-sequence modulation copies.
+    materializing full-sequence modulation copies. Runs in native `x.dtype` by default,
+    or in float32 when `MAGIC_MIRROR_WAN22_FP32_MODULATION=1` is set.
     """
     b, seq_len, c = x.shape
     t = shift.shape[1]
     if scale.shape[1] != t:
         raise ValueError(f"shift and scale frame count mismatch: {t} vs {scale.shape[1]}")
+    if _use_fp32_modulation():
+        x_work = x.float()
+        shift_work = shift.to(device=x.device, dtype=torch.float32)
+        scale_work = scale.to(device=x.device, dtype=torch.float32)
+    else:
+        x_work = x
+        shift_work = (
+            shift
+            if (shift.device == x.device and shift.dtype == x.dtype)
+            else shift.to(device=x.device, dtype=x.dtype)
+        )
+        scale_work = (
+            scale
+            if (scale.device == x.device and scale.dtype == x.dtype)
+            else scale.to(device=x.device, dtype=x.dtype)
+        )
     if t == 1 or t == seq_len:
-        return x * (1.0 + scale) + shift
+        return x_work * (1.0 + scale_work) + shift_work
     if t <= 0 or seq_len % t != 0:
         raise ValueError(
             f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
         )
     s_spatial = seq_len // t
-    x_4d = x.reshape(b, t, s_spatial, c)
-    out = x_4d * (1.0 + scale.unsqueeze(2)) + shift.unsqueeze(2)
+    x_4d = x_work.reshape(b, t, s_spatial, c)
+    out = x_4d * (1.0 + scale_work.unsqueeze(2)) + shift_work.unsqueeze(2)
     return out.reshape(b, seq_len, c)
 
 
@@ -212,23 +253,44 @@ def _apply_per_frame_gate_residual(
     gate: torch.Tensor,
 ) -> torch.Tensor:
     """
-    Apply per-frame gated residual `x + y * gate` in float32 via 4D broadcasting over
+    Apply per-frame gated residual `x + y * gate` via 4D broadcasting over
     `(B, T, S_spatial, C)` without materializing full-sequence gate copies, returning
-    `x.dtype`.
+    `x.dtype`. Accumulates in native `x.dtype` by default, or in float32 when
+    `MAGIC_MIRROR_WAN22_FP32_MODULATION=1` is set.
     """
     b, seq_len, c = x.shape
     t = gate.shape[1]
+    if _use_fp32_modulation():
+        gate_f = gate.to(device=x.device, dtype=torch.float32)
+        if t == 1 or t == seq_len:
+            return (x.float() + y.float() * gate_f).to(x.dtype)
+        if t <= 0 or seq_len % t != 0:
+            raise ValueError(
+                f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
+            )
+        s_spatial = seq_len // t
+        x_4d = x.float().reshape(b, t, s_spatial, c)
+        y_4d = y.float().reshape(b, t, s_spatial, c)
+        out = x_4d + y_4d * gate_f.unsqueeze(2)
+        return out.reshape(b, seq_len, c).to(x.dtype)
+
+    y_work = y if (y.device == x.device and y.dtype == x.dtype) else y.to(device=x.device, dtype=x.dtype)
+    gate_work = (
+        gate
+        if (gate.device == x.device and gate.dtype == x.dtype)
+        else gate.to(device=x.device, dtype=x.dtype)
+    )
     if t == 1 or t == seq_len:
-        return (x.float() + y.float() * gate).to(x.dtype)
+        return x + y_work * gate_work
     if t <= 0 or seq_len % t != 0:
         raise ValueError(
             f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
         )
     s_spatial = seq_len // t
-    x_4d = x.float().reshape(b, t, s_spatial, c)
-    y_4d = y.float().reshape(b, t, s_spatial, c)
-    out = x_4d + y_4d * gate.unsqueeze(2)
-    return out.reshape(b, seq_len, c).to(x.dtype)
+    x_4d = x.reshape(b, t, s_spatial, c)
+    y_4d = y_work.reshape(b, t, s_spatial, c)
+    out = x_4d + y_4d * gate_work.unsqueeze(2)
+    return out.reshape(b, seq_len, c)
 
 
 class Wan22Block(nn.Module):
@@ -342,11 +404,18 @@ class Wan22TI2VDiT(nn.Module):
         self.blocks = nn.ModuleList([Wan22Block(dim, ffn_dim, num_heads, eps=eps) for _ in range(num_layers)])
         self.head = Wan22Head(dim, out_channels, patch_size, eps=eps)
 
-        self._rope_cache: dict[tuple[int, int, int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._rope_cache: dict[tuple[int, int, int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def _get_rope_3d(self, ppf: int, pph: int, ppw: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute Wan 3D axial RoPE (cos, sin) of shape (1, ppf*pph*ppw, 1, head_dim // 2) in float32."""
-        key = (ppf, pph, ppw, str(device))
+    def _get_rope_3d(
+        self,
+        ppf: int,
+        pph: int,
+        ppw: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute Wan 3D axial RoPE (cos, sin) of shape (1, ppf*pph*ppw, 1, head_dim // 2) in `dtype`."""
+        key = (ppf, pph, ppw, str(device), dtype)
         cached = self._rope_cache.get(key)
         if cached is not None:
             return cached
@@ -359,7 +428,7 @@ class Wan22TI2VDiT(nn.Module):
             inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dim_axis, 2, dtype=torch.float64) / dim_axis))
             pos = torch.arange(length, dtype=torch.float64)
             angles = torch.outer(pos, inv_freq)
-            return torch.cos(angles).float().to(device), torch.sin(angles).float().to(device)
+            return torch.cos(angles).to(device=device, dtype=dtype), torch.sin(angles).to(device=device, dtype=dtype)
 
         cf, sf = _freqs_1d(t_dim, ppf)
         ch, sh = _freqs_1d(h_dim, pph)
@@ -422,7 +491,7 @@ class Wan22TI2VDiT(nn.Module):
         ctx = self.text_fc2(F.gelu(self.text_fc1(context.to(device=x.device, dtype=x.dtype)), approximate="tanh"))
 
         # 4. 3D RoPE
-        freqs_cos, freqs_sin = self._get_rope_3d(ppf, pph, ppw, x.device)
+        freqs_cos, freqs_sin = self._get_rope_3d(ppf, pph, ppw, x.device, dtype=x.dtype)
 
         # 5. Transformer blocks (Linux ROCm desktop ring drain keeps Xorg/Cinnamon responsive)
         should_drain = _should_drain_gpu_ring(x.device, t_lat)
