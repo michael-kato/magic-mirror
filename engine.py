@@ -7,7 +7,6 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 configure_gpu_env()
 
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 
