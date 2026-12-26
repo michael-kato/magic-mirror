@@ -424,3 +424,118 @@ def test_static_ast_verification_checks() -> None:
         for n in ast.walk(load_lora_fn)
     )
     assert uses_safe_open and reads_metadata
+
+
+def test_sculpt_tab_save_preflight_guards_no_model_and_no_exportable_state(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QFileDialog
+    from error_recovery import RecoveryInfo
+
+    dlg_mock = MagicMock(return_value=("/tmp/should_not_open.safetensors", ""))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", dlg_mock)
+
+    # 1) No loaded model -> emits model_missing recovery, does not open dialog or emit save_lora_requested
+    eng_no_model = SimpleNamespace(pipe=None, model_id="test-model", sculptor=NegativeLoRASculptor())
+    eng_no_model.sculptor.rules = [SuppressionRule(erase="watermark", label="watermark")]
+    tab_no_model = SculptTab(eng_no_model)
+    saved: list[str] = []
+    recoveries: list[RecoveryInfo] = []
+    tab_no_model.save_lora_requested.connect(saved.append)
+    tab_no_model.recovery_requested.connect(lambda info, _cb: recoveries.append(info))
+
+    tab_no_model._on_save_clicked()
+    dlg_mock.assert_not_called()
+    assert saved == []
+    assert len(recoveries) == 1
+    assert recoveries[0].category == "model_missing"
+    assert recoveries[0].operation == "save_lora"
+
+    # 2) Loaded model, but no active rules, lora_weights, or shrunk head_scales
+    eng_empty = _make_dummy_engine()
+    eng_empty.sculptor.rules = [SuppressionRule(erase="watermark", enabled=False)]
+    eng_empty.sculptor.head_scales = {(0, 0): 1.0}
+    tab_empty = SculptTab(eng_empty)
+    saved_empty: list[str] = []
+    recoveries_empty: list[RecoveryInfo] = []
+    tab_empty.save_lora_requested.connect(saved_empty.append)
+    tab_empty.recovery_requested.connect(lambda info, _cb: recoveries_empty.append(info))
+
+    tab_empty._on_save_clicked()
+    dlg_mock.assert_not_called()
+    assert saved_empty == []
+    assert len(recoveries_empty) == 1
+    assert recoveries_empty[0].category == "lora"
+    assert recoveries_empty[0].operation == "save_lora"
+
+
+def test_sculpt_tab_remove_and_clear_rules_preflight_guards(qapp: QApplication) -> None:
+    # 1) No loaded model: removing/clearing rules updates list without emitting rebuild_requested or recovery
+    eng = SimpleNamespace(pipe=None, model_id="test-model", sculptor=NegativeLoRASculptor())
+    eng.sculptor.rules = [
+        SuppressionRule(erase="watermark", label="watermark"),
+        SuppressionRule(erase="blurry", label="blurry"),
+    ]
+    tab = SculptTab(eng)
+    rebuilds: list[bool] = []
+    changed: list[bool] = []
+    recoveries: list[object] = []
+    tab.rebuild_requested.connect(lambda: rebuilds.append(True))
+    tab.sculpt_changed.connect(lambda: changed.append(True))
+    tab.recovery_requested.connect(lambda info, _cb: recoveries.append(info))
+
+    tab.list_rules.setCurrentRow(0)
+    tab._on_remove_selected()
+    assert len(eng.sculptor.rules) == 1
+    assert rebuilds == []
+    assert recoveries == []
+    assert len(changed) == 1
+
+    tab._on_clear_rules()
+    assert eng.sculptor.rules == []
+    assert rebuilds == []
+    assert recoveries == []
+    assert len(changed) == 2
+
+    # 2) Loaded model with empty rules: neither remove nor clear emits rebuild_requested
+    eng.pipe = object()
+    tab._on_remove_selected()
+    tab._on_clear_rules()
+    assert rebuilds == []
+
+    # 3) Loaded model with active rules: remove and clear DO emit rebuild_requested
+    eng.sculptor.rules = [
+        SuppressionRule(erase="watermark", label="watermark"),
+        SuppressionRule(erase="text", label="text"),
+    ]
+    tab.refresh_view()
+    tab.list_rules.setCurrentRow(0)
+    tab._on_remove_selected()
+    assert len(rebuilds) == 1
+
+    tab._on_clear_rules()
+    assert len(rebuilds) == 2
+
+
+def test_mirror_worker_load_lora_rejects_hosted_model(qapp: QApplication) -> None:
+    from error_recovery import RecoveryInfo
+
+    hosted_pipe = SimpleNamespace(is_hosted=True)
+    sculptor = MagicMock()
+    eng = SimpleNamespace(pipe=hosted_pipe, model_id="hosted:pollinations:flux", device="cpu", sculptor=sculptor)
+    worker = magic_mirror.MirrorWorker(eng, MagicMock())
+
+    errors: list[RecoveryInfo] = []
+    done: list[bool] = []
+    worker.error.connect(errors.append)
+    worker.busy_done.connect(lambda: done.append(True))
+
+    worker.load_lora("/tmp/test_neg.safetensors")
+
+    sculptor.load_lora.assert_not_called()
+    assert len(done) == 1
+    assert len(errors) == 1
+    assert errors[0].operation == "load_lora"
+    assert "Negative Sculpt inspects local model weights" in errors[0].details
+    assert "cannot run on a remote hosted model" in errors[0].details
+

@@ -36,3 +36,8 @@ pytorch-triton-rocm = { index = "pytorch-rocm", marker = "sys_platform == 'linux
 name = "pytorch-rocm"
 url = "https://download.pytorch.org/whl/rocm6.4"
 explicit = true
+
+[tool.pytest.ini_options]
+filterwarnings = [
+    "default",
+]
