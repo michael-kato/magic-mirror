@@ -8,6 +8,7 @@ Top-level workspace tabs (extensible via `tabs/`):
   3) Comic & Sheet     — Consistent multi-panel character sheets & storyboards
   4) Model Viewer 3D   — 3D Atlas word-search heatmap, 2D Brain X-Ray, and Reverse Model Dictionary
   5) Negative Sculpt   — Closed-form Negative Concept LoRA & attention-head dampening
+  6) Prompt Generator  — Weight-derived style presets, character/wardrobe/environment/camera/lighting builder
 """
 
 from __future__ import annotations
@@ -62,7 +63,6 @@ from engine import DiffusionEngine
 from error_recovery import RecoveryInfo, RecoveryOperation, map_exception_to_recovery
 from help_guide import HelpAboutDialog
 from hosted_backend import is_hosted_model_id
-from native_runtime.cpu_flow import is_builtin_model_id
 from resource_guard import (
     GuardPolicy,
     PreflightParams,
@@ -81,11 +81,13 @@ from tabs import (
     ImageGenTab,
     ModelHubDialog,
     ModelViewerTab,
+    PromptGeneratorTab,
     RecoveryBanner,
     SculptTab,
     SystemGuardDialog,
     TabSpec,
     VideoGenTab,
+    VideoRedrawTab,
     WorkspaceTabId,
     get_shared_ui_task_runner,
     set_shared_settings_store,
@@ -141,8 +143,12 @@ class MagicMirrorWindow(QMainWindow):
     sig_save_lora = Signal(str, str)
     sig_load_lora = Signal(str)
     sig_export_video = Signal(str, int, str, int)
+    sig_redraw_video = Signal(object)
+    sig_export_redrawn_video = Signal(str, str, bool)
     sig_generate_comic = Signal(object)
     sig_probe_activations = Signal()
+    sig_probe_activations_cached = Signal(bool)
+    sig_build_prompt_bank = Signal(bool)
     sig_telemetry = Signal(object)       # ResourceSnapshot from background poller
     sig_guard_abort = Signal(str, object)  # (reason, ResourceSnapshot)
     sig_ui_exception = Signal(str, str)    # (exc_type, sanitized_message)
@@ -211,8 +217,12 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_save_lora.connect(self._worker.save_lora)
         self.sig_load_lora.connect(self._worker.load_lora)
         self.sig_export_video.connect(self._worker.export_video)
+        self.sig_redraw_video.connect(self._worker.redraw_video)
+        self.sig_export_redrawn_video.connect(self._worker.export_redrawn_video)
         self.sig_generate_comic.connect(self._worker.generate_comic)
         self.sig_probe_activations.connect(self._worker.probe_activations)
+        self.sig_probe_activations_cached.connect(self._worker.probe_activations)
+        self.sig_build_prompt_bank.connect(self._worker.build_prompt_bank)
 
         self._worker.status_msg.connect(self._set_status_text)
         self._worker.model_loaded.connect(self._on_model_loaded)
@@ -232,8 +242,10 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.lora_saved.connect(lambda p: QMessageBox.information(self, "Magic Mirror", f"Saved Negative LoRA:\n{p}"))
         self._worker.lora_loaded.connect(self._on_lora_loaded)
         self._worker.video_exported.connect(lambda p: self._show_toast(f"Saved video: {Path(p).name}"))
+        self._worker.redraw_ev.connect(self._on_redraw_ev)
         self._worker.comic_ev.connect(self._on_comic_ev)
         self._worker.probe_done.connect(self._on_probe_done)
+        self._worker.prompt_bank_done.connect(self._on_prompt_bank_done)
         self._worker.error.connect(self._on_error)
         self._worker.busy_done.connect(self._on_busy_done)
         self._thread.start()
@@ -386,15 +398,19 @@ class MagicMirrorWindow(QMainWindow):
 
         self.image_tab = ImageGenTab(self.engine, self._local_assets, self.settings_store)
         self.video_tab = VideoGenTab(self.engine, self._local_assets, self.settings_store)
+        self.video_redraw_tab = VideoRedrawTab(self.engine, self._local_assets, self.settings_store)
         self.comic_tab = ComicTab(self.engine, self._local_assets, self.settings_store)
         self.viewer_tab = ModelViewerTab(self.engine)
         self.sculpt_tab = SculptTab(self.engine)
+        self.prompt_tab = PromptGeneratorTab(self.engine)
 
         self.register_tab(TabSpec(WorkspaceTabId.IMAGE_GEN, "🖼 Image Generation", self.image_tab))
         self.register_tab(TabSpec(WorkspaceTabId.VIDEO_GEN, "🎬 Video Generation", self.video_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.VIDEO_REDRAW, "🎞 Video Redraw", self.video_redraw_tab))
         self.register_tab(TabSpec(WorkspaceTabId.COMIC_SHEET, "📖 Comic && Sheet", self.comic_tab))
         self.register_tab(TabSpec(WorkspaceTabId.MODEL_VIEWER, "🧠 Model Viewer 3D", self.viewer_tab))
         self.register_tab(TabSpec(WorkspaceTabId.SCULPT, "✂ Negative Sculpt", self.sculpt_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.PROMPT_GEN, "✨ Prompt Generator", self.prompt_tab))
 
         self._wire_tab_signals()
         root.addWidget(self.tabs, 1)
@@ -434,7 +450,15 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.send_frame_to_image_requested.connect(self._handoff_video_frame_to_image)
         self.video_tab.compare_prompt_requested.connect(self._handoff_comic_compare_in_image)
         self.video_tab.probe_model_requested.connect(self._start_probe_activations)
+        self.video_tab.auto_probe_model_requested.connect(self._run_background_auto_probe)
         self.video_tab.toast_requested.connect(self._show_toast)
+
+        # Video Redraw tab
+        self.video_redraw_tab.load_model_requested.connect(self._start_load_model)
+        self.video_redraw_tab.redraw_requested.connect(self._start_redraw_video)
+        self.video_redraw_tab.cancel_requested.connect(self._cancel_active)
+        self.video_redraw_tab.export_redrawn_requested.connect(self._start_export_redrawn_video)
+        self.video_redraw_tab.toast_requested.connect(self._show_toast)
 
         # Comic & Character Sheet tab
         self.comic_tab.load_model_requested.connect(
@@ -477,6 +501,12 @@ class MagicMirrorWindow(QMainWindow):
         self.sculpt_tab.reset_heads_requested.connect(self._on_reset_sculpt_heads)
         self.sculpt_tab.global_scale_changed.connect(self._on_global_lora_scale_changed)
         self.sculpt_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
+
+        # Prompt Generator tab
+        self.prompt_tab.scan_weights_requested.connect(self._start_build_prompt_bank)
+        self.prompt_tab.send_to_image_requested.connect(self._handoff_generated_prompt_to_image)
+        self.prompt_tab.send_to_video_requested.connect(self._handoff_generated_prompt_to_video)
+        self.prompt_tab.toast_requested.connect(self._show_toast)
 
     # ------------------------------------------------------------------
     # Toast & Shortcuts
@@ -604,7 +634,6 @@ class MagicMirrorWindow(QMainWindow):
         dlg = ModelHubDialog(self, initial_tab=initial_tab, settings_store=self.settings_store)
         dlg.models_changed.connect(self._on_hub_models_changed)
         dlg.use_hosted_requested.connect(self._on_use_hosted_from_hub)
-        dlg.use_builtin_requested.connect(self._on_use_builtin_from_hub)
         self._model_hub_dialog = dlg
         try:
             dlg.exec()
@@ -620,11 +649,6 @@ class MagicMirrorWindow(QMainWindow):
         self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         if self.image_tab.select_model_by_id(hosted_id):
             self._start_load_model(hosted_id, "auto", None, None, True)
-
-    def _on_use_builtin_from_hub(self, builtin_id: str) -> None:
-        self.switch_to_tab("image_gen")
-        if self.image_tab.select_model_by_id(builtin_id):
-            self._start_load_model(builtin_id, "auto", None, None, False)
 
     def _rescan_local_assets(self) -> None:
         if self._discovery_in_flight:
@@ -863,6 +887,7 @@ class MagicMirrorWindow(QMainWindow):
         self._assets_ready = True
         self.image_tab.set_local_assets(assets)
         self.video_tab.set_local_assets(assets)
+        self.video_redraw_tab.set_local_assets(assets)
         self.comic_tab.set_local_assets(assets)
         if self._pending_select_model_path:
             target_path = self._pending_select_model_path
@@ -949,20 +974,13 @@ class MagicMirrorWindow(QMainWindow):
         caps = st.get("capabilities") or {}
         if mid:
             arch = caps.get("arch", st.get("family", ""))
-            if caps.get("is_builtin") or is_builtin_model_id(str(mid)):
-                display_name = str(caps.get("short_name") or mid)
-                self.lbl_active_model.setText(f"Loaded: ⚡ {display_name}  ({arch} · Offline)")
-            elif caps.get("is_hosted") or is_hosted_model_id(str(mid)):
+            if caps.get("is_hosted") or is_hosted_model_id(str(mid)):
                 display_name = str(caps.get("short_name") or mid)
                 self.lbl_active_model.setText(f"Loaded: ☁ {display_name}  ({arch} · No Sign-Up)")
             else:
                 self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
         else:
-            self.lbl_active_model.setText("No model loaded — pick CPU, a local model, or Get Models")
-        if mid and (caps.get("is_builtin") or is_builtin_model_id(str(mid))):
-            short = str(caps.get("short_name") or "CPU")[:24]
-            self.pill_status.setText(f"● {short}  ·  Offline")
-            return True
+            self.lbl_active_model.setText("No model loaded — pick a local model or open Get Models")
         if mid and (caps.get("is_hosted") or is_hosted_model_id(str(mid))):
             short = str(caps.get("short_name") or "Hosted")[:24]
             self.pill_status.setText(f"☁ {short}  ·  Free Cloud")
@@ -1036,16 +1054,26 @@ class MagicMirrorWindow(QMainWindow):
             return False
         return True
 
-    def _run_background_auto_scan(self) -> None:
-        pipe = getattr(self.engine, "pipe", None)
-        if self._busy or pipe is None:
-            return
+    def _pipe_supports_local_inspection(self, pipe: Any) -> bool:
+        if pipe is None:
+            return False
         can_inspect, _reason = resolve_weight_inspection_capability(
             getattr(self.engine, "capabilities", None),
             pipe=pipe,
             model_id=str(getattr(self.engine, "model_id", "") or ""),
         )
-        if not can_inspect:
+        return can_inspect
+
+    def _run_background_auto_probe(self) -> None:
+        if self._busy or not self._pipe_supports_local_inspection(getattr(self.engine, "pipe", None)):
+            return
+        if not self._preflight_or_notify(PreflightAction.SCAN_3D, is_background=True):
+            return
+        self._set_busy(True)
+        self.sig_probe_activations_cached.emit(True)
+
+    def _run_background_auto_scan(self) -> None:
+        if self._busy or not self._pipe_supports_local_inspection(getattr(self.engine, "pipe", None)):
             return
         if self._preflight_or_notify(PreflightAction.SCAN_3D, is_background=True):
             self._set_busy(True)
@@ -1071,11 +1099,6 @@ class MagicMirrorWindow(QMainWindow):
                     "Model inspection requires a local model and cannot run on a remote hosted model. "
                     "Download a free local model via '⬇ Get Models' to inspect its weights."
                 )
-            elif getattr(pipe, "is_builtin", False) is True:
-                msg = (
-                    "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
-                    "Built-in CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
-                )
             else:
                 msg = (
                     "Model inspection requires a local model with weight inspection support. "
@@ -1095,15 +1118,6 @@ class MagicMirrorWindow(QMainWindow):
             info = map_exception_to_recovery(
                 "Model inspection requires a local model and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to inspect its weights.",
-                operation=operation,
-            )
-            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
-            return False
-        if is_builtin_model_id(mid):
-            self._pending_post_load_cb = None
-            info = map_exception_to_recovery(
-                "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
-                "Built-in CPU preset. Download a local model via '⬇ Get Models' to inspect its weights.",
                 operation=operation,
             )
             self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
@@ -1129,7 +1143,6 @@ class MagicMirrorWindow(QMainWindow):
             return
         self._pending_post_load_cb = None
         hosted = is_hosted_model_id(mid)
-        builtin = is_builtin_model_id(mid)
         effective_online = bool(allow_online or hosted)
         self._last_operation = RecoveryOperation.LOAD_MODEL
         self._last_retry_cb = (
@@ -1138,12 +1151,12 @@ class MagicMirrorWindow(QMainWindow):
             )
         )
         self._dismiss_recovery_banner()
-        if not hosted and not builtin and not self._preflight_or_notify(PreflightAction.LOAD_MODEL, model_path=mid):
+        if not hosted and not self._preflight_or_notify(PreflightAction.LOAD_MODEL, model_path=mid):
             self._pending_post_load_cb = None
             return
         if post_load_cb is not None:
             self._pending_post_load_cb = post_load_cb
-        elif not hosted and not builtin and getattr(self.engine, "device", "cpu") != "cpu":
+        elif not hosted and getattr(self.engine, "device", "cpu") != "cpu":
             self._pending_post_load_cb = self._run_background_auto_scan
         self._set_busy(True)
         self.sig_load.emit(mid, offload, te, vae, effective_online)
@@ -1156,7 +1169,7 @@ class MagicMirrorWindow(QMainWindow):
         self._last_retry_cb = lambda sp=sparsity: self._start_compress_cpu(sp)
         if getattr(self.engine, "pipe", None) is None:
             mid = self.image_tab.selected_model_id()
-            if not mid or is_builtin_model_id(mid) or is_hosted_model_id(mid):
+            if not mid or is_hosted_model_id(mid):
                 info = map_exception_to_recovery(
                     "Select and load a local image model (e.g. Anima or SDXL) before running Sparse CPU compression.",
                     operation=RecoveryOperation.LOAD_MODEL,
@@ -1200,14 +1213,11 @@ class MagicMirrorWindow(QMainWindow):
         req_kw = dict(kw)
         if tab_id == "video_gen":
             req_kw["is_video"] = True
-        is_builtin = is_builtin_model_id(req_mid) or (
-            not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
-        )
         action = PreflightAction.VIDEO_GEN if tab_id == WorkspaceTabId.VIDEO_GEN else PreflightAction.IMAGE_GEN
         sel_mid = self.video_tab.selected_model_id() if tab_id == WorkspaceTabId.VIDEO_GEN else req_mid
         stride_val = self.engine.resolve_spatial_stride(sel_mid, is_video=(tab_id == WorkspaceTabId.VIDEO_GEN))
         spatial_stride = stride_val if isinstance(stride_val, int) else 16
-        if not is_hosted and not is_builtin and not self._preflight_or_notify(
+        if not is_hosted and not self._preflight_or_notify(
             action,
             width=int(req_kw.get("width", 512)),
             height=int(req_kw.get("height", 512)),
@@ -1359,6 +1369,38 @@ class MagicMirrorWindow(QMainWindow):
         self._set_busy(True)
         self.sig_export_video.emit(run_id, tile_idx, path, fps)
 
+    def _start_redraw_video(self, kw: dict[str, Any]) -> None:
+        if self._busy:
+            self._cancel_active()
+            return
+        self._last_operation = RecoveryOperation.REDRAW_VIDEO
+        self._last_retry_cb = self.video_redraw_tab.trigger_primary_action
+        self._dismiss_recovery_banner()
+        req_w = int(kw.get("width") or 512)
+        req_h = int(kw.get("height") or 512)
+        if not self._preflight_or_notify(
+            PreflightAction.IMAGE_GEN,
+            width=max(64, req_w),
+            height=max(64, req_h),
+            grid=1,
+        ):
+            return
+        self._set_busy(True)
+        self.sig_redraw_video.emit(kw)
+
+    def _start_export_redrawn_video(self, run_id: str, path: str, keep_audio: bool) -> None:
+        if self._busy:
+            return
+        self._last_operation = RecoveryOperation.EXPORT_VIDEO
+        self._last_retry_cb = lambda r=run_id, p=path, ka=keep_audio: self._start_export_redrawn_video(r, p, ka)
+        self._dismiss_recovery_banner()
+        self._set_busy(True)
+        self.sig_export_redrawn_video.emit(run_id, path, bool(keep_audio))
+
+    @Slot(object)
+    def _on_redraw_ev(self, ev: dict[str, Any]) -> None:
+        self.video_redraw_tab.handle_redraw_event(ev)
+
     def _start_generate_comic(self, kw: dict[str, Any]) -> None:
         if self._busy:
             self._cancel_active()
@@ -1366,11 +1408,7 @@ class MagicMirrorWindow(QMainWindow):
         self._last_operation = RecoveryOperation.GENERATE_COMIC
         self._last_retry_cb = self.comic_tab.trigger_primary_action
         self._dismiss_recovery_banner()
-        req_mid = str(kw.get("model_id") or "")
-        is_builtin = is_builtin_model_id(req_mid) or (
-            not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
-        )
-        if not is_builtin and not self._preflight_or_notify(
+        if not self._preflight_or_notify(
             PreflightAction.IMAGE_GEN,
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),
@@ -1406,6 +1444,32 @@ class MagicMirrorWindow(QMainWindow):
         self._set_status_text(f"Probed {Path(str(report.model_id)).name} · Best: {report.best_style}")
         self._show_toast(f"Activation probe complete — best style: {report.best_style}")
 
+    def _start_build_prompt_bank(self, use_cache: bool = True) -> None:
+        if self._busy:
+            return
+        if getattr(self.engine, "pipe", None) is None:
+            info = map_exception_to_recovery(
+                "Load an image or video model first.",
+                operation=RecoveryOperation.PROBE_ACTIVATIONS,
+            )
+            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
+            return
+        if not self._require_capability_or_notify("weight_inspection", RecoveryOperation.PROBE_ACTIVATIONS):
+            return
+        self._last_operation = RecoveryOperation.PROBE_ACTIVATIONS
+        self._last_retry_cb = lambda: self._start_build_prompt_bank(use_cache)
+        self._dismiss_recovery_banner()
+        self._set_busy(True)
+        self.sig_build_prompt_bank.emit(bool(use_cache))
+
+    @Slot(object)
+    def _on_prompt_bank_done(self, bank: Any) -> None:
+        self.prompt_tab.set_weight_bank(bank)
+        model_name = Path(str(getattr(bank, "model_id", "model"))).name
+        n_layers = int(getattr(bank, "num_layers_probed", 0))
+        self._set_status_text(f"Prompt weights scanned for {model_name} ({n_layers} layers)")
+        self._show_toast(f"Weight Prompt Generator ready — {n_layers} cross-attn layers scanned")
+
     # ------------------------------------------------------------------
     # Worker Result Handlers
     # ------------------------------------------------------------------
@@ -1416,6 +1480,12 @@ class MagicMirrorWindow(QMainWindow):
         self._refresh_hw_pill(status)
         for spec in self._tab_specs:
             spec.widget.on_model_loaded(status)
+        if (
+            bool((status.get("capabilities") or {}).get("is_video"))
+            and self.video_tab.auto_weight_prompt_enabled()
+            and self._pending_post_load_cb in (None, self._run_background_auto_scan)
+        ):
+            self._pending_post_load_cb = self._run_background_auto_probe
         self.sculpt_tab.refresh_view()
         report = status.get("compression_report")
         if report is not None and hasattr(report, "summary"):
@@ -1576,6 +1646,20 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.set_prompt(prompt)
         self.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
         self._show_toast(f"Sent “{prompt[:28]}” → Video Generation")
+
+    def _handoff_generated_prompt_to_image(self, positive: str, negative: str) -> None:
+        self.image_tab.set_prompt(positive)
+        if negative.strip():
+            self.image_tab.set_negative_prompt(negative.strip())
+        self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
+        self._show_toast(f"Sent prompt + negative → Image Generation")
+
+    def _handoff_generated_prompt_to_video(self, positive: str, negative: str) -> None:
+        self.video_tab.set_prompt(positive)
+        if negative.strip():
+            self.video_tab.set_negative_prompt(negative.strip())
+        self.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
+        self._show_toast(f"Sent prompt + negative → Video Generation")
 
     def _handoff_image_to_video(self, pil_img: Any, label: str) -> None:
         self.video_tab.set_start_frame(pil_img, label)

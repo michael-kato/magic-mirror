@@ -23,10 +23,6 @@ DEFAULT_HOSTED_WEIGHT_INSPECTION_REASON = (
     "Weight inspection requires a local PyTorch checkpoint and cannot run on a remote hosted model — "
     "download a local model via '⬇ Get Models'."
 )
-DEFAULT_BUILTIN_WEIGHT_INSPECTION_REASON = (
-    "Weight inspection requires a local PyTorch checkpoint and is not available for the "
-    "Built-in CPU preset — download a local model via '⬇ Get Models'."
-)
 DEFAULT_UNSUPPORTED_WEIGHT_INSPECTION_REASON = (
     "Weight inspection requires a local PyTorch checkpoint and is not supported by the active backend — "
     "download a local model via '⬇ Get Models'."
@@ -35,10 +31,6 @@ DEFAULT_UNSUPPORTED_WEIGHT_INSPECTION_REASON = (
 DEFAULT_HOSTED_SCULPT_REASON = (
     "Negative Sculpt and LoRA editing require a local model and cannot run on a remote hosted model — "
     "download a local model via '⬇ Get Models'."
-)
-DEFAULT_BUILTIN_SCULPT_REASON = (
-    "Negative Sculpt and LoRA editing require a local PyTorch checkpoint and are not available for the "
-    "Built-in CPU preset — download a local model via '⬇ Get Models'."
 )
 DEFAULT_UNSUPPORTED_SCULPT_REASON = (
     "Negative Sculpt and LoRA editing require a local PyTorch checkpoint and are not supported by the active backend — "
@@ -97,7 +89,6 @@ class BackendCapabilities(TypedDict):
     sparse_cpu_sparsity_pct: NotRequired[float]
     is_local: NotRequired[bool]
     is_hosted: NotRequired[bool]
-    is_builtin: NotRequired[bool]
     supports_weight_inspection: NotRequired[bool]
     supports_sculpt: NotRequired[bool]
     weight_inspection_reason: NotRequired[str]
@@ -110,19 +101,15 @@ class BackendCapabilities(TypedDict):
 REQUIRED_CAPABILITY_KEYS: frozenset[str] = BackendCapabilities.__required_keys__
 
 
-def _default_weight_inspection_reason(*, is_hosted: bool, is_builtin: bool) -> str:
+def _default_weight_inspection_reason(*, is_hosted: bool) -> str:
     if is_hosted:
         return DEFAULT_HOSTED_WEIGHT_INSPECTION_REASON
-    if is_builtin:
-        return DEFAULT_BUILTIN_WEIGHT_INSPECTION_REASON
     return DEFAULT_UNSUPPORTED_WEIGHT_INSPECTION_REASON
 
 
-def _default_sculpt_reason(*, is_hosted: bool, is_builtin: bool) -> str:
+def _default_sculpt_reason(*, is_hosted: bool) -> str:
     if is_hosted:
         return DEFAULT_HOSTED_SCULPT_REASON
-    if is_builtin:
-        return DEFAULT_BUILTIN_SCULPT_REASON
     return DEFAULT_UNSUPPORTED_SCULPT_REASON
 
 
@@ -131,7 +118,7 @@ def _extract_caps_and_flags(
     *,
     pipe: Any = None,
     model_id: str | None = None,
-) -> tuple[Mapping[str, Any], bool, bool]:
+) -> tuple[Mapping[str, Any], bool]:
     caps: Mapping[str, Any] = {}
     resolved_mid = model_id
     if isinstance(status_or_caps, Mapping):
@@ -148,12 +135,7 @@ def _extract_caps_and_flags(
         or bool(getattr(pipe, "is_hosted", False))
         or mid_norm.startswith("hosted:")
     )
-    is_builtin = (
-        bool(caps.get("is_builtin", False))
-        or bool(getattr(pipe, "is_builtin", False))
-        or mid_norm.startswith("builtin:")
-    )
-    return caps, is_hosted, is_builtin
+    return caps, is_hosted
 
 
 def resolve_weight_inspection_capability(
@@ -162,17 +144,17 @@ def resolve_weight_inspection_capability(
     pipe: Any = None,
     model_id: str | None = None,
 ) -> tuple[bool, str]:
-    """Resolve `(supports_weight_inspection, reason)` with safe defaults for hosted/builtin models."""
-    caps, is_hosted, is_builtin = _extract_caps_and_flags(status_or_caps, pipe=pipe, model_id=model_id)
+    """Resolve `(supports_weight_inspection, reason)` with safe defaults for hosted models."""
+    caps, is_hosted = _extract_caps_and_flags(status_or_caps, pipe=pipe, model_id=model_id)
     if "supports_weight_inspection" in caps:
         supported = bool(caps["supports_weight_inspection"])
     else:
-        supported = not (is_hosted or is_builtin)
+        supported = not is_hosted
     if supported:
         return True, ""
     reason = str(caps.get("weight_inspection_reason") or "").strip()
     if not reason:
-        reason = _default_weight_inspection_reason(is_hosted=is_hosted, is_builtin=is_builtin)
+        reason = _default_weight_inspection_reason(is_hosted=is_hosted)
     return False, reason
 
 
@@ -182,25 +164,24 @@ def resolve_sculpt_capability(
     pipe: Any = None,
     model_id: str | None = None,
 ) -> tuple[bool, str]:
-    """Resolve `(supports_sculpt, reason)` with safe defaults for hosted/builtin models."""
-    caps, is_hosted, is_builtin = _extract_caps_and_flags(status_or_caps, pipe=pipe, model_id=model_id)
+    """Resolve `(supports_sculpt, reason)` with safe defaults for hosted models."""
+    caps, is_hosted = _extract_caps_and_flags(status_or_caps, pipe=pipe, model_id=model_id)
     if "supports_sculpt" in caps:
         supported = bool(caps["supports_sculpt"])
     else:
-        supported = not (is_hosted or is_builtin)
+        supported = not is_hosted
     if supported:
         return True, ""
     reason = str(caps.get("sculpt_reason") or "").strip()
     if not reason:
-        reason = _default_sculpt_reason(is_hosted=is_hosted, is_builtin=is_builtin)
+        reason = _default_sculpt_reason(is_hosted=is_hosted)
     return False, reason
 
 
 def build_backend_capabilities(**overrides: Any) -> BackendCapabilities:
     """Build a normalized `BackendCapabilities` dict with canonical base defaults."""
     is_hosted = bool(overrides.get("is_hosted", False))
-    is_builtin = bool(overrides.get("is_builtin", False))
-    default_local_forensics = not (is_hosted or is_builtin)
+    default_local_forensics = not is_hosted
     caps: dict[str, Any] = {
         "pipeline_class": "",
         "is_dit": False,
@@ -232,15 +213,9 @@ def build_backend_capabilities(**overrides: Any) -> BackendCapabilities:
     }
     caps.update(overrides)
     if not caps["supports_weight_inspection"] and not str(caps.get("weight_inspection_reason") or "").strip():
-        caps["weight_inspection_reason"] = _default_weight_inspection_reason(
-            is_hosted=is_hosted,
-            is_builtin=is_builtin,
-        )
+        caps["weight_inspection_reason"] = _default_weight_inspection_reason(is_hosted=is_hosted)
     if not caps["supports_sculpt"] and not str(caps.get("sculpt_reason") or "").strip():
-        caps["sculpt_reason"] = _default_sculpt_reason(
-            is_hosted=is_hosted,
-            is_builtin=is_builtin,
-        )
+        caps["sculpt_reason"] = _default_sculpt_reason(is_hosted=is_hosted)
     return cast(BackendCapabilities, caps)
 
 
@@ -266,8 +241,6 @@ class LocalPipelineFacade(PipelineFacade, Protocol):
 
 __all__ = [
     "BackendCapabilities",
-    "DEFAULT_BUILTIN_SCULPT_REASON",
-    "DEFAULT_BUILTIN_WEIGHT_INSPECTION_REASON",
     "DEFAULT_HOSTED_SCULPT_REASON",
     "DEFAULT_HOSTED_WEIGHT_INSPECTION_REASON",
     "DEFAULT_UNSUPPORTED_SCULPT_REASON",

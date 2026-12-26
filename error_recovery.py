@@ -29,6 +29,7 @@ class RecoveryOperation(StrEnum):
     SAVE_LORA = "save_lora"
     LOAD_LORA = "load_lora"
     EXPORT_VIDEO = "export_video"
+    REDRAW_VIDEO = "redraw_video"
     GENERATE_COMIC = "generate_comic"
     SCAN_XRAY_2D = "scan_xray_2d"
     DECODE_DICTIONARY = "decode_dictionary"
@@ -94,6 +95,7 @@ _OP_TITLES: dict[str, str] = {
     RecoveryOperation.SAVE_LORA: "Couldn't save Negative LoRA",
     RecoveryOperation.LOAD_LORA: "Couldn't load Negative LoRA",
     RecoveryOperation.EXPORT_VIDEO: "Video export failed",
+    RecoveryOperation.REDRAW_VIDEO: "Video redraw paused",
     RecoveryOperation.GENERATE_COMIC: "Comic panel run paused",
     RecoveryOperation.SCAN_XRAY_2D: "2D Brain X-Ray failed",
     RecoveryOperation.DECODE_DICTIONARY: "Model Dictionary decode failed",
@@ -165,7 +167,7 @@ def map_exception_to_recovery(
             title="Checkpoint format not natively supported",
             guidance=(
                 "This checkpoint uses a custom quantized/external format. Choose a native Cosmos/Anima, "
-                "SDXL/SD 1.5, Wan 2.2 Video, or Built-in CPU model — or set MAGIC_MIRROR_EXT_BACKEND."
+                "SDXL/SD 1.5, or Wan 2.2 Video model — or set MAGIC_MIRROR_EXT_BACKEND."
             ),
             category="unsupported_checkpoint",
             retry_label="Open Image Tab",
@@ -319,7 +321,7 @@ def map_exception_to_recovery(
         return RecoveryInfo(
             title="Model files not available offline",
             guidance=(
-                "Select a local checkpoint, use Built-in CPU, or connect online "
+                "Select a local checkpoint, or connect online "
                 "to use Model Hub (Get Models) and Hosted Cloud models."
             ),
             category="network_offline",

@@ -7,7 +7,6 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 configure_gpu_env()
 
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -99,6 +98,12 @@ from engine_core.streaming import (
     finalize_stream_run as _finalize_stream_run_impl,
     generate_stream_for_engine as _generate_stream_for_engine,
 )
+from engine_core.video_redraw import (
+    VideoMetadata as VideoMetadata,
+    VideoRedrawRequest as VideoRedrawRequest,
+    assemble_video_with_audio as _assemble_video_with_audio,
+    redraw_video_for_engine as _redraw_video_for_engine,
+)
 from hosted_backend import (
     HostedPipelineFacade,
     is_hosted_model_id,
@@ -112,14 +117,6 @@ from native_runtime import (
     is_native_supported,
     load_native_local_model,
     run_native_stream,
-)
-from native_runtime.cpu_flow import (
-    BUILTIN_MODEL_PRESETS as BUILTIN_MODEL_PRESETS,
-    CPU_MODEL_ID as CPU_MODEL_ID,
-    CPUFlowPipelineFacade,
-    is_builtin_model_id,
-    load_builtin_model,
-    run_builtin_stream,
 )
 from stream_contracts import (
     UNSET,
@@ -155,8 +152,6 @@ def _build_loader_deps() -> LoaderDeps:
         is_native_supported=is_native_supported,
         load_native_local_model=load_native_local_model,
         should_enable_attention_slicing=_should_enable_attention_slicing,
-        is_builtin_model_id=is_builtin_model_id,
-        load_builtin_model=load_builtin_model,
     )
 
 
@@ -169,8 +164,6 @@ def _build_stream_deps() -> StreamDeps:
         run_native_stream=run_native_stream,
         stream_dispatch_request_cls=StreamDispatchRequest,
         spatial_attention_capture_cls=SpatialAttentionCapture,
-        builtin_facade_cls=CPUFlowPipelineFacade,
-        run_builtin_stream=run_builtin_stream,
     )
 
 
@@ -206,6 +199,7 @@ class DiffusionEngine:
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._last_run_videos: dict[str, list[list[Image.Image]]] = {}
+        self._last_run_redraw_meta: dict[str, dict[str, Any]] = {}
         self._fallback_rgb_cache: dict[int, torch.Tensor] = {}
         self._cached_vram_gb: tuple[float | None, float | None] = (None, None)
 
@@ -252,6 +246,30 @@ class DiffusionEngine:
     def export_video(self, run_id: str, tile_index: int, out_path: str, fps: int = 16) -> str:
         return _export_video_frames(self.get_saved_video(run_id, tile_index), run_id, tile_index, out_path, fps=fps)
 
+    def export_redrawn_video(
+        self,
+        run_id: str,
+        out_path: str,
+        *,
+        keep_audio: bool | None = None,
+    ) -> str:
+        frames = self.get_saved_video(run_id, 0)
+        if not frames:
+            raise ValueError(f"Redrawn video frames not found in cache for run '{run_id}'")
+        meta = self._last_run_redraw_meta.get(run_id) or {}
+        source_video_path = meta.get("source_video_path")
+        source_fps = float(meta.get("source_fps") or 24.0)
+        frame_stride = int(meta.get("frame_stride") or 1)
+        resolved_keep_audio = bool(meta.get("keep_audio", True)) if keep_audio is None else bool(keep_audio)
+        return _assemble_video_with_audio(
+            frames,
+            out_path,
+            source_video_path=source_video_path,
+            source_fps=source_fps,
+            frame_stride=frame_stride,
+            keep_audio=resolved_keep_audio,
+        )
+
     def search_class_labels(self, query: str, limit: int = 24) -> list[dict[str, Any]]:
         return _search_class_labels_impl(self.pipe, query, limit=limit)
 
@@ -289,97 +307,12 @@ class DiffusionEngine:
         self._cancel_event.clear()
         pipe = getattr(self, "pipe", None)
         if pipe is None:
-            raise RuntimeError("Load a local model or Built-in CPU model first.")
+            raise RuntimeError("Load a local model first.")
         if getattr(pipe, "is_hosted", False):
             raise RuntimeError(
-                "Comic & Sheet requires a local model or Built-in CPU model and cannot run on a remote hosted model. "
+                "Comic & Sheet requires a local model and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
             )
-        if getattr(pipe, "is_builtin", False):
-            from native_runtime.sampler import CancelledError
-
-            panel_prompts = tuple(kw["panel_prompts"])
-            seeds = tuple(kw["seeds"])
-            run_id = str(kw.get("run_id", "comic"))
-            w = max(64, min(1024, (int(kw.get("width", 512)) // 8) * 8))
-            h = max(64, min(1024, (int(kw.get("height", 512)) // 8) * 8))
-            steps = max(1, int(kw.get("steps", 8)))
-            cfg = float(kw.get("cfg", 4.0))
-            neg = str(kw.get("negative_prompt", "") or "")
-            n_panels = len(panel_prompts)
-            total_steps = steps * max(1, n_panels)
-            placeholder = Image.new("RGB", (w, h), (14, 18, 30))
-            panel_pils = [placeholder.copy() for _ in range(n_panels)]
-            self.generating = True
-            try:
-                for p_idx, p_prompt in enumerate(panel_prompts):
-                    if self._cancel_event.is_set():
-                        raise CancelledError("Comic panel run cancelled")
-                    if emit is not None:
-                        emit({
-                            "type": StreamEventType.STATUS,
-                            "message": f"CPU: generating panel {p_idx + 1}/{n_panels} offline…",
-                        })
-                    step_t0 = time.perf_counter()
-
-                    def _on_panel_step(
-                        step_i: int,
-                        _panel_steps: int,
-                        _sigma: float,
-                        _latent: Any,
-                        prev_img: Any,
-                        *,
-                        _p_idx: int = p_idx,
-                    ) -> None:
-                        nonlocal step_t0
-                        if self._cancel_event.is_set():
-                            raise CancelledError("Comic panel run cancelled")
-                        now = time.perf_counter()
-                        step_ms = int((now - step_t0) * 1000)
-                        step_t0 = now
-                        if prev_img is not None:
-                            panel_pils[_p_idx] = prev_img
-                        if emit is not None:
-                            emit({
-                                "type": StreamEventType.STEP,
-                                "run_id": run_id,
-                                "step": _p_idx * steps + step_i,
-                                "total_steps": total_steps,
-                                "stage": "preview",
-                                "decoder": PreviewDecoder.CPU,
-                                "step_ms": step_ms,
-                                "pil_images": list(panel_pils),
-                            })
-
-                    res = pipe.pipeline.generate(
-                        p_prompt,
-                        negative_prompt=neg,
-                        width=w,
-                        height=h,
-                        steps=steps,
-                        cfg=cfg,
-                        seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
-                        on_step=_on_panel_step,
-                        cancel_event=self._cancel_event,
-                    )
-                    if self._cancel_event.is_set():
-                        raise CancelledError("Comic panel run cancelled")
-                    panel_pils[p_idx] = res.image
-
-                if panel_pils and not self._cancel_event.is_set() and emit is not None:
-                    emit({
-                        "type": StreamEventType.STEP,
-                        "run_id": run_id,
-                        "step": total_steps,
-                        "total_steps": total_steps,
-                        "stage": "final",
-                        "decoder": PreviewDecoder.CPU,
-                        "step_ms": 0,
-                        "pil_images": panel_pils,
-                    })
-                return panel_pils
-            finally:
-                self.generating = False
 
         if not isinstance(pipe, NativeLocalPipelineFacade):
             # Support non-Anima diffusers pipelines (SDXL, SD 1.5, Flux, etc.) cleanly panel-by-panel
@@ -708,3 +641,10 @@ class DiffusionEngine:
         emit: Callable[[dict[str, Any]], None],
     ) -> None:
         _generate_stream_for_engine(self, req, emit, _build_stream_deps())
+
+    def redraw_video(
+        self,
+        req: VideoRedrawRequest,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        return _redraw_video_for_engine(self, req, emit)

@@ -41,8 +41,6 @@ class StreamDeps:
     run_native_stream: Callable[..., Any]
     stream_dispatch_request_cls: type
     spatial_attention_capture_cls: type
-    builtin_facade_cls: type | None = None
-    run_builtin_stream: Callable[..., Any] | None = None
 
 
 def prepare_grid_and_seeds(
@@ -428,95 +426,6 @@ def _needs_model_reload(engine: Any, req: GenerateRequest) -> bool:
     return Path(req.model_id).is_file() and (
         req.text_encoder_path != engine.text_encoder_path or req.vae_path != engine.vae_path
     )
-
-
-def _run_builtin_generation(
-    engine: Any,
-    req: GenerateRequest,
-    emit: Callable[[dict[str, Any]], None],
-    deps: StreamDeps,
-) -> None:
-    assert deps.run_builtin_stream is not None
-    is_video = bool(getattr(req, "is_video", False))
-    grid, batch_size, steps, width, height, seeds = prepare_grid_and_seeds(
-        engine,
-        req,
-        default_size=int(engine.capabilities.get("default_size", 512)),
-        align=8,
-        min_dim=64,
-        max_dim=1024,
-    )
-    base_prompt = req.prompt.strip()
-    has_image = req.input_image_pil is not None
-    try:
-        if not base_prompt and not has_image:
-            raise ValueError("Enter a prompt to generate on CPU.")
-        prompts, labels = _build_prompt_variations(base_prompt, batch_size, req.variation_mode, seeds)
-    except Exception as exc:
-        abort_setup_error(engine, emit, req.run_id, exc)
-        return
-
-    engine.status_message = f"{engine.pipe.short_name}: generating {'video ' if is_video else ''}offline…"
-    t_start = time.perf_counter()
-    emit_run_start(
-        engine,
-        emit,
-        req,
-        StreamRunMetadata(
-            display_prompt=base_prompt or "(image input)",
-            grid=grid,
-            batch_size=batch_size,
-            total_steps=steps * batch_size,
-            width=width,
-            height=height,
-            is_video=is_video,
-            seeds=seeds,
-            labels=labels,
-            num_frames=int(getattr(req, "num_frames", 16) or 16) if is_video else None,
-        ),
-    )
-    try:
-        final_media, total_actual = deps.run_builtin_stream(
-            engine.pipe,
-            engine.capabilities,
-            req,
-            prompts,
-            labels,
-            seeds,
-            width,
-            height,
-            steps,
-            engine._cancel_event,
-            emit,
-        )
-        if engine._cancel_event.is_set():
-            emit_cancelled(emit, req.run_id, t_start)
-            return
-        elapsed_ms = int((time.perf_counter() - t_start) * 1000)
-        step_ms = int(elapsed_ms / max(1, total_actual))
-        finalize_stream_run(
-            engine,
-            emit,
-            req,
-            StreamRunResult(
-                is_video=is_video,
-                media=final_media,
-                total_steps=total_actual,
-                elapsed_ms=elapsed_ms,
-                step_ms=step_ms,
-                seeds=seeds,
-                labels=labels,
-                stage="cpu",
-                token_maps=None,
-                decoder=PreviewDecoder.CPU,
-            ),
-        )
-    except InterruptedError:
-        emit_cancelled(emit, req.run_id, t_start)
-    except Exception as exc:
-        handle_stream_exception(engine, emit, req.run_id, exc, t_start)
-    finally:
-        finish_stream_status(engine, emit, f"Ready — {engine.pipe.short_name} (Offline)")
 
 
 def _run_hosted_generation(
@@ -1328,10 +1237,6 @@ def generate_stream_for_engine(
     with engine._lock:
         engine._cancel_event.clear()
         engine.generating = True
-
-        if deps.builtin_facade_cls is not None and isinstance(engine.pipe, deps.builtin_facade_cls):
-            _run_builtin_generation(engine, req, emit, deps)
-            return
 
         if isinstance(engine.pipe, deps.hosted_facade_cls):
             _run_hosted_generation(engine, req, emit, deps)

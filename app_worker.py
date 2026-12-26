@@ -11,11 +11,10 @@ from typing import Any
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from domain_types import ModelFamily, StreamEventType
-from engine import DiffusionEngine, GenerateRequest
+from engine import DiffusionEngine, GenerateRequest, VideoRedrawRequest
 from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_model_id
 from logging_utils import record_diagnostic
-from native_runtime.cpu_flow import is_builtin_model_id
 from model_atlas import (
     EmbeddingAtlas,
     SnippetResolver,
@@ -24,6 +23,7 @@ from model_atlas import (
     query_embedding_atlas,
 )
 from native_runtime.sampler import CancelledError
+from prompt_generator import clear_prompt_bank_cache, extract_weight_prompt_bank
 from prompt_probe import probe_model_text_activations
 from resource_guard import ResourceGuard, apply_safe_vram_ceiling
 from reverse_lens import (
@@ -54,8 +54,10 @@ class MirrorWorker(QObject):
     lora_saved = Signal(str)
     lora_loaded = Signal(object)
     video_exported = Signal(str)
+    redraw_ev = Signal(object)
     comic_ev = Signal(object)
     probe_done = Signal(object)
+    prompt_bank_done = Signal(object)
     error = Signal(object)
     busy_done = Signal()
 
@@ -75,6 +77,7 @@ class MirrorWorker(QObject):
         """Cancel pending 3D snippet jobs and drop cached 3D atlas state."""
         self.snippet_cancel.set()
         self.active_atlas = None
+        clear_prompt_bank_cache()
 
     @Slot(str, str, object, object, bool)
     def load_model(
@@ -173,11 +176,6 @@ class MirrorWorker(QObject):
                     "A/B Compare requires a local model with Negative Sculpt support and cannot run on a remote hosted model. "
                     "Download a free local model via '⬇ Get Models' to compare sculpted edits."
                 )
-            if is_builtin_model_id(req_mid) or (not req_mid and self._is_builtin_pipe(pipe)):
-                raise RuntimeError(
-                    "A/B Compare requires a local model with Negative Sculpt support and is not available for "
-                    "Built-in CPU preset. Download a free local model via '⬇ Get Models' to compare sculpted edits."
-                )
             base_id = uuid.uuid4().hex[:8]
             seed = int(kw.get("seed", -1))
             if seed < 0:
@@ -238,10 +236,6 @@ class MirrorWorker(QObject):
     def _is_hosted_pipe(pipe: Any) -> bool:
         return isinstance(pipe, HostedPipelineFacade) or getattr(pipe, "is_hosted", False) is True
 
-    @staticmethod
-    def _is_builtin_pipe(pipe: Any) -> bool:
-        return getattr(pipe, "is_builtin", False) is True
-
     def _require_local_pipe(self, feature: str) -> Any:
         from forensics_contract import adapt_pipeline, require_capability
 
@@ -252,11 +246,6 @@ class MirrorWorker(QObject):
             raise RuntimeError(
                 f"{feature} inspects local model weights and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to inspect its weights."
-            )
-        if getattr(pipe, "is_builtin", False):
-            raise RuntimeError(
-                f"{feature} inspects local PyTorch checkpoint weights and is not available for the "
-                "Built-in CPU stub. Load a local model or download one via '⬇ Get Models'."
             )
         adapter = adapt_pipeline(pipe)
         if not adapter.capabilities().supports_weight_inspection:
@@ -469,6 +458,36 @@ class MirrorWorker(QObject):
             self.busy_done.emit()
 
     @Slot(object)
+    def redraw_video(self, kw: dict[str, Any]) -> None:
+        try:
+            self.snippet_cancel.set()
+            req = VideoRedrawRequest(**kw)
+            self.engine.redraw_video(req, emit=self._emit_redraw_event)
+        except (CancelledError, InterruptedError):
+            self.status_msg.emit("Video redraw cancelled")
+        except Exception as exc:
+            self._emit_error(RecoveryOperation.REDRAW_VIDEO, exc)
+        finally:
+            self.busy_done.emit()
+
+    def _emit_redraw_event(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "status":
+            msg = str(ev.get("message") or "")
+            if msg:
+                self.status_msg.emit(msg)
+        self.redraw_ev.emit(ev)
+
+    @Slot(str, str, bool)
+    def export_redrawn_video(self, run_id: str, path: str, keep_audio: bool) -> None:
+        try:
+            out = self.engine.export_redrawn_video(run_id, path, keep_audio=keep_audio)
+            self.video_exported.emit(out)
+        except Exception as exc:
+            self._emit_error(RecoveryOperation.EXPORT_VIDEO, exc)
+        finally:
+            self.busy_done.emit()
+
+    @Slot(object)
     def generate_comic(self, kw: dict[str, Any]) -> None:
         try:
             self.snippet_cancel.set()
@@ -522,7 +541,8 @@ class MirrorWorker(QObject):
             self.busy_done.emit()
 
     @Slot()
-    def probe_activations(self) -> None:
+    @Slot(bool)
+    def probe_activations(self, use_cache: bool = False) -> None:
         try:
             pipe = self._require_local_pipe("Prompt Activation Probe")
             st = self.engine.get_status()
@@ -530,11 +550,31 @@ class MirrorWorker(QObject):
                 pipe,
                 model_id=str(st.get("model_id") or ""),
                 family=str(st.get("family") or ModelFamily.CUSTOM),
-                use_cache=False,
+                use_cache=bool(use_cache),
                 status_cb=lambda m: self.status_msg.emit(m),
                 device=self.engine.device,
             )
             self.probe_done.emit(rep)
+        except Exception as exc:
+            self._emit_error(RecoveryOperation.PROBE_ACTIVATIONS, exc)
+        finally:
+            self.busy_done.emit()
+
+    @Slot()
+    @Slot(bool)
+    def build_prompt_bank(self, use_cache: bool = True) -> None:
+        try:
+            pipe = self._require_local_pipe("Weight Prompt Generator")
+            st = self.engine.get_status()
+            bank = extract_weight_prompt_bank(
+                pipe,
+                model_id=str(st.get("model_id") or ""),
+                family=str(st.get("family") or ModelFamily.CUSTOM),
+                use_cache=bool(use_cache),
+                status_cb=lambda m: self.status_msg.emit(m),
+                device=self.engine.device,
+            )
+            self.prompt_bank_done.emit(bank)
         except Exception as exc:
             self._emit_error(RecoveryOperation.PROBE_ACTIVATIONS, exc)
         finally:

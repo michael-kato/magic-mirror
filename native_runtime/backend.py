@@ -669,7 +669,8 @@ def _classify_local_diffusers_dir(path: Path) -> dict[str, Any]:
     cls_l = cls_name.lower()
 
     is_video = ("wan" in cls_l) or ("video" in cls_l) or ("wan" in name_l and ("t2v" in name_l or "i2v" in name_l or "ti2v" in name_l))
-    is_turbo = "turbo" in name_l or "schnell" in name_l
+    is_sdxs = "sdxs" in name_l
+    is_turbo = is_sdxs or "turbo" in name_l or "schnell" in name_l
     if is_video:
         family: str = ModelFamily.WAN
         default_steps = 20
@@ -714,7 +715,7 @@ def _classify_local_diffusers_dir(path: Path) -> dict[str, Any]:
         default_height = 512
     else:
         family = ModelFamily.SD15
-        default_steps = 6 if is_turbo else 20
+        default_steps = 1 if is_sdxs else (6 if is_turbo else 20)
         default_cfg = 0.0 if is_turbo else 7.5
         default_size = 512
         default_width = 512
