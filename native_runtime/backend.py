@@ -50,6 +50,7 @@ from resource_guard import (
     ResourceGuard,
     apply_safe_vram_ceiling,
     assert_memory_safe,
+    compute_video_token_count,
     get_shared_guard,
     protect_host_from_oom,
 )
@@ -83,7 +84,13 @@ from .tiny_cpu_decode import (
 )
 from .torch_primitives import tensor_to_pils, tensor_to_uint8_gpu
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
-from .wan22_dit import Wan22TI2VDiT, detect_wan22_ti2v_arch, load_wan22_ti2v_dit, sample_wan22_video_streaming
+from .wan22_dit import (
+    Wan22TI2VDiT,
+    compute_wan22_weight_cache_budget_bytes,
+    detect_wan22_ti2v_arch,
+    load_wan22_ti2v_dit,
+    sample_wan22_video_streaming,
+)
 from .wan22_vae import (
     Wan22LatentFormat,
     Wan22VAE,
@@ -1428,6 +1435,11 @@ class NativeLocalPipelineFacade:
         """
         if self.device.type != "cuda":
             return
+        if active != "dit" and self.dit is not None:
+            clear_cache = getattr(self.dit, "clear_weight_cache", None)
+            if callable(clear_cache):
+                clear_cache(disable=True)
+                torch.cuda.empty_cache()
         mods: dict[str, torch.nn.Module | None] = {"te": self.text_encoder, "vae": self.vae, "dit": self.dit}
         target = mods[active]
         if target is None or self._module_on_gpu(target):
@@ -2643,6 +2655,11 @@ def _run_wan22_video_stream(
             if facade.device.type == "cuda":
                 lat_out = lat_out.cpu()
             try:
+                clear_cache = getattr(facade.dit, "clear_weight_cache", None)
+                if callable(clear_cache):
+                    clear_cache(disable=True)
+                    if facade.device.type == "cuda":
+                        torch.cuda.empty_cache()
                 facade._move_only("vae")
                 with torch.inference_mode():
                     dec = vae_mod.decode(lat_out.to(device=facade.device, dtype=facade.dtype))
@@ -2690,34 +2707,45 @@ def _run_wan22_video_stream(
 
     try:
         assert isinstance(facade.dit, Wan22TI2VDiT)
-        final_lat_in = sample_wan22_video_streaming(
-            dit=facade.dit,
-            cond_pos=cond_pos,
-            cond_neg=cond_neg,
-            seeds=seeds,
+        n_tokens = compute_video_token_count(width, height, num_frames, spatial_stride=32) * max(1, batch_size)
+        cache_budget_bytes = compute_wan22_weight_cache_budget_bytes(
             device=facade.device,
-            dtype=facade.dtype,
-            cancel_event=cancel_event,
-            emit_video_preview=_emit_video_preview,
-            cond_frame0_lat_in=cond_frame0_lat_in,
-            config=VideoSamplingConfig(
-                width=width,
-                height=height,
-                num_frames=num_frames,
-                steps=steps,
-                cfg=cfg,
-                half_step_cfg=use_half_step,
-                sampler_name=str(getattr(req, "scheduler", "euler") or "euler"),
-                shift=5.0,
-            ),
-            guard=active_guard,
+            active_guard=active_guard,
+            n_tokens=n_tokens,
+            use_full_vae_preview=use_full_vae_preview,
         )
+        with facade.dit.weight_cache_scope(cache_budget_bytes, dtype=facade.dtype):
+            final_lat_in = sample_wan22_video_streaming(
+                dit=facade.dit,
+                cond_pos=cond_pos,
+                cond_neg=cond_neg,
+                seeds=seeds,
+                device=facade.device,
+                dtype=facade.dtype,
+                cancel_event=cancel_event,
+                emit_video_preview=_emit_video_preview,
+                cond_frame0_lat_in=cond_frame0_lat_in,
+                config=VideoSamplingConfig(
+                    width=width,
+                    height=height,
+                    num_frames=num_frames,
+                    steps=steps,
+                    cfg=cfg,
+                    half_step_cfg=use_half_step,
+                    sampler_name=str(getattr(req, "scheduler", "euler") or "euler"),
+                    shift=5.0,
+                ),
+                guard=active_guard,
+            )
     except CancelledError:
         presenter.flush(drop_pending=True)
         return [], 0
     except Exception:
         presenter.flush(drop_pending=True)
         raise
+    finally:
+        if facade.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     if cancel_event.is_set():
         presenter.flush(drop_pending=True)

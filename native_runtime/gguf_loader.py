@@ -190,6 +190,16 @@ def load_gguf_tensor_raw(fh: Any, header: GGUFHeader, info: GGUFTensorInfo) -> t
     raise NotImplementedError(f"Unsupported GGUF quantization type {info.qtype}")
 
 
+_Q4_0_CHUNK_BLOCKS = 32768  # 32,768 blocks * 16 B = 512 KiB packed scratch buffer
+
+
+def _dtype_itemsize(dtype: torch.dtype) -> int:
+    itemsize = getattr(dtype, "itemsize", None)
+    if isinstance(itemsize, int) and itemsize > 0:
+        return itemsize
+    return torch.empty((), dtype=dtype).element_size()
+
+
 def dequantize_gguf_tensor(
     data: torch.Tensor,
     scale: torch.Tensor | None,
@@ -217,16 +227,49 @@ def dequantize_gguf_tensor(
         # data: (..., in_dim // 2) uint8 packed (low nibble = first 16, high nibble = second 16 in GGML Q4_0!)
         prefix = data.shape[:-1]
         n_blk = scale.shape[-1]
-        s = scale if scale.dtype == dtype else scale.to(dtype=dtype)
-        p = data.reshape(*prefix, n_blk, 16)
-        out = torch.empty((*prefix, n_blk, 32), dtype=dtype, device=data.device)
-        out[..., :16] = p & 0x0F
-        out[..., 16:] = p >> 4
-        out.sub_(8.0)
-        if s.requires_grad:
-            out = out * s.unsqueeze(-1)
-        else:
-            out.mul_(s.unsqueeze(-1))
+        n_blk_total = scale.numel()
+        out = torch.empty((n_blk_total, 32), dtype=dtype, device=data.device)
+        if n_blk_total == 0:
+            return out.reshape(*prefix, n_blk * 32)
+
+        p_flat = data.reshape(n_blk_total, 16)
+        s_flat = scale.reshape(n_blk_total)
+        needs_grad = scale.requires_grad
+        same_scale_dtype = scale.dtype == dtype
+
+        # Reuse a small uint8/int8 scratch buffer across chunks to avoid allocating
+        # full-size packed temporaries (18+ MB for a 3072x12288 layer) and subtract 8
+        # in int8 space before casting into `out` (eliminating a full BF16 sub_ pass).
+        step = min(n_blk_total, _Q4_0_CHUNK_BLOCKS)
+        buf = torch.empty((step, 16), dtype=torch.uint8, device=data.device)
+        buf_i8 = buf.view(torch.int8)
+
+        for start in range(0, n_blk_total, step):
+            end = min(start + step, n_blk_total)
+            n = end - start
+            p_c = p_flat[start:end]
+            out_c = out[start:end]
+            buf_c = buf if n == step else buf[:n]
+            buf_i8_c = buf_i8 if n == step else buf_i8[:n]
+
+            torch.bitwise_and(p_c, 0x0F, out=buf_c)
+            buf_i8_c.sub_(8)
+            out_c[:, :16].copy_(buf_i8_c)
+
+            torch.bitwise_right_shift(p_c, 4, out=buf_c)
+            buf_i8_c.sub_(8)
+            out_c[:, 16:].copy_(buf_i8_c)
+
+            if not needs_grad:
+                s_c = s_flat[start:end]
+                if not same_scale_dtype:
+                    s_c = s_c.to(dtype=dtype)
+                out_c.mul_(s_c.unsqueeze(-1))
+
+        del buf, buf_i8
+        if needs_grad:
+            s_all = s_flat if same_scale_dtype else s_flat.to(dtype=dtype)
+            out = out * s_all.unsqueeze(-1)
         return out.reshape(*prefix, n_blk * 32)
 
     raise NotImplementedError(f"Unsupported qtype {qtype}")
@@ -235,7 +278,8 @@ def dequantize_gguf_tensor(
 class GGUFLinear(nn.Module):
     """
     Drop-in Linear layer that keeps weights quantized (Q8_0 / Q4_0) or dense (BF16/FP16)
-    in VRAM and dequantizes on-the-fly during forward().
+    in VRAM and dequantizes on-the-fly during forward(), with optional run-scoped dense
+    weight caching keyed by (device, dtype).
     """
 
     def __init__(self, in_features: int, out_features: int, bias: bool = True) -> None:
@@ -246,12 +290,38 @@ class GGUFLinear(nn.Module):
         self.register_buffer("qweight", None, persistent=True)
         self.register_buffer("qscale", None, persistent=True)
         self.weight: nn.Parameter | None = None
+        self._cache_dequantized: bool = False
+        self._cached_weight: torch.Tensor | None = None
+        self._cached_weight_key: tuple[torch.device, torch.dtype] | None = None
         if bias:
             self.bias: nn.Parameter | None = nn.Parameter(torch.empty(out_features, dtype=torch.bfloat16), requires_grad=False)
         else:
             self.register_parameter("bias", None)
 
+    @property
+    def is_quantized(self) -> bool:
+        return self.qweight is not None and self.qscale is not None
+
+    def dequantized_nbytes(self, dtype: torch.dtype = torch.bfloat16) -> int:
+        if not self.is_quantized:
+            return 0
+        return self.out_features * self.in_features * _dtype_itemsize(dtype)
+
+    def enable_weight_cache(self, enabled: bool = True) -> None:
+        self._cache_dequantized = bool(enabled)
+        if not self._cache_dequantized:
+            self.clear_weight_cache()
+
+    def clear_weight_cache(self) -> None:
+        self._cached_weight = None
+        self._cached_weight_key = None
+
+    def _apply(self, fn: Any, recurse: bool = True) -> GGUFLinear:
+        self.clear_weight_cache()
+        return super()._apply(fn, recurse=recurse)
+
     def set_gguf_weight(self, data: torch.Tensor, scale: torch.Tensor | None, qtype: int, target_dtype: torch.dtype) -> None:
+        self.clear_weight_cache()
         self.qtype = qtype
         if scale is not None and qtype in (GGML_TYPE_Q8_0, GGML_TYPE_Q4_0):
             self.weight = None
@@ -270,7 +340,19 @@ class GGUFLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.qweight is not None and self.qscale is not None:
-            w = dequantize_gguf_tensor(self.qweight, self.qscale, self.qtype, dtype=x.dtype)
+            if self._cache_dequantized:
+                key = (x.device, x.dtype)
+                w = self._cached_weight
+                if w is None or self._cached_weight_key != key:
+                    w = dequantize_gguf_tensor(self.qweight, self.qscale, self.qtype, dtype=x.dtype)
+                    if w.device != x.device:
+                        w = w.to(device=x.device)
+                    self._cached_weight = w
+                    self._cached_weight_key = key
+            else:
+                w = dequantize_gguf_tensor(self.qweight, self.qscale, self.qtype, dtype=x.dtype)
+                if w.device != x.device:
+                    w = w.to(device=x.device)
         else:
             assert self.weight is not None
             w = self.weight.to(device=x.device, dtype=x.dtype)
