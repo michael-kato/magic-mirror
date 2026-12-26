@@ -16,7 +16,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
         ├── xray.py / lora_sculptor.py / reverse_lens.py / model_atlas.py / model_forensics.py / prompt_probe.py
         └── engine.py  (DiffusionEngine, GenerateRequest, CATALOG_MODEL_PRESETS)
               ├── diffusers pipelines (HF models, live scheduler/transformer hooks)
-              ├── native_runtime/ (pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, tiny CPU decode)
+              ├── native_runtime/ (pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, CPU decode)
               ├── hosted_backend.py (free zero-signup Pollinations & AI Horde image endpoints)
               └── ext_backend.py  (optional external runtime via MAGIC_MIRROR_EXT_BACKEND)
 ```
@@ -110,17 +110,17 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 
 | Module | Responsibility |
 | --- | --- |
-| `native_runtime/__init__.py` | Lazy public runtime exports (`NativeLocalPipelineFacade`, `StreamDispatchRequest`, `NanoFlowPipeline`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`). |
+| `native_runtime/__init__.py` | Lazy public runtime exports (`NativeLocalPipelineFacade`, `StreamDispatchRequest`, `CPUFlowPipeline`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`). |
 | `native_runtime/backend.py` | Local checkpoint discovery/classification, `NativeLocalPipelineFacade`, model loading, and streaming execution for Cosmos Image and Wan models. |
 | `native_runtime/consistent_char.py` | Zero-training consistent-character and comic panel sampler for `CosmosImageDiT` via position-free Shared Self-Attention KV Injection. |
 | `native_runtime/cosmos_dit.py` | Standalone pure-PyTorch Cosmos Image DiT (`MiniTrainDIT` + `LLMAdapter`) auto-detecting 2B and 2.9B `.safetensors` checkpoints. |
+| `native_runtime/cpu_decode/` | Self-contained two-tier CPU latent decoder subpackage for GPU-less devices: `__init__.py` (thin facade with lazy Tier 2/CLI exports), `__main__.py`, `specs.py` (calibrated Wan 2.1/2.2 projection tables & `_FAMILY_SPECS`), `buffers.py` (device policy & pure-Python/NumPy tensor helpers), `color_decoder.py` (Tier 1 `CPUColorDecoder`), `tae_decoder.py` (Tier 2 lazy-torch INT8 `CPUTAEDecoder` & `load_cpu_tae`), `tiered_decoder.py` (`TieredCPUDecoder` orchestration), `cli.py` (latent file I/O, GIF export & `main`). |
+| `native_runtime/cpu_flow/` | Zero-dependency pure-Python + Pillow CPU flow-matching image generator subpackage: `__init__.py` (thin facade with lazy CLI exports), `__main__.py`, `tensor.py` (`CPUTensor` & Wan 2.1 pseudoinverse), `prompt.py` (`CPUPromptConditioning`, `CPUPromptEncoder`), `noise.py` (2D value noise, fBm & prior synthesis), `model.py` (`build_flow_sigmas_pure`, `CPUFlowModel`), `pipeline.py` (`CPUGenerationResult`, `CPUFlowPipeline`, `generate_cpu_image`), `cli.py` (`run_sandbox_benchmark`, `main`). |
 | `native_runtime/gguf_loader.py` | Pure-PyTorch GGUF v3 reader and compact quantized Linear layers (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`) with in-place on-the-fly dequantization. |
 | `native_runtime/liteca.py` | LiteCa low-rank AdaLN gate feature caching + online Test-Time Correction (TTC) for Cosmos DiT. |
-| `native_runtime/nano_flow/` | Zero-dependency pure-Python + Pillow flow-matching image generator subpackage: `__init__.py` (thin facade with lazy CLI exports), `__main__.py`, `tensor.py` (`NanoTensor` & Wan 2.1 pseudoinverse), `prompt.py` (`NanoPromptConditioning`, `NanoPromptEncoder`), `noise.py` (2D value noise, fBm & prior synthesis), `model.py` (`build_flow_sigmas_pure`, `NanoFlowModel`), `pipeline.py` (`NanoGenerationResult`, `NanoFlowPipeline`, `generate_nano_image`), `cli.py` (`run_sandbox_benchmark`, `main`). |
 | `native_runtime/qwen3.py` | Offline pure-PyTorch Qwen3-0.6B text encoder and bundled Qwen2.5/T5 tokenizers for Cosmos DiT. |
 | `native_runtime/sampler.py` | Pure-PyTorch Flow-Matching (`CONST`) sampler (`euler`, `euler_a`, `dpmpp_2m`, `er_sde`, `ddim`) with lossless CFG half-step live previews. |
 | `native_runtime/taew21.py` | Pure-PyTorch Tiny AutoEncoder for Wan 2.1 (`taew2_1.safetensors` / TAEHV) with `T=1` single-image fast path and GPU uint8 video decoding. |
-| `native_runtime/tiny_cpu_decode/` | Self-contained two-tier CPU latent decoder subpackage for GPU-less devices: `__init__.py` (thin facade with lazy Tier 2/CLI exports), `__main__.py`, `specs.py` (calibrated Wan 2.1/2.2 projection tables & `_FAMILY_SPECS`), `buffers.py` (device policy & pure-Python/NumPy tensor helpers), `micro_decoder.py` (Tier 1 `MicroCPUColorDecoder`), `tae_decoder.py` (Tier 2 lazy-torch INT8 `TinyCPUTAEDecoder` & `load_tiny_cpu_tae`), `tiered_decoder.py` (`TieredTinyCPUDecoder` orchestration), `cli.py` (latent file I/O, GIF export & `main`). |
 | `native_runtime/umt5.py` | Offline pure-PyTorch UMT5-XXL text encoder for Wan 2.x with embedded SentencePiece extraction and compact CPU FP8 weights. |
 | `native_runtime/wan22_dit.py` | Pure-PyTorch Wan 2.2 TI2V-5B Diffusion Transformer + flow-matching T2V/I2V video sampler (GGUF and `.safetensors`). |
 | `native_runtime/wan22_vae.py` | Pure-PyTorch Wan 2.2 48-channel 3D Causal VAE (`wan2.2_vae.safetensors`) with 2×2 spatial patchify/unpatchify. |
@@ -151,7 +151,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `tests/test_local_discovery.py` | Local checkpoint discovery, header caching, and headless Qt model list population. |
 | `tests/test_model_forensics.py` | Live pipeline weight profiling gating on `profile_weights`. |
 | `tests/test_model_viewer_empty_states.py` | Model Viewer empty-state overlays, on-canvas Demo Preview pill, and auto-load behavior. |
-| `tests/test_nano_flow_sandbox.py` | Zero-dependency Python/Pillow `NanoFlowPipeline` and NumPy-free `tiny_cpu_decode` sandbox verification. |
+| `tests/test_cpu_flow_sandbox.py` | Zero-dependency Python/Pillow `CPUFlowPipeline` and NumPy-free `cpu_decode` sandbox verification. |
 | `tests/test_native_inpainting.py` | Native latent-space inpainting compositing and model capability gating. |
 | `tests/test_offline_env.py` | Offline environment handling and removal of deprecated `TRANSFORMERS_OFFLINE` variable. |
 | `tests/test_prompt_probe_batch_encoding.py` | Batched phrase encoding across Wan 2.2, Cosmos Image, and Diffusers. |
@@ -162,8 +162,8 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `tests/test_spatial_attention_capture.py` | `SpatialAttentionCapture` token map aggregation and heatmaps. |
 | `tests/test_status_decoupling.py` | Decoupling UI status reads from synchronous CUDA queries via `ResourceGuard`. |
 | `tests/test_theme_accessibility.py` | WCAG 2.1 AA contrast, QSS disabled/focus states, and Qt keyboard accessibility across all 5 tabs. |
-| `tests/test_tiny_cpu_decode.py` | Tier 1 (`MicroCPUColorDecoder`) and Tier 2 (`TinyCPUTAEDecoder` cached INT8 weights) CPU latent decoder tests. |
-| `tests/test_tiny_cpu_floors_and_presets.py` | Lowered spatial/frame floors and CPU-tiny presets across engine, runtime, and UI tabs. |
+| `tests/test_cpu_decode.py` | Tier 1 (`CPUColorDecoder`) and Tier 2 (`CPUTAEDecoder` cached INT8 weights) CPU latent decoder tests. |
+| `tests/test_cpu_floors_and_presets.py` | Lowered spatial/frame floors and CPU presets across engine, runtime, and UI tabs. |
 | `tests/test_ui_assets.py` | Static QSS/CSS/HTML asset loading and caching from `assets/`. |
 | `tests/test_ui_async_io.py` | Shared `UiTaskRunner` Qt thread-pool async UI I/O dispatch, generation tokens, and widget lifetime safety. |
 | `tests/test_ui_layout_and_menus.py` | Headless Qt regression tests for scroll containers, toast wrapping, video tile actions, and unified `QMenu` styling. |

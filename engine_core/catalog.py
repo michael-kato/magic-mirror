@@ -257,7 +257,7 @@ class GenerateRequest:
     fps: int = 16
     is_video: bool = False
     seed: int = -1
-    preview_decoder: str = PreviewDecoder.TAESD  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
+    preview_decoder: str = PreviewDecoder.TAESD  # "taesd" | "latent_rgb" | "vae" | "cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
     scheduler: str = "default"
     variation_mode: str = "seeds"  # "seeds" | "lenses"

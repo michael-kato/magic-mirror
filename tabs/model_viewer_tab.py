@@ -37,7 +37,7 @@ from backend_contracts import resolve_weight_inspection_capability
 from brain3d import CAT_LABELS, Embedding3DCanvas, friendly_layer_label
 from hosted_backend import is_hosted_status
 from model_atlas import EmbeddingAtlas, clear_snippet_cache
-from native_runtime.nano_flow import is_builtin_model_id
+from native_runtime.cpu_flow import is_builtin_model_id
 from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictionaryResult
 from xray import ConceptXRayResult, NegativeLoRASculptor
 
@@ -1157,10 +1157,10 @@ class ModelViewerTab(BaseWorkspaceTab):
                 )
             elif self._is_builtin:
                 self.lbl_dict_meta.setText(
-                    "Built-in NanoFlow CPU active — download a local PyTorch model via '⬇ Get Models' to decode weights."
+                    "Built-in CPU active — download a local PyTorch model via '⬇ Get Models' to decode weights."
                 )
                 self.lbl_atlas_stats.setText(
-                    "NanoFlow CPU — local PyTorch model required"
+                    "Built-in CPU — local PyTorch model required"
                 )
             else:
                 self.lbl_dict_meta.setText(

@@ -1,18 +1,18 @@
 """
-Self-contained, ultra-small CPU latent decoder subpackage for GPU-less devices.
+Self-contained, lightweight CPU latent decoder subpackage for GPU-less devices.
 
 Supports Magic Mirror's native runtime latent spaces:
   - Cosmos Image / Wan 2.1 (16-channel, 8x spatial, 4x temporal)
   - Wan 2.2 TI2V-5B Video  (48-channel, 16x spatial, 4x temporal)
 
 Two-tier architecture:
-  - Tier 1 (`MicroCPUColorDecoder`): Pure NumPy/Python + Pillow, ZERO PyTorch required,
+  - Tier 1 (`CPUColorDecoder`): Pure NumPy/Python + Pillow, ZERO PyTorch required,
     < 4 KB static calibrated projection weights, sub-20 ms on CPU.
-  - Tier 2 (`TinyCPUTAEDecoder`): CPU-optimized INT8-weight TAEW2.1 neural decoder
+  - Tier 2 (`CPUTAEDecoder`): CPU-optimized INT8-weight TAEW2.1 neural decoder
     (~10 MB resident RAM) with overlap-feathered spatial tiling (lazy torch import).
 
 CLI usage:
-    python -m native_runtime.tiny_cpu_decode latent.npy -o out.png
+    python -m native_runtime.cpu_decode latent.npy -o out.png
 """
 from __future__ import annotations
 
@@ -27,9 +27,9 @@ from .buffers import (
     _to_numpy_f32 as _to_numpy_f32,
     _to_pure_f32 as _to_pure_f32,
     env_cpu_decode_enabled,
-    should_use_tiny_cpu_decode,
+    should_use_cpu_decode,
 )
-from .micro_decoder import MicroCPUColorDecoder
+from .color_decoder import CPUColorDecoder
 from .specs import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
@@ -41,12 +41,12 @@ from .specs import (
     WAN22_LATENTS_STD,
     _FAMILY_SPECS as _FAMILY_SPECS,
 )
-from .tiered_decoder import TieredTinyCPUDecoder
+from .tiered_decoder import TieredCPUDecoder
 
 _TAE_EXPORTS = frozenset(
     {
-        "TinyCPUTAEDecoder",
-        "load_tiny_cpu_tae",
+        "CPUTAEDecoder",
+        "load_cpu_tae",
         "_pick_cpu_compute_dtype",
         "_build_int8_conv2d_cls",
         "_quantize_tae_convs_inplace",
@@ -85,11 +85,11 @@ __all__ = [
     "WAN22_LATENT_RGB_BIAS",
     "WAN22_LATENTS_MEAN",
     "WAN22_LATENTS_STD",
-    "MicroCPUColorDecoder",
-    "TieredTinyCPUDecoder",
-    "TinyCPUTAEDecoder",
+    "CPUColorDecoder",
+    "CPUTAEDecoder",
+    "TieredCPUDecoder",
     "env_cpu_decode_enabled",
-    "load_tiny_cpu_tae",
+    "load_cpu_tae",
     "main",
-    "should_use_tiny_cpu_decode",
+    "should_use_cpu_decode",
 ]

@@ -255,7 +255,7 @@ def decode_video_preview(
     prev_w = max(32, int(round(width * scale)))
     prev_h = max(32, int(round(height * scale)))
 
-    mode = "latent_rgb" if decoder_mode in ("taesd", "tiny_cpu") else decoder_mode
+    mode = "latent_rgb" if decoder_mode in ("taesd", "cpu") else decoder_mode
     vae = getattr(active_pipe, "vae", None)
     if mode == "vae" and vae is not None:
         return _decode_video_with_vae(vae, latents, device=device, dtype=dtype)
@@ -356,7 +356,7 @@ def decode_preview(
     if vae is None and latents.shape[1] == 3:
         return _tensor_to_pils((latents.float() / 2.0 + 0.5).clamp(0.0, 1.0))
 
-    mode = "latent_rgb" if decoder_mode == "tiny_cpu" or (decoder_mode == "taesd" and taesd is None) else decoder_mode
+    mode = "latent_rgb" if decoder_mode == "cpu" or (decoder_mode == "taesd" and taesd is None) else decoder_mode
     if mode == "latent_rgb":
         return _decode_latents_with_rgb(latents, family=family, fallback_cache=fallback_cache, size=(height, width))
     if mode == "taesd" and taesd is not None:

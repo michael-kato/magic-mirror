@@ -117,10 +117,10 @@ from native_runtime import (
     load_native_local_model,
     run_native_stream,
 )
-from native_runtime.nano_flow import (
+from native_runtime.cpu_flow import (
     BUILTIN_MODEL_PRESETS as BUILTIN_MODEL_PRESETS,
-    NANOFLOW_MODEL_ID as NANOFLOW_MODEL_ID,
-    NanoFlowPipelineFacade,
+    CPU_MODEL_ID as CPU_MODEL_ID,
+    CPUFlowPipelineFacade,
     is_builtin_model_id,
     load_builtin_model,
     run_builtin_stream,
@@ -167,7 +167,7 @@ def _build_stream_deps() -> StreamDeps:
         run_native_stream=run_native_stream,
         stream_dispatch_request_cls=StreamDispatchRequest,
         spatial_attention_capture_cls=SpatialAttentionCapture,
-        builtin_facade_cls=NanoFlowPipelineFacade,
+        builtin_facade_cls=CPUFlowPipelineFacade,
         run_builtin_stream=run_builtin_stream,
     )
 
@@ -344,7 +344,7 @@ class DiffusionEngine:
                                 "step": _p_idx * steps + step_i,
                                 "total_steps": total_steps,
                                 "stage": "preview",
-                                "decoder": PreviewDecoder.TINY_CPU,
+                                "decoder": PreviewDecoder.CPU,
                                 "step_ms": step_ms,
                                 "pil_images": list(panel_pils),
                             })
@@ -371,7 +371,7 @@ class DiffusionEngine:
                         "step": total_steps,
                         "total_steps": total_steps,
                         "stage": "final",
-                        "decoder": PreviewDecoder.TINY_CPU,
+                        "decoder": PreviewDecoder.CPU,
                         "step_ms": 0,
                         "pil_images": panel_pils,
                     })

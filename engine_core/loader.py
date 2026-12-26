@@ -411,7 +411,7 @@ def _load_builtin_into_engine(
     facade, caps = deps.load_builtin_model(model_id, emit=emit)
     engine.pipe = facade
     engine.model_id = model_id
-    engine.family = "nanoflow"
+    engine.family = "cpu"
     engine.offload_mode = offload_mode
     engine.active_offload = "cpu"
     engine.text_encoder_path = None

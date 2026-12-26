@@ -15,7 +15,7 @@ from engine import DiffusionEngine, GenerateRequest
 from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_model_id
 from logging_utils import record_diagnostic
-from native_runtime.nano_flow import is_builtin_model_id
+from native_runtime.cpu_flow import is_builtin_model_id
 from model_atlas import (
     EmbeddingAtlas,
     SnippetResolver,
@@ -176,7 +176,7 @@ class MirrorWorker(QObject):
             if is_builtin_model_id(req_mid) or (not req_mid and self._is_builtin_pipe(pipe)):
                 raise RuntimeError(
                     "A/B Compare requires a local model with Negative Sculpt support and is not available for "
-                    "Built-in NanoFlow CPU. Download a free local model via '⬇ Get Models' to compare sculpted edits."
+                    "Built-in CPU preset. Download a free local model via '⬇ Get Models' to compare sculpted edits."
                 )
             base_id = uuid.uuid4().hex[:8]
             seed = int(kw.get("seed", -1))

@@ -142,9 +142,9 @@ def _im_blend4(
     return _im_sum4(s0, s1, s2, s3)
 
 
-class MicroCPUColorDecoder:
+class CPUColorDecoder:
     """
-    Extremely small, zero-weight, pure-NumPy + Pillow CPU decoder for native
+    Lightweight, zero-weight, pure-NumPy + Pillow CPU decoder for native
     Cosmos/Wan 2.1 (16-ch) and Wan 2.2 (48-ch) latents.
 
     Memory footprint: < 4 KB static calibrated projection parameters.
@@ -176,7 +176,7 @@ class MicroCPUColorDecoder:
             spec = _FAMILY_SPECS[self.family]
             if channels != spec["channels"]:
                 raise ValueError(
-                    f"MicroCPUColorDecoder(family={self.family!r}) expects {spec['channels']} channels, got {channels}"
+                    f"CPUColorDecoder(family={self.family!r}) expects {spec['channels']} channels, got {channels}"
                 )
             return self.family, spec
         if channels == 16:
