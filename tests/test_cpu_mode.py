@@ -647,7 +647,7 @@ def test_device_selector_bidirectional_tab_defaults_tiny_presets_and_comic_prefl
             assert win.video_tab.combo_decoder.currentData() == "tiny_cpu"
             assert win.comic_tab.combo_decoder.currentData() == "tiny_cpu"
 
-            win._model_settings["img-gpu-saved"] = {"steps": 18}
+            win.settings_store.set_model_settings("img-gpu-saved", {"steps": 18})
             win.image_tab.spin_steps.setValue(18)
             win.image_tab.on_model_loaded({"model_id": "img-gpu-saved", "cpu_decode_default": False})
             assert win.image_tab.combo_decoder.currentData() == "latent_rgb"

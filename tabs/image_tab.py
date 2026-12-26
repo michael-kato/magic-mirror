@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from engine import CATALOG_MODEL_PRESETS
-from hosted_backend import HOSTED_MODEL_PRESETS, is_hosted_model_id
+from hosted_backend import HOSTED_MODEL_PRESETS, get_hosted_preset, is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
 from prompt_probe import get_family_presets
 
@@ -87,7 +87,13 @@ class ImageGenTab(BaseWorkspaceTab):
 
     _SIZE_STEPS = (64, 96, 128, 192, 256, 512, 640, 768, 1024)
     _MASK_TOOLTIP_ENABLED = "Toggle interactive inpainting mask painter"
-    _MASK_TOOLTIP_DISABLED = "The active model does not support inpainting masks"
+    _MASK_TOOLTIP_DISABLED = "The active model does not support inpainting masks — download a local model via '⬇ Get Models'."
+    _IMG2IMG_TOOLTIP_ENABLED = "Pick an input image for image-to-image generation"
+    _IMG2IMG_TOOLTIP_DISABLED = "Input image (img2img) requires a local model — download one via '⬇ Get Models'."
+    _STRENGTH_TOOLTIP_ENABLED = "Controls how strongly img2img and inpainting alter the input image"
+    _STRENGTH_TOOLTIP_DISABLED = "Denoise strength requires a local model with img2img support — download one via '⬇ Get Models'."
+    _COMPARE_TOOLTIP_ENABLED = "Side-by-side: Original vs Sculpted, same random seed (Ctrl+D)"
+    _COMPARE_TOOLTIP_DISABLED = "A/B Compare requires a local model with Negative Sculpt support — download one via '⬇ Get Models'."
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
         ("Draft  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 3.5, "width": 512, "height": 512, "grid": 1, "decoder": "latent_rgb"}),
         ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": "latent_rgb"}),
@@ -132,7 +138,11 @@ class ImageGenTab(BaseWorkspaceTab):
         self._max_step_pixmap_cache = 256
         self._cache_generation = 0
         self._input_pil: Image.Image | None = None
+        self._is_hosted: bool = False
         self._supports_mask: bool = True
+        self._supports_image: bool = True
+        self._supports_strength: bool = True
+        self._supports_compare: bool = True
         self._pending_live_regen = False
         self._no_local_banner_dismissed = False
 
@@ -941,8 +951,9 @@ class ImageGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_compare):
+        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds):
             b.setEnabled(not busy)
+        self._sync_capability_controls()
         self.insights_drawer.set_busy(busy)
         if not busy and self._pending_live_regen and self.btn_live_mode.isChecked():
             self._pending_live_regen = False
@@ -1307,6 +1318,24 @@ class ImageGenTab(BaseWorkspaceTab):
         self.mask_canvas.brush_radius = int(val)
         self.lbl_mask_brush.setText(f"Mask Brush: {val}px")
 
+    def _sync_capability_controls(self) -> None:
+        can_img = (not self._busy) and self._supports_image
+        can_strength = (not self._busy) and self._supports_strength
+        can_compare = (not self._busy) and self._supports_compare
+
+        self.btn_pick_img.setEnabled(can_img)
+        self.btn_pick_img.setToolTip(
+            self._IMG2IMG_TOOLTIP_ENABLED if self._supports_image else self._IMG2IMG_TOOLTIP_DISABLED
+        )
+        self.slider_strength.setEnabled(can_strength)
+        self.slider_strength.setToolTip(
+            self._STRENGTH_TOOLTIP_ENABLED if self._supports_strength else self._STRENGTH_TOOLTIP_DISABLED
+        )
+        self.btn_compare.setEnabled(can_compare)
+        self.btn_compare.setToolTip(
+            self._COMPARE_TOOLTIP_ENABLED if self._supports_compare else self._COMPARE_TOOLTIP_DISABLED
+        )
+
     def _set_mask_supported(self, supported: bool) -> None:
         self._supports_mask = bool(supported)
         tooltip = self._MASK_TOOLTIP_ENABLED if self._supports_mask else self._MASK_TOOLTIP_DISABLED
@@ -1431,20 +1460,46 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
         """Apply tiny CPU defaults when entering CPU mode or restore GPU defaults when returning to GPU mode."""
+        is_hosted = is_hosted_status(status)
         is_cpu_default = bool(
             status.get(
                 "cpu_decode_default",
-                str(status.get("device") or "").strip().lower() == "cpu",
+                str(status.get("device") or "").strip().lower() == "cpu" and not is_hosted,
             )
         )
         was_cpu_default = self._cpu_decode_default
         self._cpu_decode_default = is_cpu_default
 
-        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
-            return
-
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved = self._settings_store.get_model_settings(mid) if mid else {}
+
+        if not is_cpu_default and is_hosted:
+            caps = status.get("capabilities") or {}
+            if "width" not in saved and "height" not in saved:
+                preset = self._preset_by_id.get(mid) or get_hosted_preset(mid) or {}
+                default_size = int(preset.get("default_size", caps.get("default_size", 768)))
+                default_w = int(preset.get("default_width", default_size))
+                default_h = int(preset.get("default_height", default_size))
+                for i in range(self.combo_res.count()):
+                    if self.combo_res.itemData(i) == (default_w, default_h):
+                        self.combo_res.blockSignals(True)
+                        self.combo_res.setCurrentIndex(i)
+                        self.combo_res.blockSignals(False)
+                        break
+                nearest = min(
+                    range(len(self._SIZE_STEPS)),
+                    key=lambda i: abs(self._SIZE_STEPS[i] - max(default_w, default_h)),
+                )
+                self.slider_size.blockSignals(True)
+                self.slider_size.setValue(nearest)
+                self.slider_size.blockSignals(False)
+                self.lbl_size_val.setText(
+                    f"Size: {default_w}" if default_w == default_h else f"Size: {default_w}×{default_h}"
+                )
+            return
+
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
+            return
 
         target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
         target_res = (128, 128) if is_cpu_default else (768, 768)
@@ -1482,9 +1537,15 @@ class ImageGenTab(BaseWorkspaceTab):
             self.lbl_steps_val.setText(f"Steps: {target_steps}")
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Sync mask capability gating and auto-select Tiny CPU or GPU defaults."""
+        """Sync capability gating, hosted defaults, and Tiny CPU or GPU defaults."""
         caps = status.get("capabilities") or {}
-        self._set_mask_supported(bool(caps.get("supports_mask", True)))
+        is_hosted = is_hosted_status(status)
+        self._is_hosted = is_hosted
+        self._set_mask_supported(bool(caps.get("supports_mask", not is_hosted)))
+        self._supports_image = bool(caps.get("supports_image", not is_hosted))
+        self._supports_strength = bool(caps.get("supports_strength", not is_hosted))
+        self._supports_compare = bool(caps.get("supports_sculpt", not is_hosted))
+        self._sync_capability_controls()
         self._apply_device_defaults(status, force_gpu_restore=False)
 
     def on_device_changed(self, status: dict[str, Any]) -> None:
@@ -1608,7 +1669,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.generate_requested.emit(self._build_req_kwargs())
 
     def _on_compare_clicked(self) -> None:
-        if self._busy:
+        if self._busy or not self._supports_compare:
             return
         if not self.edit_prompt.text().strip():
             self.edit_prompt.setFocus()

@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from error_recovery import RecoveryInfo, map_exception_to_recovery
+from hosted_backend import is_hosted_model_id, is_hosted_status
 from logging_utils import record_diagnostic
 from native_runtime.consistent_char import compose_comic_page
 from prompt_probe import get_family_presets
@@ -161,6 +162,7 @@ class ComicTab(BaseWorkspaceTab):
 
         self._busy = False
         self._cpu_decode_default: bool = False
+        self._is_hosted = False
         self._panel_edits: list[QLineEdit] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
@@ -192,6 +194,7 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_model = QComboBox()
         self.combo_model.setAccessibleName("Cosmos model selector")
         self.combo_model.setMinimumWidth(240)
+        self.combo_model.currentIndexChanged.connect(lambda _idx: self._sync_hosted_capability_state())
         mlbl.setBuddy(self.combo_model)
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
@@ -471,12 +474,27 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
+    _HOSTED_COMIC_TOOLTIP = (
+        "Comic & Sheet requires a local Cosmos Image model and cannot run on a remote hosted model — "
+        "download a local model via '⬇ Get Models'."
+    )
+
+    def _sync_hosted_capability_state(self) -> None:
+        mid = self.selected_model_id()
+        blocked = self._is_hosted and (not mid or is_hosted_model_id(mid))
+        if self._busy:
+            self.btn_gen.setEnabled(True)
+            self.btn_gen.setToolTip("Stop current comic generation")
+            return
+        self.btn_gen.setEnabled(not blocked)
+        self.btn_gen.setToolTip(self._HOSTED_COMIC_TOOLTIP if blocked else "")
+
     def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
         """Apply tiny CPU comic defaults when entering CPU mode or restore GPU defaults on GPU mode."""
         is_cpu_default = bool(
             status.get(
                 "cpu_decode_default",
-                str(status.get("device") or "").strip().lower() == "cpu",
+                str(status.get("device") or "").strip().lower() == "cpu" and not is_hosted_status(status),
             )
         )
         was_cpu_default = self._cpu_decode_default
@@ -519,7 +537,16 @@ class ComicTab(BaseWorkspaceTab):
                 self.combo_count.setCurrentIndex(idx_cnt)
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU or GPU comic defaults unless saved overrides exist."""
+        """Sync hosted capability gating and auto-select Tiny CPU or GPU comic defaults."""
+        self._is_hosted = is_hosted_status(status)
+        self._sync_hosted_capability_state()
+        if self._is_hosted and not self.selected_model_id():
+            self.lbl_status.setText(
+                "Free Hosted model active — Comic & Sheet requires a local Cosmos Image model. "
+                "Download one via '⬇ Get Models'."
+            )
+        elif not self._is_hosted:
+            self.lbl_status.setText("Load any native Cosmos Image checkpoint and click Generate Panels.")
         self._apply_device_defaults(status, force_gpu_restore=False)
 
     def on_device_changed(self, status: dict[str, Any]) -> None:
@@ -546,6 +573,7 @@ class ComicTab(BaseWorkspaceTab):
             if idx >= 0:
                 self.combo_model.setCurrentIndex(idx)
         self.combo_model.blockSignals(False)
+        self._sync_hosted_capability_state()
 
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
@@ -803,6 +831,7 @@ class ComicTab(BaseWorkspaceTab):
             self.btn_clear_ref,
         ):
             ctrl.setEnabled(not busy)
+        self._sync_hosted_capability_state()
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")

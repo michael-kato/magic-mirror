@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from error_recovery import map_exception_to_recovery
+from hosted_backend import HostedPipelineFacade, is_hosted_status
 from xray import SuppressionRule
 
 from .common import BaseWorkspaceTab
@@ -41,10 +42,16 @@ class SculptTab(BaseWorkspaceTab):
     compare_in_image_requested = Signal()
     sculpt_changed = Signal()
 
+    _HOSTED_SCULPT_TOOLTIP = (
+        "Negative Sculpt and LoRA editing require a local model — "
+        "download a local model via '⬇ Get Models'."
+    )
+
     def __init__(self, engine: Any, parent: Any = None) -> None:
         super().__init__(parent)
         self.engine = engine
         self._busy = False
+        self._is_hosted = False
         self._build_ui()
         self.refresh_view()
 
@@ -241,26 +248,19 @@ class SculptTab(BaseWorkspaceTab):
         for first, second in zip(tab_chain, tab_chain[1:]):
             self.setTabOrder(first, second)
 
+    def _is_hosted_active(self) -> bool:
+        if self._is_hosted:
+            return True
+        pipe = getattr(self.engine, "pipe", None)
+        return isinstance(pipe, HostedPipelineFacade) or getattr(pipe, "is_hosted", False) is True
+
     def _has_loaded_model(self) -> bool:
-        return getattr(self.engine, "pipe", None) is not None
+        return getattr(self.engine, "pipe", None) is not None and not self._is_hosted_active()
 
     def _update_model_guard_state(self) -> None:
+        hosted = self._is_hosted_active()
         loaded = self._has_loaded_model()
-        if loaded:
-            self.btn_add.setToolTip("Add a suppression rule and rebuild the Negative LoRA")
-            self.btn_rebuild.setToolTip("Rebuild the closed-form Negative LoRA for the active model")
-            self.btn_load.setToolTip("Load a saved .safetensors Negative LoRA into the active model")
-        else:
-            tip = "Load a model from the Image or Video tab first before building or applying a Negative LoRA."
-            self.btn_add.setToolTip(tip)
-            self.btn_rebuild.setToolTip(tip)
-            self.btn_load.setToolTip(tip)
-
-    def on_model_loaded(self, _status: dict[str, Any]) -> None:
-        self._update_model_guard_state()
-
-    def on_busy_changed(self, busy: bool) -> None:
-        self._busy = busy
+        can_use = (not self._busy) and (not hosted)
         for b in (
             self.btn_add,
             self.btn_remove_rule,
@@ -271,7 +271,33 @@ class SculptTab(BaseWorkspaceTab):
             self.btn_load,
             self.btn_compare,
         ):
-            b.setEnabled(not busy)
+            b.setEnabled(can_use)
+
+        if hosted:
+            tip = self._HOSTED_SCULPT_TOOLTIP
+            for b in (self.btn_add, self.btn_rebuild, self.btn_load, self.btn_save, self.btn_compare):
+                b.setToolTip(tip)
+        elif loaded:
+            self.btn_add.setToolTip("Add a suppression rule and rebuild the Negative LoRA")
+            self.btn_rebuild.setToolTip("Rebuild the closed-form Negative LoRA for the active model")
+            self.btn_load.setToolTip("Load a saved .safetensors Negative LoRA into the active model")
+            self.btn_save.setToolTip("Save the active Negative LoRA to a .safetensors file")
+            self.btn_compare.setToolTip("Compare Original vs Sculpted side-by-side in the Image tab")
+        else:
+            tip = "Load a model from the Image or Video tab first before building or applying a Negative LoRA."
+            self.btn_add.setToolTip(tip)
+            self.btn_rebuild.setToolTip(tip)
+            self.btn_load.setToolTip(tip)
+            self.btn_save.setToolTip("")
+            self.btn_compare.setToolTip("")
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        self._is_hosted = is_hosted_status(status)
+        self._update_model_guard_state()
+
+    def on_busy_changed(self, busy: bool) -> None:
+        self._busy = busy
+        self._update_model_guard_state()
 
     def refresh_view(self) -> None:
         self._update_model_guard_state()
@@ -306,7 +332,14 @@ class SculptTab(BaseWorkspaceTab):
         self.lbl_scale.setText(f"Global Erase Strength: {pct}%")
 
     def _emit_model_required(self, operation: str = "rebuild_lora") -> None:
-        info = map_exception_to_recovery("Load a model first.", operation=operation)
+        if self._is_hosted_active():
+            msg = (
+                "Negative Sculpt requires a local model and cannot run on a remote hosted model. "
+                "Download a free local model via '⬇ Get Models' to build or load a Negative LoRA."
+            )
+        else:
+            msg = "Load a model first."
+        info = map_exception_to_recovery(msg, operation=operation)
         self.recovery_requested.emit(info, None)
 
     def _on_rebuild_clicked(self) -> None:

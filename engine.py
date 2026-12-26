@@ -324,6 +324,7 @@ class GenerateRequest:
     height: int = 512
     num_frames: int = 17
     fps: int = 16
+    is_video: bool = False
     seed: int = -1
     preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
@@ -765,10 +766,11 @@ class DiffusionEngine:
             return st
 
     def set_device(self, device: str | None) -> dict[str, Any]:
-        """Switch compute device cleanly while idle, unloading any active model first."""
+        """Switch compute device cleanly while idle, unloading any active local model first."""
         if self.loading or self.generating:
             raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
-        if self.pipe is not None or self.model_id is not None:
+        keep_hosted = isinstance(self.pipe, HostedPipelineFacade)
+        if not keep_hosted and (self.pipe is not None or self.model_id is not None):
             self.unload_model()
         with self._lock:
             if self.loading or self.generating:
@@ -777,13 +779,17 @@ class DiffusionEngine:
                 _detect_device() if device is None else _detect_device(device)
             )
             self.dtype = self.default_fp16
-            self.active_offload = "cpu" if self.device == "cpu" else "gpu"
             self._cached_vram_gb = (None, None)
-            self.status_message = (
-                "CPU Mode · Idle — select a model and enter a prompt"
-                if self.device == "cpu"
-                else f"{self.device_name} · Idle — select a model and enter a prompt"
-            )
+            if keep_hosted and isinstance(self.pipe, HostedPipelineFacade):
+                self.active_offload = "hosted"
+                self.status_message = f"Ready — {self.pipe.short_name} (Free Hosted · No Sign-Up)"
+            else:
+                self.active_offload = "cpu" if self.device == "cpu" else "gpu"
+                self.status_message = (
+                    "CPU Mode · Idle — select a model and enter a prompt"
+                    if self.device == "cpu"
+                    else f"{self.device_name} · Idle — select a model and enter a prompt"
+                )
             return self.get_status(query_cuda=(self.device == "cuda"))
 
     def load_model(
@@ -1636,6 +1642,17 @@ class DiffusionEngine:
             self.generating = True
 
             if isinstance(self.pipe, HostedPipelineFacade):
+                if bool(getattr(req, "is_video", False)):
+                    self._abort_setup_error(
+                        emit,
+                        req.run_id,
+                        ValueError(
+                            "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) "
+                            "and cannot run on a free hosted image model. Download a local video model "
+                            "via '⬇ Get Models' or select one in the Video tab."
+                        ),
+                    )
+                    return
                 grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
                     req,
                     default_size=int(self.capabilities.get("default_size", 768)),

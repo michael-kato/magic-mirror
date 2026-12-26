@@ -110,6 +110,16 @@ def is_hosted_model_id(model_id: str | None) -> bool:
     return bool(model_id and str(model_id).strip().startswith(HOSTED_MODEL_PREFIX))
 
 
+def is_hosted_status(status: dict[str, Any] | None) -> bool:
+    """Return True when an engine status dictionary represents a remote hosted model."""
+    if not isinstance(status, dict):
+        return False
+    caps = status.get("capabilities")
+    if isinstance(caps, dict) and "is_hosted" in caps:
+        return bool(caps.get("is_hosted"))
+    return is_hosted_model_id(str(status.get("model_id") or ""))
+
+
 def get_hosted_preset(model_id: str) -> dict[str, Any] | None:
     return _PRESET_MAP.get(str(model_id or "").strip())
 
@@ -169,6 +179,7 @@ def load_hosted_model(
         "native_mask": False,
         "supports_control_image": False,
         "supports_strength": False,
+        "supports_sculpt": False,
         "supports_guidance_scale": is_horde,
         "supports_size": True,
         "default_size": int(preset.get("default_size", 768)),

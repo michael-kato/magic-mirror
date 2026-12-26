@@ -559,15 +559,16 @@ class Embedding3DCanvas(QWidget):
         self._atlas_cache_source = atlas
         self._heatmap_values_source = None
         self._heatmap_values_list = None
-        if atlas is None:
+        raw_coords = getattr(atlas, "global_coords", None)
+        if atlas is None or raw_coords is None:
             self._atlas_coords_f64 = None
             self._atlas_static_nodes = []
             self._atlas_base_infos = []
             self._atlas_visible_nodes = []
             return
-        n_words = len(atlas.words)
+        n_words = min(len(atlas.words), len(raw_coords))
         if n_words > 0:
-            coords_f64 = np.ascontiguousarray(atlas.global_coords[:n_words], dtype=np.float64)
+            coords_f64 = np.ascontiguousarray(raw_coords[:n_words], dtype=np.float64)
         else:
             coords_f64 = np.empty((0, 3), dtype=np.float64)
         self._atlas_coords_f64 = coords_f64
