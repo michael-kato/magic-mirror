@@ -19,6 +19,7 @@ from domain_types import ModelFamily, PreviewDecoder
 from resource_guard import MemoryWatchdogContext, ResourceGuard, emergency_release_memory
 from stream_contracts import (
     _UNSET,
+    _UnsetType,
     StreamDispatchRequest,  # noqa: F401
     _resolve_stream_dispatch_request,  # noqa: F401
 )
@@ -67,7 +68,6 @@ class CancelledError(RuntimeError):
     pass
 
 
-from stream_contracts import _UNSET, _UnsetType as _UnsetType
 @dataclass(frozen=True)
 class FlowSamplingConfig:
     """Immutable flow-matching sampling hyperparameters for `sample_flow_streaming`."""

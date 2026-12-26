@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,10 @@ from domain_types import (
     WAN_FAMILIES,
     ModelFamily,
     normalize_model_family,
+)
+from native_runtime.safetensors_io import (
+    FORENSICS_MAX_HEADER_BYTES,
+    read_safetensors_header as _read_safetensors_header,
 )
 
 
@@ -159,13 +162,7 @@ class CheckpointForensics:
 
 def read_safetensors_header(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Read ONLY the safetensors JSON header (<20 ms, zero weight I/O, zero VRAM)."""
-    with open(path, "rb") as f:
-        hdr_len = struct.unpack("<Q", f.read(8))[0]
-        if hdr_len > 128 * 1024 * 1024:
-            raise ValueError(f"Suspicious safetensors header length: {hdr_len}")
-        raw = json.loads(f.read(hdr_len))
-    meta = raw.pop("__metadata__", {}) or {}
-    return raw, meta
+    return _read_safetensors_header(path, max_header_bytes=FORENSICS_MAX_HEADER_BYTES)
 
 
 def _parse_tag_frequencies(meta: dict[str, Any], top_k: int = 25) -> list[tuple[str, int]]:

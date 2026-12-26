@@ -14,7 +14,6 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
-    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -91,13 +90,6 @@ def _inferno_color(t: float) -> QColor:
     if idx >= 255:
         return _INFERNO_LUT[255]
     return _INFERNO_LUT[idx]
-
-
-def _pil_to_qpixmap(img: Image.Image) -> QPixmap:
-    rgb = img if img.mode == "RGB" else img.convert("RGB")
-    raw = rgb.tobytes()
-    qimg = QImage(raw, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
-    return QPixmap.fromImage(qimg)
 
 
 def friendly_layer_label(layer_idx: int, total_layers: int) -> str:
@@ -1873,3 +1865,8 @@ class Embedding3DCanvas(QWidget):
         self.distance = max(1.15, min(7.0, self.distance * factor))
         self.update()
         self._settle_timer.start()
+
+
+from tabs.common import pil_to_qpixmap  # noqa: E402
+
+_pil_to_qpixmap = pil_to_qpixmap

@@ -11,7 +11,6 @@ import json
 import os
 import queue
 import stat
-import struct
 import tempfile
 import threading
 import time
@@ -62,8 +61,14 @@ from stream_contracts import (
     _resolve_stream_dispatch_request,
 )
 
+from .asset_scan import find_matching_asset, scan_asset_files
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .qwen3 import Qwen3TextEncoder, load_qwen3_encoder
+from .safetensors_io import (
+    DEFAULT_MAX_HEADER_BYTES,
+    has_wan22_ti2v_patch_embedding,
+    read_safetensors_header,
+)
 from .sampler import (
     CancelledError,
     FlowSamplingConfig,
@@ -77,6 +82,7 @@ from .tiny_cpu_decode import (
     env_cpu_decode_enabled,
     should_use_tiny_cpu_decode,
 )
+from .torch_primitives import tensor_to_pils, tensor_to_uint8_gpu
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
 from .wan22_dit import Wan22TI2VDiT, detect_wan22_ti2v_arch, load_wan22_ti2v_dit, sample_wan22_video_streaming
 from .wan22_vae import (
@@ -296,15 +302,8 @@ def _read_safetensors_keys(path: Path) -> set[str]:
     if path.suffix.lower() != ".safetensors" or not path.is_file():
         return set()
     try:
-        with open(path, "rb") as f:
-            hdr_len = struct.unpack("<Q", f.read(8))[0]
-            if hdr_len > 64 * 1024 * 1024:
-                return set()
-            hdr = json.loads(f.read(hdr_len))
-        if not isinstance(hdr, dict):
-            return set()
-        hdr.pop("__metadata__", None)
-        return set(hdr.keys())
+        tensors, _meta = read_safetensors_header(path, max_header_bytes=DEFAULT_MAX_HEADER_BYTES)
+        return set(tensors.keys())
     except Exception:
         return set()
 
@@ -312,33 +311,18 @@ def _read_safetensors_keys(path: Path) -> set[str]:
 def _inspect_safetensors_arch(path: Path) -> str | None:
     """Inspect a safetensors header directly for native Cosmos Image and Wan 2.2 Video key signatures."""
     try:
-        with open(path, "rb") as f:
-            len_bytes = f.read(8)
-            if len(len_bytes) < 8:
-                return None
-            hdr_len = struct.unpack("<Q", len_bytes)[0]
-            if hdr_len == 0 or hdr_len > 64 * 1024 * 1024:
-                return None
-            raw = f.read(hdr_len)
-            if len(raw) < hdr_len:
-                return None
-        # Fast-path bytes pre-filter: without unicode escapes, any JSON key ending with
-        # x_embedder.proj.1.weight or patch_embedding.weight must contain the verbatim ASCII bytes.
-        if _COSMOS_X_EMB_BYTES not in raw and _WAN_PATCH_EMB_BYTES not in raw and b"\\u" not in raw:
+        tensors, _meta = read_safetensors_header(
+            path,
+            max_header_bytes=DEFAULT_MAX_HEADER_BYTES,
+            required_any_bytes=(_COSMOS_X_EMB_BYTES, _WAN_PATCH_EMB_BYTES),
+        )
+        if not tensors:
             return None
-        hdr = json.loads(raw)
-        if not isinstance(hdr, dict):
-            return None
+        if has_wan22_ti2v_patch_embedding(tensors):
+            return ModelFamily.WAN22_VIDEO
         has_x_emb = False
         has_llm_adapter = False
-        for k, entry in hdr.items():
-            if k == "__metadata__":
-                continue
-            if k in ("patch_embedding.weight", "model.diffusion_model.patch_embedding.weight"):
-                if isinstance(entry, dict):
-                    shape = entry.get("shape")
-                    if isinstance(shape, list) and len(shape) == 5 and shape[1] == 48:
-                        return ModelFamily.WAN22_VIDEO
+        for k in tensors:
             if not has_x_emb and k.endswith(_COSMOS_X_EMB_SUFFIX):
                 has_x_emb = True
             if not has_llm_adapter and k.endswith(_COSMOS_LLM_ADAPTER_SUFFIX):
@@ -397,13 +381,7 @@ def is_native_supported(model_path: str) -> bool:
 
 
 def _scan_asset_files(dirs: list[Path], extensions: tuple[str, ...] = _ASSET_FILE_EXTS) -> list[Path]:
-    files: list[Path] = []
-    for d in dirs:
-        if d.is_dir():
-            for f in sorted(d.iterdir()):
-                if f.is_file() and f.suffix.lower() in extensions:
-                    files.append(f)
-    return files
+    return scan_asset_files(dirs, extensions)
 
 
 def _find_matching_file(
@@ -411,13 +389,13 @@ def _find_matching_file(
     preferred_substrings: list[str],
     scanned_files: list[Path] | None = None,
 ) -> str | None:
-    files = scanned_files if scanned_files is not None else _scan_asset_files(dirs, _ASSET_FILE_EXTS)
-    for sub in preferred_substrings:
-        sub_l = sub.lower()
-        for f in files:
-            if sub_l in f.name.lower():
-                return str(f)
-    return str(files[0]) if files else None
+    return find_matching_asset(
+        dirs,
+        preferred_substrings=preferred_substrings,
+        scanned_files=scanned_files,
+        extensions=_ASSET_FILE_EXTS if scanned_files is None else None,
+        fallback_first=True,
+    )
 
 
 def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
@@ -1740,19 +1718,16 @@ def load_native_local_model(
 
 def _vae_video_to_pils(dec: torch.Tensor) -> list[list[Image.Image]]:
     # dec: (B, 3, T, H, W) in [-1, 1] -> list[batch][frame]
-    arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 4, 1).cpu().numpy()
-    return [[Image.fromarray(arr[bi, fi]) for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
+    return tensor_to_pils(dec, layout="ncthw", value_range="neg_one_one", round_values=False)  # type: ignore[return-value]
 
 
 def _vae_tensor_to_uint8_gpu(dec: torch.Tensor) -> torch.Tensor:
     """Full-precision FP32 -> rounded uint8 HWC conversion on GPU (zero BF16 gradient banding)."""
-    img = dec[:, :, 0] if dec.ndim == 5 else dec
-    return img.float().clamp(-1.0, 1.0).add_(1.0).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+    return tensor_to_uint8_gpu(dec, layout="nchw", value_range="neg_one_one", round_values=True)
 
 
 def _vae_tensor_to_pils(dec: torch.Tensor) -> list[Image.Image]:
-    arr = _vae_tensor_to_uint8_gpu(dec).cpu().numpy()
-    return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
+    return tensor_to_pils(dec, layout="nchw", value_range="neg_one_one", round_values=True)  # type: ignore[return-value]
 
 
 class _AsyncFramePresenter:

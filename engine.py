@@ -29,6 +29,8 @@ import numpy as np
 import torch
 configure_torch_backends(torch)
 from PIL import Image
+from native_runtime.latent_tables import LATENT_RGB_SDXL
+from native_runtime.torch_primitives import tensor_to_pils
 _DIFFUSERS_IMPORT_ERROR: Exception | None = None
 try:
     from diffusers import (
@@ -331,13 +333,6 @@ LATENT_RGB_SD15 = (
     (-0.184, -0.271, -0.473),
 )
 
-LATENT_RGB_SDXL = (
-    (0.3448, 0.4168, 0.4395),
-    (-0.1953, -0.0290, 0.0250),
-    (0.1074, 0.0886, -0.0163),
-    (-0.3730, -0.2499, -0.2088),
-)
-
 LATENT_RGB_SD3 = (
     (-0.0645, 0.0177, 0.1052),
     (0.0028, 0.0312, 0.0650),
@@ -421,18 +416,7 @@ def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtyp
 
 
 def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
-    arr = (
-        tensor.detach()
-        .float()
-        .clamp(0.0, 1.0)
-        .mul(255.0)
-        .round()
-        .to(torch.uint8)
-        .permute(0, 2, 3, 1)
-        .cpu()
-        .numpy()
-    )
-    return [Image.fromarray(frame) for frame in arr]
+    return tensor_to_pils(tensor, layout="nchw", value_range="zero_one", round_values=True)  # type: ignore[return-value]
 
 
 def _frame_to_pil(frame: Any) -> Image.Image:

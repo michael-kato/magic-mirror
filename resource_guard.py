@@ -101,12 +101,7 @@ class ResourceSnapshot:
         return "  ·  ".join(parts)
 
 
-class _UnsetType:
-    def __repr__(self) -> str:
-        return "<UNSET>"
-
-
-_UNSET: Any = _UnsetType()
+from stream_contracts import _UNSET, _UnsetType
 
 
 @dataclass(frozen=True)
