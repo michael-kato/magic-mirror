@@ -16,6 +16,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
+from ui_mcp.tool_specs import DEFAULT_MAX_ELEMENTS
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_SHOT_DIR = _REPO_ROOT / ".cache" / "ui_mcp_shots"
 
@@ -195,7 +197,12 @@ class MagicMirrorUIDriver:
             pass
         return ""
 
-    def _collect_elements(self, *, only_interactive: bool = True, max_elements: int = 200) -> list[dict[str, Any]]:
+    def _collect_elements(
+        self,
+        *,
+        only_interactive: bool = True,
+        max_elements: int = DEFAULT_MAX_ELEMENTS,
+    ) -> list[dict[str, Any]]:
         from PySide6.QtWidgets import (
             QAbstractButton,
             QAbstractSlider,
@@ -357,7 +364,12 @@ class MagicMirrorUIDriver:
             "comic_panels_rendered": len(getattr(comic_tab, "_final_pils", []) or []) if comic_tab is not None else 0,
         }
 
-    def inspect_ui(self, *, only_interactive: bool = True, max_elements: int = 160) -> dict[str, Any]:
+    def inspect_ui(
+        self,
+        *,
+        only_interactive: bool = True,
+        max_elements: int = DEFAULT_MAX_ELEMENTS,
+    ) -> dict[str, Any]:
         """Return live app state plus all visible UI elements and bounding boxes."""
         self._require_window()
         self._pump(40)
@@ -392,7 +404,7 @@ class MagicMirrorUIDriver:
 
         elements: list[dict[str, Any]] = []
         if annotate:
-            elements = self._collect_elements(only_interactive=True, max_elements=120)
+            elements = self._collect_elements(only_interactive=True, max_elements=DEFAULT_MAX_ELEMENTS)
             img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
             overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
             draw = ImageDraw.Draw(overlay)
@@ -553,11 +565,8 @@ class MagicMirrorUIDriver:
         q = str(query or "").strip()
         if not q:
             raise ValueError("Widget query cannot be empty")
-        if not self._element_cache:
-            self._collect_elements(only_interactive=True, max_elements=200)
-        else:
-            # Refresh so coordinates & visibility are always current
-            self._collect_elements(only_interactive=True, max_elements=200)
+        # Refresh so coordinates & visibility are always current
+        self._collect_elements(only_interactive=True, max_elements=DEFAULT_MAX_ELEMENTS)
 
         if q.startswith("#") and q[1:].isdigit():
             eid = int(q[1:])
@@ -716,13 +725,7 @@ class MagicMirrorUIDriver:
             raise RuntimeError("No target or focused widget to type into. Pass target=<query>.")
 
         if clear:
-            if isinstance(widget, QLineEdit):
-                widget.selectAll()
-                QTest.keyClick(widget, Qt.Key.Key_Backspace)
-            elif isinstance(widget, (QPlainTextEdit, QTextEdit)):
-                widget.selectAll()
-                QTest.keyClick(widget, Qt.Key.Key_Backspace)
-            elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+            if isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox)):
                 widget.selectAll()
                 QTest.keyClick(widget, Qt.Key.Key_Backspace)
             else:
@@ -764,8 +767,6 @@ class MagicMirrorUIDriver:
         kname = parts[-1]
         qt_key = getattr(Qt.Key, f"Key_{kname}", None)
         if qt_key is None:
-            qt_key = getattr(Qt.Key, f"Key_{kname.upper()}", None)
-        if qt_key is None and len(kname) == 1:
             qt_key = getattr(Qt.Key, f"Key_{kname.upper()}", None)
         if qt_key is None:
             raise ValueError(f"Unknown Qt key: {key!r}")
@@ -816,13 +817,14 @@ class MagicMirrorUIDriver:
 
     def get_logs(self, *, tail: int = 50) -> dict[str, Any]:
         """Return recent driver action logs and app diagnostics."""
-        from logging_utils import get_recent_diagnostics
-
+        limit = max(0, int(tail))
         try:
-            diags = list(get_recent_diagnostics())[-tail:]
+            from logging_utils import get_diagnostic_entries
+
+            diags = get_diagnostic_entries(limit=limit)
         except Exception:
             diags = []
         return {
-            "driver_logs": list(self._logs)[-tail:],
+            "driver_logs": list(self._logs)[-limit:] if limit > 0 else [],
             "app_diagnostics": diags,
         }

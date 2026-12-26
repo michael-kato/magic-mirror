@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ui_mcp.tool_specs import apply_cli_defaults
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -102,9 +104,7 @@ def main() -> None:
         out: list[dict[str, Any]] = []
         for idx, step in enumerate(steps):
             tool = str(step["tool"])
-            args = dict(step.get("args") or {})
-            if tool == "screenshot" and "return_image" not in args:
-                args["return_image"] = False
+            args = apply_cli_defaults(tool, step.get("args"))
             res = client.call_tool(tool, args)
             out.append({"step": idx, "tool": tool, "isError": res["isError"], "data": res["data"]})
             if res["isError"] and not step.get("allow_error", False):
