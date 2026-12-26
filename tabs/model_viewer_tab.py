@@ -872,6 +872,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _sync_action_button_states(self) -> None:
         busy = self._busy
+        blocked = busy or (not self._supports_weight_inspection)
         has_model = getattr(self.engine, "pipe", None) is not None and self._supports_weight_inspection
         info = self._selected_info
 
