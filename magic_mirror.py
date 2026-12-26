@@ -1107,6 +1107,8 @@ class MagicMirrorWindow(QMainWindow):
             self.lbl_active_model.setText("No model loaded yet")
         self._refresh_hw_pill(st)
         self._on_telemetry_snapshot(self.guard.sample_now())
+        for spec in self._tab_specs:
+            spec.widget.on_device_changed(st)
 
         if requested == "auto" and new_device == "cpu":
             self._show_toast("No GPU detected — staying in CPU Mode", duration_ms=4000)
@@ -1583,7 +1585,7 @@ class MagicMirrorWindow(QMainWindow):
             "image_gen",
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),
-            grid=2,
+            grid=1,
         ):
             return
         self._set_busy(True)

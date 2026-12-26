@@ -1181,6 +1181,8 @@ class ImageGenTab(BaseWorkspaceTab):
             self._apply_settings_dict(self._model_settings[mid])
         elif preset:
             self._apply_settings_dict(preset)
+            if self._cpu_decode_default:
+                self._apply_device_defaults({"cpu_decode_default": True, "model_id": mid})
         fam_presets = get_family_presets(str(preset.get("family", "custom")))
 
         self.combo_neg_preset.blockSignals(True)
@@ -1415,22 +1417,32 @@ class ImageGenTab(BaseWorkspaceTab):
                 self.combo_fast_dec.blockSignals(False)
                 break
 
-    def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Sync mask capability gating and auto-select Tiny CPU decode/defaults on GPU-less devices."""
-        caps = status.get("capabilities") or {}
-        self._set_mask_supported(bool(caps.get("supports_mask", True)))
-
-        is_cpu_default = bool(status.get("cpu_decode_default"))
+    def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
+        """Apply tiny CPU defaults when entering CPU mode or restore GPU defaults when returning to GPU mode."""
+        is_cpu_default = bool(
+            status.get(
+                "cpu_decode_default",
+                str(status.get("device") or "").strip().lower() == "cpu",
+            )
+        )
+        was_cpu_default = self._cpu_decode_default
         self._cpu_decode_default = is_cpu_default
-        if not is_cpu_default:
+
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
             return
+
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved_raw = self._model_settings.get(mid) if mid else None
         saved = saved_raw if isinstance(saved_raw, dict) else {}
 
+        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_res = (128, 128) if is_cpu_default else (768, 768)
+        target_size = target_res[0]
+        target_steps = 6 if is_cpu_default else 24
+
         if "decoder" not in saved:
             for combo in (self.combo_decoder, self.combo_fast_dec):
-                idx = combo.findData("tiny_cpu")
+                idx = combo.findData(target_dec)
                 if idx >= 0:
                     combo.blockSignals(True)
                     combo.setCurrentIndex(idx)
@@ -1438,25 +1450,35 @@ class ImageGenTab(BaseWorkspaceTab):
 
         if "width" not in saved and "height" not in saved:
             for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (128, 128):
+                if self.combo_res.itemData(i) == target_res:
                     self.combo_res.blockSignals(True)
                     self.combo_res.setCurrentIndex(i)
                     self.combo_res.blockSignals(False)
                     break
-            if 128 in self._SIZE_STEPS:
+            if target_size in self._SIZE_STEPS:
                 self.slider_size.blockSignals(True)
-                self.slider_size.setValue(self._SIZE_STEPS.index(128))
+                self.slider_size.setValue(self._SIZE_STEPS.index(target_size))
                 self.slider_size.blockSignals(False)
-                self.lbl_size_val.setText("Size: 128")
+                self.lbl_size_val.setText(f"Size: {target_size}")
 
         if "steps" not in saved:
             self.spin_steps.blockSignals(True)
-            self.spin_steps.setValue(6)
+            self.spin_steps.setValue(target_steps)
             self.spin_steps.blockSignals(False)
             self.slider_steps.blockSignals(True)
-            self.slider_steps.setValue(6)
+            self.slider_steps.setValue(target_steps)
             self.slider_steps.blockSignals(False)
-            self.lbl_steps_val.setText("Steps: 6")
+            self.lbl_steps_val.setText(f"Steps: {target_steps}")
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Sync mask capability gating and auto-select Tiny CPU or GPU defaults."""
+        caps = status.get("capabilities") or {}
+        self._set_mask_supported(bool(caps.get("supports_mask", True)))
+        self._apply_device_defaults(status, force_gpu_restore=False)
+
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Sync Tiny CPU or GPU defaults immediately when switching execution device."""
+        self._apply_device_defaults(status, force_gpu_restore=True)
 
     def _rebuild_tiles(self, grid: int, ab_mode: bool = False) -> None:
         self._clear_step_pixmap_cache()

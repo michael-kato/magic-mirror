@@ -90,6 +90,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._save_settings_cb = save_settings_cb
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
+        self._cpu_decode_default: bool = False
 
         self._busy = False
         self._active_run_id = ""
@@ -246,6 +247,8 @@ class VideoGenTab(BaseWorkspaceTab):
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Video resolution")
         for w, h in (
+            (64, 64),
+            (96, 96),
             (128, 128),
             (128, 192),
             (192, 128),
@@ -539,16 +542,31 @@ class VideoGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode and tiny video defaults on GPU-less devices unless saved overrides exist."""
-        if not status.get("cpu_decode_default"):
+    def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
+        """Apply tiny CPU video defaults when entering CPU mode or restore GPU defaults on GPU mode."""
+        is_cpu_default = bool(
+            status.get(
+                "cpu_decode_default",
+                str(status.get("device") or "").strip().lower() == "cpu",
+            )
+        )
+        was_cpu_default = self._cpu_decode_default
+        self._cpu_decode_default = is_cpu_default
+
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
             return
+
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved_raw = self._model_settings.get(mid) if mid else None
         saved = saved_raw if isinstance(saved_raw, dict) else {}
 
+        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_res = (128, 192) if is_cpu_default else (832, 480)
+        target_frames = 1 if is_cpu_default else 25
+        target_steps = 6 if is_cpu_default else 24
+
         if "decoder" not in saved:
-            idx = self.combo_decoder.findData("tiny_cpu")
+            idx = self.combo_decoder.findData(target_dec)
             if idx >= 0:
                 self.combo_decoder.blockSignals(True)
                 self.combo_decoder.setCurrentIndex(idx)
@@ -556,7 +574,7 @@ class VideoGenTab(BaseWorkspaceTab):
 
         if "width" not in saved and "height" not in saved:
             for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (128, 192):
+                if self.combo_res.itemData(i) == target_res:
                     self.combo_res.blockSignals(True)
                     self.combo_res.setCurrentIndex(i)
                     self.combo_res.blockSignals(False)
@@ -564,13 +582,21 @@ class VideoGenTab(BaseWorkspaceTab):
 
         if "num_frames" not in saved and "frames" not in saved:
             self.spin_frames.blockSignals(True)
-            self.spin_frames.setValue(1)
+            self.spin_frames.setValue(target_frames)
             self.spin_frames.blockSignals(False)
 
         if "steps" not in saved:
             self.spin_steps.blockSignals(True)
-            self.spin_steps.setValue(6)
+            self.spin_steps.setValue(target_steps)
             self.spin_steps.blockSignals(False)
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Auto-select Tiny CPU or GPU video defaults unless saved overrides exist."""
+        self._apply_device_defaults(status, force_gpu_restore=False)
+
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Sync Tiny CPU or GPU video defaults immediately when switching execution device."""
+        self._apply_device_defaults(status, force_gpu_restore=True)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
         prev_mid = self.selected_model_id()
@@ -832,6 +858,8 @@ class VideoGenTab(BaseWorkspaceTab):
                 if self.combo_res.itemData(i) == (dw, dh):
                     self.combo_res.setCurrentIndex(i)
                     break
+            if self._cpu_decode_default:
+                self._apply_device_defaults({"cpu_decode_default": True, "model_id": mid})
 
         # Refresh negative preset dropdown for this model family
         self.combo_neg_preset.blockSignals(True)

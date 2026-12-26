@@ -160,6 +160,7 @@ class ComicTab(BaseWorkspaceTab):
         self._preset_by_id: dict[str, dict[str, Any]] = {}
 
         self._busy = False
+        self._cpu_decode_default: bool = False
         self._panel_edits: list[QLineEdit] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
@@ -275,6 +276,8 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Panel resolution")
         for w, h in (
+            (64, 64),
+            (96, 96),
             (128, 128),
             (192, 192),
             (256, 256),
@@ -468,23 +471,39 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
-    def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode and tiny CPU comic defaults on GPU-less devices unless saved overrides exist."""
-        if not status.get("cpu_decode_default"):
+    def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
+        """Apply tiny CPU comic defaults when entering CPU mode or restore GPU defaults on GPU mode."""
+        is_cpu_default = bool(
+            status.get(
+                "cpu_decode_default",
+                str(status.get("device") or "").strip().lower() == "cpu",
+            )
+        )
+        was_cpu_default = self._cpu_decode_default
+        self._cpu_decode_default = is_cpu_default
+
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
             return
-        idx = self.combo_decoder.findData("tiny_cpu")
-        if idx >= 0:
-            self.combo_decoder.blockSignals(True)
-            self.combo_decoder.setCurrentIndex(idx)
-            self.combo_decoder.blockSignals(False)
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved_raw = self._model_settings.get(mid) if mid else None
         saved = saved_raw if isinstance(saved_raw, dict) else {}
 
+        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_res = (128, 128) if is_cpu_default else (512, 512)
+        target_steps = 4 if is_cpu_default else 16
+        target_panels = 1 if is_cpu_default else 4
+
+        if "decoder" not in saved:
+            idx = self.combo_decoder.findData(target_dec)
+            if idx >= 0:
+                self.combo_decoder.blockSignals(True)
+                self.combo_decoder.setCurrentIndex(idx)
+                self.combo_decoder.blockSignals(False)
+
         if "width" not in saved and "height" not in saved:
             for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (128, 128):
+                if self.combo_res.itemData(i) == target_res:
                     self.combo_res.blockSignals(True)
                     self.combo_res.setCurrentIndex(i)
                     self.combo_res.blockSignals(False)
@@ -492,13 +511,21 @@ class ComicTab(BaseWorkspaceTab):
 
         if "steps" not in saved:
             self.spin_steps.blockSignals(True)
-            self.spin_steps.setValue(4)
+            self.spin_steps.setValue(target_steps)
             self.spin_steps.blockSignals(False)
 
         if "panels" not in saved and "panel_count" not in saved:
-            idx_cnt = self.combo_count.findData(1)
+            idx_cnt = self.combo_count.findData(target_panels)
             if idx_cnt >= 0 and self.combo_count.currentIndex() != idx_cnt:
                 self.combo_count.setCurrentIndex(idx_cnt)
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Auto-select Tiny CPU or GPU comic defaults unless saved overrides exist."""
+        self._apply_device_defaults(status, force_gpu_restore=False)
+
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Sync Tiny CPU or GPU comic defaults immediately when switching execution device."""
+        self._apply_device_defaults(status, force_gpu_restore=True)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
         prev_mid = self.selected_model_id()
