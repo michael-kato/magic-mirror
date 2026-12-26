@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import SIGNAL, QEvent, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -58,6 +58,7 @@ class ModelViewerTab(BaseWorkspaceTab):
     scan_requested = Signal()
     search_heatmap_requested = Signal(str, str)             # (query, heatmap_mode)
     resolve_snippets_requested = Signal(object, str, bool)  # (items_list, tier, is_background)
+    clear_snippets_requested = Signal(str)                  # (model_key)
     scan_xray_2d_requested = Signal(str, str)               # (concept_word, baseline_word)
     decode_dictionary_requested = Signal(str)               # (mode: 'concept_atlas' | 'raw_vocab')
     send_to_image_requested = Signal(str)
@@ -866,7 +867,8 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _sync_action_button_states(self) -> None:
         busy = self._busy
-        has_model = getattr(self.engine, "pipe", None) is not None
+        blocked = busy or self._is_hosted
+        has_model = getattr(self.engine, "pipe", None) is not None and not self._is_hosted
         info = self._selected_info
 
         if info is None or info.get("is_demo"):
@@ -886,18 +888,18 @@ class ModelViewerTab(BaseWorkspaceTab):
             kind = info.get("kind")
             if kind == "word":
                 erased = bool(info.get("erased", False))
-                self.btn_resolve_one.setEnabled(has_model and not busy)
-                self.btn_refine_crisp.setEnabled(has_model and not busy)
+                self.btn_resolve_one.setEnabled(has_model and not blocked)
+                self.btn_refine_crisp.setEnabled(has_model and not blocked)
                 self.btn_send_img.setEnabled(True)
                 self.btn_send_vid.setEnabled(True)
-                self.btn_erase.setEnabled(not busy and not erased)
+                self.btn_erase.setEnabled(not blocked and not erased)
                 self.btn_fade_head.setVisible(False)
                 self.btn_fade_head.setEnabled(False)
                 self.btn_restore_head.setVisible(False)
                 self.btn_restore_head.setEnabled(False)
             elif kind == "probe":
-                self.btn_resolve_one.setEnabled(has_model and not busy)
-                self.btn_refine_crisp.setEnabled(has_model and not busy)
+                self.btn_resolve_one.setEnabled(has_model and not blocked)
+                self.btn_refine_crisp.setEnabled(has_model and not blocked)
                 self.btn_send_img.setEnabled(True)
                 self.btn_send_vid.setEnabled(True)
                 self.btn_erase.setEnabled(False)
@@ -909,17 +911,17 @@ class ModelViewerTab(BaseWorkspaceTab):
                 entry: HeadDictionaryEntry | None = info.get("entry")
                 scale_val = float(info.get("scale", 1.0))
                 has_prompt = bool(self._item_prompt(info))
-                self.btn_resolve_one.setEnabled(has_model and not busy and has_prompt)
-                self.btn_refine_crisp.setEnabled(has_model and not busy and has_prompt)
+                self.btn_resolve_one.setEnabled(has_model and not blocked and has_prompt)
+                self.btn_refine_crisp.setEnabled(has_model and not blocked and has_prompt)
                 self.btn_send_img.setEnabled(has_prompt)
                 self.btn_send_vid.setEnabled(has_prompt)
-                self.btn_erase.setEnabled(not busy and entry is not None and bool(entry.axes))
+                self.btn_erase.setEnabled(not blocked and entry is not None and bool(entry.axes))
                 can_fade = scale_val > 0.25
                 can_restore = scale_val < 0.99
                 self.btn_fade_head.setVisible(can_fade)
-                self.btn_fade_head.setEnabled(not busy and can_fade)
+                self.btn_fade_head.setEnabled(not blocked and can_fade)
                 self.btn_restore_head.setVisible(can_restore)
-                self.btn_restore_head.setEnabled(not busy and can_restore)
+                self.btn_restore_head.setEnabled(not blocked and can_restore)
             else:
                 for b in (
                     self.btn_resolve_one,
@@ -941,12 +943,12 @@ class ModelViewerTab(BaseWorkspaceTab):
                 aw["btn_raw"].setEnabled(False)
                 aw["btn_words"].setEnabled(False)
         else:
-            self.btn_dict_shrink_head.setEnabled(not busy)
+            self.btn_dict_shrink_head.setEnabled(not blocked)
             for ai, aw in enumerate(self._dict_axis_widgets):
                 if ai < len(dict_entry.axes):
                     ax = dict_entry.axes[ai]
-                    aw["btn_raw"].setEnabled(not busy)
-                    aw["btn_words"].setEnabled(not busy and bool(ax.pos_words))
+                    aw["btn_raw"].setEnabled(not blocked)
+                    aw["btn_words"].setEnabled(not blocked and bool(ax.pos_words))
                 else:
                     aw["btn_raw"].setEnabled(False)
                     aw["btn_words"].setEnabled(False)
@@ -1001,6 +1003,24 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _sync_inspection_controls(self) -> None:
         can_inspect = (not self._busy) and (not self._is_hosted)
+        subview_controls = (
+            self.edit_search,
+            self.combo_heat_mode,
+            self.edit_xray_word,
+            self.edit_xray_base,
+            self.xray_heatmap,
+            self.slider_brush_scale,
+            self.combo_dampen_mode,
+            self.chk_dampen_enabled,
+            self.spin_auto_pct,
+            self.btn_auto_shrink,
+            self.btn_reset_regions,
+            self.list_top_regions,
+            self.combo_dict_mode,
+            self.edit_dict_filter,
+            self.list_dict_heads,
+            self.spin_dict_scale,
+        )
         self.btn_scan.setEnabled(can_inspect)
         self.btn_demo_scan.setEnabled(can_inspect)
         self.btn_search.setEnabled(can_inspect)
@@ -1011,6 +1031,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.btn_resolve_visible.setEnabled(can_inspect and self._atlas is not None)
         self.btn_probe.setEnabled(can_inspect)
         self.chk_auto_resolve.setEnabled(can_inspect)
+        for ctrl in subview_controls:
+            ctrl.setEnabled(can_inspect)
 
         if self._is_hosted:
             tip = self._HOSTED_INSPECT_TOOLTIP
@@ -1022,6 +1044,8 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.btn_resolve_visible.setToolTip(tip)
             self.btn_probe.setToolTip(tip)
             self.chk_auto_resolve.setToolTip(tip)
+            for ctrl in subview_controls:
+                ctrl.setToolTip(tip)
         else:
             self.btn_scan.setToolTip("Encode concept embeddings & measure denoiser weights for the loaded model")
             self.btn_demo_scan.setToolTip("Encode concept embeddings & measure denoiser weights for the loaded model")
@@ -1037,28 +1061,21 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.chk_auto_resolve.setToolTip(
                 "When enabled (and GPU headroom is healthy), automatically resolves visible heatmap nodes into 3D cards after orbiting"
             )
+            for ctrl in subview_controls:
+                ctrl.setToolTip("")
+            self.spin_dict_scale.setToolTip(
+                "Target attention-head scale applied when clicking Shrink Head (0.00 = muted, 1.00 = full)"
+            )
 
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
         self.canvas.set_generating(busy)
-        self.edit_search.setEnabled(not busy)
-        self.combo_heat_mode.setEnabled(not busy)
-        self.xray_heatmap.setEnabled(not busy)
-        self.slider_brush_scale.setEnabled(not busy)
-        self.combo_dampen_mode.setEnabled(not busy)
-        self.chk_dampen_enabled.setEnabled(not busy)
-        self.spin_auto_pct.setEnabled(not busy)
-        self.btn_auto_shrink.setEnabled(not busy)
-        self.btn_reset_regions.setEnabled(not busy)
-        self.list_top_regions.setEnabled(not busy)
-        self.combo_dict_mode.setEnabled(not busy)
-        self.spin_dict_scale.setEnabled(not busy)
         self._sync_inspection_controls()
         self._sync_action_button_states()
 
     def trigger_primary_action(self) -> bool:
         """Dispatch Ctrl+Enter to the primary action of the active Model Viewer sub-view."""
-        if self._busy:
+        if self._busy or self._is_hosted:
             return True
         idx = self.subview_stack.currentIndex()
         if idx == 1:
@@ -1151,9 +1168,22 @@ class ModelViewerTab(BaseWorkspaceTab):
             )
             _, top = atlas.compute_heatmap(None, mode="weights")
             self._populate_matches(top, "Hottest Concepts by Weight Energy")
-            self.btn_resolve_visible.setEnabled(not self._busy)
-            if self.chk_auto_resolve.isChecked() and not self._busy:
+            self.btn_resolve_visible.setEnabled((not self._busy) and (not self._is_hosted))
+            if self.chk_auto_resolve.isChecked() and not self._busy and not self._is_hosted:
                 self._request_resolve_visible(limit=4, is_background=True)
+        self._sync_demo_state()
+
+    def on_scan_3d_error(self, reason: str = "") -> None:
+        """Replace stuck scanning status copy with an actionable failure label."""
+        if self._is_hosted:
+            self.lbl_atlas_stats.setText("Hosted model — local model required (Get Models)")
+            return
+        detail = str(reason or "").strip()
+        if detail and detail.lower() != "3d model scan failed":
+            self.lbl_atlas_stats.setText(f"3D scan failed ({detail[:48]}) — click Scan Model to retry.")
+        else:
+            self.lbl_atlas_stats.setText("3D scan failed — click Scan Model to retry.")
+        self._sync_inspection_controls()
         self._sync_demo_state()
 
     def set_heatmap_results(
@@ -1307,14 +1337,14 @@ class ModelViewerTab(BaseWorkspaceTab):
         return True
 
     def _on_search_submit(self) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         q = self.edit_search.text().strip()
         mode = str(self.combo_heat_mode.currentData() or "combined")
         self.search_heatmap_requested.emit(q, mode)
 
     def _on_heat_mode_changed(self) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         if self._atlas is None:
             return
@@ -1595,26 +1625,31 @@ class ModelViewerTab(BaseWorkspaceTab):
             return
         self.canvas.focus_word(str(word))
 
+    def on_snippets_cleared(self, count: int, error: str = "") -> None:
+        self.btn_clear_snips.setEnabled(True)
+        if error:
+            self._show_preview_image(None, "Demo Preview" if self._is_active_3d_mode_demo() else "No Preview")
+            self.toast_requested.emit(f"Failed to clear cached 3D image snippets: {error}")
+        else:
+            self._show_preview_image(None, "Demo Preview" if self._is_active_3d_mode_demo() else "Cleared")
+            self.toast_requested.emit(f"Cleared {count} cached 3D image snippets")
+
     def _on_clear_model_snippets(self) -> None:
         mid = str(getattr(self.engine, "model_id", "") or "")
         self.btn_clear_snips.setEnabled(False)
         self.canvas.clear_snippets()
         self._show_preview_image(None, "Clearing…")
 
-        def _on_cleared(n: int) -> None:
-            self._show_preview_image(None, "Demo Preview" if self._is_active_3d_mode_demo() else "Cleared")
-            self.toast_requested.emit(f"Cleared {n} cached 3D image snippets")
-
-        def _on_error(exc: Exception) -> None:
-            self.toast_requested.emit(f"Failed to clear cached 3D image snippets: {exc}")
+        if self.receivers(SIGNAL("clear_snippets_requested(QString)")) > 0:
+            self.clear_snippets_requested.emit(mid)
+            return
 
         get_shared_ui_task_runner().submit(
             lambda: clear_snippet_cache(mid if mid else None),
             owner=self,
             key="clear_snippets",
-            on_success=_on_cleared,
-            on_error=_on_error,
-            on_finally=lambda: self.btn_clear_snips.setEnabled(True),
+            on_success=lambda n: self.on_snippets_cleared(n),
+            on_error=lambda exc: self.on_snippets_cleared(0, str(exc)),
         )
 
     # ------------------------------------------------------------------
@@ -1622,7 +1657,7 @@ class ModelViewerTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def _on_scan_xray_clicked(self) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         word = self.edit_xray_word.text().strip()
         if not word:
@@ -1637,7 +1672,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.xray_heatmap.set_brush_scale(scale)
 
     def _on_heatmap_cell_sculpted(self, layer_idx: int, head_idx: int, scale: float) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         if scale >= 0.999:
             self.restore_head_requested.emit(layer_idx, head_idx)
@@ -1650,14 +1685,14 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.sculpt_heads_requested.emit(list(updates))
 
     def _on_dampen_settings_changed(self) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         mode = str(self.combo_dampen_mode.currentData() or "neighbors")
         enabled = bool(self.chk_dampen_enabled.isChecked())
         self.dampen_settings_changed.emit(mode, enabled)
 
     def _on_auto_shrink_clicked(self) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         if self._xray_res is None:
             self.toast_requested.emit("Run Scan X-Ray first to find hot concept heads")
@@ -1667,7 +1702,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.auto_shrink_requested.emit(self._xray_res, pct, target)
 
     def _on_reset_regions_clicked(self) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         self.reset_regions_requested.emit()
 
@@ -1694,7 +1729,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.list_top_regions.addItem(item)
 
     def _on_top_region_clicked(self, item: QListWidgetItem) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         data = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(data, tuple):
@@ -1708,7 +1743,7 @@ class ModelViewerTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def _on_decode_dict_clicked(self) -> None:
-        if self._busy:
+        if self._busy or self._is_hosted:
             return
         mode = str(self.combo_dict_mode.currentData() or "concept_atlas")
         self.decode_dictionary_requested.emit(mode)
@@ -1749,8 +1784,8 @@ class ModelViewerTab(BaseWorkspaceTab):
             return
         entry = self._filtered_dict_entries[row]
         self._selected_dict_entry = entry
-        sc = self.engine.sculptor
-        cur_scale = float(sc.head_scales.get((entry.layer_idx, entry.head_idx), 1.0))
+        head_scales = self._sculptor_head_scales()
+        cur_scale = float(head_scales.get((entry.layer_idx, entry.head_idx), 1.0))
         self.lbl_dict_selected.setText(
             f"<b>{entry.layer_name} · H{entry.head_idx}</b>  (energy {entry.total_energy:.2f}, scale {cur_scale:.2f})"
         )
@@ -1770,7 +1805,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_dict_carve_axis(self, axis_idx: int) -> None:
         entry = self._selected_dict_entry
-        if entry is None or axis_idx >= len(entry.axes) or self._busy:
+        if entry is None or axis_idx >= len(entry.axes) or self._busy or self._is_hosted:
             return
         ax = entry.axes[axis_idx]
         top_words = ", ".join(w for w, _ in ax.pos_words[:3])
@@ -1779,7 +1814,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_dict_carve_words(self, axis_idx: int) -> None:
         entry = self._selected_dict_entry
-        if entry is None or axis_idx >= len(entry.axes) or self._busy:
+        if entry is None or axis_idx >= len(entry.axes) or self._busy or self._is_hosted:
             return
         ax = entry.axes[axis_idx]
         words = ", ".join(w for w, _ in ax.pos_words[:3])
@@ -1788,7 +1823,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_dict_shrink_head_clicked(self) -> None:
         entry = self._selected_dict_entry
-        if entry is None or self._busy:
+        if entry is None or self._busy or self._is_hosted:
             return
         target = float(self.spin_dict_scale.value())
         self.shrink_head_requested.emit(entry.layer_idx, entry.head_idx, target)

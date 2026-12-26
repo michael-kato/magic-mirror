@@ -265,8 +265,8 @@ class SculptTab(BaseWorkspaceTab):
     def _update_model_guard_state(self) -> None:
         hosted = self._is_hosted_active()
         loaded = self._has_loaded_model()
-        can_use = (not self._busy) and (not hosted)
-        for b in (
+        can_use = (not self._busy) and (not hosted) and loaded
+        gated_controls = (
             self.btn_add,
             self.btn_remove_rule,
             self.btn_clear_rules,
@@ -276,26 +276,28 @@ class SculptTab(BaseWorkspaceTab):
             self.btn_load,
             self.btn_compare,
             self.slider_scale,
-        ):
+        )
+        for b in gated_controls:
             b.setEnabled(can_use)
 
         if hosted:
             tip = self._HOSTED_SCULPT_TOOLTIP
-            for b in (self.btn_add, self.btn_rebuild, self.btn_load, self.btn_save, self.btn_compare):
+            for b in gated_controls:
                 b.setToolTip(tip)
         elif loaded:
             self.btn_add.setToolTip("Add a suppression rule and rebuild the Negative LoRA")
+            self.btn_remove_rule.setToolTip("Remove the selected suppression rule")
+            self.btn_clear_rules.setToolTip("Clear all suppression rules")
+            self.btn_reset_heads.setToolTip("Reset all dampened attention heads to 100%")
             self.btn_rebuild.setToolTip("Rebuild the closed-form Negative LoRA for the active model")
             self.btn_load.setToolTip("Load a saved .safetensors Negative LoRA into the active model")
             self.btn_save.setToolTip("Save the active Negative LoRA to a .safetensors file")
             self.btn_compare.setToolTip("Compare Original vs Sculpted side-by-side in the Image tab")
+            self.slider_scale.setToolTip("Adjust global Negative LoRA erase strength")
         else:
-            tip = "Load a model from the Image or Video tab first before building or applying a Negative LoRA."
-            self.btn_add.setToolTip(tip)
-            self.btn_rebuild.setToolTip(tip)
-            self.btn_load.setToolTip(tip)
-            self.btn_save.setToolTip("")
-            self.btn_compare.setToolTip("")
+            tip = "Load a model from the Image or Video tab first (local model required) before sculpting or applying a Negative LoRA."
+            for b in gated_controls:
+                b.setToolTip(tip)
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         self._is_hosted = is_hosted_status(status)
@@ -308,13 +310,19 @@ class SculptTab(BaseWorkspaceTab):
     def _sculptor_snapshot(self) -> dict[str, Any]:
         sc = getattr(self.engine, "sculptor", None)
         if sc is None:
-            return {"rules": [], "head_scales": {}, "global_lora_scale": 1.0}
+            return {"rules": [], "head_scales": {}, "global_lora_scale": 1.0, "num_lora_modules": 0}
         if isinstance(sc, NegativeLoRASculptor):
             return sc.get_snapshot()
+        lora_weights = getattr(sc, "lora_weights", None)
         return {
             "rules": list(getattr(sc, "rules", []) or []),
             "head_scales": dict(getattr(sc, "head_scales", {}) or {}),
             "global_lora_scale": float(getattr(sc, "global_lora_scale", 1.0)),
+            "num_lora_modules": (
+                len(lora_weights)
+                if isinstance(lora_weights, Mapping)
+                else int(getattr(sc, "num_lora_modules", 0) or 0)
+            ),
         }
 
     def refresh_view(self) -> None:
@@ -421,10 +429,10 @@ class SculptTab(BaseWorkspaceTab):
         self.global_scale_changed.emit(val / 100.0)
 
     def _has_exportable_sculpt(self) -> bool:
-        sc = getattr(self.engine, "sculptor", None)
-        if sc is None:
+        if getattr(self.engine, "sculptor", None) is None:
             return False
-        rules = getattr(sc, "rules", None) or []
+        snap = self._sculptor_snapshot()
+        rules = snap.get("rules") or []
         has_active_rules = any(
             getattr(r, "enabled", True)
             and (str(getattr(r, "erase", "") or "").strip() or getattr(r, "axis_vector", None) is not None)
@@ -432,10 +440,9 @@ class SculptTab(BaseWorkspaceTab):
         )
         if has_active_rules:
             return True
-        lora_weights = getattr(sc, "lora_weights", None)
-        if isinstance(lora_weights, Mapping) and bool(lora_weights):
+        if int(snap.get("num_lora_modules", 0) or 0) > 0:
             return True
-        head_scales = getattr(sc, "head_scales", None)
+        head_scales = snap.get("head_scales")
         if isinstance(head_scales, Mapping) and any(float(s) < 0.999 for s in head_scales.values()):
             return True
         return False
