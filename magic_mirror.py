@@ -143,6 +143,7 @@ class MagicMirrorWindow(QMainWindow):
     sig_export_video = Signal(str, int, str, int)
     sig_generate_comic = Signal(object)
     sig_probe_activations = Signal()
+    sig_probe_activations_cached = Signal(bool)
     sig_telemetry = Signal(object)       # ResourceSnapshot from background poller
     sig_guard_abort = Signal(str, object)  # (reason, ResourceSnapshot)
     sig_ui_exception = Signal(str, str)    # (exc_type, sanitized_message)
@@ -213,6 +214,7 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_export_video.connect(self._worker.export_video)
         self.sig_generate_comic.connect(self._worker.generate_comic)
         self.sig_probe_activations.connect(self._worker.probe_activations)
+        self.sig_probe_activations_cached.connect(self._worker.probe_activations)
 
         self._worker.status_msg.connect(self._set_status_text)
         self._worker.model_loaded.connect(self._on_model_loaded)
@@ -434,6 +436,7 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.send_frame_to_image_requested.connect(self._handoff_video_frame_to_image)
         self.video_tab.compare_prompt_requested.connect(self._handoff_comic_compare_in_image)
         self.video_tab.probe_model_requested.connect(self._start_probe_activations)
+        self.video_tab.auto_probe_model_requested.connect(self._run_background_auto_probe)
         self.video_tab.toast_requested.connect(self._show_toast)
 
         # Comic & Character Sheet tab
@@ -1036,16 +1039,26 @@ class MagicMirrorWindow(QMainWindow):
             return False
         return True
 
-    def _run_background_auto_scan(self) -> None:
-        pipe = getattr(self.engine, "pipe", None)
-        if self._busy or pipe is None:
-            return
+    def _pipe_supports_local_inspection(self, pipe: Any) -> bool:
+        if pipe is None:
+            return False
         can_inspect, _reason = resolve_weight_inspection_capability(
             getattr(self.engine, "capabilities", None),
             pipe=pipe,
             model_id=str(getattr(self.engine, "model_id", "") or ""),
         )
-        if not can_inspect:
+        return can_inspect
+
+    def _run_background_auto_probe(self) -> None:
+        if self._busy or not self._pipe_supports_local_inspection(getattr(self.engine, "pipe", None)):
+            return
+        if not self._preflight_or_notify(PreflightAction.SCAN_3D, is_background=True):
+            return
+        self._set_busy(True)
+        self.sig_probe_activations_cached.emit(True)
+
+    def _run_background_auto_scan(self) -> None:
+        if self._busy or not self._pipe_supports_local_inspection(getattr(self.engine, "pipe", None)):
             return
         if self._preflight_or_notify(PreflightAction.SCAN_3D, is_background=True):
             self._set_busy(True)
@@ -1416,6 +1429,12 @@ class MagicMirrorWindow(QMainWindow):
         self._refresh_hw_pill(status)
         for spec in self._tab_specs:
             spec.widget.on_model_loaded(status)
+        if (
+            bool((status.get("capabilities") or {}).get("is_video"))
+            and self.video_tab.auto_weight_prompt_enabled()
+            and self._pending_post_load_cb in (None, self._run_background_auto_scan)
+        ):
+            self._pending_post_load_cb = self._run_background_auto_probe
         self.sculpt_tab.refresh_view()
         report = status.get("compression_report")
         if report is not None and hasattr(report, "summary"):

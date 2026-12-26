@@ -35,7 +35,7 @@ from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
 from native_runtime.cpu_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
-from prompt_probe import get_family_presets
+from prompt_probe import compose_motion_preset_prompt, extract_best_positive_prompt, get_family_presets
 
 from .common import (
     TILE_ACTION_COMPARE,
@@ -73,6 +73,7 @@ class VideoGenTab(BaseWorkspaceTab):
     send_frame_to_image_requested = Signal(object, str)          # (PIL.Image, label)
     compare_prompt_requested = Signal(str)                       # prompt text
     probe_model_requested = Signal()
+    auto_probe_model_requested = Signal()
     toast_requested = Signal(str)
 
     _ALL_RESOLUTIONS: tuple[tuple[int, int], ...] = (
@@ -114,6 +115,10 @@ class VideoGenTab(BaseWorkspaceTab):
         self._settings_store: AppSettingsStore = resolved_store
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
+        self._last_auto_prompt: str = ""
+        self._last_probe_report: Any = None
+        self._last_loaded_model_id: str = ""
+        self._active_motion_preset: dict[str, Any] | None = None
         self._cpu_decode_default: bool = False
 
         self._busy = False
@@ -348,6 +353,14 @@ class VideoGenTab(BaseWorkspaceTab):
             "Show a mid-step positive-pass preview halfway through each CFG step. "
             "Disabled by default: enabling ½-step previews disables batched CFG and doubles GGUF weight dequantization."
         )
+        self.chk_auto_weight_prompt = QCheckBox("Auto Weight Prompt")
+        self.chk_auto_weight_prompt.setAccessibleName("Auto-pull best positive prompt from model weights")
+        self.chk_auto_weight_prompt.setChecked(True)
+        self.chk_auto_weight_prompt.setToolTip(
+            "Automatically pull the highest-activating positive prompt from the loaded model's cross-attention weights "
+            "(same analysis as Model Insights) when a video model is loaded, probed, or a motion preset is applied."
+        )
+        self.chk_auto_weight_prompt.toggled.connect(self._on_auto_weight_prompt_toggled)
 
         vrow.addWidget(lbl_fr)
         vrow.addWidget(self.spin_frames)
@@ -360,6 +373,7 @@ class VideoGenTab(BaseWorkspaceTab):
         vrow.addWidget(lbl_cfg)
         vrow.addWidget(self.spin_cfg)
         vrow.addWidget(self.chk_half_step)
+        vrow.addWidget(self.chk_auto_weight_prompt)
         vrow.addStretch(1)
         p_outer.addLayout(vrow)
 
@@ -567,6 +581,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps,
             self.spin_cfg,
             self.chk_half_step,
+            self.chk_auto_weight_prompt,
             self.btn_pick_i2v,
             self.btn_grab_img,
             self.btn_clear_i2v,
@@ -733,6 +748,10 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Gate unsupported video controls, hosted capability state, and CPU or GPU defaults."""
+        model_id = str(status.get("model_id") or "")
+        if model_id != self._last_loaded_model_id:
+            self._last_loaded_model_id = model_id
+            self._last_probe_report = None
         caps = status.get("capabilities") or {}
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
         is_video = bool(caps.get("is_video", True)) or is_builtin
@@ -753,6 +772,9 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:
         """Reset video and hosted capability locks back to idle defaults."""
+        self._last_loaded_model_id = ""
+        self._last_probe_report = None
+        self._active_motion_preset = None
         self._is_hosted = False
         self._set_video_capabilities(is_video=True, supports_image=True)
         self._sync_hosted_capability_state()
@@ -877,6 +899,7 @@ class VideoGenTab(BaseWorkspaceTab):
         return any(p["id"] == data for p in CATALOG_MODEL_PRESETS)
 
     def set_prompt(self, text: str) -> None:
+        self._active_motion_preset = None
         self.edit_prompt.setText(text)
         self.edit_prompt.setFocus()
 
@@ -1128,20 +1151,75 @@ class VideoGenTab(BaseWorkspaceTab):
             self._last_auto_neg = str(txt)
             self.toast_requested.emit(f"Applied negative preset: {self.combo_neg_preset.currentText()}")
 
+    def auto_weight_prompt_enabled(self) -> bool:
+        return bool(self.chk_auto_weight_prompt.isChecked())
+
+    def _can_probe_loaded_model(self) -> bool:
+        return bool(
+            getattr(self.engine, "pipe", None) is not None
+            and getattr(self.insights_drawer, "_supports_weight_inspection", False)
+            and not self._busy
+        )
+
+    def _apply_weight_prompt_from_report(self, report: Any, *, force: bool = False) -> bool:
+        best_prompt = extract_best_positive_prompt(report)
+        if not best_prompt:
+            return False
+        cur = self.edit_prompt.text().strip()
+        if not force and cur and cur != self._last_auto_prompt:
+            return False
+        target = best_prompt
+        if self._active_motion_preset is not None:
+            target = compose_motion_preset_prompt(self._active_motion_preset, report, use_weight_prompt=True)
+        self.edit_prompt.setText(target)
+        self._last_auto_prompt = target
+        return True
+
+    def _pull_best_weight_prompt(self) -> None:
+        if self._last_probe_report is not None:
+            if self._apply_weight_prompt_from_report(self._last_probe_report, force=True):
+                self.toast_requested.emit("Pulled best positive prompt from model weights")
+            else:
+                self.toast_requested.emit("No positive prompt phrases found in probe report")
+            return
+        if self._can_probe_loaded_model():
+            self._last_auto_prompt = self.edit_prompt.text().strip()
+            self.probe_model_requested.emit()
+            self.toast_requested.emit("Probing model weights for best positive prompt…")
+        else:
+            self.toast_requested.emit("Load a local video model first to pull the best prompt from its weights")
+
+    def _on_auto_weight_prompt_toggled(self, checked: bool) -> None:
+        if not checked:
+            return
+        if self._last_probe_report is not None:
+            if self._apply_weight_prompt_from_report(self._last_probe_report, force=False):
+                self.toast_requested.emit("Auto-pulled best positive prompt from model weights")
+        elif self._can_probe_loaded_model():
+            self.auto_probe_model_requested.emit()
+
     def _show_motion_presets_menu(self) -> None:
         mid = self.selected_model_id()
         family = str((self._preset_by_id.get(mid) or {}).get("family", ModelFamily.WAN))
         fam_presets = get_family_presets(family)
         m_list = fam_presets.get("motion_presets") or get_family_presets(ModelFamily.WAN)["motion_presets"]
         menu = QMenu(self)
+        menu.addAction("⚡ Pull Best Prompt from Model Weights", self._pull_best_weight_prompt)
+        groups = {"Human Motion": [], "Idle & Camera": []}
         for label, cfg in m_list:
-            act = menu.addAction(label)
-            act.triggered.connect(lambda _c=False, name=label, c=cfg: self._apply_motion_preset(name, c))
+            group = "Human Motion" if cfg.get("group") == "Human Motion" else "Idle & Camera"
+            groups[group].append((label, cfg))
+        for group, items in groups.items():
+            if not items:
+                continue
+            menu.addSection(group)
+            for label, cfg in items:
+                act = menu.addAction(label)
+                act.triggered.connect(lambda _c=False, name=label, c=cfg: self._apply_motion_preset(name, c))
         menu.exec(self.btn_motion_presets.mapToGlobal(self.btn_motion_presets.rect().bottomLeft()))
 
     def _apply_motion_preset(self, name: str, cfg: dict[str, Any]) -> None:
-        if cfg.get("prompt"):
-            self.edit_prompt.setText(str(cfg["prompt"]))
+        self._active_motion_preset = dict(cfg)
         if cfg.get("negative"):
             self.edit_neg.setText(str(cfg["negative"]))
             self._last_auto_neg = str(cfg["negative"])
@@ -1153,7 +1231,22 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps.setValue(int(cfg["steps"]))
         if "cfg" in cfg:
             self.spin_cfg.setValue(float(cfg["cfg"]))
-        self.toast_requested.emit(f"Motion preset: {name.split('(')[0].strip()}")
+        short_name = name.split("(")[0].strip()
+        auto = self.auto_weight_prompt_enabled()
+        prompt_txt = (
+            compose_motion_preset_prompt(cfg, self._last_probe_report, use_weight_prompt=True)
+            if auto else str(cfg.get("prompt") or "")
+        )
+        if prompt_txt:
+            self.edit_prompt.setText(prompt_txt)
+            self._last_auto_prompt = prompt_txt
+        if auto and extract_best_positive_prompt(self._last_probe_report):
+            self.toast_requested.emit(f"Motion preset: {short_name} (+ model weight prompt)")
+        elif auto and self._can_probe_loaded_model():
+            self.auto_probe_model_requested.emit()
+            self.toast_requested.emit(f"Motion preset: {short_name} — probing model weights…")
+        else:
+            self.toast_requested.emit(f"Motion preset: {short_name}")
 
     def _on_browse_model(self) -> None:
         models_dir = Path.home() / "models"
@@ -1329,7 +1422,10 @@ class VideoGenTab(BaseWorkspaceTab):
             self.workspace_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
 
     def set_probe_report(self, report: Any) -> None:
+        self._last_probe_report = report
         self.insights_drawer.set_probe_report(report)
+        if self.auto_weight_prompt_enabled() and self._apply_weight_prompt_from_report(report, force=False):
+            self.toast_requested.emit("Auto-pulled best positive prompt from model weights")
 
     def _on_apply_insight_negative(self, neg_text: str) -> None:
         self.set_negative_prompt(neg_text)

@@ -522,7 +522,8 @@ class MirrorWorker(QObject):
             self.busy_done.emit()
 
     @Slot()
-    def probe_activations(self) -> None:
+    @Slot(bool)
+    def probe_activations(self, use_cache: bool = False) -> None:
         try:
             pipe = self._require_local_pipe("Prompt Activation Probe")
             st = self.engine.get_status()
@@ -530,7 +531,7 @@ class MirrorWorker(QObject):
                 pipe,
                 model_id=str(st.get("model_id") or ""),
                 family=str(st.get("family") or ModelFamily.CUSTOM),
-                use_cache=False,
+                use_cache=bool(use_cache),
                 status_cb=lambda m: self.status_msg.emit(m),
                 device=self.engine.device,
             )
