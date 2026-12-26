@@ -14,6 +14,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -856,6 +857,7 @@ class NativeLocalPipelineFacade:
         self.slow_text_encoder = True
         self.scheduler = None
         self._cond_cache: dict[str, torch.Tensor] = {}
+        self._text_embed_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
 
     def ensure_vae_loaded(
         self,
@@ -930,24 +932,86 @@ class NativeLocalPipelineFacade:
     ) -> list[tuple[list[str], list[bool]]]:
         return extract_tokens_batch_from_tokenizer(getattr(self, "tokenizer", None), texts)
 
+    _TEXT_EMBED_CACHE_MAX = 256
+
+    def _get_text_embed_cache(self) -> OrderedDict[str, torch.Tensor]:
+        cache = getattr(self, "_text_embed_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._text_embed_cache = cache
+        return cache
+
+    @torch.inference_mode()
+    def _encode_cosmos_text_embeds_cached(
+        self,
+        texts: list[str],
+        max_batch_size: int = 16,
+    ) -> list[torch.Tensor]:
+        """Batch-encode unpadded Cosmos Image llm_adapter text embeddings with a dedicated bounded CPU cache."""
+        if not texts:
+            return []
+        cache = self._get_text_embed_cache()
+        resolved: dict[str, torch.Tensor] = {}
+        missing: list[str] = []
+        seen_missing: set[str] = set()
+        for t in texts:
+            if t in resolved or t in seen_missing:
+                continue
+            cached = cache.get(t)
+            if cached is not None:
+                cache.move_to_end(t)
+                resolved[t] = cached
+            else:
+                seen_missing.add(t)
+                missing.append(t)
+
+        if missing:
+            chunk_size = max(1, int(max_batch_size))
+            self._move_only("te")
+            hiddens, t5_ids_list = self.text_encoder.encode_cosmos_dual_batch(
+                missing,
+                device=self.device,
+                dtype=self.dtype,
+                max_batch_size=chunk_size,
+            )
+            self.dit.llm_adapter.to(self.device)
+            adapter_buckets: dict[tuple[int, int], list[int]] = {}
+            for idx, (h, t5_ids) in enumerate(zip(hiddens, t5_ids_list, strict=True)):
+                adapter_buckets.setdefault((int(h.shape[0]), len(t5_ids)), []).append(idx)
+
+            encoded_missing: list[torch.Tensor | None] = [None] * len(missing)
+            for (_q_len, _t5_len), idxs in adapter_buckets.items():
+                for start in range(0, len(idxs), chunk_size):
+                    chunk_idxs = idxs[start : start + chunk_size]
+                    h_batch = torch.stack([hiddens[i] for i in chunk_idxs], dim=0).to(
+                        device=self.device, dtype=self.dtype
+                    )
+                    t5_batch = torch.tensor(
+                        [t5_ids_list[i] for i in chunk_idxs],
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    ctx_batch = self.dit.llm_adapter(h_batch, t5_batch).detach().cpu()
+                    for local_i, orig_i in enumerate(chunk_idxs):
+                        encoded_missing[orig_i] = ctx_batch[local_i : local_i + 1].contiguous()
+
+            for t, ctx in zip(missing, encoded_missing, strict=True):
+                assert ctx is not None
+                cache[t] = ctx
+                cache.move_to_end(t)
+                while len(cache) > self._TEXT_EMBED_CACHE_MAX:
+                    cache.popitem(last=False)
+                resolved[t] = ctx
+
+        return [resolved[t] for t in texts]
+
     @torch.inference_mode()
     def encode_text(
         self,
         text: str,
         device: torch.device | str | None = None,
     ) -> tuple[torch.Tensor, list[str], list[bool]]:
-        if getattr(self, "text_encoder", None) is None:
-            raise UnsupportedForensicsCapabilityError(
-                "text_encoding",
-                "NativeLocalPipelineFacade",
-                "NativeLocalPipelineFacade has no text encoder loaded.",
-            )
-        (embeds,) = self.encode_prompt(text, device=device)
-        if embeds.ndim == 2:
-            embeds = embeds.unsqueeze(0)
-        tokens, valid_mask = self.extract_tokens(text)
-        tokens, valid_mask = align_tokens_to_seq_len(tokens, valid_mask, embeds.shape[1])
-        return embeds.detach(), tokens, valid_mask
+        return self.encode_text_batch([text], device=device, max_batch_size=1)[0]
 
     @torch.inference_mode()
     def encode_text_batch(
@@ -956,7 +1020,33 @@ class NativeLocalPipelineFacade:
         device: torch.device | str | None = None,
         max_batch_size: int = 16,
     ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
-        return [self.encode_text(t, device=device) for t in texts]
+        if getattr(self, "text_encoder", None) is None:
+            raise UnsupportedForensicsCapabilityError(
+                "text_encoding",
+                "NativeLocalPipelineFacade",
+                "NativeLocalPipelineFacade has no text encoder loaded.",
+            )
+        if not texts:
+            return []
+
+        if self.is_video_model:
+            ctx_list = self.encode_prompts_cached(texts, max_batch_size=max_batch_size)
+        elif isinstance(self.text_encoder, Qwen3TextEncoder) or hasattr(
+            self.text_encoder, "encode_cosmos_dual_batch"
+        ):
+            ctx_list = self._encode_cosmos_text_embeds_cached(texts, max_batch_size=max_batch_size)
+        else:
+            ctx_list = [self.encode_prompt(t, device=None)[0] for t in texts]
+
+        tok_batch = self.extract_tokens_batch(texts)
+        results: list[tuple[torch.Tensor, list[str], list[bool]]] = []
+        for ctx, (tokens, valid_mask) in zip(ctx_list, tok_batch, strict=True):
+            embeds = ctx.unsqueeze(0) if ctx.ndim == 2 else ctx
+            if device is not None:
+                embeds = embeds.to(device)
+            tokens, valid_mask = align_tokens_to_seq_len(tokens, valid_mask, embeds.shape[1])
+            results.append((embeds.detach(), tokens, valid_mask))
+        return results
 
     @torch.inference_mode()
     def encode_concepts(
@@ -1403,12 +1493,17 @@ class NativeLocalPipelineFacade:
         return ctx
 
     @torch.inference_mode()
-    def encode_prompts_cached(self, texts: list[str]) -> list[torch.Tensor]:
+    def encode_prompts_cached(self, texts: list[str], max_batch_size: int = 32) -> list[torch.Tensor]:
         """Batch-encode uncached prompts on CPU RAM (UMT5-XXL) and return cached tensors in request order."""
         if not texts:
             return []
         if not self.is_video_model:
             return [self.encode_prompt_cached(t) for t in texts]
+
+        cond_cache = getattr(self, "_cond_cache", None)
+        if cond_cache is None:
+            cond_cache = {}
+            self._cond_cache = cond_cache
 
         resolved: dict[str, torch.Tensor] = {}
         missing: list[str] = []
@@ -1416,7 +1511,7 @@ class NativeLocalPipelineFacade:
         for t in texts:
             if t in resolved or t in seen_missing:
                 continue
-            cached = self._cond_cache.get(t)
+            cached = cond_cache.get(t)
             if cached is not None:
                 resolved[t] = cached
             else:
@@ -1424,26 +1519,29 @@ class NativeLocalPipelineFacade:
                 missing.append(t)
 
         if missing:
-            if isinstance(self.text_encoder, UMT5XXLEncoder):
+            if isinstance(self.text_encoder, UMT5XXLEncoder) or hasattr(
+                self.text_encoder, "encode_prompt_batch"
+            ):
                 active_list = self.text_encoder.encode_prompt_batch(
                     missing,
                     max_len=512,
                     device=torch.device("cpu"),
                     dtype=self.dtype,
+                    max_batch_size=max(1, int(max_batch_size)),
                 )
                 encoded_list: list[torch.Tensor] = []
                 for active in active_list:
-                    ctx = active.unsqueeze(0)
+                    ctx = active.unsqueeze(0) if active.ndim == 2 else active
                     if ctx.shape[1] < 512:
                         ctx = torch.nn.functional.pad(ctx, (0, 0, 0, 512 - ctx.shape[1]))
                     encoded_list.append(ctx.detach().cpu())
             else:
                 encoded_list = [torch.zeros((1, 512, 4096), dtype=self.dtype) for _ in missing]
 
-            if len(self._cond_cache) + len(missing) > 64:
-                self._cond_cache.clear()
+            if len(cond_cache) + len(missing) > 64:
+                cond_cache.clear()
             for t, ctx in zip(missing, encoded_list, strict=True):
-                self._cond_cache[t] = ctx
+                cond_cache[t] = ctx
                 resolved[t] = ctx
 
         return [resolved[t] for t in texts]
@@ -1561,6 +1659,9 @@ class NativeLocalPipelineFacade:
 
     def cleanup(self) -> None:
         self._cond_cache.clear()
+        text_cache = getattr(self, "_text_embed_cache", None)
+        if text_cache is not None:
+            text_cache.clear()
         self.dit = None  # type: ignore[assignment]
         self.transformer = None  # type: ignore[assignment]
         self.unet = None

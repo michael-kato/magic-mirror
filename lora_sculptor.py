@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+from collections import OrderedDict
 from dataclasses import asdict, fields
 from pathlib import Path
 from types import ModuleType
@@ -34,6 +35,20 @@ class NegativeLoRASculptor:
     Attached non-destructively via PyTorch forward hooks so base weights are never corrupted.
     """
 
+    _NEUTRAL_PROMPTS: tuple[str, ...] = (
+        "",
+        "a",
+        "the",
+        "photo",
+        "image",
+        "object",
+        "scene",
+        "background",
+        "light",
+        "texture",
+    )
+    _MAX_EMBED_CACHE_ENTRIES: int = 256
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.rules: list[SuppressionRule] = []
@@ -49,6 +64,13 @@ class NegativeLoRASculptor:
         self._attached_pipe: Any = None
         self._handles: list[Any] = []
         self._layers_cache: list[CrossAttnLayerInfo] = []
+
+        # Per-pipeline prompt embedding and neutral anchor SVD caches (all CPU float32)
+        self._cache_pipe: Any = None
+        self._embed_cache: OrderedDict[str, tuple[torch.Tensor, tuple[bool, ...]]] = OrderedDict()
+        self._base_anchors: torch.Tensor | None = None
+        self._base_q_pres: torch.Tensor | None = None
+        self._base_text_dim: int | None = None
 
     def add_rule(self, rule: SuppressionRule) -> None:
         with self._lock:
@@ -127,13 +149,81 @@ class NegativeLoRASculptor:
                 "num_lora_modules": len(self.lora_weights),
             }
 
+    def _clear_text_cache_locked(self) -> None:
+        self._cache_pipe = None
+        self._embed_cache.clear()
+        self._base_anchors = None
+        self._base_q_pres = None
+        self._base_text_dim = None
+
+    def clear_text_cache(self) -> None:
+        with self._lock:
+            self._clear_text_cache_locked()
+
+    def _ensure_cache_for_pipe_locked(self, pipe: Any) -> None:
+        if self._cache_pipe is not pipe:
+            self._clear_text_cache_locked()
+            self._cache_pipe = pipe
+
+    def _cache_put_locked(self, text: str, emb: torch.Tensor, mask: list[bool] | tuple[bool, ...]) -> tuple[torch.Tensor, tuple[bool, ...]]:
+        emb_cpu = emb.detach().float().cpu()
+        if emb_cpu.ndim == 2:
+            emb_cpu = emb_cpu.unsqueeze(0)
+        entry = (emb_cpu, tuple(bool(ok) for ok in mask))
+        self._embed_cache[text] = entry
+        self._embed_cache.move_to_end(text)
+        while len(self._embed_cache) > self._MAX_EMBED_CACHE_ENTRIES:
+            self._embed_cache.popitem(last=False)
+        return entry
+
+    def _cache_get_locked(self, text: str) -> tuple[torch.Tensor, tuple[bool, ...]] | None:
+        entry = self._embed_cache.get(text)
+        if entry is not None:
+            self._embed_cache.move_to_end(text)
+        return entry
+
+    def _encode_prompts_locked(
+        self,
+        xray_mod: ModuleType,
+        pipe: Any,
+        missing: list[str],
+        device: str,
+    ) -> dict[str, tuple[torch.Tensor, tuple[bool, ...]]]:
+        encoded: dict[str, tuple[torch.Tensor, tuple[bool, ...]]] = {}
+        if not missing:
+            return encoded
+
+        orig_single = getattr(xray_mod, "_ORIGINAL_ENCODE_TEXT_EMBEDDINGS", None)
+        orig_batch = getattr(xray_mod, "_ORIGINAL_ENCODE_TEXT_EMBEDDINGS_BATCH", None)
+        single_patched = orig_single is not None and xray_mod.encode_text_embeddings is not orig_single
+        batch_patched = orig_batch is not None and xray_mod.encode_text_embeddings_batch is not orig_batch
+
+        use_batch = batch_patched or not single_patched
+        if use_batch:
+            try:
+                batch_results = xray_mod.encode_text_embeddings_batch(pipe, missing, device=device)
+                for text, (emb, _tokens, mask) in zip(missing, batch_results, strict=True):
+                    encoded[text] = self._cache_put_locked(text, emb, mask)
+                return encoded
+            except (AttributeError, NotImplementedError, TypeError):
+                pass
+
+        for text in missing:
+            emb, _tokens, mask = xray_mod.encode_text_embeddings(pipe, text, device=device)
+            encoded[text] = self._cache_put_locked(text, emb, mask)
+        return encoded
+
+    def _detach_hooks_locked(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        self._attached_pipe = None
+        self._layers_cache.clear()
+
     def clear_hooks(self) -> None:
         with self._lock:
-            for h in self._handles:
-                h.remove()
-            self._handles.clear()
-            self._attached_pipe = None
-            self._layers_cache.clear()
+            self._detach_hooks_locked()
+            self._clear_text_cache_locked()
 
     def set_head_scale(self, layer_idx: int, head_idx: int, scale: float) -> None:
         # Strictly negative enforcement: clamp to [0.0, 1.0]
@@ -178,51 +268,103 @@ class NegativeLoRASculptor:
 
     def _rebuild_negative_lora_locked(self, pipe: Any, device: str = "cuda") -> dict[str, Any]:
         xray_mod = _xray_module()
+        self._ensure_cache_for_pipe_locked(pipe)
         self.lora_weights.clear()
         active_rules = [r for r in self.rules if r.enabled and (r.erase.strip() or r.axis_vector is not None)]
         if not active_rules:
             self.attach(pipe)
             return {"num_layers": 0, "num_tensors": 0, "active_rules": 0}
 
-        # Build default neutral anchor bank so BOS/EOS and general language stay in the nullspace of ΔW
-        neutral_prompts = ["", "a", "the", "photo", "image", "object", "scene", "background", "light", "texture"]
-        anchor_vecs: list[torch.Tensor] = []
-        text_dim: int | None = None
-        for nprompt in neutral_prompts:
-            emb_n, _, mask_n = xray_mod.encode_text_embeddings(pipe, nprompt, device=device)
-            text_dim = int(emb_n.shape[-1])
-            if nprompt == "":
-                # Include BOS (idx 0) and EOS/pad (idx 1 and last) of empty prompt
-                anchor_vecs.append(emb_n[0, 0:2, :].float().cpu())
-                anchor_vecs.append(emb_n[0, -1:, :].float().cpu())
-            else:
-                idx_n = [i for i, ok in enumerate(mask_n) if ok]
-                if idx_n:
-                    anchor_vecs.append(emb_n[0, idx_n, :].float().cpu())
-                # Also include EOS summary token of neutral prompt
-                eos_i = min(emb_n.shape[1] - 1, (idx_n[-1] + 1) if idx_n else 1)
-                anchor_vecs.append(emb_n[0, eos_i : eos_i + 1, :].float().cpu())
-        base_anchors = torch.cat(anchor_vecs, dim=0)  # [M_anchor, D]
+        # Parse all active rules upfront and collect all unique uncached prompt strings
+        parsed_rules: list[tuple[SuppressionRule, list[str], list[str], str]] = []
+        needed_prompts: list[str] = []
+        need_base_anchors = (
+            self._base_anchors is None
+            or self._base_q_pres is None
+            or self._base_text_dim is None
+        )
+        if need_base_anchors:
+            needed_prompts.extend(self._NEUTRAL_PROMPTS)
 
-        encoded_rules: list[dict[str, Any]] = []
         for rule in active_rules:
             erase_terms = [t.strip() for t in rule.erase.split(",") if t.strip()]
             preserve_terms = [t.strip() for t in rule.preserve.split(",") if t.strip()]
             target_text = rule.target.strip()
+            parsed_rules.append((rule, erase_terms, preserve_terms, target_text))
+            needed_prompts.extend(preserve_terms)
+            if rule.axis_vector is None:
+                if target_text:
+                    needed_prompts.append(target_text)
+                needed_prompts.extend(erase_terms)
 
-            pres_vecs = [base_anchors]
-            for pterm in preserve_terms:
-                emb_p, _, mask_p = xray_mod.encode_text_embeddings(pipe, pterm, device=device)
-                idx_p = [i for i, ok in enumerate(mask_p) if ok]
-                if idx_p:
-                    pres_vecs.append(emb_p[0, idx_p, :].float().cpu())
-                    eos_p = min(emb_p.shape[1] - 1, idx_p[-1] + 1)
-                    pres_vecs.append(emb_p[0, eos_p : eos_p + 1, :].float().cpu())
-            P_mat = torch.cat(pres_vecs, dim=0)  # [N_p, D]
-            # Orthonormal basis Q_pres [D, k_p] spanning preserved + neutral subspace
-            _, s_p, vh_p = torch.linalg.svd(P_mat, full_matrices=False)
-            keep_p = int((s_p > 1e-3 * s_p[0]).sum().item()) or 1
-            Q_pres = vh_p[:keep_p, :].T  # [D, k_p]
+        embeds_by_text: dict[str, tuple[torch.Tensor, tuple[bool, ...]]] = {}
+        missing_prompts: list[str] = []
+        seen_prompts: set[str] = set()
+        for text in needed_prompts:
+            if text in seen_prompts:
+                continue
+            seen_prompts.add(text)
+            cached = self._cache_get_locked(text)
+            if cached is not None:
+                embeds_by_text[text] = cached
+            else:
+                missing_prompts.append(text)
+
+        if missing_prompts:
+            embeds_by_text.update(self._encode_prompts_locked(xray_mod, pipe, missing_prompts, device=device))
+
+        # Build and cache default neutral anchor bank + orthonormal basis once per pipeline
+        if need_base_anchors:
+            anchor_vecs: list[torch.Tensor] = []
+            text_dim: int | None = None
+            for nprompt in self._NEUTRAL_PROMPTS:
+                emb_n, mask_n = embeds_by_text[nprompt]
+                text_dim = int(emb_n.shape[-1])
+                if nprompt == "":
+                    # Include BOS (idx 0) and EOS/pad (idx 1 and last) of empty prompt
+                    anchor_vecs.append(emb_n[0, 0:2, :])
+                    anchor_vecs.append(emb_n[0, -1:, :])
+                else:
+                    idx_n = [i for i, ok in enumerate(mask_n) if ok]
+                    if idx_n:
+                        anchor_vecs.append(emb_n[0, idx_n, :])
+                    # Also include EOS summary token of neutral prompt
+                    eos_i = min(emb_n.shape[1] - 1, (idx_n[-1] + 1) if idx_n else 1)
+                    anchor_vecs.append(emb_n[0, eos_i : eos_i + 1, :])
+            base_anchors = torch.cat(anchor_vecs, dim=0)  # [M_anchor, D]
+            _, s_base, vh_base = torch.linalg.svd(base_anchors, full_matrices=False)
+            keep_base = int((s_base > 1e-3 * s_base[0]).sum().item()) or 1
+            base_q_pres = vh_base[:keep_base, :].T  # [D, k_base]
+            self._base_anchors = base_anchors
+            self._base_q_pres = base_q_pres
+            self._base_text_dim = text_dim
+        else:
+            assert self._base_anchors is not None and self._base_q_pres is not None
+            base_anchors = self._base_anchors
+            base_q_pres = self._base_q_pres
+            text_dim = self._base_text_dim
+
+        encoded_rules: list[dict[str, Any]] = []
+        for rule, erase_terms, preserve_terms, target_text in parsed_rules:
+            if not preserve_terms:
+                Q_pres = base_q_pres
+            else:
+                pres_vecs = [base_anchors]
+                for pterm in preserve_terms:
+                    emb_p, mask_p = embeds_by_text[pterm]
+                    idx_p = [i for i, ok in enumerate(mask_p) if ok]
+                    if idx_p:
+                        pres_vecs.append(emb_p[0, idx_p, :])
+                        eos_p = min(emb_p.shape[1] - 1, idx_p[-1] + 1)
+                        pres_vecs.append(emb_p[0, eos_p : eos_p + 1, :])
+                if len(pres_vecs) == 1:
+                    Q_pres = base_q_pres
+                else:
+                    P_mat = torch.cat(pres_vecs, dim=0)  # [N_p, D]
+                    # Orthonormal basis Q_pres [D, k_p] spanning preserved + neutral subspace
+                    _, s_p, vh_p = torch.linalg.svd(P_mat, full_matrices=False)
+                    keep_p = int((s_p > 1e-3 * s_p[0]).sum().item()) or 1
+                    Q_pres = vh_p[:keep_p, :].T  # [D, k_p]
 
             if rule.axis_vector is not None:
                 raw_ax = torch.tensor(rule.axis_vector, dtype=torch.float32).view(1, -1).cpu()
@@ -246,24 +388,24 @@ class NegativeLoRASculptor:
 
             tgt_vec: torch.Tensor | None = None
             if target_text:
-                emb_t, _, mask_t = xray_mod.encode_text_embeddings(pipe, target_text, device=device)
+                emb_t, mask_t = embeds_by_text[target_text]
                 idx_t = [i for i, ok in enumerate(mask_t) if ok]
                 tgt_vec = (
-                    emb_t[0, idx_t, :].float().cpu().mean(dim=0, keepdim=True)
+                    emb_t[0, idx_t, :].mean(dim=0, keepdim=True)
                     if idx_t
-                    else emb_t[0, 1:2, :].float().cpu()
+                    else emb_t[0, 1:2, :]
                 )  # [1, D]
 
             bad_vecs: list[torch.Tensor] = []
             for term in erase_terms:
-                emb_e, _, mask_e = xray_mod.encode_text_embeddings(pipe, term, device=device)
+                emb_e, mask_e = embeds_by_text[term]
                 idx_e = [i for i, ok in enumerate(mask_e) if ok]
                 if not idx_e:
                     idx_e = [min(1, emb_e.shape[1] - 1)]
-                bad_vecs.append(emb_e[0, idx_e, :].float().cpu())
+                bad_vecs.append(emb_e[0, idx_e, :])
                 # Include EOS summary vector of the erased concept (orthogonalized against neutral EOS)
                 eos_e = min(emb_e.shape[1] - 1, idx_e[-1] + 1)
-                bad_vecs.append(emb_e[0, eos_e : eos_e + 1, :].float().cpu())
+                bad_vecs.append(emb_e[0, eos_e : eos_e + 1, :])
             C_bad = torch.cat(bad_vecs, dim=0)  # [m, D]
 
             # Project C_bad orthogonal to Q_pres so preserved/neutral tokens are completely untouched
@@ -357,7 +499,9 @@ class NegativeLoRASculptor:
         """Attach non-destructive forward hooks for Negative LoRA + Head Dampening when active."""
         xray_mod = _xray_module()
         with self._lock:
-            self.clear_hooks()
+            if pipe is None or (self._cache_pipe is not None and self._cache_pipe is not pipe):
+                self._clear_text_cache_locked()
+            self._detach_hooks_locked()
             if pipe is None:
                 return
             self._attached_pipe = pipe
