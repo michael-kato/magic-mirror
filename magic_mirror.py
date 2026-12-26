@@ -927,7 +927,7 @@ class MagicMirrorWindow(QMainWindow):
     def _on_tab_recovery_requested(self, info: Any, retry_cb: Any) -> None:
         rec = info if isinstance(info, RecoveryInfo) else map_exception_to_recovery(str(info))
         cb = retry_cb if callable(retry_cb) else None
-        if cb is None and rec.category == "model_missing":
+        if cb is None and rec.category in ("model_missing", "hosted_unsupported"):
             cb = lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         self._show_recovery_banner(rec, retry_cb=cb)
 
@@ -1461,7 +1461,7 @@ class MagicMirrorWindow(QMainWindow):
             info = map_exception_to_recovery(err, operation=self._last_operation)
         retry_cb = (
             (lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
-            if info.category == "model_missing"
+            if info.category in ("model_missing", "hosted_unsupported")
             else self._last_retry_cb
         )
         self._show_recovery_banner(info, retry_cb=retry_cb)

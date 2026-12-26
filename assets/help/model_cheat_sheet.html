@@ -1,15 +1,15 @@
 <h2>Model Tuning Cheat Sheet — Resolutions, CFG, CLIP Skip &amp; Skip-Layer Guidance</h2>
 <p class="muted">
-  Tailored to your local architectures (Anima 2B/2.9B DiT, Krea 2 Single-Stream MMDiT, SDXL Illustrious/Pony UNet, and Wan 2.x Video).
+  Tailored to supported local architectures (Anima 2B/2.9B DiT, Krea 2 Single-Stream MMDiT, SDXL Illustrious/Pony UNet, and Wan 2.x Video) plus Built-in NanoFlow CPU, Hosted Cloud Mode, and Model Hub downloads.
   Prioritizes full fine-tuned style fidelity and prompt adherence with zero quality compromises.
 </p>
 
 <table>
   <tr>
     <th style="width:17%">Setting</th>
-    <th style="width:28%">Anima<br><span class="muted">CyberAnima · CakePop · Anima-Gem</span></th>
-    <th style="width:27%">Krea 2<br><span class="muted">Krea2_RealismYogi · Turbo</span></th>
-    <th style="width:28%">SDXL Illustrious<br><span class="muted">prefect_illustrious_v8.fp16</span></th>
+    <th style="width:28%">Anima<br><span class="muted">2B / 2.9B DiT · Qwen3</span></th>
+    <th style="width:27%">Krea 2<br><span class="muted">Single-Stream MMDiT · Turbo</span></th>
+    <th style="width:28%">SDXL Illustrious<br><span class="muted">SDXL UNet · Illustrious / Pony</span></th>
   </tr>
   <tr>
     <td><b>Sweet-Spot Resolutions</b></td>
@@ -96,12 +96,13 @@
   </tr>
 </table>
 
-<h3>CPU Mode &amp; Hosted Cloud</h3>
+<h3>Built-in NanoFlow CPU &amp; Hosted Cloud</h3>
 <ul>
+  <li><b>Built-in NanoFlow CPU:</b> Works out of the box offline on any CPU with zero downloads required — pick it directly in the Image tab model selector for instant local iteration.</li>
   <li><b>Spatial Range:</b> CPU generation runs from <code>64×64</code> up to <code>1024×1024</code> (default <code>512×512</code>) offline with zero downloads.</li>
   <li><b>CPU Presets:</b> Use <b>CPU Fast 256px</b> (<code>Alt+5</code> — 6 steps, <code>256×256</code>) or <b>CPU Crisp 512px</b> (<code>Alt+6</code> — 8 steps, <code>512×512</code>) from the Image tab Presets menu or keyboard.</li>
-  <li><b>Fast CPU Decoding:</b> Lightweight CPU decoding is auto-selected in CPU mode to avoid heavy VAE decode stalls.</li>
-  <li><b>Hosted Cloud:</b> Open <b>Get Models</b> (Model Hub) to switch to free, zero-signup Hosted Cloud models when you want full-resolution outputs without a local GPU.</li>
+  <li><b>Fast CPU Decoding:</b> Lightweight CPU decoding is auto-selected in CPU mode and preserved across workflow presets to avoid heavy VAE decode stalls.</li>
+  <li><b>Hosted Cloud &amp; Model Hub:</b> Switch to free, zero-signup <b>Hosted Cloud Mode</b> models for full-resolution outputs without a local GPU, or open <b>Get Models</b> (<b>Model Hub</b>) to download local checkpoints for offline use.</li>
 </ul>
 
 <h3>Video Models (Wan 2.x &amp; CPU)</h3>

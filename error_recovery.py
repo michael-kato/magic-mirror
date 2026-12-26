@@ -318,7 +318,10 @@ def map_exception_to_recovery(
     ):
         return RecoveryInfo(
             title="Model files not available offline",
-            guidance="Magic Mirror runs offline-only. Select a local checkpoint or cached model folder.",
+            guidance=(
+                "Select a local checkpoint, use Built-in NanoFlow CPU, or connect online "
+                "to use Model Hub (Get Models) and Hosted Cloud models."
+            ),
             category="network_offline",
             retry_label="Retry",
             help_tab=HELP_TAB_CHEAT_SHEET,
