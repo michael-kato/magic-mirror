@@ -96,6 +96,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
             (
                 "Natural Character Walk (25f · 24st · CFG 5.0)",
                 {
+                    "group": "Human Motion",
                     "prompt": (
                         "The character walks forward smoothly with natural arm swing and fluid body weight shift, "
                         "hair and clothes moving gently with each step, stable background, crisp detail."
@@ -110,6 +111,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
             (
                 "Expressive Turn & Gesture (25f · 24st · CFG 5.0)",
                 {
+                    "group": "Human Motion",
                     "prompt": (
                         "The character turns toward the camera with a lively expression, raises one hand in a smooth gesture, "
                         "and shifts weight naturally, crisp linework and lighting, steady framing."
@@ -122,8 +124,114 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
                 },
             ),
             (
+                "Human Jog & Athletic Stride (25f · 24st · CFG 5.0)",
+                {
+                    "group": "Human Motion",
+                    "prompt": (
+                        "The character jogs forward with a slight forward torso lean, rhythmic arm drive and natural footstrike. "
+                        "Hair and clothing bounce naturally with each stride. A steady tracking camera captures crisp detail."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 24,
+                    "cfg": 5.0,
+                    "frames": 25,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Conversational Talking & Hand Gestures (25f · 24st · CFG 5.0)",
+                {
+                    "group": "Human Motion",
+                    "prompt": (
+                        "The character speaks naturally toward the camera with realistic lip and jaw motion, expressive open-hand gestures "
+                        "and gentle head nods. Natural eye contact, subtle shifts in posture and crisp facial detail."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 24,
+                    "cfg": 5.0,
+                    "frames": 25,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Dance Spin & Rhythmic Sway (25f · 24st · CFG 5.0)",
+                {
+                    "group": "Human Motion",
+                    "prompt": (
+                        "The dancer sways the hips and shoulders in rhythm, then turns in a smooth, graceful pirouette. "
+                        "Fabric and hair follow the momentum of the turn. Balanced framing and sharp detail."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 24,
+                    "cfg": 5.0,
+                    "frames": 25,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Reach, Grasp & Object Interaction (25f · 24st · CFG 5.0)",
+                {
+                    "group": "Human Motion",
+                    "prompt": (
+                        "The character reaches forward in a natural sequence from shoulder to elbow to wrist, eyes tracking the hand. "
+                        "The fingers close deliberately around an object and lift it smoothly with realistic weight transfer. Steady camera."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 24,
+                    "cfg": 5.0,
+                    "frames": 25,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Stand Up / Sit Down Weight Shift (25f · 24st · CFG 5.0)",
+                {
+                    "group": "Human Motion",
+                    "prompt": (
+                        "The character stands up and sits down with a grounded shift of weight, leaning the torso to counterbalance. "
+                        "The knees bend smoothly and the body settles into a natural posture. Stable background and crisp anatomy."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 24,
+                    "cfg": 5.0,
+                    "frames": 25,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Athletic Pivot & Follow-Through (25f · 24st · CFG 5.0)",
+                {
+                    "group": "Human Motion",
+                    "prompt": (
+                        "The athlete pivots with quick, precise footwork and crisp torso rotation. The shoulders and arms follow through "
+                        "as the athlete lands in a balanced stance. Crisp 35mm motion clarity."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 24,
+                    "cfg": 5.0,
+                    "frames": 25,
+                    "fps": 24,
+                },
+            ),
+            (
+                "Emotional Reaction — Laugh & Head Tilt (21f · 22st · CFG 5.0)",
+                {
+                    "group": "Human Motion",
+                    "prompt": (
+                        "A genuine smile breaks into a soft laugh. The shoulders lift slightly, the eyes brighten and the head tilts "
+                        "naturally with the rhythm of breathing. Steady medium close-up."
+                    ),
+                    "negative": WAN_MOTION_NEG,
+                    "steps": 22,
+                    "cfg": 5.0,
+                    "frames": 21,
+                    "fps": 24,
+                },
+            ),
+            (
                 "Subtle Breathing & Breeze Idle (21f · 22st · CFG 5.0)",
                 {
+                    "group": "Idle & Camera",
                     "prompt": (
                         "A sharp cinematic close-up video with natural subtle life: gentle breathing, soft eye blinks, "
                         "slight shift in posture, and light breeze moving strands of hair and fabric. "
@@ -139,6 +247,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
             (
                 "Slow Cinematic Push-In (25f · 24st · CFG 5.0)",
                 {
+                    "group": "Idle & Camera",
                     "prompt": (
                         "A cinematic slow dolly-in camera movement smoothly pushing closer toward the subject "
                         "while they subtly shift stance and look around naturally. Smooth parallax in the background, "
@@ -270,6 +379,10 @@ POSITIVE_PROBES_VIDEO: list[tuple[str, str]] = [
     ("cinematic 35mm daylight footage, crisp sharp focus", "quality"),
     ("slow smooth dolly-in camera movement", "camera"),
     ("dynamic athletic pivot with fluid follow-through", "motion"),
+    ("jogging smoothly with natural athletic stride and arm drive", "motion"),
+    ("speaking expressively with natural hand gestures and head nods", "motion"),
+    ("graceful dance sway with fluid weight transfer and flowing fabric", "motion"),
+    ("reaching forward naturally with lifelike shoulder and hand motion", "motion"),
     ("1girl, anime animation, dynamic action pose", "booru"),
 ]
 
@@ -314,6 +427,42 @@ class ModelActivationReport:
 
 
 _PROBE_CACHE: dict[str, ModelActivationReport] = {}
+
+
+def extract_best_positive_prompt(report: ModelActivationReport | None) -> str:
+    if report is None:
+        return ""
+    combo = ", ".join(text.strip() for text in report.recommended_combo if text.strip())
+    if combo:
+        return combo
+    positive = ", ".join(ps.phrase.strip() for ps in report.top_positive[:3] if ps.phrase.strip())
+    if positive:
+        return positive
+    forensic = report.forensics
+    if forensic is None:
+        return ""
+    return forensic.positive_template.strip() or ", ".join(tag for tag, _ in forensic.top_trained_tags[:6])
+
+
+def compose_motion_preset_prompt(
+    preset_cfg: dict[str, Any],
+    report: ModelActivationReport | None = None,
+    *,
+    use_weight_prompt: bool = True,
+) -> str:
+    base = str(preset_cfg.get("prompt") or "").strip()
+    if not use_weight_prompt or report is None:
+        return base
+    weight_best = extract_best_positive_prompt(report).strip()
+    if not weight_best:
+        return base
+    if not base:
+        return weight_best
+    if weight_best.lower() in base.lower():
+        return base
+    if base.endswith((".", "!", "?")):
+        return f"{base} {weight_best}"
+    return f"{base}, {weight_best}"
 
 
 @torch.inference_mode()

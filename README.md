@@ -20,7 +20,7 @@ Live streaming diffusion & **Diffusion Transformer (DiT)** studio, **Wan 2.x** v
 - **Free Zero-Signup Hosted Models & Model Hub (`hosted_backend.py`, `model_hub.py`)**:
   - Instant keyless image generation via Pollinations.ai and AI Horde when no local weights are installed, plus an in-app Model Hub (`tabs/model_hub_dialog.py`) for anonymous downloads.
 - **Offline Pure-PyTorch Local Runtime (`native_runtime/`)**:
-  - Direct `.safetensors` and GGUF (`Q8_0` / `Q4_0` / `F16` / `BF16`) execution for NVIDIA Cosmos-Predict2 Image, Wan 2.1 / Wan 2.2 TI2V-5B, Qwen3-0.6B, UMT5-XXL, TAEW2.1, tiny CPU latent decoding (`tiny_cpu_decode.py`), and LiteCa feature caching.
+  - Direct `.safetensors` and GGUF (`Q8_0` / `Q4_0` / `F16` / `BF16`) execution for NVIDIA Cosmos-Predict2 Image, Wan 2.1 / Wan 2.2 TI2V-5B, Qwen3-0.6B, UMT5-XXL, TAEW2.1, CPU latent decoding (`native_runtime/cpu_decode/`), and LiteCa feature caching.
 - **Universal Live Step Streaming**:
   - Hooks `scheduler.step` + `transformer`/`unet` pre-hook (`with_kwargs=True`), so **every** diffusers pipeline streams live — even ones without `callback_on_step_end`.
   - Computes exact **`x₀` Mental Image** for **Flow-Matching DiTs** ($x_0 = x_t - \sigma_t \cdot v$) as well as classic noise-prediction schedulers, with auto-matched TAESD previews and VRAM-aware CPU offload.
@@ -97,7 +97,7 @@ uv run --no-sync python -m ui_mcp.cli steps.json   # Run a scripted UI click-thr
 - `magic_mirror.py` — Active 5-tab PySide6 desktop studio entry point.
 - `engine.py`, `ext_backend.py`, `hosted_backend.py`, `model_hub.py` — Diffusion orchestration (`CATALOG_MODEL_PRESETS`), live streaming hooks, optional external backend, free zero-signup hosted models (`HOSTED_MODEL_PRESETS`), and anonymous model downloader.
 - `tabs/` — Modular workspace tabs (`image_tab.py`, `video_tab.py`, `comic_tab.py`, `model_viewer_tab.py`, `sculpt_tab.py`), Model Hub dialog, and shared widgets.
-- `native_runtime/` — Offline pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, tiny CPU latent decoding, and text/VAE runtimes.
+- `native_runtime/` — Offline pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, CPU latent decoding, and text/VAE runtimes.
 - `xray.py`, `reverse_lens.py`, `model_atlas.py`, `model_forensics.py`, `prompt_probe.py`, `brain3d.py` — Interpretability, weight forensics, prompt probing (`PROMPT_FAMILY_PRESETS`), and 3D visualization.
 - `ui_mcp/` — Qt-native App UI automation MCP server & CLI (synthetic mouse clicks, typing, screenshots without OS mouse control).
 - `scripts/` — Local discovery benchmarks (`benchmark_discovery.py`).

@@ -7,7 +7,6 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 configure_gpu_env()
 
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -111,14 +110,6 @@ from native_runtime import (
     load_native_local_model,
     run_native_stream,
 )
-from native_runtime.nano_flow import (
-    BUILTIN_MODEL_PRESETS as BUILTIN_MODEL_PRESETS,
-    NANOFLOW_MODEL_ID as NANOFLOW_MODEL_ID,
-    NanoFlowPipelineFacade,
-    is_builtin_model_id,
-    load_builtin_model,
-    run_builtin_stream,
-)
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
 
 # Keep third-party diffusers/transformers loggers & progress bars quiet without mutating root handlers
@@ -146,8 +137,6 @@ def _build_loader_deps() -> LoaderDeps:
         is_native_supported=is_native_supported,
         load_native_local_model=load_native_local_model,
         should_enable_attention_slicing=_should_enable_attention_slicing,
-        is_builtin_model_id=is_builtin_model_id,
-        load_builtin_model=load_builtin_model,
     )
 
 
@@ -160,8 +149,6 @@ def _build_stream_deps() -> StreamDeps:
         run_native_stream=run_native_stream,
         stream_dispatch_request_cls=StreamDispatchRequest,
         spatial_attention_capture_cls=SpatialAttentionCapture,
-        builtin_facade_cls=NanoFlowPipelineFacade,
-        run_builtin_stream=run_builtin_stream,
     )
 
 
@@ -280,97 +267,12 @@ class DiffusionEngine:
         self._cancel_event.clear()
         pipe = getattr(self, "pipe", None)
         if pipe is None:
-            raise RuntimeError("Load a local model or Built-in CPU model first.")
+            raise RuntimeError("Load a local model first.")
         if getattr(pipe, "is_hosted", False):
             raise RuntimeError(
-                "Comic & Sheet requires a local model or Built-in CPU model and cannot run on a remote hosted model. "
+                "Comic & Sheet requires a local model and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
             )
-        if getattr(pipe, "is_builtin", False):
-            from native_runtime.sampler import CancelledError
-
-            panel_prompts = tuple(kw["panel_prompts"])
-            seeds = tuple(kw["seeds"])
-            run_id = str(kw.get("run_id", "comic"))
-            w = max(64, min(1024, (int(kw.get("width", 512)) // 8) * 8))
-            h = max(64, min(1024, (int(kw.get("height", 512)) // 8) * 8))
-            steps = max(1, int(kw.get("steps", 8)))
-            cfg = float(kw.get("cfg", 4.0))
-            neg = str(kw.get("negative_prompt", "") or "")
-            n_panels = len(panel_prompts)
-            total_steps = steps * max(1, n_panels)
-            placeholder = Image.new("RGB", (w, h), (14, 18, 30))
-            panel_pils = [placeholder.copy() for _ in range(n_panels)]
-            self.generating = True
-            try:
-                for p_idx, p_prompt in enumerate(panel_prompts):
-                    if self._cancel_event.is_set():
-                        raise CancelledError("Comic panel run cancelled")
-                    if emit is not None:
-                        emit({
-                            "type": StreamEventType.STATUS,
-                            "message": f"CPU: generating panel {p_idx + 1}/{n_panels} offline…",
-                        })
-                    step_t0 = time.perf_counter()
-
-                    def _on_panel_step(
-                        step_i: int,
-                        _panel_steps: int,
-                        _sigma: float,
-                        _latent: Any,
-                        prev_img: Any,
-                        *,
-                        _p_idx: int = p_idx,
-                    ) -> None:
-                        nonlocal step_t0
-                        if self._cancel_event.is_set():
-                            raise CancelledError("Comic panel run cancelled")
-                        now = time.perf_counter()
-                        step_ms = int((now - step_t0) * 1000)
-                        step_t0 = now
-                        if prev_img is not None:
-                            panel_pils[_p_idx] = prev_img
-                        if emit is not None:
-                            emit({
-                                "type": StreamEventType.STEP,
-                                "run_id": run_id,
-                                "step": _p_idx * steps + step_i,
-                                "total_steps": total_steps,
-                                "stage": "preview",
-                                "decoder": PreviewDecoder.TINY_CPU,
-                                "step_ms": step_ms,
-                                "pil_images": list(panel_pils),
-                            })
-
-                    res = pipe.pipeline.generate(
-                        p_prompt,
-                        negative_prompt=neg,
-                        width=w,
-                        height=h,
-                        steps=steps,
-                        cfg=cfg,
-                        seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
-                        on_step=_on_panel_step,
-                        cancel_event=self._cancel_event,
-                    )
-                    if self._cancel_event.is_set():
-                        raise CancelledError("Comic panel run cancelled")
-                    panel_pils[p_idx] = res.image
-
-                if panel_pils and not self._cancel_event.is_set() and emit is not None:
-                    emit({
-                        "type": StreamEventType.STEP,
-                        "run_id": run_id,
-                        "step": total_steps,
-                        "total_steps": total_steps,
-                        "stage": "final",
-                        "decoder": PreviewDecoder.TINY_CPU,
-                        "step_ms": 0,
-                        "pil_images": panel_pils,
-                    })
-                return panel_pils
-            finally:
-                self.generating = False
 
         if not isinstance(pipe, NativeLocalPipelineFacade):
             # Support non-Anima diffusers pipelines (SDXL, SD 1.5, Flux, etc.) cleanly panel-by-panel

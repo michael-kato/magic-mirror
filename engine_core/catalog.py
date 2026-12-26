@@ -131,6 +131,20 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
         extra={"taesd_id": "madebyollin/taesdxl"},
     ).to_dict(),
     ModelSpec(
+        id="IDKiro/sdxs-512-0.9",
+        name="SDXS-512-0.9 (1-Step CPU UNet)",
+        family=ModelFamily.SD15,
+        arch="UNet",
+        modality="image",
+        input_kind="text",
+        default_steps=1,
+        default_cfg=0.0,
+        default_size=512,
+        default_scheduler="default",
+        description="Ultra-fast 1-step distilled SD UNet with AutoencoderTiny VAE — ideal for CPU generation",
+        extra={"taesd_id": "madebyollin/taesd"},
+    ).to_dict(),
+    ModelSpec(
         id="stabilityai/sd-turbo",
         name="SD-Turbo (UNet)",
         family=ModelFamily.SD15,
@@ -257,7 +271,7 @@ class GenerateRequest:
     fps: int = 16
     is_video: bool = False
     seed: int = -1
-    preview_decoder: str = PreviewDecoder.TAESD  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
+    preview_decoder: str = PreviewDecoder.TAESD  # "taesd" | "latent_rgb" | "vae" | "cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
     scheduler: str = "default"
     variation_mode: str = "seeds"  # "seeds" | "lenses"
