@@ -20,18 +20,17 @@ import numpy as np
 import torch
 from PIL import Image
 
-from backend_contracts import (
-    BackendCapabilities,
-    StreamDispatchRequest,
-    _UNSET,
-    _resolve_stream_dispatch_request,
-    build_backend_capabilities,
-)
+from backend_contracts import BackendCapabilities, build_backend_capabilities
 from device_config import resolve_device_name
 from logging_utils import log_warning, silence_third_party_loggers, suppress_stdio
 from native_runtime.backend import (
     _AsyncFramePresenter,
     classify_local_model,
+)
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
 )
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,

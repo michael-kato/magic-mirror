@@ -16,21 +16,21 @@ import base64
 import io
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
 
 import requests
 from PIL import Image
 
-from backend_contracts import (
-    BackendCapabilities,
-    StreamDispatchRequest,
-    _UNSET,
-    _resolve_stream_dispatch_request,
-    build_backend_capabilities,
-)
+from backend_contracts import BackendCapabilities, build_backend_capabilities
 from logging_utils import log_warning
 from model_schema import ModelSpec
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
+)
 
 HOSTED_MODEL_PREFIX = "hosted:"
 
@@ -270,29 +270,164 @@ def _generate_pollinations_tile(
     return _decode_image_bytes(resp.content, "Pollinations.ai")
 
 
-def _generate_aihorde_tile(
-    prompt: str,
+@dataclass(frozen=True)
+class AiHordeTileRequest:
+    """Immutable request parameters for generating a single tile via AI Horde."""
+
+    prompt: str
+    negative_prompt: str = ""
+    width: int = 512
+    height: int = 512
+    steps: int = 24
+    cfg: float = 7.0
+    seed: int = 0
+    cancel_event: Any = None
+    emit: Callable[[dict[str, Any]], None] | None = None
+    tile_index: int = 0
+    batch_size: int = 1
+    poll_interval_s: float = 2.0
+    max_wait_s: float = 240.0
+
+
+def _resolve_aihorde_tile_request(
+    prompt: str | AiHordeTileRequest,
     *,
-    negative_prompt: str,
-    width: int,
-    height: int,
-    steps: int,
-    cfg: float,
-    seed: int,
+    request: AiHordeTileRequest | None,
+    negative_prompt: Any,
+    width: Any,
+    height: Any,
+    steps: Any,
+    cfg: Any,
+    seed: Any,
     cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None] | None = None,
-    tile_index: int = 0,
-    batch_size: int = 1,
-    poll_interval_s: float = 2.0,
-    max_wait_s: float = 240.0,
+    emit: Any,
+    tile_index: Any,
+    batch_size: Any,
+    poll_interval_s: Any,
+    max_wait_s: Any,
+) -> AiHordeTileRequest:
+    legacy_tail: dict[str, Any] = {
+        "negative_prompt": negative_prompt,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": cfg,
+        "seed": seed,
+        "cancel_event": cancel_event,
+        "emit": emit,
+        "tile_index": tile_index,
+        "batch_size": batch_size,
+        "poll_interval_s": poll_interval_s,
+        "max_wait_s": max_wait_s,
+    }
+    if isinstance(prompt, AiHordeTileRequest):
+        if request is not None:
+            raise TypeError(
+                "_generate_aihorde_tile() received AiHordeTileRequest both positionally and via 'request'"
+            )
+        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both AiHordeTileRequest and legacy tile argument(s): {', '.join(provided)}"
+            )
+        return prompt
+
+    if request is not None:
+        if not isinstance(request, AiHordeTileRequest):
+            raise TypeError(f"request must be an AiHordeTileRequest instance, got {type(request).__name__}")
+        all_legacy = {"prompt": prompt, **legacy_tail}
+        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both 'request' and legacy tile argument(s): {', '.join(provided)}"
+            )
+        return request
+
+    required = {
+        "prompt": prompt,
+        "negative_prompt": negative_prompt,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": cfg,
+        "seed": seed,
+        "cancel_event": cancel_event,
+    }
+    missing = [k for k, v in required.items() if v is _UNSET]
+    if missing:
+        raise TypeError(f"_generate_aihorde_tile() missing required argument(s): {', '.join(missing)}")
+
+    return AiHordeTileRequest(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        cfg=cfg,
+        seed=seed,
+        cancel_event=cancel_event,
+        emit=(None if emit is _UNSET else emit),
+        tile_index=(0 if tile_index is _UNSET else tile_index),
+        batch_size=(1 if batch_size is _UNSET else batch_size),
+        poll_interval_s=(2.0 if poll_interval_s is _UNSET else poll_interval_s),
+        max_wait_s=(240.0 if max_wait_s is _UNSET else max_wait_s),
+    )
+
+
+def _generate_aihorde_tile(
+    prompt: str | AiHordeTileRequest = _UNSET,
+    *,
+    request: AiHordeTileRequest | None = None,
+    negative_prompt: str = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    steps: int = _UNSET,
+    cfg: float = _UNSET,
+    seed: int = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] | None = _UNSET,
+    tile_index: int = _UNSET,
+    batch_size: int = _UNSET,
+    poll_interval_s: float = _UNSET,
+    max_wait_s: float = _UNSET,
 ) -> Image.Image:
+    tile_req = _resolve_aihorde_tile_request(
+        prompt,
+        request=request,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        cfg=cfg,
+        seed=seed,
+        cancel_event=cancel_event,
+        emit=emit,
+        tile_index=tile_index,
+        batch_size=batch_size,
+        poll_interval_s=poll_interval_s,
+        max_wait_s=max_wait_s,
+    )
+    prompt_str = tile_req.prompt
+    negative_prompt = tile_req.negative_prompt
+    width = tile_req.width
+    height = tile_req.height
+    steps = tile_req.steps
+    cfg = tile_req.cfg
+    seed = tile_req.seed
+    cancel_event = tile_req.cancel_event
+    emit = tile_req.emit
+    tile_index = tile_req.tile_index
+    batch_size = tile_req.batch_size
+    poll_interval_s = tile_req.poll_interval_s
+    max_wait_s = tile_req.max_wait_s
+
     # AI Horde anonymous requests allow up to 512-1024px (multiples of 64) and <= 50 steps.
     w = max(256, min(1024, (int(width) // 64) * 64 or 512))
     h = max(256, min(1024, (int(height) // 64) * 64 or 512))
     clamped_steps = max(8, min(50, int(steps or 24)))
     clamped_cfg = max(1.0, min(15.0, float(cfg if cfg > 0 else 7.0)))
 
-    full_prompt = prompt.strip()
+    full_prompt = prompt_str.strip()
     if negative_prompt.strip():
         full_prompt = f"{full_prompt} ### {negative_prompt.strip()}"
 
@@ -452,6 +587,8 @@ def run_hosted_stream(
         request,
         include_input=False,
         include_mask=False,
+        caps_name="_capabilities",
+        labels_name="_labels",
     )
     hosted_facade: HostedPipelineFacade = dispatch.facade
     req = dispatch.req
@@ -496,17 +633,19 @@ def run_hosted_stream(
             )
         elif hosted_facade.provider == "aihorde":
             img = _generate_aihorde_tile(
-                tile_prompt,
-                negative_prompt=str(getattr(req, "negative_prompt", "") or ""),
-                width=width,
-                height=height,
-                steps=int(getattr(req, "steps", 24) or 24),
-                cfg=float(getattr(req, "guidance_scale", 7.0) or 7.0),
-                seed=tile_seed,
-                cancel_event=cancel_event,
-                emit=emit,
-                tile_index=idx,
-                batch_size=batch_size,
+                AiHordeTileRequest(
+                    prompt=tile_prompt,
+                    negative_prompt=str(getattr(req, "negative_prompt", "") or ""),
+                    width=width,
+                    height=height,
+                    steps=int(getattr(req, "steps", 24) or 24),
+                    cfg=float(getattr(req, "guidance_scale", 7.0) or 7.0),
+                    seed=tile_seed,
+                    cancel_event=cancel_event,
+                    emit=emit,
+                    tile_index=idx,
+                    batch_size=batch_size,
+                )
             )
         else:
             raise ValueError(f"Unsupported hosted provider: {hosted_facade.provider}")

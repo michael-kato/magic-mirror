@@ -16,6 +16,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from resource_guard import MemoryWatchdogContext, ResourceGuard, emergency_release_memory
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,  # noqa: F401
+    _resolve_stream_dispatch_request,  # noqa: F401
+)
 
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
 
@@ -61,9 +66,7 @@ class CancelledError(RuntimeError):
     pass
 
 
-from backend_contracts import _UNSET, _UnsetType as _UnsetType
-
-
+from stream_contracts import _UNSET, _UnsetType as _UnsetType
 @dataclass(frozen=True)
 class FlowSamplingConfig:
     """Immutable flow-matching sampling hyperparameters for `sample_flow_streaming`."""
