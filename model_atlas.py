@@ -30,7 +30,7 @@ from reverse_lens import (
     VISUAL_CONCEPT_ATLAS,
     categorize_concept_word,
 )
-from xray import discover_cross_attn_layers, encode_text_embeddings
+from xray import discover_cross_attn_layers, encode_concept_vectors_batch, encode_text_embeddings
 
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 ATLAS_CACHE_DIR = CACHE_ROOT / "atlas"
@@ -130,6 +130,8 @@ class EmbeddingAtlas:
     pca_scales: np.ndarray          # [3]
     word_to_idx: dict[str, int] = field(default_factory=dict)
     custom_cache: dict[str, torch.Tensor] = field(default_factory=dict)
+    raw_embeddings: torch.Tensor | None = None  # [N, D] uncentered float32 CPU for cross-stage reuse
+    energy_bounds: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         self.words = list(self.words)
@@ -154,6 +156,8 @@ class EmbeddingAtlas:
         self.words.append(word.strip())
         self.categories.append(categorize_concept_word(word))
         self.embeddings = torch.cat([self.embeddings, v_u], dim=0)
+        if self.raw_embeddings is not None and self.raw_embeddings.ndim == 2 and self.raw_embeddings.shape[1] == v.shape[1]:
+            self.raw_embeddings = torch.cat([self.raw_embeddings, v], dim=0)
         self.weight_energy = np.concatenate([self.weight_energy, np.array([float(energy)], dtype=np.float32)])
         p = np.array([self.project_vector_global(v_u[0])], dtype=np.float32)
         self.global_coords = np.concatenate([self.global_coords, p], axis=0)
@@ -251,12 +255,39 @@ class EmbeddingAtlas:
 
 
 @torch.inference_mode()
-def _compute_weight_energies(pipe: Any, raw_mat: torch.Tensor) -> np.ndarray:
+def _compute_weight_energies(
+    pipe: Any,
+    raw_mat: torch.Tensor,
+    *,
+    mean_vec: torch.Tensor | None = None,
+    norm_bounds: tuple[float, float] | None = None,
+    return_bounds: bool = False,
+) -> np.ndarray | tuple[np.ndarray, tuple[float, float] | None]:
     """Measure how strongly the denoiser's cross-attention W_K/W_V react to each concept vector."""
     n, d = raw_mat.shape
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float32)
+        return (empty, None) if return_bounds else empty
+
+    # Single-row call without a reference mean has an identically zero self-centered delta;
+    # return neutral fallback immediately without reading denoiser weights.
+    if n == 1 and mean_vec is None:
+        neutral = np.full((n,), 0.5, dtype=np.float32)
+        return (neutral, None) if return_bounds else neutral
+
+    raw_cpu = raw_mat.detach().float().cpu()
+    if mean_vec is not None:
+        ref_mean = mean_vec.detach().float().cpu().reshape(1, -1)
+        if ref_mean.shape[1] != d:
+            neutral = np.full((n,), 0.5, dtype=np.float32)
+            return (neutral, None) if return_bounds else neutral
+    else:
+        ref_mean = raw_cpu.mean(dim=0, keepdim=True)
+
     layers = discover_cross_attn_layers(pipe, text_dim=d)
     if not layers:
-        return np.full((n,), 0.5, dtype=np.float32)
+        neutral = np.full((n,), 0.5, dtype=np.float32)
+        return (neutral, None) if return_bounds else neutral
 
     # Sample up to 8 evenly spaced layers across early/mid/late blocks for fast (<50 ms) scoring
     if len(layers) > 8:
@@ -265,34 +296,85 @@ def _compute_weight_energies(pipe: Any, raw_mat: torch.Tensor) -> np.ndarray:
     else:
         chosen = layers
 
-    mean_vec = raw_mat.mean(dim=0, keepdim=True)
-    delta = (raw_mat - mean_vec).float().cpu()  # [N, D]
+    delta_cpu = (raw_cpu - ref_mean).float()  # [N, D] on CPU float32
     acc = torch.zeros(n, dtype=torch.float32)
     used = 0
+    delta_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+    def _get_delta(dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        if dev.type == "cpu" and dtype == torch.float32:
+            return delta_cpu
+        key = (dev, dtype)
+        cached = delta_cache.get(key)
+        if cached is None:
+            cached = delta_cpu.to(device=dev, dtype=dtype)
+            delta_cache[key] = cached
+        return cached
+
     for layer in chosen:
         if layer.in_features != d:
             continue
-        wk = layer.to_k.weight.detach().float().cpu()
-        wv = layer.to_v.weight.detach().float().cpu()
-        ek = (delta @ wk.T).norm(dim=-1)
-        ev = (delta @ wv.T).norm(dim=-1)
-        acc += ek + ev
+        wk = layer.to_k.weight.detach()
+        wv = layer.to_v.weight.detach()
+
+        if wk.device.type == "cpu":
+            wk_f = wk if wk.dtype == torch.float32 else wk.float()
+            ek = (delta_cpu @ wk_f.T).norm(dim=-1)
+        else:
+            dk = _get_delta(wk.device, wk.dtype)
+            ek = (dk @ wk.T).float().norm(dim=-1)
+
+        if wv.device.type == "cpu":
+            wv_f = wv if wv.dtype == torch.float32 else wv.float()
+            ev = (delta_cpu @ wv_f.T).norm(dim=-1)
+        else:
+            dv = _get_delta(wv.device, wv.dtype)
+            ev = (dv @ wv.T).float().norm(dim=-1)
+
+        if ek.device == ev.device:
+            layer_e = ek + ev
+            acc += layer_e if layer_e.device.type == "cpu" else layer_e.cpu()
+        else:
+            ek_cpu = ek if ek.device.type == "cpu" else ek.cpu()
+            ev_cpu = ev if ev.device.type == "cpu" else ev.cpu()
+            acc += ek_cpu + ev_cpu
         used += 1
 
+    delta_cache.clear()
+
     if used == 0:
-        return np.full((n,), 0.5, dtype=np.float32)
+        neutral = np.full((n,), 0.5, dtype=np.float32)
+        return (neutral, None) if return_bounds else neutral
 
     raw_e = (acc / float(used)).numpy().astype(np.float32)
-    lo = float(np.percentile(raw_e, 5))
-    hi = float(np.percentile(raw_e, 98))
-    return np.clip((raw_e - lo) / max(hi - lo, 1e-6), 0.0, 1.0).astype(np.float32)
+    bounds: tuple[float, float] | None
+    if norm_bounds is not None:
+        lo, hi = float(norm_bounds[0]), float(norm_bounds[1])
+        bounds = (lo, hi)
+        norm_e = np.clip((raw_e - lo) / max(hi - lo, 1e-6), 0.0, 1.0).astype(np.float32)
+    elif n > 1:
+        lo = float(np.percentile(raw_e, 5))
+        hi = float(np.percentile(raw_e, 98))
+        bounds = (lo, hi)
+        norm_e = np.clip((raw_e - lo) / max(hi - lo, 1e-6), 0.0, 1.0).astype(np.float32)
+    else:
+        # Single-row centered query without stored atlas bounds (e.g., legacy cache file):
+        # map positive raw energy smoothly into (0, 1) instead of collapsing to 0.0.
+        bounds = None
+        norm_e = np.where(raw_e > 0.0, raw_e / (raw_e + 1.0), 0.0).astype(np.float32)
+
+    return (norm_e, bounds) if return_bounds else norm_e
 
 
 @torch.inference_mode()
 def _encode_single_word_raw(pipe: Any, word: str, device: str = "cuda") -> torch.Tensor:
-    if hasattr(pipe, "encode_concept_batch") and not getattr(pipe, "is_video_model", False):
-        mat, _ = pipe.encode_concept_batch([word])
-        return mat[0].detach().float().cpu()
+    if hasattr(pipe, "encode_concept_batch"):
+        try:
+            mat, _ = pipe.encode_concept_batch([word])
+            if isinstance(mat, torch.Tensor) and mat.ndim == 2 and mat.shape[0] == 1:
+                return mat[0].detach().float().cpu()
+        except Exception:
+            pass
     emb, _, mask = encode_text_embeddings(pipe, word, device=device)
     valid = [i for i, ok in enumerate(mask) if ok]
     if not valid:
@@ -308,56 +390,13 @@ def _encode_concept_bank_raw(
     status_cb: Callable[[str], None] | None = None,
 ) -> tuple[list[str], torch.Tensor]:
     """Encode concept list in the model's real text-encoder / cross-attention space."""
-    # Path 1: Native Cosmos fast batched encoder (encodes all ~480 concepts cleanly!)
-    if hasattr(pipe, "encode_concept_batch") and not getattr(pipe, "is_video_model", False):
-        if status_cb:
-            status_cb(f"Encoding {len(words)} visual concepts through model text encoder…")
-        mat, _ = pipe.encode_concept_batch(words)
-        return words, mat.detach().float().cpu()
-
-    # Path 2: Standard diffusers CLIP / single text encoder
-    tok = getattr(pipe, "tokenizer", None)
-    te = getattr(pipe, "text_encoder", None)
-    te2 = getattr(pipe, "text_encoder_2", None)
-    if tok is not None and te is not None and te2 is None and hasattr(te, "parameters"):
-        try:
-            te_dev = next(te.parameters()).device
-            batch_sz = 64
-            pooled: list[torch.Tensor] = []
-            special_ids = set(getattr(tok, "all_special_ids", []) or [])
-            for start in range(0, len(words), batch_sz):
-                chunk = words[start : start + batch_sz]
-                enc = tok(
-                    chunk,
-                    padding=True,
-                    truncation=True,
-                    max_length=min(getattr(tok, "model_max_length", 77), 32),
-                    return_tensors="pt",
-                )
-                out = te(input_ids=enc["input_ids"].to(te_dev))
-                hidden = out[0].float()
-                ids_cpu = enc["input_ids"]
-                for bi in range(hidden.shape[0]):
-                    valid = [j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids]
-                    if not valid:
-                        valid = [min(1, hidden.shape[1] - 1)]
-                    pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
-            return words, torch.stack(pooled, dim=0)
-        except Exception:
-            pass
-
-    # Path 3: Universal fallback (SDXL, FLUX, Wan UMT5-XXL on CPU)
-    # Keep count brisk for very heavy CPU encoders like UMT5-XXL
-    cap = 72 if getattr(pipe, "is_video_model", False) else 128
-    if len(words) > cap:
-        step = max(1, len(words) // cap)
-        words = words[::step][:cap]
-    vecs: list[torch.Tensor] = []
-    for idx, w in enumerate(words):
-        if status_cb and idx % 16 == 0:
-            status_cb(f"Encoding concepts ({idx + 1}/{len(words)})…")
-        vecs.append(_encode_single_word_raw(pipe, w, device=device))
-    return words, torch.stack(vecs, dim=0)
+    return encode_concept_vectors_batch(
+        pipe,
+        words,
+        device=device,
+        max_batch_size=16,
+        status_cb=status_cb,
+    )
 
 
 def _atlas_cache_path(model_key: str, vocab_count: int) -> Path:
@@ -385,6 +424,10 @@ def build_or_load_embedding_atlas(
             centered = raw_mat - raw_mean
             emb = centered / centered.norm(dim=-1, keepdim=True).clamp(min=1e-6)
             weight_energy = blob["weight_energy"]
+            raw_bounds = blob.get("energy_bounds")
+            energy_bounds: tuple[float, float] | None = None
+            if raw_bounds is not None and len(raw_bounds) == 2:
+                energy_bounds = (float(raw_bounds[0]), float(raw_bounds[1]))
             _, _, vh = torch.linalg.svd(emb - emb.mean(dim=0, keepdim=True), full_matrices=False)
             pca_basis = vh[:3, :].T.contiguous()
             raw_coords = ((emb - emb.mean(dim=0, keepdim=True)) @ pca_basis).numpy().astype(np.float32)
@@ -401,6 +444,8 @@ def build_or_load_embedding_atlas(
                 global_coords=global_coords,
                 pca_basis=pca_basis,
                 pca_scales=scales,
+                raw_embeddings=raw_mat,
+                energy_bounds=energy_bounds,
             )
         except Exception:
             pass
@@ -408,7 +453,7 @@ def build_or_load_embedding_atlas(
     words, raw_mat = _encode_concept_bank_raw(pipe, words_full, device=device, status_cb=status_cb)
     if status_cb:
         status_cb("Measuring denoiser weight sensitivity across layers…")
-    weight_energy = _compute_weight_energies(pipe, raw_mat)
+    weight_energy, energy_bounds = _compute_weight_energies(pipe, raw_mat, return_bounds=True)
 
     raw_mean = raw_mat.mean(dim=0, keepdim=True)
     centered = raw_mat - raw_mean
@@ -426,15 +471,15 @@ def build_or_load_embedding_atlas(
     global_coords = np.clip(raw_coords / scales, -1.35, 1.35).astype(np.float32)
 
     try:
-        torch.save(
-            {
-                "model_key": model_key,
-                "words": words,
-                "raw_mat": raw_mat.half(),
-                "weight_energy": weight_energy,
-            },
-            str(cpath),
-        )
+        cache_blob: dict[str, Any] = {
+            "model_key": model_key,
+            "words": words,
+            "raw_mat": raw_mat.half(),
+            "weight_energy": weight_energy,
+        }
+        if energy_bounds is not None:
+            cache_blob["energy_bounds"] = (float(energy_bounds[0]), float(energy_bounds[1]))
+        torch.save(cache_blob, str(cpath))
     except Exception:
         pass
 
@@ -448,6 +493,8 @@ def build_or_load_embedding_atlas(
         global_coords=global_coords,
         pca_basis=pca_basis,
         pca_scales=scales,
+        raw_embeddings=raw_mat,
+        energy_bounds=energy_bounds,
     )
 
 
@@ -482,7 +529,12 @@ def query_embedding_atlas(
         q_vec = atlas.embeddings[q_idx]
     else:
         raw_v = _encode_single_word_raw(pipe, q_clean, device=device)
-        e_arr = _compute_weight_energies(pipe, raw_v.unsqueeze(0))
+        e_arr = _compute_weight_energies(
+            pipe,
+            raw_v.unsqueeze(0),
+            mean_vec=atlas.raw_mean,
+            norm_bounds=atlas.energy_bounds,
+        )
         q_idx = atlas.add_live_word(q_clean, raw_v, energy=float(e_arr[0]) if e_arr.size else 0.7)
         q_vec = atlas.embeddings[q_idx]
 

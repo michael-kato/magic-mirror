@@ -255,8 +255,19 @@ class MirrorWorker(QObject):
             galaxy: ConceptGalaxyLayout | None = None
             try:
                 self.status_msg.emit("Mapping cross-attention layers & heads…")
+                precomputed = (
+                    (atlas.words, atlas.raw_embeddings)
+                    if atlas.raw_embeddings is not None and atlas.model_key == key
+                    else None
+                )
                 dict_res = decode_model_dictionary(
-                    pipe, model_key=key, mode="concept_atlas", top_axes=3, top_words=5, device=self.engine.device
+                    pipe,
+                    model_key=key,
+                    mode="concept_atlas",
+                    top_axes=3,
+                    top_words=5,
+                    device=self.engine.device,
+                    precomputed_embeddings=precomputed,
                 )
                 galaxy = compute_3d_galaxy_layout(pipe, dict_res, model_key=key, device=self.engine.device)
             except Exception:
