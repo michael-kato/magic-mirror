@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import array
+import math
 import os
 from pathlib import Path
 import random
+import statistics
 import sys
 from typing import Any
 
@@ -12,6 +14,12 @@ try:
     import numpy as np
 except ImportError:  # pragma: no cover - numpy-free sandbox fallback
     np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image, ImageMath
+except ImportError:  # pragma: no cover - Pillow-free stdlib fallback
+    Image = None  # type: ignore[assignment]
+    ImageMath = None  # type: ignore[assignment]
 
 try:
     from domain_types import PreviewDecoder, normalize_native_latent_family
@@ -115,12 +123,60 @@ def _to_pure_f32(latents: Any) -> tuple[tuple[int, ...], array.array]:
     return shape, flat
 
 
-def _make_seeded_pure_latent(shape: tuple[int, ...], seed: int = 0) -> _PureLatentBuffer:
+def _build_gauss_luts() -> tuple[list[float], tuple[bytes, ...]]:
+    """Precompute 256-entry unit-variance inverse-normal LUTs for bulk randbytes sampling."""
+    dist = statistics.NormalDist()
+    raw = [dist.inv_cdf((i + 0.5) / 256.0) for i in range(256)]
+    rms = math.sqrt(sum(v * v for v in raw) / 256.0)
+    unit = [v / rms for v in raw]
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    half_lut = [v * inv_sqrt2 for v in unit]
+    unit_bytes = tuple(array.array("f", [v]).tobytes() for v in unit)
+    return half_lut, unit_bytes
+
+
+_GAUSS_HALF_LUT, _GAUSS_UNIT_LUT_BYTES = _build_gauss_luts()
+_RANDN_CHUNK_SIZE = 65_536
+
+
+def _randn_f32_array(total: int, seed: int = 0) -> array.array:
+    """Generate `total` standard-normal float32 values using bulk randbytes + LUT."""
+    remaining = int(total)
+    out = array.array("f")
+    if remaining <= 0:
+        return out
+
     rng = random.Random(int(seed))
+    if Image is not None and ImageMath is not None:
+        use_lambda = hasattr(ImageMath, "lambda_eval")
+        while remaining > 0:
+            chunk = remaining if remaining < _RANDN_CHUNK_SIZE else _RANDN_CHUNK_SIZE
+            raw_a = rng.randbytes(chunk)
+            raw_b = rng.randbytes(chunk)
+            img_a = Image.frombytes("L", (chunk, 1), raw_a).point(_GAUSS_HALF_LUT, mode="F")
+            img_b = Image.frombytes("L", (chunk, 1), raw_b).point(_GAUSS_HALF_LUT, mode="F")
+            if use_lambda:
+                summed = ImageMath.lambda_eval(lambda a: a["a"] + a["b"], a=img_a, b=img_b)
+            else:
+                summed = ImageMath.eval("a + b", a=img_a, b=img_b)  # type: ignore[attr-defined]
+            out.frombytes(summed.tobytes())
+            remaining -= chunk
+        return out
+
+    lut_get = _GAUSS_UNIT_LUT_BYTES.__getitem__
+    while remaining > 0:
+        chunk = remaining if remaining < _RANDN_CHUNK_SIZE else _RANDN_CHUNK_SIZE
+        raw = rng.randbytes(chunk)
+        out.frombytes(b"".join(map(lut_get, raw)))
+        remaining -= chunk
+    return out
+
+
+def _make_seeded_pure_latent(shape: tuple[int, ...], seed: int = 0) -> _PureLatentBuffer:
     total = 1
     for dim in shape:
         total *= int(dim)
-    data = array.array("f", (rng.gauss(0.0, 1.0) for _ in range(total)))
+    data = _randn_f32_array(total, seed=seed)
     return _PureLatentBuffer(shape, data)
 
 

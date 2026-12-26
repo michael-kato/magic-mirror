@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import array
 from collections.abc import Callable
-import random
 import sys
 from typing import Any
 
@@ -12,6 +11,7 @@ from PIL import Image, ImageMath
 from ..tiny_cpu_decode import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
+    _randn_f32_array,
 )
 
 
@@ -44,12 +44,10 @@ class NanoTensor:
 
     @classmethod
     def randn(cls, shape: tuple[int, ...], seed: int = 0) -> NanoTensor:
-        rng = random.Random(int(seed))
         total = 1
         for dim in shape:
             total *= int(dim)
-        values = array.array("f", (rng.gauss(0.0, 1.0) for _ in range(total)))
-        return cls(shape, values)
+        return cls(shape, _randn_f32_array(total, seed=seed))
 
     def clone(self) -> NanoTensor:
         return NanoTensor(self.shape, array.array("f", self.data))
