@@ -25,7 +25,6 @@ from logging_utils import (
 )
 
 configure_logging_env()
-configure_logging()
 
 import dataclasses
 import json
@@ -117,7 +116,7 @@ class MirrorWorker(QObject):
     model_loaded = Signal(object)
     stream_ev = Signal(str, object)                         # (target_tab_id, ev)
     ab_ev = Signal(str, object)                             # (side, ev)
-    ab_done = Signal()
+    ab_done = Signal(object)                                # {"status": "ok"|"error"|"cancelled", "side": str|None, "message": str}
     scan_3d_done = Signal(object, object, object, object)   # (atlas, dict_res, galaxy, cached_snippets)
     heatmap_done = Signal(object, object)                   # (heat_res, xray_res)
     xray_2d_done = Signal(object)                           # ConceptXRayResult
@@ -184,6 +183,30 @@ class MirrorWorker(QObject):
 
     @Slot(object)
     def compare_ab(self, kw: dict[str, Any]) -> None:
+        current_side = "base"
+        cancelled = False
+        cancelled_side: str | None = None
+        error_msg: str | None = None
+        error_side: str | None = None
+        error_reported = False
+        done_emitted = False
+
+        def _emit_ab_done(status: str, side: str | None = None, message: str = "") -> None:
+            nonlocal done_emitted
+            if not done_emitted:
+                done_emitted = True
+                self.ab_done.emit({"status": status, "side": side, "message": message})
+
+        def _report_stream_error(side: str, msg: str) -> None:
+            nonlocal error_msg, error_side, error_reported
+            if error_msg is None:
+                error_msg = msg
+                error_side = side
+            if not error_reported:
+                error_reported = True
+                record_diagnostic("worker:compare_ab", "StreamError", msg, level="error")
+                self.error.emit(map_exception_to_recovery(msg, operation="compare_ab"))
+
         try:
             self.snippet_cancel.set()
             base_id = uuid.uuid4().hex[:8]
@@ -192,31 +215,53 @@ class MirrorWorker(QObject):
                 seed = random.randint(0, 999999)
 
             b_kw = dict(kw, run_id=f"{base_id}_a", seed=seed, grid=1, bypass_sculptor=True)
-            cancelled = False
 
             def _emit_a(ev: dict[str, Any]) -> None:
-                nonlocal cancelled
-                if ev.get("type") == "cancelled":
+                nonlocal cancelled, cancelled_side
+                ev_type = ev.get("type")
+                if ev_type == "cancelled":
                     cancelled = True
+                    cancelled_side = "base"
+                elif ev_type == "error":
+                    msg = str(ev.get("message") or "Unknown error")
+                    _report_stream_error("base", msg)
                 self.ab_ev.emit("base", ev)
 
             self.engine.generate_stream(GenerateRequest(**b_kw), emit=_emit_a)
+            if error_msg is not None:
+                _emit_ab_done("error", side=error_side, message=error_msg)
+                return
             if cancelled:
+                _emit_ab_done("cancelled", side=cancelled_side)
                 return
 
+            current_side = "edited"
             s_kw = dict(kw, run_id=f"{base_id}_b", seed=seed, grid=1, bypass_sculptor=False)
 
             def _emit_b(ev: dict[str, Any]) -> None:
-                nonlocal cancelled
-                if ev.get("type") == "cancelled":
+                nonlocal cancelled, cancelled_side
+                ev_type = ev.get("type")
+                if ev_type == "cancelled":
                     cancelled = True
+                    cancelled_side = "edited"
+                elif ev_type == "error":
+                    msg = str(ev.get("message") or "Unknown error")
+                    _report_stream_error("edited", msg)
                 self.ab_ev.emit("edited", ev)
 
             self.engine.generate_stream(GenerateRequest(**s_kw), emit=_emit_b)
-            if not cancelled:
-                self.ab_done.emit()
+            if error_msg is not None:
+                _emit_ab_done("error", side=error_side, message=error_msg)
+            elif cancelled:
+                _emit_ab_done("cancelled", side=cancelled_side)
+            else:
+                _emit_ab_done("ok")
         except Exception as exc:
-            self._emit_error("compare_ab", exc)
+            if not error_reported:
+                error_reported = True
+                self._emit_error("compare_ab", exc)
+                self.ab_ev.emit(current_side, {"type": "error", "message": str(exc)})
+            _emit_ab_done("error", side=error_side or current_side, message=error_msg or str(exc))
         finally:
             self.busy_done.emit()
 
@@ -252,8 +297,19 @@ class MirrorWorker(QObject):
             galaxy: ConceptGalaxyLayout | None = None
             try:
                 self.status_msg.emit("Mapping cross-attention layers & heads…")
+                precomputed = (
+                    (atlas.words, atlas.raw_embeddings)
+                    if atlas.raw_embeddings is not None and atlas.model_key == key
+                    else None
+                )
                 dict_res = decode_model_dictionary(
-                    pipe, model_key=key, mode="concept_atlas", top_axes=3, top_words=5, device=self.engine.device
+                    pipe,
+                    model_key=key,
+                    mode="concept_atlas",
+                    top_axes=3,
+                    top_words=5,
+                    device=self.engine.device,
+                    precomputed_embeddings=precomputed,
                 )
                 galaxy = compute_3d_galaxy_layout(pipe, dict_res, model_key=key, device=self.engine.device)
             except Exception:
@@ -340,9 +396,7 @@ class MirrorWorker(QObject):
     @Slot(str)
     def load_lora(self, path: str) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("Negative Sculpt")
             info = self.engine.sculptor.load_lora(path, pipe)
             self.lora_loaded.emit(info)
         except Exception as exc:
@@ -576,7 +630,7 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.model_loaded.connect(self._on_model_loaded)
         self._worker.stream_ev.connect(self._on_stream_ev)
         self._worker.ab_ev.connect(self._on_ab_ev)
-        self._worker.ab_done.connect(lambda: self._set_status_text("Compare complete — Original vs Sculpted"))
+        self._worker.ab_done.connect(self._on_ab_done)
         self._worker.scan_3d_done.connect(self._on_scan_3d_done)
         self._worker.heatmap_done.connect(self._on_heatmap_done)
         self._worker.xray_2d_done.connect(self._on_xray_2d_done)
@@ -894,7 +948,7 @@ class MagicMirrorWindow(QMainWindow):
         bind("Ctrl+F", self._shortcut_find)
         bind("Escape", self._on_escape)
         bind("F1", lambda: self._show_help_dialog(HelpAboutDialog.TAB_CHEAT_SHEET))
-        for i in range(4):
+        for i in range(len(ImageGenTab._WORKFLOW_PRESETS)):
             bind(f"Alt+{i + 1}", lambda idx=i: self._shortcut_preset(idx))
 
     def _shortcut_generate(self) -> None:
@@ -1157,11 +1211,12 @@ class MagicMirrorWindow(QMainWindow):
         if self._pending_select_model_path:
             target_path = self._pending_select_model_path
             self._pending_select_model_path = ""
-            selected = self.image_tab.select_model_by_id(target_path)
-            self.video_tab.select_model_by_id(target_path)
-            if selected:
+            selected_img = self.image_tab.select_model_by_id(target_path)
+            selected_vid = self.video_tab.select_model_by_id(target_path)
+            selected_comic = self.comic_tab.select_model_by_id(target_path)
+            if selected_img or selected_vid or selected_comic:
                 self._show_toast(f"Model ready: {Path(target_path).name}")
-        if not self._busy:
+        if not self._busy and not self.pill_status.property("error"):
             if not self._refresh_hw_pill():
                 n_models = len(assets.get("models") or [])
                 if n_models > 0:
@@ -1598,7 +1653,35 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(str, object)
     def _on_ab_ev(self, side: str, ev: dict[str, Any]) -> None:
-        self.image_tab.handle_ab_event(side, ev)
+        ev_type = ev.get("type")
+        if ev_type == "status":
+            msg = str(ev.get("message") or "")
+            if msg:
+                self._set_status_text(msg)
+            if isinstance(ev.get("status"), dict):
+                self._refresh_hw_pill(ev["status"])
+            return
+        if ev_type in ("step", "error", "cancelled"):
+            self.image_tab.handle_ab_event(side, ev)
+
+    @Slot(object)
+    def _on_ab_done(self, result: Any) -> None:
+        info = result if isinstance(result, dict) else {}
+        status = str(info.get("status") or "")
+        if status == "ok":
+            self._set_status_text("Compare complete — Original vs Sculpted")
+        elif status == "cancelled":
+            self._set_status_text("Compare cancelled")
+        else:
+            side = info.get("side")
+            if side == "base":
+                label = "Compare failed — Original"
+            elif side == "edited":
+                label = "Compare failed — Sculpted"
+            else:
+                label = "Compare failed"
+            self._set_status_error_style(True)
+            self.pill_status.setText(label[:54])
 
     def _erased_word_set(self) -> set[str]:
         erased: set[str] = set()

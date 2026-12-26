@@ -86,9 +86,16 @@ class SystemGuardDialog(QDialog):
         self._build_ui()
         self.refresh_diagnostics()
 
+    def done(self, result: int) -> None:
+        self._task_runner.invalidate_owner(self)
+        super().done(result)
+
     def closeEvent(self, event: Any) -> None:
         self._task_runner.invalidate_owner(self)
         super().closeEvent(event)
+
+    def _has_loaded_model(self) -> bool:
+        return getattr(self.engine, "pipe", None) is not None or bool(getattr(self.engine, "model_id", None))
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -149,6 +156,7 @@ class SystemGuardDialog(QDialog):
         self.btn_unload_mirror.setToolTip(
             "Unload Magic Mirror's currently loaded diffusion model and empty the PyTorch GPU cache"
         )
+        self.btn_unload_mirror.setEnabled(self._has_loaded_model())
         self.btn_unload_mirror.clicked.connect(self._on_unload_mirror_model)
 
         vhdr.addWidget(v_title)
@@ -487,8 +495,7 @@ class SystemGuardDialog(QDialog):
                 self.tbl_vram_procs.setCellWidget(row_idx, 5, lbl)
 
         self._update_evict_buttons()
-        has_model = getattr(self.engine, "pipe", None) is not None or bool(getattr(self.engine, "model_id", None))
-        self.btn_unload_mirror.setEnabled(has_model or self._unload_model_cb is not None)
+        self.btn_unload_mirror.setEnabled(self._has_loaded_model())
 
     def _selected_evictable_procs(self) -> list[VramProcess]:
         by_pid = {p.pid: p for p in self._vram_procs if p.can_signal}
@@ -523,6 +530,7 @@ class SystemGuardDialog(QDialog):
             delta_txt = f" · Free VRAM: {before.vram_free_gb:.1f} → {after.vram_free_gb:.1f} GB (+{freed:.2f} GB)"
         msg = f"Unloaded Magic Mirror model & emptied GPU cache{delta_txt}"
         self._set_evict_feedback(msg)
+        self.btn_unload_mirror.setEnabled(self._has_loaded_model())
         self.refresh_diagnostics()
         self.vram_changed.emit(msg)
 
