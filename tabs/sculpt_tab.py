@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from error_recovery import map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_status
-from xray import SuppressionRule
+from xray import NegativeLoRASculptor, SuppressionRule
 
 from .common import BaseWorkspaceTab
 from .export_service import CATEGORY_LORAS, build_export_path, get_export_dir, set_export_dir
@@ -40,6 +40,11 @@ class SculptTab(BaseWorkspaceTab):
     save_lora_requested = Signal(str)
     load_lora_requested = Signal(str)
     compare_in_image_requested = Signal()
+    add_rule_requested = Signal(object)
+    remove_rule_requested = Signal(int)
+    clear_rules_requested = Signal()
+    reset_heads_requested = Signal()
+    global_scale_changed = Signal(float)
     sculpt_changed = Signal()
 
     _HOSTED_SCULPT_TOOLTIP = (
@@ -270,6 +275,7 @@ class SculptTab(BaseWorkspaceTab):
             self.btn_save,
             self.btn_load,
             self.btn_compare,
+            self.slider_scale,
         ):
             b.setEnabled(can_use)
 
@@ -299,16 +305,32 @@ class SculptTab(BaseWorkspaceTab):
         self._busy = busy
         self._update_model_guard_state()
 
+    def _sculptor_snapshot(self) -> dict[str, Any]:
+        sc = getattr(self.engine, "sculptor", None)
+        if sc is None:
+            return {"rules": [], "head_scales": {}, "global_lora_scale": 1.0}
+        if isinstance(sc, NegativeLoRASculptor):
+            return sc.get_snapshot()
+        return {
+            "rules": list(getattr(sc, "rules", []) or []),
+            "head_scales": dict(getattr(sc, "head_scales", {}) or {}),
+            "global_lora_scale": float(getattr(sc, "global_lora_scale", 1.0)),
+        }
+
     def refresh_view(self) -> None:
         self._update_model_guard_state()
-        sc = self.engine.sculptor
+        snap = self._sculptor_snapshot()
+        rules = snap["rules"]
+        head_scales = snap["head_scales"]
+        global_lora_scale = float(snap["global_lora_scale"])
+
         self.list_rules.clear()
-        if not sc.rules:
+        if not rules:
             it = QListWidgetItem("No suppression rules yet — add one above or click Erase in Model Viewer.")
             it.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_rules.addItem(it)
         else:
-            for idx, r in enumerate(sc.rules):
+            for idx, r in enumerate(rules):
                 name = r.label or r.erase or "carved SVD axis"
                 extra = f" → {r.target}" if r.target else " (neutral)"
                 pres = f" · keep [{r.preserve}]" if r.preserve else ""
@@ -317,15 +339,15 @@ class SculptTab(BaseWorkspaceTab):
                 self.list_rules.addItem(item)
 
         self.list_heads.clear()
-        if not sc.head_scales:
+        if not head_scales:
             it = QListWidgetItem("No attention heads faded — click any layer orb in 3D Layers to fade.")
             it.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_heads.addItem(it)
         else:
-            for (li, hi), val in sorted(sc.head_scales.items()):
+            for (li, hi), val in sorted(head_scales.items()):
                 self.list_heads.addItem(QListWidgetItem(f"Layer {li + 1} · Head #{hi + 1}   →  {int(val * 100)}% strength"))
 
-        pct = int(round(sc.global_lora_scale * 100))
+        pct = int(round(global_lora_scale * 100))
         self.slider_scale.blockSignals(True)
         self.slider_scale.setValue(max(0, min(150, pct)))
         self.slider_scale.blockSignals(False)
@@ -349,6 +371,8 @@ class SculptTab(BaseWorkspaceTab):
         self.rebuild_requested.emit()
 
     def _on_add_rule(self) -> None:
+        if self._busy:
+            return
         if not self._has_loaded_model():
             self._emit_model_required("rebuild_lora")
             return
@@ -365,47 +389,36 @@ class SculptTab(BaseWorkspaceTab):
             enabled=True,
             label=erase,
         )
-        self.engine.sculptor.rules.append(rule)
         self.edit_erase.clear()
         self.edit_target.clear()
-        self.refresh_view()
-        self.sculpt_changed.emit()
-        self.rebuild_requested.emit()
+        self.add_rule_requested.emit(rule)
 
     def _on_remove_selected(self) -> None:
-        if not self.engine.sculptor.rules:
+        if self._busy or not self._sculptor_snapshot()["rules"]:
             return
         item = self.list_rules.currentItem()
         if item is None:
             return
         idx = item.data(Qt.ItemDataRole.UserRole)
-        if idx is None or not (0 <= idx < len(self.engine.sculptor.rules)):
+        if idx is None or not isinstance(idx, int):
             return
-        self.engine.sculptor.rules.pop(idx)
-        self.refresh_view()
-        self.sculpt_changed.emit()
-        if self._has_loaded_model():
-            self.rebuild_requested.emit()
+        self.remove_rule_requested.emit(idx)
 
     def _on_clear_rules(self) -> None:
-        if not self.engine.sculptor.rules:
+        if self._busy or not self._sculptor_snapshot()["rules"]:
             return
-        self.engine.sculptor.rules.clear()
-        self.refresh_view()
-        self.sculpt_changed.emit()
-        if self._has_loaded_model():
-            self.rebuild_requested.emit()
+        self.clear_rules_requested.emit()
 
     def _on_reset_heads(self) -> None:
-        if self._busy or not self.engine.sculptor.head_scales:
+        if self._busy or not self._sculptor_snapshot()["head_scales"]:
             return
-        self.engine.sculptor.reset_head_scales()
-        self.refresh_view()
-        self.sculpt_changed.emit()
+        self.reset_heads_requested.emit()
 
     def _on_scale_changed(self, val: int) -> None:
-        self.engine.sculptor.global_lora_scale = val / 100.0
         self.lbl_scale.setText(f"Global Erase Strength: {val}%")
+        if self._busy:
+            return
+        self.global_scale_changed.emit(val / 100.0)
 
     def _has_exportable_sculpt(self) -> bool:
         sc = getattr(self.engine, "sculptor", None)
@@ -439,12 +452,13 @@ class SculptTab(BaseWorkspaceTab):
             self.recovery_requested.emit(info, None)
             return
         model_stem = Path(str(getattr(self.engine, "model_id", "") or "")).stem
-        rules = getattr(getattr(self.engine, "sculptor", None), "rules", None) or []
+        rules = self._sculptor_snapshot()["rules"]
         rule_slug = ""
         if rules:
             first_rule = rules[0]
             rule_slug = (
                 str(getattr(first_rule, "erase", "") or "").strip()
+                or str(getattr(first_rule, "erase_text", "") or "").strip()
                 or str(getattr(first_rule, "label", "") or "").strip()
             )
         slug_src = rule_slug or model_stem or "magic_mirror_negative"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -763,6 +764,7 @@ class NegativeLoRASculptor:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.rules: list[SuppressionRule] = []
         self.lora_weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}  # module_path -> (A [r, in], B [out, r])
         self.global_lora_scale: float = 1.0
@@ -777,25 +779,105 @@ class NegativeLoRASculptor:
         self._handles: list[Any] = []
         self._layers_cache: list[CrossAttnLayerInfo] = []
 
+    def add_rule(self, rule: SuppressionRule) -> None:
+        with self._lock:
+            self.rules.append(rule)
+
+    def remove_rule(self, index: int) -> SuppressionRule | None:
+        with self._lock:
+            if 0 <= index < len(self.rules):
+                return self.rules.pop(index)
+            return None
+
+    def pop_last_rule(self) -> SuppressionRule | None:
+        with self._lock:
+            if self.rules:
+                return self.rules.pop()
+            return None
+
+    def clear_rules(self) -> int:
+        with self._lock:
+            count = len(self.rules)
+            self.rules.clear()
+            return count
+
+    def clear_lora_weights(self) -> None:
+        with self._lock:
+            self.lora_weights.clear()
+
+    def set_global_lora_scale(self, scale: float) -> float:
+        with self._lock:
+            self.global_lora_scale = float(scale)
+            return self.global_lora_scale
+
+    def set_dampen_settings(self, *, mode: str | None = None, enabled: bool | None = None) -> None:
+        with self._lock:
+            if mode is not None and mode in ("neighbors", "zero"):
+                self.dampen_mode = str(mode)
+            if enabled is not None:
+                self.dampen_enabled = bool(enabled)
+
+    def set_enabled_flags(
+        self,
+        *,
+        lora_enabled: bool | None = None,
+        dampen_enabled: bool | None = None,
+    ) -> tuple[bool, bool]:
+        with self._lock:
+            prev = (self.lora_enabled, self.dampen_enabled)
+            if lora_enabled is not None:
+                self.lora_enabled = bool(lora_enabled)
+            if dampen_enabled is not None:
+                self.dampen_enabled = bool(dampen_enabled)
+            return prev
+
+    def has_attached_hooks(self) -> bool:
+        with self._lock:
+            return bool(self._handles)
+
+    def get_rules(self) -> list[SuppressionRule]:
+        with self._lock:
+            return list(self.rules)
+
+    def get_head_scales(self) -> dict[tuple[int, int], float]:
+        with self._lock:
+            return dict(self.head_scales)
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "rules": list(self.rules),
+                "head_scales": dict(self.head_scales),
+                "dampen_mode": self.dampen_mode,
+                "dampen_enabled": self.dampen_enabled,
+                "global_lora_scale": self.global_lora_scale,
+                "lora_enabled": self.lora_enabled,
+                "has_hooks": bool(self._handles),
+                "num_lora_modules": len(self.lora_weights),
+            }
+
     def clear_hooks(self) -> None:
-        for h in self._handles:
-            h.remove()
-        self._handles.clear()
-        self._attached_pipe = None
-        self._layers_cache.clear()
+        with self._lock:
+            for h in self._handles:
+                h.remove()
+            self._handles.clear()
+            self._attached_pipe = None
+            self._layers_cache.clear()
 
     def set_head_scale(self, layer_idx: int, head_idx: int, scale: float) -> None:
         # Strictly negative enforcement: clamp to [0.0, 1.0]
         s = max(0.0, min(1.0, float(scale)))
-        if s >= 0.999:
-            self.head_scales.pop((layer_idx, head_idx), None)
-        else:
-            self.head_scales[(layer_idx, head_idx)] = s
+        with self._lock:
+            if s >= 0.999:
+                self.head_scales.pop((layer_idx, head_idx), None)
+            else:
+                self.head_scales[(layer_idx, head_idx)] = s
 
-    def reset_head_scales(self) -> None:
-        self.head_scales.clear()
-        if self._attached_pipe is not None and self._handles:
-            self.attach(self._attached_pipe)
+    def reset_head_scales(self, *, reattach: bool = True) -> None:
+        with self._lock:
+            self.head_scales.clear()
+            if reattach and self._attached_pipe is not None and self._handles:
+                self.attach(self._attached_pipe)
 
     def auto_shrink_hot_regions(self, xray: ConceptXRayResult, top_percent: float = 12.0, target_scale: float = 0.2) -> int:
         """Strictly shrink the hottest X-Ray heads to `target_scale` in [0, 1]."""
@@ -806,8 +888,9 @@ class NegativeLoRASculptor:
                 all_cells.append((float(xray.scores_norm[li, hi]), li, hi))
         all_cells.sort(reverse=True)
         k = max(1, int(round(len(all_cells) * (top_percent / 100.0))))
-        for _, li, hi in all_cells[:k]:
-            self.set_head_scale(li, hi, target_scale)
+        with self._lock:
+            for _, li, hi in all_cells[:k]:
+                self.set_head_scale(li, hi, target_scale)
         return k
 
     @torch.inference_mode()
@@ -819,6 +902,10 @@ class NegativeLoRASculptor:
           - Neighbor smooth (target != ""): ΔW =  α (W (c_tgt - c_bad)) u^T / (u^T c_bad)
         Runs in < 1 second with zero training loop.
         """
+        with self._lock:
+            return self._rebuild_negative_lora_locked(pipe, device=device)
+
+    def _rebuild_negative_lora_locked(self, pipe: Any, device: str = "cuda") -> dict[str, Any]:
         self.lora_weights.clear()
         active_rules = [r for r in self.rules if r.enabled and (r.erase.strip() or r.axis_vector is not None)]
         if not active_rules:
@@ -996,100 +1083,110 @@ class NegativeLoRASculptor:
 
     def attach(self, pipe: Any) -> None:
         """Attach non-destructive forward hooks for Negative LoRA + Head Dampening when active."""
-        self.clear_hooks()
-        if pipe is None:
-            return
-        self._attached_pipe = pipe
+        with self._lock:
+            self.clear_hooks()
+            if pipe is None:
+                return
+            self._attached_pipe = pipe
 
-        has_active_lora = (
-            bool(self.lora_weights)
-            and self.lora_enabled
-            and abs(self.global_lora_scale) >= 1e-6
-        )
-        active_dampen_layers = (
-            {li for (li, _h), s in self.head_scales.items() if s < 0.999}
-            if (self.dampen_enabled and self.head_scales)
-            else set()
-        )
-        has_active_dampen = bool(active_dampen_layers)
+            has_active_lora = (
+                bool(self.lora_weights)
+                and self.lora_enabled
+                and abs(self.global_lora_scale) >= 1e-6
+            )
+            active_dampen_layers = (
+                {li for (li, _h), s in self.head_scales.items() if s < 0.999}
+                if (self.dampen_enabled and self.head_scales)
+                else set()
+            )
+            has_active_dampen = bool(active_dampen_layers)
 
-        if not has_active_lora and not has_active_dampen:
-            return
+            if not has_active_lora and not has_active_dampen:
+                return
 
-        denoiser = _get_denoiser(pipe)
-        if denoiser is None:
-            return
+            denoiser = _get_denoiser(pipe)
+            if denoiser is None:
+                return
 
-        # 1) Negative Concept LoRA hooks on every targeted Linear projection
-        if has_active_lora:
-            mod_by_path = dict(denoiser.named_modules())
-            for path, (lora_A, lora_B) in self.lora_weights.items():
-                mod = mod_by_path.get(path)
-                if mod is None:
-                    continue
+            # 1) Negative Concept LoRA hooks on every targeted Linear projection
+            if has_active_lora:
+                mod_by_path = dict(denoiser.named_modules())
+                for path, (lora_A, lora_B) in self.lora_weights.items():
+                    mod = mod_by_path.get(path)
+                    if mod is None:
+                        continue
 
-                cached_ab: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+                    cached_ab: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
-                def make_lora_hook(a_cpu: torch.Tensor, b_cpu: torch.Tensor, cache: dict[str, Any]):
-                    def _hook(_m: Any, inp: tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
-                        if not self.lora_enabled or abs(self.global_lora_scale) < 1e-6 or not inp:
-                            return out
-                        x = inp[0]
-                        if not isinstance(x, torch.Tensor):
-                            return out
-                        key = f"{x.device}_{x.dtype}"
-                        pair = cache.get(key)
-                        if pair is None:
-                            pair = (
-                                a_cpu.to(device=x.device, dtype=x.dtype),
-                                b_cpu.to(device=x.device, dtype=x.dtype),
+                    def make_lora_hook(a_cpu: torch.Tensor, b_cpu: torch.Tensor, cache: dict[str, Any]):
+                        def _hook(_m: Any, inp: tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
+                            with self._lock:
+                                lora_enabled = self.lora_enabled
+                                scale = self.global_lora_scale
+                            if not lora_enabled or abs(scale) < 1e-6 or not inp:
+                                return out
+                            x = inp[0]
+                            if not isinstance(x, torch.Tensor):
+                                return out
+                            key = f"{x.device}_{x.dtype}"
+                            pair = cache.get(key)
+                            if pair is None:
+                                pair = (
+                                    a_cpu.to(device=x.device, dtype=x.dtype),
+                                    b_cpu.to(device=x.device, dtype=x.dtype),
+                                )
+                                cache[key] = pair
+                            a_d, b_d = pair
+                            delta = torch.matmul(torch.matmul(x, a_d.T), b_d.T)
+                            return out + (scale * delta)
+                        return _hook
+
+                    self._handles.append(mod.register_forward_hook(make_lora_hook(lora_A, lora_B, cached_ab)))
+
+            # 2) Strictly-Negative Head Dampening hooks only on cross-attn `to_v` layers with active scales
+            if has_active_dampen:
+                self._layers_cache = discover_cross_attn_layers(pipe)
+                for layer in self._layers_cache:
+                    li = layer.index
+                    if li not in active_dampen_layers:
+                        continue
+                    n_h = layer.num_heads
+                    d_h = layer.head_dim
+
+                    def make_dampen_hook(layer_i: int, num_h: int, head_d: int):
+                        def _dh(_m: Any, _inp: Any, out: torch.Tensor) -> torch.Tensor:
+                            with self._lock:
+                                if not self.dampen_enabled or not self.head_scales:
+                                    return out
+                                scales_for_layer = [self.head_scales.get((layer_i, h), 1.0) for h in range(num_h)]
+                                dampen_mode = self.dampen_mode
+                            if all(s >= 0.999 for s in scales_for_layer):
+                                return out
+                            if not isinstance(out, torch.Tensor) or out.shape[-1] != num_h * head_d:
+                                return out
+                            orig_shape = out.shape
+                            v = out.view(*orig_shape[:-1], num_h, head_d)
+                            s_vec = torch.tensor(scales_for_layer, device=v.device, dtype=v.dtype).view(
+                                *([1] * (v.ndim - 2)), num_h, 1
                             )
-                            cache[key] = pair
-                        a_d, b_d = pair
-                        delta = torch.matmul(torch.matmul(x, a_d.T), b_d.T)
-                        return out + (self.global_lora_scale * delta)
-                    return _hook
+                            if dampen_mode == "neighbors":
+                                # Smooth shrunk heads toward the weighted mean of healthy sibling heads in the same layer
+                                weights = s_vec.clamp(min=0.05)
+                                neighbor_mean = (v * weights).sum(dim=-2, keepdim=True) / weights.sum(dim=-2, keepdim=True)
+                                v_new = v * s_vec + neighbor_mean * (1.0 - s_vec)
+                            else:
+                                v_new = v * s_vec
+                            return v_new.reshape(orig_shape)
+                        return _dh
 
-                self._handles.append(mod.register_forward_hook(make_lora_hook(lora_A, lora_B, cached_ab)))
-
-        # 2) Strictly-Negative Head Dampening hooks only on cross-attn `to_v` layers with active scales
-        if has_active_dampen:
-            self._layers_cache = discover_cross_attn_layers(pipe)
-            for layer in self._layers_cache:
-                li = layer.index
-                if li not in active_dampen_layers:
-                    continue
-                n_h = layer.num_heads
-                d_h = layer.head_dim
-
-                def make_dampen_hook(layer_i: int, num_h: int, head_d: int):
-                    def _dh(_m: Any, _inp: Any, out: torch.Tensor) -> torch.Tensor:
-                        if not self.dampen_enabled or not self.head_scales:
-                            return out
-                        scales_for_layer = [self.head_scales.get((layer_i, h), 1.0) for h in range(num_h)]
-                        if all(s >= 0.999 for s in scales_for_layer):
-                            return out
-                        if not isinstance(out, torch.Tensor) or out.shape[-1] != num_h * head_d:
-                            return out
-                        orig_shape = out.shape
-                        v = out.view(*orig_shape[:-1], num_h, head_d)
-                        s_vec = torch.tensor(scales_for_layer, device=v.device, dtype=v.dtype).view(
-                            *([1] * (v.ndim - 2)), num_h, 1
-                        )
-                        if self.dampen_mode == "neighbors":
-                            # Smooth shrunk heads toward the weighted mean of healthy sibling heads in the same layer
-                            weights = s_vec.clamp(min=0.05)
-                            neighbor_mean = (v * weights).sum(dim=-2, keepdim=True) / weights.sum(dim=-2, keepdim=True)
-                            v_new = v * s_vec + neighbor_mean * (1.0 - s_vec)
-                        else:
-                            v_new = v * s_vec
-                        return v_new.reshape(orig_shape)
-                    return _dh
-
-                self._handles.append(layer.to_v.register_forward_hook(make_dampen_hook(li, n_h, d_h)))
+                    self._handles.append(layer.to_v.register_forward_hook(make_dampen_hook(li, n_h, d_h)))
 
     def save_lora(self, path: str | Path, model_id: str = "", bake_head_dampening: bool = True) -> Path:
         """Export the active Negative Concept LoRA (+ optional baked head dampening) as .safetensors."""
+        with self._lock:
+            return self._save_lora_locked(path, model_id=model_id, bake_head_dampening=bake_head_dampening)
+
+    def _save_lora_locked(self, path: str | Path, model_id: str = "", bake_head_dampening: bool = True) -> Path:
         out_path = Path(path)
         if out_path.suffix.lower() != ".safetensors":
             out_path = out_path.with_suffix(".safetensors")
@@ -1198,60 +1295,61 @@ class NegativeLoRASculptor:
             for key in f.keys():
                 tensors[key] = f.get_tensor(key)
 
-        self.lora_weights.clear()
-        self.rules.clear()
-        self.head_scales.clear()
+        with self._lock:
+            self.lora_weights.clear()
+            self.rules.clear()
+            self.head_scales.clear()
 
-        pairs: dict[str, dict[str, torch.Tensor]] = {}
-        for key, tensor in tensors.items():
-            if key.endswith(".lora_A.weight"):
-                base = key[: -len(".lora_A.weight")]
-                pairs.setdefault(base, {})["A"] = tensor.float().cpu()
-            elif key.endswith(".lora_B.weight"):
-                base = key[: -len(".lora_B.weight")]
-                pairs.setdefault(base, {})["B"] = tensor.float().cpu()
-        for base, d in pairs.items():
-            if "A" in d and "B" in d:
-                self.lora_weights[base] = (d["A"], d["B"])
+            pairs: dict[str, dict[str, torch.Tensor]] = {}
+            for key, tensor in tensors.items():
+                if key.endswith(".lora_A.weight"):
+                    base = key[: -len(".lora_A.weight")]
+                    pairs.setdefault(base, {})["A"] = tensor.float().cpu()
+                elif key.endswith(".lora_B.weight"):
+                    base = key[: -len(".lora_B.weight")]
+                    pairs.setdefault(base, {})["B"] = tensor.float().cpu()
+            for base, d in pairs.items():
+                if "A" in d and "B" in d:
+                    self.lora_weights[base] = (d["A"], d["B"])
 
-        if "rules" in metadata:
-            try:
-                raw_rules = json.loads(metadata["rules"])
-                if isinstance(raw_rules, list):
-                    valid_fields = {f.name for f in fields(SuppressionRule)}
-                    for item in raw_rules:
-                        if isinstance(item, dict):
-                            filtered = {k: v for k, v in item.items() if k in valid_fields}
-                            self.rules.append(SuppressionRule(**filtered))
-            except (ValueError, TypeError, json.JSONDecodeError):
-                pass
+            if "rules" in metadata:
+                try:
+                    raw_rules = json.loads(metadata["rules"])
+                    if isinstance(raw_rules, list):
+                        valid_fields = {f.name for f in fields(SuppressionRule)}
+                        for item in raw_rules:
+                            if isinstance(item, dict):
+                                filtered = {k: v for k, v in item.items() if k in valid_fields}
+                                self.rules.append(SuppressionRule(**filtered))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
 
-        dampen_mode = metadata.get("dampen_mode")
-        if dampen_mode in ("neighbors", "zero"):
-            self.dampen_mode = str(dampen_mode)
+            dampen_mode = metadata.get("dampen_mode")
+            if dampen_mode in ("neighbors", "zero"):
+                self.dampen_mode = str(dampen_mode)
 
-        if "head_scales" in metadata:
-            try:
-                raw_scales = json.loads(metadata["head_scales"])
-                if isinstance(raw_scales, dict):
-                    for key_str, val in raw_scales.items():
-                        parts = str(key_str).split(":")
-                        if len(parts) != 2:
-                            continue
-                        try:
-                            li, hi = int(parts[0]), int(parts[1])
-                            self.set_head_scale(li, hi, float(val))
-                        except (ValueError, TypeError):
-                            continue
-            except (ValueError, TypeError, json.JSONDecodeError):
-                pass
+            if "head_scales" in metadata:
+                try:
+                    raw_scales = json.loads(metadata["head_scales"])
+                    if isinstance(raw_scales, dict):
+                        for key_str, val in raw_scales.items():
+                            parts = str(key_str).split(":")
+                            if len(parts) != 2:
+                                continue
+                            try:
+                                li, hi = int(parts[0]), int(parts[1])
+                                self.set_head_scale(li, hi, float(val))
+                            except (ValueError, TypeError):
+                                continue
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
 
-        self.global_lora_scale = 1.0
-        self.lora_enabled = True
-        self.attach(pipe)
-        return {
-            "loaded_modules": len(self.lora_weights),
-            "loaded_rules": len(self.rules),
-            "loaded_head_scales": len(self.head_scales),
-            "path": str(in_path),
-        }
+            self.global_lora_scale = 1.0
+            self.lora_enabled = True
+            self.attach(pipe)
+            return {
+                "loaded_modules": len(self.lora_weights),
+                "loaded_rules": len(self.rules),
+                "loaded_head_scales": len(self.head_scales),
+                "path": str(in_path),
+            }

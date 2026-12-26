@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
@@ -99,7 +100,7 @@ def _pil_to_qpixmap(img: Image.Image) -> QPixmap:
     return QPixmap.fromImage(qimg)
 
 
-def _friendly_layer_label(layer_idx: int, total_layers: int) -> str:
+def friendly_layer_label(layer_idx: int, total_layers: int) -> str:
     if total_layers <= 1:
         return "Core Layer"
     frac = layer_idx / max(1, total_layers - 1)
@@ -110,6 +111,9 @@ def _friendly_layer_label(layer_idx: int, total_layers: int) -> str:
     else:
         zone = "Late · Fine Detail"
     return f"Layer {layer_idx + 1} of {total_layers}  ({zone})"
+
+
+_friendly_layer_label = friendly_layer_label
 
 
 class Embedding3DCanvas(QWidget):
@@ -273,6 +277,24 @@ class Embedding3DCanvas(QWidget):
 
     def resume_timers(self) -> None:
         self._sync_anim_timer()
+
+    def mark_resolving(self, keys: str | Iterable[str], *, update: bool = True) -> None:
+        """Mark one or more snippet keys as actively resolving and sync animation timer."""
+        if isinstance(keys, str):
+            self.resolving_keys.add(keys.lower())
+        else:
+            for key in keys:
+                self.resolving_keys.add(str(key).lower())
+        self._sync_anim_timer()
+        if update:
+            self.update()
+
+    def clear_resolving_keys(self) -> None:
+        """Clear any pending resolving snippet indicators and sync animation timer."""
+        if self.resolving_keys:
+            self.resolving_keys.clear()
+            self._sync_anim_timer()
+            self.update()
 
     def set_auto_rotate(self, enabled: bool) -> None:
         self.auto_rotate = bool(enabled)

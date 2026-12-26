@@ -179,12 +179,14 @@ def test_auto_shrink_routes_through_shrink_signal_without_ui_thread_attach(qapp:
     tab.spin_auto_pct.setValue(50)  # top 50% of 4 heads = 2 hottest heads: (0, 0) and (1, 0)
     tab.slider_brush_scale.setValue(25)
 
-    shrink_calls: list[tuple[int, int, float]] = []
-    tab.shrink_head_requested.connect(lambda li, hi, sc: shrink_calls.append((li, hi, sc)))
+    auto_calls: list[tuple[Any, float, float]] = []
+    tab.auto_shrink_requested.connect(lambda xr, pct, tgt: auto_calls.append((xr, pct, tgt)))
 
     tab._on_auto_shrink_clicked()
 
-    assert shrink_calls == [(0, 0, 0.25), (1, 0, 0.25)]
+    assert len(auto_calls) == 1
+    assert auto_calls[0][1] == 50.0
+    assert auto_calls[0][2] == 0.25
     engine.sculptor.attach.assert_not_called()
 
 

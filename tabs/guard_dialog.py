@@ -83,6 +83,7 @@ class SystemGuardDialog(QDialog):
         self._vram_scan_busy: bool = False
         self._cache_stats_busy: bool = False
         self._evict_busy: bool = False
+        self._unload_busy: bool = False
         self._task_runner = get_shared_ui_task_runner()
         self.setWindowTitle("VRAM Manager & System Guard")
         self.setMinimumSize(720, 560)
@@ -375,13 +376,15 @@ class SystemGuardDialog(QDialog):
 
     def _update_evict_buttons(self) -> None:
         has_evictable = any(p.can_signal for p in self._vram_procs)
-        enabled = has_evictable and not self._evict_busy
+        busy = self._evict_busy or self._unload_busy
+        enabled = has_evictable and not busy
         self.btn_evict_selected.setEnabled(enabled)
         self.btn_evict_all.setEnabled(enabled)
+        self.btn_unload_mirror.setEnabled(self._has_loaded_model() and not busy)
         for row in range(self.tbl_vram_procs.rowCount()):
             w = self.tbl_vram_procs.cellWidget(row, 5)
-            if isinstance(w, QPushButton) and w.text() == "Evict":
-                w.setEnabled(not self._evict_busy)
+            if isinstance(w, QPushButton) and w.text() in ("Evict", "Unload"):
+                w.setEnabled(not busy)
 
     def refresh_vram_processes(self) -> None:
         self._vram_scan_busy = True
@@ -518,26 +521,48 @@ class SystemGuardDialog(QDialog):
         self.lbl_evict_result.setVisible(bool(text))
 
     def _on_unload_mirror_model(self) -> None:
-        before = self.guard.sample_now()
-        try:
+        if self._unload_busy or self._evict_busy:
+            return
+        self._unload_busy = True
+        self._update_evict_buttons()
+        self._set_evict_feedback("Unloading Magic Mirror model…")
+
+        def _run_unload() -> tuple[ResourceSnapshot, ResourceSnapshot]:
+            before = self.guard.sample_now()
             if self._unload_model_cb is not None:
                 self._unload_model_cb()
             elif hasattr(self.engine, "unload_model"):
                 self.engine.unload_model()
-        except Exception as exc:
-            self._set_evict_feedback(f"Unload failed: {exc}")
-            return
+            after = self.guard.sample_now()
+            return before, after
 
-        after = self.guard.sample_now()
-        delta_txt = ""
-        if before.vram_free_gb is not None and after.vram_free_gb is not None:
-            freed = max(0.0, after.vram_free_gb - before.vram_free_gb)
-            delta_txt = f" · Free VRAM: {before.vram_free_gb:.1f} → {after.vram_free_gb:.1f} GB (+{freed:.2f} GB)"
-        msg = f"Unloaded Magic Mirror model & emptied GPU cache{delta_txt}"
-        self._set_evict_feedback(msg)
-        self.btn_unload_mirror.setEnabled(self._has_loaded_model())
-        self.refresh_diagnostics()
-        self.vram_changed.emit(msg)
+        def _on_unload_success(pair: tuple[ResourceSnapshot, ResourceSnapshot]) -> None:
+            before, after = pair
+            delta_txt = ""
+            if before.vram_free_gb is not None and after.vram_free_gb is not None:
+                freed = max(0.0, after.vram_free_gb - before.vram_free_gb)
+                delta_txt = f" · Free VRAM: {before.vram_free_gb:.1f} → {after.vram_free_gb:.1f} GB (+{freed:.2f} GB)"
+            msg = f"Unloaded Magic Mirror model & emptied GPU cache{delta_txt}"
+            self._set_evict_feedback(msg)
+            self.btn_unload_mirror.setEnabled(self._has_loaded_model())
+            self.refresh_diagnostics()
+            self.vram_changed.emit(msg)
+
+        def _on_unload_error(exc: Exception) -> None:
+            self._set_evict_feedback(f"Unload failed: {exc}")
+
+        def _on_unload_done() -> None:
+            self._unload_busy = False
+            self._update_evict_buttons()
+
+        self._task_runner.submit(
+            _run_unload,
+            owner=self,
+            key="unload_mirror_model",
+            on_success=_on_unload_success,
+            on_error=_on_unload_error,
+            on_finally=_on_unload_done,
+        )
 
     def _on_evict_selected(self) -> None:
         targets = self._selected_evictable_procs()
@@ -581,14 +606,21 @@ class SystemGuardDialog(QDialog):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
+        if self._evict_busy or self._unload_busy:
+            return
         pids = [p.pid for p in evictable]
-        before = self.guard.sample_now()
         self._evict_busy = True
         self._update_evict_buttons()
         self._set_evict_feedback(f"Evicting {len(evictable)} program(s)…")
 
-        def _on_evict_success(results: list[EvictResult]) -> None:
+        def _run_evict() -> tuple[ResourceSnapshot, list[EvictResult], ResourceSnapshot]:
+            before = self.guard.sample_now()
+            results = self._vram_evictor(pids, force=force, wait_s=2.0)
             after = self.guard.sample_now()
+            return before, results, after
+
+        def _on_evict_success(payload: tuple[ResourceSnapshot, list[EvictResult], ResourceSnapshot]) -> None:
+            before, results, after = payload
             freed_ok = [r for r in results if r.status in ("exited", "killed", "not_found")]
             stuck = [r for r in results if r.status == "still_running"]
             denied = [r for r in results if r.status in ("permission_denied", "error")]
@@ -619,7 +651,7 @@ class SystemGuardDialog(QDialog):
             self._update_evict_buttons()
 
         self._task_runner.submit(
-            lambda: self._vram_evictor(pids, force=force, wait_s=2.0),
+            _run_evict,
             owner=self,
             key="vram_evict",
             on_success=_on_evict_success,

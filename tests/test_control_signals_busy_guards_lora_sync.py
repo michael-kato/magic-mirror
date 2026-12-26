@@ -240,21 +240,26 @@ def test_sculpt_tab_busy_guards_disable_reset_heads_and_compare(qapp: QApplicati
     engine = _make_dummy_engine()
     engine.sculptor.set_head_scale(1, 2, 0.25)
     tab = SculptTab(engine)
+    reset_signals: list[bool] = []
+    tab.reset_heads_requested.connect(lambda: reset_signals.append(True))
 
     tab.on_busy_changed(True)
     assert tab.btn_reset_heads.isEnabled() is False
     assert tab.btn_compare.isEnabled() is False
 
-    # Guard prevents resetting heads while busy
+    # Guard prevents emitting reset_heads_requested while busy
     tab._on_reset_heads()
+    assert reset_signals == []
     assert (1, 2) in engine.sculptor.head_scales
 
     tab.on_busy_changed(False)
     assert tab.btn_reset_heads.isEnabled() is True
     assert tab.btn_compare.isEnabled() is True
 
+    # SculptTab emits signal rather than mutating engine.sculptor directly
     tab._on_reset_heads()
-    assert engine.sculptor.head_scales == {}
+    assert reset_signals == [True]
+    assert (1, 2) in engine.sculptor.head_scales
 
 
 def test_window_erase_and_carve_blocked_when_busy(qapp: QApplication) -> None:
@@ -470,51 +475,39 @@ def test_sculpt_tab_save_preflight_guards_no_model_and_no_exportable_state(
 
 
 def test_sculpt_tab_remove_and_clear_rules_preflight_guards(qapp: QApplication) -> None:
-    # 1) No loaded model: removing/clearing rules updates list without emitting rebuild_requested or recovery
+    # 1) Removing/clearing rules emits worker signals rather than mutating sculptor directly on UI thread
     eng = SimpleNamespace(pipe=None, model_id="test-model", sculptor=NegativeLoRASculptor())
     eng.sculptor.rules = [
         SuppressionRule(erase="watermark", label="watermark"),
         SuppressionRule(erase="blurry", label="blurry"),
     ]
     tab = SculptTab(eng)
-    rebuilds: list[bool] = []
-    changed: list[bool] = []
+    removed: list[int] = []
+    cleared: list[bool] = []
     recoveries: list[object] = []
-    tab.rebuild_requested.connect(lambda: rebuilds.append(True))
-    tab.sculpt_changed.connect(lambda: changed.append(True))
+    tab.remove_rule_requested.connect(removed.append)
+    tab.clear_rules_requested.connect(lambda: cleared.append(True))
     tab.recovery_requested.connect(lambda info, _cb: recoveries.append(info))
 
     tab.list_rules.setCurrentRow(0)
     tab._on_remove_selected()
-    assert len(eng.sculptor.rules) == 1
-    assert rebuilds == []
+    assert removed == [0]
+    assert len(eng.sculptor.rules) == 2  # worker owns mutation under lock
     assert recoveries == []
-    assert len(changed) == 1
 
     tab._on_clear_rules()
-    assert eng.sculptor.rules == []
-    assert rebuilds == []
+    assert cleared == [True]
     assert recoveries == []
-    assert len(changed) == 2
 
-    # 2) Loaded model with empty rules: neither remove nor clear emits rebuild_requested
-    eng.pipe = object()
-    tab._on_remove_selected()
-    tab._on_clear_rules()
-    assert rebuilds == []
-
-    # 3) Loaded model with active rules: remove and clear DO emit rebuild_requested
-    eng.sculptor.rules = [
-        SuppressionRule(erase="watermark", label="watermark"),
-        SuppressionRule(erase="text", label="text"),
-    ]
+    # 2) Empty rules: neither remove nor clear emits worker signals
+    eng.sculptor.rules.clear()
     tab.refresh_view()
-    tab.list_rules.setCurrentRow(0)
+    removed.clear()
+    cleared.clear()
     tab._on_remove_selected()
-    assert len(rebuilds) == 1
-
     tab._on_clear_rules()
-    assert len(rebuilds) == 2
+    assert removed == []
+    assert cleared == []
 
 
 def test_mirror_worker_load_lora_rejects_hosted_model(qapp: QApplication) -> None:
@@ -536,6 +529,6 @@ def test_mirror_worker_load_lora_rejects_hosted_model(qapp: QApplication) -> Non
     assert len(done) == 1
     assert len(errors) == 1
     assert errors[0].operation == "load_lora"
-    assert "Negative Sculpt inspects local model weights" in errors[0].details
+    assert "inspects local model weights" in errors[0].details
     assert "cannot run on a remote hosted model" in errors[0].details
 

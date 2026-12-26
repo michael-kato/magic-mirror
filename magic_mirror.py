@@ -120,6 +120,9 @@ SETTINGS_PATH = Path(__file__).resolve().parent / "model_settings.json"
 class MirrorWorker(QObject):
     status_msg = Signal(str)
     model_loaded = Signal(object)
+    model_unloaded = Signal(object, object)                 # (status, ResourceSnapshot | None)
+    device_switched = Signal(object, str, bool, object)     # (status, requested, had_model, ResourceSnapshot | None)
+    device_switch_failed = Signal(str)
     stream_ev = Signal(str, object)                         # (target_tab_id, ev)
     ab_ev = Signal(str, object)                             # (side, ev)
     ab_done = Signal(object)                                # {"status": "ok"|"error"|"cancelled", "side": str|None, "message": str}
@@ -396,6 +399,53 @@ class MirrorWorker(QObject):
             self.busy_done.emit()
 
     @Slot()
+    def unload_model(self) -> None:
+        try:
+            self.snippet_cancel.set()
+            self.active_atlas = None
+            self.status_msg.emit("Unloading model…")
+            st = self.engine.unload_model(
+                emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
+            )
+            snap = self.guard.sample_now() if self.guard is not None else None
+            self.model_unloaded.emit(st, snap)
+        except Exception as exc:
+            self._emit_error("unload_model", exc)
+        finally:
+            self.busy_done.emit()
+
+    @Slot(str, bool)
+    def set_device(self, requested: str, had_model: bool) -> None:
+        try:
+            self.snippet_cancel.set()
+            self.active_atlas = None
+            self.status_msg.emit(f"Switching device to {requested}…")
+            st = self.engine.set_device(requested)
+            new_device = str(st.get("device") or self.engine.device)
+            if self.guard is not None:
+                self.guard.set_execution_device(new_device)
+            if new_device == "cuda" and self.guard is not None:
+                apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
+            snap = self.guard.sample_now() if self.guard is not None else None
+            self.device_switched.emit(st, requested, had_model, snap)
+        except Exception as exc:
+            record_diagnostic("worker:set_device", type(exc).__name__, str(exc), level="error")
+            self.device_switch_failed.emit(str(exc))
+        finally:
+            self.busy_done.emit()
+
+    @Slot()
+    def attach_sculptor(self) -> None:
+        try:
+            pipe = getattr(self.engine, "pipe", None)
+            if pipe is not None:
+                self.engine.sculptor.attach(pipe)
+        except Exception as exc:
+            self._emit_error("attach_sculptor", exc)
+        finally:
+            self.busy_done.emit()
+
+    @Slot()
     def rebuild_lora(self) -> None:
         try:
             pipe = self._require_local_pipe("Negative Sculpt")
@@ -664,6 +714,8 @@ def _discover_local_assets_safe(discover_fn: Callable[[], Any]) -> dict[str, Any
 
 class MagicMirrorWindow(QMainWindow):
     sig_load = Signal(str, str, object, object, bool)
+    sig_unload_model = Signal()
+    sig_set_device = Signal(str, bool)
     sig_generate = Signal(str, object)
     sig_compare = Signal(object)
     sig_scan_3d = Signal()
@@ -671,6 +723,7 @@ class MagicMirrorWindow(QMainWindow):
     sig_scan_xray_2d = Signal(str, str)
     sig_decode_dictionary = Signal(str)
     sig_resolve_snippets = Signal(object, str)
+    sig_attach_sculptor = Signal()
     sig_rebuild_lora = Signal()
     sig_save_lora = Signal(str, str)
     sig_load_lora = Signal(str)
@@ -729,6 +782,8 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.moveToThread(self._thread)
 
         self.sig_load.connect(self._worker.load_model)
+        self.sig_unload_model.connect(self._worker.unload_model)
+        self.sig_set_device.connect(self._worker.set_device)
         self.sig_generate.connect(self._worker.generate)
         self.sig_compare.connect(self._worker.compare_ab)
         self.sig_scan_3d.connect(self._worker.scan_3d)
@@ -736,6 +791,7 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_scan_xray_2d.connect(self._worker.scan_xray_2d)
         self.sig_decode_dictionary.connect(self._worker.decode_dictionary)
         self.sig_resolve_snippets.connect(self._worker.resolve_snippets)
+        self.sig_attach_sculptor.connect(self._worker.attach_sculptor)
         self.sig_rebuild_lora.connect(self._worker.rebuild_lora)
         self.sig_save_lora.connect(self._worker.save_lora)
         self.sig_load_lora.connect(self._worker.load_lora)
@@ -745,6 +801,9 @@ class MagicMirrorWindow(QMainWindow):
 
         self._worker.status_msg.connect(self._set_status_text)
         self._worker.model_loaded.connect(self._on_model_loaded)
+        self._worker.model_unloaded.connect(self._on_model_unloaded)
+        self._worker.device_switched.connect(self._on_device_switched)
+        self._worker.device_switch_failed.connect(self._on_device_switch_failed)
         self._worker.stream_ev.connect(self._on_stream_ev)
         self._worker.ab_ev.connect(self._on_ab_ev)
         self._worker.ab_done.connect(self._on_ab_done)
@@ -982,6 +1041,9 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.carve_axis_requested.connect(self._on_carve_axis)
         self.viewer_tab.shrink_head_requested.connect(self._on_shrink_head)
         self.viewer_tab.restore_head_requested.connect(self._on_restore_head)
+        self.viewer_tab.dampen_settings_changed.connect(self._on_dampen_settings_changed)
+        self.viewer_tab.auto_shrink_requested.connect(self._on_auto_shrink_hot_regions)
+        self.viewer_tab.reset_regions_requested.connect(self._on_reset_regions)
         self.viewer_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
         self.viewer_tab.toast_requested.connect(self._show_toast)
 
@@ -990,6 +1052,11 @@ class MagicMirrorWindow(QMainWindow):
         self.sculpt_tab.save_lora_requested.connect(self._start_save_lora)
         self.sculpt_tab.load_lora_requested.connect(self._start_load_lora)
         self.sculpt_tab.compare_in_image_requested.connect(self._handoff_compare_in_image)
+        self.sculpt_tab.add_rule_requested.connect(self._on_add_sculpt_rule)
+        self.sculpt_tab.remove_rule_requested.connect(self._on_remove_sculpt_rule)
+        self.sculpt_tab.clear_rules_requested.connect(self._on_clear_sculpt_rules)
+        self.sculpt_tab.reset_heads_requested.connect(self._on_reset_sculpt_heads)
+        self.sculpt_tab.global_scale_changed.connect(self._on_global_lora_scale_changed)
         self.sculpt_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
 
     # ------------------------------------------------------------------
@@ -1155,18 +1222,40 @@ class MagicMirrorWindow(QMainWindow):
         self._set_status_text("Rescanning local models…")
         self._start_local_asset_discovery()
 
-    def _unload_current_model(self) -> dict[str, Any] | None:
-        if self._busy:
+    def _unload_model_for_guard_dialog(self) -> dict[str, Any]:
+        """Thread-safe model unload helper invoked on UiTaskRunner from SystemGuardDialog."""
+        if self._busy or getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
             self._cancel_active()
-            if getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
+            if self._busy or getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
                 raise RuntimeError("A generation or model load is still winding down. Wait a moment and try again.")
-        st = self.engine.unload_model()
+        return self.engine.unload_model()
+
+    def _unload_current_model(self) -> None:
+        if self._busy or getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
+            self._cancel_active()
+            msg = "A generation or model load is still winding down. Wait a moment and try again."
+            self._show_toast(msg, duration_ms=4200)
+            return
+        self._last_operation = "unload_model"
+        self._last_retry_cb = self._unload_current_model
+        self._dismiss_recovery_banner()
+        self._set_busy(True)
+        self.lbl_active_model.setText("Unloading model…")
+        self.sig_unload_model.emit()
+
+    @Slot(object, object)
+    def _on_model_unloaded(self, status: dict[str, Any], snap: Any) -> None:
         self.lbl_active_model.setText("No model loaded yet")
-        self._refresh_hw_pill()
-        return st
+        self._refresh_hw_pill(status)
+        if snap is not None:
+            self._on_telemetry_snapshot(snap)
+        self.sculpt_tab.refresh_view()
+        if self._guard_dialog is not None:
+            self._guard_dialog.refresh_diagnostics()
 
     def _on_vram_evicted(self, summary: str) -> None:
         self._refresh_hw_pill()
+        self.sculpt_tab.refresh_view()
         if summary:
             self._show_toast(f"🧹 {summary}", duration_ms=4200)
 
@@ -1175,7 +1264,7 @@ class MagicMirrorWindow(QMainWindow):
             self.engine,
             self.guard,
             parent=self,
-            unload_model_cb=self._unload_current_model,
+            unload_model_cb=self._unload_model_for_guard_dialog,
             settings_store=self.settings_store,
         )
         dlg.vram_changed.connect(self._on_vram_evicted)
@@ -1202,7 +1291,7 @@ class MagicMirrorWindow(QMainWindow):
                 self.combo_device.blockSignals(False)
 
     def _on_device_selector_changed(self, _index: int = -1) -> None:
-        if self._busy:
+        if self._busy or getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
             self._sync_device_selector()
             return
         requested = str(self.combo_device.currentData() or "auto")
@@ -1215,25 +1304,31 @@ class MagicMirrorWindow(QMainWindow):
         pipe = getattr(self.engine, "pipe", None)
         had_hosted = MirrorWorker._is_hosted_pipe(pipe)
         had_local_model = (pipe is not None or bool(getattr(self.engine, "model_id", None))) and not had_hosted
-        try:
-            st = self.engine.set_device(requested)
-        except Exception as exc:
-            self._sync_device_selector()
-            self._show_toast(f"Cannot switch device right now: {exc}", duration_ms=4200)
-            return
+        self._device_switch_had_hosted = had_hosted
+        self._last_operation = "set_device"
+        self._dismiss_recovery_banner()
+        self._set_busy(True)
+        if had_local_model:
+            self.lbl_active_model.setText("Switching compute device…")
+        self.sig_set_device.emit(requested, had_local_model)
 
+    @Slot(object, str, bool, object)
+    def _on_device_switched(self, st: dict[str, Any], requested: str, had_model: bool, snap: Any) -> None:
         new_device = str(st.get("device") or self.engine.device)
-        self.guard.set_execution_device(new_device)
-        if new_device == "cuda":
-            apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
-
+        had_hosted = bool(getattr(self, "_device_switch_had_hosted", False)) or MirrorWorker._is_hosted_pipe(
+            getattr(self.engine, "pipe", None)
+        )
+        self._device_switch_had_hosted = False
+        had_local_model = bool(had_model) and not had_hosted
         self._sync_device_selector()
         if had_local_model:
             self.lbl_active_model.setText("No model loaded yet")
         self._refresh_hw_pill(st)
-        self._on_telemetry_snapshot(self.guard.sample_now())
+        if snap is not None:
+            self._on_telemetry_snapshot(snap)
         for spec in self._tab_specs:
             spec.widget.on_device_changed(st)
+        self.sculpt_tab.refresh_view()
 
         if requested == "auto" and new_device == "cpu":
             self._show_toast("No GPU detected — staying in CPU Mode", duration_ms=4000)
@@ -1254,6 +1349,12 @@ class MagicMirrorWindow(QMainWindow):
             else:
                 msg = f"Switched to GPU Mode: {dev_name}"
             self._show_toast(msg, duration_ms=4000)
+
+    @Slot(str)
+    def _on_device_switch_failed(self, msg: str) -> None:
+        self._sync_device_selector()
+        self._refresh_hw_pill()
+        self._show_toast(f"Cannot switch device right now: {msg}", duration_ms=4200)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -1698,6 +1799,13 @@ class MagicMirrorWindow(QMainWindow):
         self._set_busy(True)
         self.sig_resolve_snippets.emit(items, tier)
 
+    def _start_attach_sculptor(self) -> None:
+        if self._busy or getattr(self.engine, "pipe", None) is None:
+            return
+        self._last_operation = "attach_sculptor"
+        self._set_busy(True)
+        self.sig_attach_sculptor.emit()
+
     def _start_rebuild_lora(self) -> None:
         if self._busy:
             return
@@ -1859,10 +1967,18 @@ class MagicMirrorWindow(QMainWindow):
             self._set_status_error_style(True)
             self.pill_status.setText(label[:54])
 
+    def _sculptor_rules(self) -> list[Any]:
+        sc = self.engine.sculptor
+        return sc.get_rules() if hasattr(sc, "get_rules") else list(getattr(sc, "rules", []) or [])
+
+    def _sculptor_head_scales(self) -> dict[tuple[int, int], float]:
+        sc = self.engine.sculptor
+        return sc.get_head_scales() if hasattr(sc, "get_head_scales") else dict(getattr(sc, "head_scales", {}) or {})
+
     def _erased_word_set(self) -> set[str]:
         erased: set[str] = set()
-        for r in self.engine.sculptor.rules:
-            if not r.enabled:
+        for r in self._sculptor_rules():
+            if not getattr(r, "enabled", True):
                 continue
             src = r.erase or r.label or ""
             for tok in src.split(","):
@@ -1873,7 +1989,7 @@ class MagicMirrorWindow(QMainWindow):
     @Slot(object, object, object, object)
     def _on_scan_3d_done(self, atlas: Any, dict_res: Any, galaxy: Any, cached: Any) -> None:
         self.viewer_tab.set_scan_results(
-            atlas, dict_res, galaxy, cached or {}, self.engine.sculptor.head_scales, self._erased_word_set()
+            atlas, dict_res, galaxy, cached or {}, self._sculptor_head_scales(), self._erased_word_set()
         )
         if self._guard_dialog is not None:
             self._guard_dialog.refresh_diagnostics()
@@ -1882,7 +1998,7 @@ class MagicMirrorWindow(QMainWindow):
     @Slot(object, object)
     def _on_heatmap_done(self, heat_res: dict[str, Any], xray_res: Any) -> None:
         self.viewer_tab.set_heatmap_results(
-            heat_res, xray_res, self.engine.sculptor.head_scales, self._erased_word_set()
+            heat_res, xray_res, self._sculptor_head_scales(), self._erased_word_set()
         )
 
     @Slot(object)
@@ -1969,12 +2085,83 @@ class MagicMirrorWindow(QMainWindow):
 
     def _sync_sculpt_across_tabs(self) -> None:
         self.sculpt_tab.refresh_view()
-        self.viewer_tab.sync_sculpt_state(self.engine.sculptor.head_scales, self._erased_word_set())
+        self.viewer_tab.sync_sculpt_state(self._sculptor_head_scales(), self._erased_word_set())
+
+    def _on_add_sculpt_rule(self, rule: SuppressionRule) -> None:
+        if self._busy:
+            return
+        self.engine.sculptor.add_rule(rule)
+        self._sync_sculpt_across_tabs()
+        self._start_rebuild_lora()
+
+    def _on_remove_sculpt_rule(self, idx: int) -> None:
+        if self._busy:
+            return
+        removed = self.engine.sculptor.remove_rule(idx)
+        if removed is None:
+            return
+        self._sync_sculpt_across_tabs()
+        self._start_rebuild_lora()
+
+    def _on_clear_sculpt_rules(self) -> None:
+        if self._busy:
+            return
+        if self.engine.sculptor.clear_rules() == 0:
+            return
+        self._sync_sculpt_across_tabs()
+        self._start_rebuild_lora()
+
+    def _on_reset_sculpt_heads(self) -> None:
+        if self._busy or not self.engine.sculptor.get_head_scales():
+            return
+        self.engine.sculptor.reset_head_scales(reattach=False)
+        self._sync_sculpt_across_tabs()
+        self._start_attach_sculptor()
+
+    def _on_global_lora_scale_changed(self, scale: float) -> None:
+        if self._busy:
+            self.sculpt_tab.refresh_view()
+            return
+        self.engine.sculptor.set_global_lora_scale(scale)
+        snap = self.engine.sculptor.get_snapshot()
+        if getattr(self.engine, "pipe", None) is not None and snap["num_lora_modules"] > 0:
+            needs_hooks = snap["lora_enabled"] and abs(scale) >= 1e-6
+            if needs_hooks != snap["has_hooks"]:
+                self._start_attach_sculptor()
+
+    def _on_dampen_settings_changed(self, mode: str, enabled: bool) -> None:
+        if self._busy:
+            self._sync_sculpt_across_tabs()
+            return
+        self.engine.sculptor.set_dampen_settings(mode=mode, enabled=enabled)
+        self._sync_sculpt_across_tabs()
+        if getattr(self.engine, "pipe", None) is not None and self.engine.sculptor.get_head_scales():
+            self._start_attach_sculptor()
+
+    def _on_auto_shrink_hot_regions(self, xray_res: ConceptXRayResult, top_percent: float, target_scale: float) -> None:
+        if self._busy:
+            return
+        count = self.engine.sculptor.auto_shrink_hot_regions(
+            xray_res, top_percent=top_percent, target_scale=target_scale
+        )
+        self._sync_sculpt_across_tabs()
+        self._show_toast(f"Auto-shrunk top {count} hot heads to scale {target_scale:.2f}")
+        if getattr(self.engine, "pipe", None) is not None:
+            self._start_attach_sculptor()
+
+    def _on_reset_regions(self) -> None:
+        if self._busy:
+            return
+        self.engine.sculptor.reset_head_scales(reattach=False)
+        self._sync_sculpt_across_tabs()
+        self._show_toast("Reset all X-Ray region scales back to 1.00")
+        if getattr(self.engine, "pipe", None) is not None:
+            self._start_attach_sculptor()
 
     def _on_erase_word(self, word: str) -> None:
         if self._busy:
             return
-        self.engine.sculptor.rules.append(
+        self.engine.sculptor.add_rule(
             SuppressionRule(erase=word, strength=1.0, rank=8, enabled=True, label=word)
         )
         self._sync_sculpt_across_tabs()
@@ -1984,7 +2171,7 @@ class MagicMirrorWindow(QMainWindow):
     def _on_carve_axis(self, layer_idx: int, _head_idx: int, label: str, vec: list[float]) -> None:
         if self._busy:
             return
-        self.engine.sculptor.rules.append(
+        self.engine.sculptor.add_rule(
             SuppressionRule(erase="", axis_vector=vec, target_layers=[layer_idx], strength=1.0, rank=8, enabled=True, label=label)
         )
         self._sync_sculpt_across_tabs()
@@ -1996,25 +2183,38 @@ class MagicMirrorWindow(QMainWindow):
             return
         self.engine.sculptor.set_head_scale(li, hi, scale)
         self._sync_sculpt_across_tabs()
+        if getattr(self.engine, "pipe", None) is not None:
+            self._start_attach_sculptor()
 
     def _on_restore_head(self, li: int, hi: int) -> None:
         if self._busy:
             return
         self.engine.sculptor.set_head_scale(li, hi, 1.0)
         self._sync_sculpt_across_tabs()
+        if getattr(self.engine, "pipe", None) is not None:
+            self._start_attach_sculptor()
 
     def _on_undo_sculpt(self) -> None:
         if self._busy:
             return
-        if self.engine.sculptor.rules:
-            removed = self.engine.sculptor.rules.pop()
+        sc = self.engine.sculptor
+        if hasattr(sc, "pop_last_rule"):
+            removed = sc.pop_last_rule()
+        else:
+            removed = sc.rules.pop() if getattr(sc, "rules", None) else None
+        if removed is not None:
             self._sync_sculpt_across_tabs()
             self._show_toast(f"Restored “{(removed.label or removed.erase)[:24]}”")
             self._start_rebuild_lora()
-        elif self.engine.sculptor.head_scales:
-            self.engine.sculptor.reset_head_scales()
+        elif self._sculptor_head_scales():
+            try:
+                sc.reset_head_scales(reattach=False)
+            except TypeError:
+                sc.reset_head_scales()
             self._sync_sculpt_across_tabs()
             self._show_toast("Restored all faded heads")
+            if getattr(self.engine, "pipe", None) is not None:
+                self._start_attach_sculptor()
 
     def closeEvent(self, event: Any) -> None:
         register_ui_error_callback(None)
