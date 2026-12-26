@@ -1123,7 +1123,7 @@ class ImageGenTab(BaseWorkspaceTab):
             b.setEnabled(not busy)
         self._sync_capability_controls()
         self.insights_drawer.set_busy(busy)
-        if not busy and self._pending_live_regen and self.btn_live_mode.isChecked():
+        if not busy and self._tab_active and self._pending_live_regen and self.btn_live_mode.isChecked():
             self._pending_live_regen = False
             self._on_generate_clicked()
 
@@ -1222,6 +1222,12 @@ class ImageGenTab(BaseWorkspaceTab):
         self.slider_step.setValue(nxt)
         self.slider_step.blockSignals(False)
         self._render_step(nxt)
+
+    def on_deactivated(self) -> None:
+        super().on_deactivated()
+        self._live_timer.stop()
+        self._pending_live_regen = False
+        self._stop_replay()
 
     def stop_timers(self) -> None:
         self._stop_replay()
@@ -1935,7 +1941,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self._live_timer.start()
 
     def _trigger_live_regen(self) -> None:
-        if not self.btn_live_mode.isChecked() or not self.edit_prompt.text().strip():
+        if not self._tab_active or not self.btn_live_mode.isChecked() or not self.edit_prompt.text().strip():
             return
         if self._busy:
             self._pending_live_regen = True

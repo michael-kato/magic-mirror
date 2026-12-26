@@ -796,6 +796,32 @@ class VideoGenTab(BaseWorkspaceTab):
                 return f"Video Frame {fi + 1}"
         return "Video Frame 1"
 
+    def _video_seed(self) -> int | None:
+        if self._active_seeds and int(self._active_seeds[0]) >= 0:
+            return int(self._active_seeds[0])
+        sv = int(self.spin_seed.value())
+        return sv if sv >= 0 else None
+
+    def _build_frame_export_metadata(self, im: Image.Image, frame_num: int) -> dict[str, Any]:
+        model_id = self.selected_model_id() or str(getattr(self.engine, "model_id", "") or "")
+        preset = self._preset_by_id.get(model_id) or {}
+        w, h = im.size
+        meta: dict[str, Any] = {
+            "prompt": self.edit_prompt.text().strip(),
+            "negative_prompt": self.edit_neg.text().strip(),
+            "seed": self._video_seed(),
+            "steps": int(self.spin_steps.value()),
+            "guidance_scale": float(self.spin_cfg.value()),
+            "scheduler": str(preset.get("default_scheduler") or "euler"),
+            "width": int(w),
+            "height": int(h),
+            "model_id": model_id,
+            "frame_index": int(frame_num),
+            "num_frames": int(self.spin_frames.value()),
+            "fps": int(self.spin_fps.value()),
+        }
+        return meta
+
     def save_frame_png(self) -> None:
         im = self.get_current_frame_pil()
         if im is None:
@@ -805,18 +831,35 @@ class VideoGenTab(BaseWorkspaceTab):
             vids = self._history[self._step_idx].get("pil_videos") or []
             if vids and vids[0]:
                 frame_num = max(0, min(self._vid_frame_idx, len(vids[0]) - 1)) + 1
+        meta = self._build_frame_export_metadata(im, frame_num)
+        slug_src = meta["prompt"] or Path(meta["model_id"]).stem or "magic_mirror"
+        spec_kwargs: dict[str, Any] = {
+            "slug_source": slug_src,
+            "ext": "png",
+            "suffix": f"frame{frame_num}",
+            "fallback": "magic_mirror",
+        }
+        if meta.get("seed") is not None:
+            spec_kwargs["seed"] = meta["seed"]
+        default_path = build_export_path(CATEGORY_VIDEOS, ExportNameSpec(**spec_kwargs))
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Video Frame", f"magic_mirror_frame_{frame_num}.png", "PNG Image (*.png)"
+            self, "Save Video Frame", default_path, "PNG Image (*.png)"
         )
         if not path:
             return
+
+        def _on_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_VIDEOS, dest)
+            self.toast_requested.emit(f"Saved {dest.name}")
+
         submit_save_image(
             im,
             path,
+            metadata=meta,
             owner=self,
             key="save_frame_png",
             save_fn=safe_save_image,
-            on_success=lambda dest: self.toast_requested.emit(f"Saved {dest.name}"),
+            on_success=_on_saved,
             on_error=lambda info: self.recovery_requested.emit(info, self.save_frame_png),
         )
 

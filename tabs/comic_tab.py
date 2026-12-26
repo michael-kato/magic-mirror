@@ -920,7 +920,7 @@ class ComicTab(BaseWorkspaceTab):
     ) -> dict[str, Any]:
         model_id = self.selected_model_id() or str(getattr(self.engine, "model_id", "") or "")
         char_txt = self.edit_char.text().strip()
-        panel_count = len(self._final_pils) or int(self.combo_count.currentData() or 4)
+        panel_count = max(1, len(self._final_pils) or int(self.combo_count.currentData() or 4))
         w, h = im.size if im is not None else (0, 0)
         meta: dict[str, Any] = {
             "character_prompt": char_txt,
@@ -943,6 +943,7 @@ class ComicTab(BaseWorkspaceTab):
         else:
             panel_prompts = [e.text().strip() for e in self._panel_edits[:panel_count]]
             eff_cols = cols or (2 if panel_count <= 4 else 3)
+            eff_cols = max(1, min(eff_cols, panel_count))
             rows = max(1, math.ceil(panel_count / eff_cols))
             meta["prompt"] = char_txt
             meta["panel_prompt"] = " | ".join(p for p in panel_prompts if p)
