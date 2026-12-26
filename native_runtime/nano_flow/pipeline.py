@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - direct script execution fallback
     from domain_types import ModelFamily
 
 from backend_contracts import BackendCapabilities, build_backend_capabilities
-from stream_contracts import _UNSET
+from stream_contracts import UNSET
 
 from ..tiny_cpu_decode import TieredTinyCPUDecoder
 from .model import NanoFlowModel, build_flow_sigmas_pure
@@ -157,10 +157,10 @@ def _resolve_nano_generation_config(
     sampler: Any,
     shift: Any,
     strict_latent_decode: Any,
-    archetype: Any = _UNSET,
-    mood: Any = _UNSET,
-    prompt_strength: Any = _UNSET,
-    detail_strength: Any = _UNSET,
+    archetype: Any = UNSET,
+    mood: Any = UNSET,
+    prompt_strength: Any = UNSET,
+    detail_strength: Any = UNSET,
 ) -> NanoGenerationConfig:
     legacy_tail: dict[str, Any] = {
         "negative_prompt": negative_prompt,
@@ -188,7 +188,7 @@ def _resolve_nano_generation_config(
             raise TypeError(
                 f"{fn_name}() received NanoGenerationConfig both positionally and via '{kw_name}'"
             )
-        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
+        provided = [k for k, v in legacy_tail.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both NanoGenerationConfig and legacy generation argument(s): {', '.join(provided)}"
@@ -201,31 +201,31 @@ def _resolve_nano_generation_config(
                 f"{kw_name} must be a NanoGenerationConfig instance, got {type(kw_obj).__name__}"
             )
         all_legacy = {"prompt": prompt, **legacy_tail}
-        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
+        provided = [k for k, v in all_legacy.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both '{kw_name}' and legacy generation argument(s): {', '.join(provided)}"
             )
         return kw_obj
 
-    if prompt is _UNSET:
+    if prompt is UNSET:
         raise TypeError(f"{fn_name}() missing required argument: 'prompt'")
 
     return NanoGenerationConfig(
         prompt=prompt,
-        negative_prompt=("" if negative_prompt is _UNSET else negative_prompt),
-        width=(512 if width is _UNSET else width),
-        height=(512 if height is _UNSET else height),
-        steps=(8 if steps is _UNSET else steps),
-        cfg=(4.0 if cfg is _UNSET else cfg),
-        seed=(42 if seed is _UNSET else seed),
-        sampler=("heun" if sampler is _UNSET else sampler),
-        shift=(3.0 if shift is _UNSET else shift),
-        strict_latent_decode=(False if strict_latent_decode is _UNSET else strict_latent_decode),
-        archetype=("auto" if archetype is _UNSET else archetype),
-        mood=("auto" if mood is _UNSET else mood),
-        prompt_strength=(1.0 if prompt_strength is _UNSET else prompt_strength),
-        detail_strength=(None if detail_strength is _UNSET else detail_strength),
+        negative_prompt=("" if negative_prompt is UNSET else negative_prompt),
+        width=(512 if width is UNSET else width),
+        height=(512 if height is UNSET else height),
+        steps=(8 if steps is UNSET else steps),
+        cfg=(4.0 if cfg is UNSET else cfg),
+        seed=(42 if seed is UNSET else seed),
+        sampler=("heun" if sampler is UNSET else sampler),
+        shift=(3.0 if shift is UNSET else shift),
+        strict_latent_decode=(False if strict_latent_decode is UNSET else strict_latent_decode),
+        archetype=("auto" if archetype is UNSET else archetype),
+        mood=("auto" if mood is UNSET else mood),
+        prompt_strength=(1.0 if prompt_strength is UNSET else prompt_strength),
+        detail_strength=(None if detail_strength is UNSET else detail_strength),
     )
 
 
@@ -246,23 +246,23 @@ class NanoFlowPipeline:
 
     def generate(
         self,
-        prompt: str | NanoGenerationConfig = _UNSET,
+        prompt: str | NanoGenerationConfig = UNSET,
         *,
         config: NanoGenerationConfig | None = None,
         request: NanoGenerationConfig | None = None,
-        negative_prompt: str = _UNSET,
-        width: int = _UNSET,
-        height: int = _UNSET,
-        steps: int = _UNSET,
-        cfg: float = _UNSET,
-        seed: int = _UNSET,
-        sampler: str = _UNSET,
-        shift: float = _UNSET,
-        strict_latent_decode: bool = _UNSET,
-        archetype: str = _UNSET,
-        mood: str = _UNSET,
-        prompt_strength: float = _UNSET,
-        detail_strength: float | None = _UNSET,
+        negative_prompt: str = UNSET,
+        width: int = UNSET,
+        height: int = UNSET,
+        steps: int = UNSET,
+        cfg: float = UNSET,
+        seed: int = UNSET,
+        sampler: str = UNSET,
+        shift: float = UNSET,
+        strict_latent_decode: bool = UNSET,
+        archetype: str = UNSET,
+        mood: str = UNSET,
+        prompt_strength: float = UNSET,
+        detail_strength: float | None = UNSET,
         on_step: Callable[[int, int, float, NanoTensor, Image.Image | None], None] | None = None,
         cancel_event: Any = None,
     ) -> NanoGenerationResult:
@@ -814,19 +814,19 @@ def run_builtin_stream(
 
 
 def generate_nano_image(
-    prompt: str | NanoGenerationConfig = _UNSET,
+    prompt: str | NanoGenerationConfig = UNSET,
     *,
     config: NanoGenerationConfig | None = None,
     request: NanoGenerationConfig | None = None,
-    negative_prompt: str = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    steps: int = _UNSET,
-    cfg: float = _UNSET,
-    seed: int = _UNSET,
-    sampler: str = _UNSET,
-    shift: float = _UNSET,
-    strict_latent_decode: bool = _UNSET,
+    negative_prompt: str = UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    steps: int = UNSET,
+    cfg: float = UNSET,
+    seed: int = UNSET,
+    sampler: str = UNSET,
+    shift: float = UNSET,
+    strict_latent_decode: bool = UNSET,
 ) -> NanoGenerationResult:
     """Convenience one-shot entry point for pure-Python + Pillow image generation."""
     resolved = _resolve_nano_generation_config(

@@ -8,11 +8,16 @@ from collections.abc import Mapping
 from typing import Any, NotRequired, Protocol, TypedDict, cast, runtime_checkable
 
 from stream_contracts import (
+    UNSET,
     StreamDispatchRequest,
-    _UNSET,
-    _UnsetType,
-    _resolve_stream_dispatch_request,
+    UnsetType,
+    resolve_stream_dispatch_request,
 )
+
+# Private compatibility aliases kept outside __all__ for legacy callers.
+_UNSET = UNSET
+_UnsetType = UnsetType
+_resolve_stream_dispatch_request = resolve_stream_dispatch_request
 
 DEFAULT_HOSTED_WEIGHT_INSPECTION_REASON = (
     "Weight inspection requires a local PyTorch checkpoint and cannot run on a remote hosted model — "
@@ -88,6 +93,8 @@ class BackendCapabilities(TypedDict):
     cpu_decode_default: NotRequired[bool]
     cpu_decode_tier: NotRequired[str]
     cpu_decode_summary: NotRequired[str]
+    sparse_cpu_compressed: NotRequired[bool]
+    sparse_cpu_sparsity_pct: NotRequired[float]
     is_local: NotRequired[bool]
     is_hosted: NotRequired[bool]
     is_builtin: NotRequired[bool]
@@ -269,10 +276,10 @@ __all__ = [
     "PipelineFacade",
     "REQUIRED_CAPABILITY_KEYS",
     "StreamDispatchRequest",
-    "_UNSET",
-    "_UnsetType",
-    "_resolve_stream_dispatch_request",
+    "UNSET",
+    "UnsetType",
     "build_backend_capabilities",
     "resolve_sculpt_capability",
+    "resolve_stream_dispatch_request",
     "resolve_weight_inspection_capability",
 ]
