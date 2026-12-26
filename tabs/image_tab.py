@@ -530,6 +530,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        self.spin_seed.valueChanged.connect(self._on_seed_spin_changed)
 
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Exact image resolution")
@@ -1087,6 +1088,22 @@ class ImageGenTab(BaseWorkspaceTab):
             if self.combo_stage.itemData(i) == stage:
                 self.combo_stage.setCurrentIndex(i)
                 break
+        if "text_encoder_path" in cfg_dict:
+            saved_te = cfg_dict["text_encoder_path"]
+            matched_te = 0
+            for i in range(self.combo_te.count()):
+                if self.combo_te.itemData(i) == saved_te:
+                    matched_te = i
+                    break
+            self.combo_te.setCurrentIndex(matched_te)
+        if "vae_path" in cfg_dict:
+            saved_vae = cfg_dict["vae_path"]
+            matched_vae = 0
+            for i in range(self.combo_vae.count()):
+                if self.combo_vae.itemData(i) == saved_vae:
+                    matched_vae = i
+                    break
+            self.combo_vae.setCurrentIndex(matched_vae)
         if "negative_prompt" in cfg_dict:
             self.edit_neg.setText(str(cfg_dict["negative_prompt"]))
         if "half_step_cfg" in cfg_dict:
@@ -1553,6 +1570,13 @@ class ImageGenTab(BaseWorkspaceTab):
             return
         self._on_generate_clicked()
 
+    def _on_seed_spin_changed(self, value: int) -> None:
+        locked = int(value) >= 0
+        self.btn_lock_seed.blockSignals(True)
+        self.btn_lock_seed.setChecked(locked)
+        self.btn_lock_seed.setText("🔒 Seed" if locked else "🔓 Seed")
+        self.btn_lock_seed.blockSignals(False)
+
     def _on_lock_seed_toggled(self, checked: bool) -> None:
         if checked:
             sv = int(self.spin_seed.value())
@@ -1563,11 +1587,15 @@ class ImageGenTab(BaseWorkspaceTab):
                     sv = int(self._active_seeds[0])
                 else:
                     sv = random.SystemRandom().randint(0, 2**31 - 1)
+                self.spin_seed.blockSignals(True)
                 self.spin_seed.setValue(sv)
+                self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔒 Seed")
             self.toast_requested.emit(f"Locked seed {sv}")
         else:
+            self.spin_seed.blockSignals(True)
             self.spin_seed.setValue(-1)
+            self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔓 Seed")
 
     def _on_next_seeds(self) -> None:
