@@ -1069,3 +1069,427 @@ def test_all_tabs_gate_hosted_capabilities_and_reset_cpu_resolution_defaults(
                 assert ctrl.isEnabled() is True
         finally:
             win.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Concurrent Hosted Grid Execution, Session Reuse, Cancellation & Latency
+# ---------------------------------------------------------------------------
+
+
+def _make_hosted_dispatch(
+    model_id: str,
+    seeds: list[int],
+    *,
+    cancel_event: threading.Event | None = None,
+    emit: Any = None,
+    run_id: str = "hosted-concurrent",
+) -> hosted_backend.StreamDispatchRequest:
+    facade, caps = hosted_backend.load_hosted_model(model_id)
+    req = GenerateRequest(
+        run_id=run_id,
+        prompt="aurora over mountain lake",
+        negative_prompt="blurry",
+        width=256,
+        height=256,
+        steps=16,
+        guidance_scale=6.5,
+        seed=seeds[0],
+        model_id=model_id,
+    )
+    return hosted_backend.StreamDispatchRequest(
+        facade=facade,
+        caps=caps,
+        req=req,
+        prompts=[f"aurora over mountain lake #{i}" for i in range(len(seeds))],
+        labels=[f"Seed {s}" for s in seeds],
+        seeds=list(seeds),
+        width=256,
+        height=256,
+        input_pil=None,
+        mask_pil=None,
+        cancel_event=cancel_event or threading.Event(),
+        emit=emit or (lambda _ev: None),
+    )
+
+
+def test_pollinations_grid_runs_concurrently_and_preserves_seed_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from urllib.parse import parse_qs, urlparse
+
+    seeds_2x2 = [10, 20, 30, 40]
+    color_by_seed = {s: (s, 100, 200) for s in seeds_2x2}
+    png_by_seed = {s: _png_bytes(color, (16, 16)) for s, color in color_by_seed.items()}
+    # Finish out of order: seed 40 finishes first, seed 10 finishes last
+    delay_by_seed = {10: 0.09, 20: 0.06, 30: 0.03, 40: 0.005}
+
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+    overlap_barrier = threading.Barrier(2, timeout=2.0)
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.mounts: dict[str, Any] = {}
+            self.closed = False
+
+        def mount(self, prefix: str, adapter: Any) -> None:
+            self.mounts[prefix] = adapter
+
+        def get(self, url: str, **_kwargs: Any) -> _FakeResponse:
+            nonlocal in_flight, peak_in_flight
+            seed = int(parse_qs(urlparse(url).query)["seed"][0])
+            with lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                try:
+                    overlap_barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                time.sleep(delay_by_seed.get(seed, 0.02))
+                return _FakeResponse(status_code=200, content=png_by_seed[seed])
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(hosted_backend.requests, "Session", _FakeSession)
+
+    events: list[dict[str, Any]] = []
+    dispatch = _make_hosted_dispatch("hosted:pollinations:flux", seeds_2x2, emit=events.append)
+    images, count = hosted_backend.run_hosted_stream(dispatch)
+
+    assert count == 4
+    assert len(images) == 4
+    assert peak_in_flight >= 2
+    assert peak_in_flight <= hosted_backend.HOSTED_MAX_WORKERS
+    for idx, seed in enumerate(seeds_2x2):
+        assert images[idx].getpixel((0, 0)) == color_by_seed[seed]
+
+    step_events = [e for e in events if e.get("type") == "step"]
+    assert [e["step"] for e in step_events] == [1, 2, 3]
+    assert all(e["total_steps"] == 4 and len(e["pil_images"]) == 4 for e in step_events)
+
+    # Also verify a 3x3 grid never exceeds HOSTED_MAX_WORKERS in flight
+    seeds_3x3 = list(range(100, 109))
+    for s in seeds_3x3:
+        png_by_seed[s] = _png_bytes((s, 80, 160), (8, 8))
+    in_flight = 0
+    peak_in_flight = 0
+    overlap_barrier = threading.Barrier(4, timeout=2.0)
+    dispatch_3x3 = _make_hosted_dispatch("hosted:pollinations:turbo", seeds_3x3)
+    images_3x3, count_3x3 = hosted_backend.run_hosted_stream(dispatch_3x3)
+    assert count_3x3 == 9
+    assert len(images_3x3) == 9
+    assert peak_in_flight >= 2
+    assert peak_in_flight <= hosted_backend.HOSTED_MAX_WORKERS
+    for idx, seed in enumerate(seeds_3x3):
+        assert images_3x3[idx].getpixel((0, 0)) == (seed, 80, 160)
+
+
+def test_aihorde_grid_runs_concurrently_and_preserves_seed_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    seeds_2x2 = [50, 60, 70, 80]
+    png_by_seed = {s: _png_bytes((s, 140, 210), (16, 16)) for s in seeds_2x2}
+    delay_by_seed = {50: 0.08, 60: 0.05, 70: 0.025, 80: 0.005}
+
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+    overlap_barrier = threading.Barrier(2, timeout=2.0)
+    seed_by_job: dict[str, int] = {}
+    check_counts: dict[str, int] = {}
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.mounts: dict[str, Any] = {}
+            self.closed = False
+
+        def mount(self, prefix: str, adapter: Any) -> None:
+            self.mounts[prefix] = adapter
+
+        def post(self, url: str, json: dict[str, Any], **_kwargs: Any) -> _FakeResponse:
+            nonlocal in_flight, peak_in_flight
+            assert url.endswith("/generate/async")
+            seed = int(json["params"]["seed"])
+            job_id = f"job-{seed}"
+            with lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                seed_by_job[job_id] = seed
+                check_counts[job_id] = 0
+            try:
+                try:
+                    overlap_barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                time.sleep(delay_by_seed[seed])
+                return _FakeResponse(status_code=202, json_data={"id": job_id})
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        def get(self, url: str, **_kwargs: Any) -> _FakeResponse:
+            if "/generate/check/" in url:
+                job_id = url.rsplit("/", 1)[-1]
+                with lock:
+                    check_counts[job_id] += 1
+                    n = check_counts[job_id]
+                if n == 1:
+                    return _FakeResponse(status_code=200, json_data={"done": False, "queue_position": 1, "wait_time": 2})
+                return _FakeResponse(status_code=200, json_data={"done": True, "queue_position": 0, "wait_time": 0})
+            if "/generate/status/" in url:
+                job_id = url.rsplit("/", 1)[-1]
+                return _FakeResponse(
+                    status_code=200,
+                    json_data={"done": True, "generations": [{"img": f"https://cdn.aihorde.net/{job_id}.png"}]},
+                )
+            if url.startswith("https://cdn.aihorde.net/"):
+                job_id = url.rsplit("/", 1)[-1].removesuffix(".png")
+                seed = seed_by_job[job_id]
+                return _FakeResponse(status_code=200, content=png_by_seed[seed])
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        def delete(self, _url: str, **_kwargs: Any) -> _FakeResponse:
+            return _FakeResponse(status_code=200, json_data={"deleted": True})
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(hosted_backend.requests, "Session", _FakeSession)
+    monkeypatch.setattr(hosted_backend.time, "sleep", lambda _s: None)
+
+    # Verify emit is serialized (never called concurrently from two threads)
+    emit_active = 0
+    emit_overlap_detected = False
+    events: list[dict[str, Any]] = []
+
+    def _checking_emit(ev: dict[str, Any]) -> None:
+        nonlocal emit_active, emit_overlap_detected
+        emit_active += 1
+        if emit_active > 1:
+            emit_overlap_detected = True
+        try:
+            events.append(ev)
+        finally:
+            emit_active -= 1
+
+    dispatch = _make_hosted_dispatch("hosted:aihorde:auto", seeds_2x2, emit=_checking_emit)
+    images, count = hosted_backend.run_hosted_stream(dispatch)
+
+    assert count == 4
+    assert len(images) == 4
+    assert peak_in_flight >= 2
+    assert peak_in_flight <= hosted_backend.HOSTED_MAX_WORKERS
+    assert emit_overlap_detected is False
+    for idx, seed in enumerate(seeds_2x2):
+        assert images[idx].getpixel((0, 0)) == (seed, 140, 210)
+
+    step_events = [e for e in events if e.get("type") == "step"]
+    assert [e["step"] for e in step_events] == [1, 2, 3]
+    assert all(e["total_steps"] == 4 and len(e["pil_images"]) == 4 for e in step_events)
+
+
+def test_hosted_grid_reuses_single_session_and_closes_on_success_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tiny_png = _png_bytes((30, 150, 90), (8, 8))
+    created_sessions: list[Any] = []
+    fail_with_429 = False
+
+    class _TrackingSession:
+        def __init__(self) -> None:
+            self.mounts: dict[str, Any] = {}
+            self.get_count = 0
+            self.close_count = 0
+            self._lock = threading.Lock()
+            created_sessions.append(self)
+
+        def mount(self, prefix: str, adapter: Any) -> None:
+            self.mounts[prefix] = adapter
+
+        def get(self, _url: str, **_kwargs: Any) -> _FakeResponse:
+            with self._lock:
+                self.get_count += 1
+            if fail_with_429:
+                return _FakeResponse(status_code=429, content=b"Too Many Requests")
+            return _FakeResponse(status_code=200, content=tiny_png)
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    monkeypatch.setattr(hosted_backend.requests, "Session", _TrackingSession)
+
+    # 1) Normal 3x3 completion: 1 session, 9 GETs through it, closed once, adapter sized to 4
+    dispatch_ok = _make_hosted_dispatch("hosted:pollinations:flux", list(range(9)))
+    images, count = hosted_backend.run_hosted_stream(dispatch_ok)
+    assert count == 9
+    assert len(images) == 9
+    assert len(created_sessions) == 1
+    s_ok = created_sessions[0]
+    assert s_ok.get_count == 9
+    assert s_ok.close_count == 1
+    assert "https://" in s_ok.mounts
+    assert s_ok.mounts["https://"]._pool_connections == hosted_backend.HOSTED_MAX_WORKERS
+    assert s_ok.mounts["https://"]._pool_maxsize == hosted_backend.HOSTED_MAX_WORKERS
+
+    # 2) Error completion (HTTP 429): 1 new session, closed once in finally
+    created_sessions.clear()
+    fail_with_429 = True
+    dispatch_err = _make_hosted_dispatch("hosted:pollinations:flux", list(range(9)))
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        hosted_backend.run_hosted_stream(dispatch_err)
+    assert len(created_sessions) == 1
+    assert created_sessions[0].close_count == 1
+
+
+def test_aihorde_grid_cancellation_stops_queued_tiles_and_deletes_active_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    eng = DiffusionEngine()
+
+    lock = threading.Lock()
+    submitted_jobs: list[str] = []
+    deleted_jobs: list[str] = []
+    cancel_triggered = threading.Event()
+
+    class _CancelSession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def mount(self, _prefix: str, _adapter: Any) -> None:
+            return None
+
+        def post(self, url: str, json: dict[str, Any], **_kwargs: Any) -> _FakeResponse:
+            assert url.endswith("/generate/async")
+            seed = json["params"]["seed"]
+            job_id = f"cancel-job-{seed}"
+            with lock:
+                submitted_jobs.append(job_id)
+                first_started = len(submitted_jobs) == 1
+            if first_started:
+                # Trigger cancellation as soon as the first tile starts
+                eng.cancel()
+                cancel_triggered.set()
+            return _FakeResponse(status_code=202, json_data={"id": job_id})
+
+        def get(self, _url: str, **_kwargs: Any) -> _FakeResponse:
+            return _FakeResponse(status_code=200, json_data={"done": False, "queue_position": 5, "wait_time": 30})
+
+        def delete(self, url: str, **_kwargs: Any) -> _FakeResponse:
+            assert "/generate/status/" in url
+            job_id = url.rsplit("/", 1)[-1]
+            with lock:
+                deleted_jobs.append(job_id)
+            return _FakeResponse(status_code=200, json_data={"deleted": True})
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(hosted_backend.requests, "Session", _CancelSession)
+
+    events: list[dict[str, Any]] = []
+    req = GenerateRequest(
+        run_id="horde-cancel-3x3",
+        prompt="stormy lighthouse",
+        grid=3,
+        steps=16,
+        guidance_scale=6.5,
+        width=512,
+        height=512,
+        seed=1,
+        model_id="hosted:aihorde:auto",
+    )
+    eng.generate_stream(req, events.append)
+
+    assert cancel_triggered.is_set()
+    # Unstarted tiles in the 3x3 (9-tile) grid must not execute
+    assert 1 <= len(submitted_jobs) <= hosted_backend.HOSTED_MAX_WORKERS
+    # Every active submitted AI Horde job must be cleaned up via DELETE /generate/status/{req_id}
+    assert set(deleted_jobs) == set(submitted_jobs)
+    cancelled_events = [e for e in events if e.get("type") == "cancelled"]
+    assert len(cancelled_events) == 1
+    assert not any(e.get("type") == "run_complete" for e in events)
+    assert not any(e.get("type") == "error" for e in events)
+
+
+def test_hosted_grid_http_429_aborts_queued_tiles_and_maps_hosted_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from urllib.parse import parse_qs, urlparse
+
+    tiny_png = _png_bytes((20, 40, 80), (8, 8))
+    lock = threading.Lock()
+    started_seeds: list[int] = []
+
+    class _RateLimitSession:
+        def mount(self, _prefix: str, _adapter: Any) -> None:
+            return None
+
+        def get(self, url: str, **_kwargs: Any) -> _FakeResponse:
+            seed = int(parse_qs(urlparse(url).query)["seed"][0])
+            with lock:
+                started_seeds.append(seed)
+            if seed == 0:
+                return _FakeResponse(status_code=429, content=b"Too Many Requests")
+            time.sleep(0.08)
+            return _FakeResponse(status_code=200, content=tiny_png)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(hosted_backend.requests, "Session", _RateLimitSession)
+
+    dispatch = _make_hosted_dispatch("hosted:pollinations:flux", list(range(9)))
+    with pytest.raises(RuntimeError) as exc_info:
+        hosted_backend.run_hosted_stream(dispatch)
+
+    assert len(started_seeds) < 9
+    rec = map_exception_to_recovery(exc_info.value, operation="generate")
+    assert rec.category == "hosted_unavailable"
+    assert "Get Models" in rec.guidance
+
+
+def test_hosted_grid_mock_latency_benchmark(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    tiny_png = _png_bytes((60, 120, 180), (8, 8))
+
+    class _SleepSession:
+        def mount(self, _prefix: str, _adapter: Any) -> None:
+            return None
+
+        def get(self, _url: str, **_kwargs: Any) -> _FakeResponse:
+            time.sleep(0.10)
+            return _FakeResponse(status_code=200, content=tiny_png)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(hosted_backend.requests, "Session", _SleepSession)
+
+    # 2x2 grid (4 tiles, max_workers=4): ~100 ms concurrent vs ~400 ms serial
+    dispatch_2x2 = _make_hosted_dispatch("hosted:pollinations:flux", list(range(4)))
+    t0 = time.perf_counter()
+    imgs_2x2, count_2x2 = hosted_backend.run_hosted_stream(dispatch_2x2)
+    elapsed_2x2 = time.perf_counter() - t0
+    assert count_2x2 == 4 and len(imgs_2x2) == 4
+    assert elapsed_2x2 < 0.20, f"2x2 grid took {elapsed_2x2 * 1000:.1f} ms (expected < 200 ms)"
+
+    # 3x3 grid (9 tiles, max_workers=4): 3 waves (~300 ms) vs ~900 ms serial
+    dispatch_3x3 = _make_hosted_dispatch("hosted:pollinations:flux", list(range(9)))
+    t1 = time.perf_counter()
+    imgs_3x3, count_3x3 = hosted_backend.run_hosted_stream(dispatch_3x3)
+    elapsed_3x3 = time.perf_counter() - t1
+    assert count_3x3 == 9 and len(imgs_3x3) == 9
+    assert elapsed_3x3 < 0.40, f"3x3 grid took {elapsed_3x3 * 1000:.1f} ms (expected < 400 ms)"
+

@@ -13,7 +13,9 @@ Network requests are ONLY made when the user explicitly selects and runs a
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import io
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 from PIL import Image
+from requests.adapters import HTTPAdapter
 
 from backend_contracts import BackendCapabilities, build_backend_capabilities
 from domain_types import ModelFamily, StreamEventType
@@ -42,11 +45,17 @@ if TYPE_CHECKING:
     import torch
 
 HOSTED_MODEL_PREFIX = "hosted:"
+HOSTED_MAX_WORKERS = 4
 
 POLLINATIONS_IMAGE_BASE = "https://image.pollinations.ai/prompt"
 AI_HORDE_API_BASE = "https://aihorde.net/api/v2"
 AI_HORDE_ANON_KEY = "0000000000"
 AI_HORDE_CLIENT_AGENT = "MagicMirror:0.1:github.com/magic-mirror"
+
+_DEFAULT_REQUESTS_SESSION = requests.Session
+_DEFAULT_REQUESTS_GET = requests.get
+_DEFAULT_REQUESTS_POST = requests.post
+_DEFAULT_REQUESTS_DELETE = requests.delete
 
 HOSTED_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
@@ -329,6 +338,58 @@ def _decode_image_bytes(raw: bytes, provider_label: str) -> Image.Image:
         ) from exc
 
 
+def _create_hosted_session(pool_size: int) -> requests.Session:
+    session = requests.Session()
+    size = max(1, int(pool_size))
+    if hasattr(session, "mount"):
+        adapter = HTTPAdapter(pool_connections=size, pool_maxsize=size)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+    return session
+
+
+def _use_session_transport(session: requests.Session | None, current_fn: Any, default_fn: Any) -> bool:
+    if session is None:
+        return False
+    return current_fn is default_fn or type(session) is not _DEFAULT_REQUESTS_SESSION
+
+
+def _http_get(session: requests.Session | None, url: str, **kwargs: Any) -> Any:
+    if _use_session_transport(session, requests.get, _DEFAULT_REQUESTS_GET):
+        assert session is not None
+        return session.get(url, **kwargs)
+    return requests.get(url, **kwargs)
+
+
+def _http_post(session: requests.Session | None, url: str, **kwargs: Any) -> Any:
+    if _use_session_transport(session, requests.post, _DEFAULT_REQUESTS_POST):
+        assert session is not None
+        return session.post(url, **kwargs)
+    return requests.post(url, **kwargs)
+
+
+def _http_delete(session: requests.Session | None, url: str, **kwargs: Any) -> Any:
+    if _use_session_transport(session, requests.delete, _DEFAULT_REQUESTS_DELETE):
+        assert session is not None
+        return session.delete(url, **kwargs)
+    return requests.delete(url, **kwargs)
+
+
+class _CompositeCancelEvent:
+    """Signals cancellation if either the caller's cancel_event or internal abort_event is set."""
+
+    def __init__(self, external: Any, internal: threading.Event) -> None:
+        self._external = external
+        self._internal = internal
+
+    def is_set(self) -> bool:
+        return self._internal.is_set() or (self._external is not None and self._external.is_set())
+
+
+def _is_cancelled(cancel_event: Any) -> bool:
+    return cancel_event is not None and bool(cancel_event.is_set())
+
+
 def _generate_pollinations_tile(
     prompt: str,
     *,
@@ -337,6 +398,7 @@ def _generate_pollinations_tile(
     height: int,
     seed: int,
     timeout_s: float = 90.0,
+    session: requests.Session | None = None,
 ) -> Image.Image:
     encoded_prompt = quote(prompt, safe="")
     params = urlencode(
@@ -354,7 +416,7 @@ def _generate_pollinations_tile(
         "Accept": "image/*,*/*;q=0.8",
     }
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout_s)
+        resp = _http_get(session, url, headers=headers, timeout=timeout_s)
     except requests.RequestException as exc:
         raise RuntimeError(
             f"Could not reach Pollinations.ai ({type(exc).__name__}). "
@@ -482,6 +544,7 @@ def _generate_aihorde_tile(
     prompt: str | AiHordeTileRequest = _UNSET,
     *,
     request: AiHordeTileRequest | None = None,
+    session: requests.Session | None = None,
     negative_prompt: str = _UNSET,
     width: int = _UNSET,
     height: int = _UNSET,
@@ -556,8 +619,12 @@ def _generate_aihorde_tile(
         "shared": False,
     }
 
+    if _is_cancelled(cancel_event):
+        raise InterruptedError("Hosted generation cancelled")
+
     try:
-        submit_resp = requests.post(
+        submit_resp = _http_post(
+            session,
             f"{AI_HORDE_API_BASE}/generate/async",
             json=payload,
             headers=headers,
@@ -588,16 +655,26 @@ def _generate_aihorde_tile(
     tile_tag = f" ({tile_index + 1}/{batch_size})" if batch_size > 1 else ""
     try:
         while True:
-            if cancel_event is not None and cancel_event.is_set():
+            if _is_cancelled(cancel_event):
                 try:
-                    requests.delete(f"{AI_HORDE_API_BASE}/generate/status/{req_id}", headers=headers, timeout=10.0)
+                    _http_delete(
+                        session,
+                        f"{AI_HORDE_API_BASE}/generate/status/{req_id}",
+                        headers=headers,
+                        timeout=10.0,
+                    )
                 except Exception:
                     pass
                 raise InterruptedError("Hosted generation cancelled")
 
             if time.monotonic() - t0 > max_wait_s:
                 try:
-                    requests.delete(f"{AI_HORDE_API_BASE}/generate/status/{req_id}", headers=headers, timeout=10.0)
+                    _http_delete(
+                        session,
+                        f"{AI_HORDE_API_BASE}/generate/status/{req_id}",
+                        headers=headers,
+                        timeout=10.0,
+                    )
                 except Exception:
                     pass
                 raise RuntimeError(
@@ -606,7 +683,12 @@ def _generate_aihorde_tile(
                 )
 
             try:
-                chk = requests.get(f"{AI_HORDE_API_BASE}/generate/check/{req_id}", headers=headers, timeout=20.0)
+                chk = _http_get(
+                    session,
+                    f"{AI_HORDE_API_BASE}/generate/check/{req_id}",
+                    headers=headers,
+                    timeout=20.0,
+                )
                 chk.raise_for_status()
                 info = chk.json()
             except requests.RequestException as exc:
@@ -633,11 +715,16 @@ def _generate_aihorde_tile(
 
             sleep_end = time.monotonic() + poll_interval_s
             while time.monotonic() < sleep_end:
-                if cancel_event is not None and cancel_event.is_set():
+                if _is_cancelled(cancel_event):
                     break
                 time.sleep(0.15)
 
-        st_resp = requests.get(f"{AI_HORDE_API_BASE}/generate/status/{req_id}", headers=headers, timeout=30.0)
+        st_resp = _http_get(
+            session,
+            f"{AI_HORDE_API_BASE}/generate/status/{req_id}",
+            headers=headers,
+            timeout=30.0,
+        )
         st_resp.raise_for_status()
         gens = st_resp.json().get("generations") or []
         if not gens:
@@ -645,7 +732,7 @@ def _generate_aihorde_tile(
 
         img_ref = str(gens[0].get("img") or "")
         if img_ref.startswith("http://") or img_ref.startswith("https://"):
-            img_resp = requests.get(img_ref, timeout=60.0)
+            img_resp = _http_get(session, img_ref, timeout=60.0)
             img_resp.raise_for_status()
             return _decode_image_bytes(img_resp.content, "AI Horde")
         raw = base64.b64decode(img_ref)
@@ -706,17 +793,33 @@ def run_hosted_stream(
     batch_size = len(prompts)
     placeholder = Image.new("RGB", (width, height), (14, 18, 30))
     images: list[Image.Image] = [placeholder.copy() for _ in range(batch_size)]
-    t_start = time.perf_counter()
+    if batch_size == 0:
+        return images, batch_size
 
-    for idx in range(batch_size):
-        if cancel_event is not None and cancel_event.is_set():
-            break
+    if hosted_facade.provider not in ("pollinations", "aihorde"):
+        raise ValueError(f"Unsupported hosted provider: {hosted_facade.provider}")
+
+    t_start = time.perf_counter()
+    emit_lock = threading.Lock()
+
+    def _safe_emit(ev: dict[str, Any]) -> None:
+        if emit is not None:
+            with emit_lock:
+                emit(ev)
+
+    max_workers = 1 if batch_size == 1 else min(batch_size, HOSTED_MAX_WORKERS)
+    abort_event = threading.Event()
+    effective_cancel = _CompositeCancelEvent(cancel_event, abort_event)
+
+    def _run_tile(idx: int, session: requests.Session) -> tuple[Image.Image, int]:
+        if effective_cancel.is_set():
+            raise InterruptedError("Hosted generation cancelled")
 
         tile_prompt = prompts[idx]
         tile_seed = int(seeds[idx])
         tile_t0 = time.perf_counter()
 
-        emit(
+        _safe_emit(
             {
                 "type": StreamEventType.STATUS,
                 "message": (
@@ -734,8 +837,9 @@ def run_hosted_stream(
                 width=width,
                 height=height,
                 seed=tile_seed,
+                session=session,
             )
-        elif hosted_facade.provider == "aihorde":
+        else:
             img = _generate_aihorde_tile(
                 AiHordeTileRequest(
                     prompt=tile_prompt,
@@ -745,33 +849,96 @@ def run_hosted_stream(
                     steps=int(getattr(req, "steps", 24) or 24),
                     cfg=float(getattr(req, "guidance_scale", 7.0) or 7.0),
                     seed=tile_seed,
-                    cancel_event=cancel_event,
-                    emit=emit,
+                    cancel_event=effective_cancel,
+                    emit=_safe_emit,
                     tile_index=idx,
                     batch_size=batch_size,
-                )
+                ),
+                session=session,
             )
-        else:
-            raise ValueError(f"Unsupported hosted provider: {hosted_facade.provider}")
 
-        if cancel_event is not None and cancel_event.is_set():
-            break
+        return img, int((time.perf_counter() - tile_t0) * 1000)
 
-        images[idx] = img
-        if batch_size > 1 and idx + 1 < batch_size:
-            emit(
-                {
-                    "type": StreamEventType.STEP,
-                    "run_id": req.run_id,
-                    "step": idx + 1,
-                    "total_steps": batch_size,
-                    "stage": ModelFamily.HOSTED,
-                    "decoder": ModelFamily.HOSTED,
-                    "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                    "step_ms": int((time.perf_counter() - tile_t0) * 1000),
-                    "is_video": False,
-                    "pil_images": list(images),
-                }
-            )
+    session = _create_hosted_session(max_workers)
+    try:
+        if batch_size == 1:
+            if _is_cancelled(cancel_event):
+                raise InterruptedError("Hosted generation cancelled")
+            img, _tile_ms = _run_tile(0, session)
+            if _is_cancelled(cancel_event):
+                raise InterruptedError("Hosted generation cancelled")
+            images[0] = img
+            return images, batch_size
+
+        first_error: BaseException | None = None
+        cancelled = False
+        completed_count = 0
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="hosted-tile",
+        ) as pool:
+            future_to_idx: dict[concurrent.futures.Future[tuple[Image.Image, int]], int] = {}
+            for idx in range(batch_size):
+                if _is_cancelled(cancel_event):
+                    cancelled = True
+                    abort_event.set()
+                    break
+                fut = pool.submit(_run_tile, idx, session)
+                future_to_idx[fut] = idx
+
+            if cancelled:
+                for pending in future_to_idx:
+                    pending.cancel()
+            else:
+                for fut in concurrent.futures.as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    try:
+                        img, tile_ms = fut.result()
+                    except (InterruptedError, concurrent.futures.CancelledError):
+                        cancelled = True
+                        abort_event.set()
+                        for pending in future_to_idx:
+                            pending.cancel()
+                        break
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+                        abort_event.set()
+                        for pending in future_to_idx:
+                            pending.cancel()
+                        break
+
+                    if _is_cancelled(cancel_event):
+                        cancelled = True
+                        abort_event.set()
+                        for pending in future_to_idx:
+                            pending.cancel()
+                        break
+
+                    images[idx] = img
+                    completed_count += 1
+                    if completed_count < batch_size:
+                        _safe_emit(
+                            {
+                                "type": StreamEventType.STEP,
+                                "run_id": req.run_id,
+                                "step": completed_count,
+                                "total_steps": batch_size,
+                                "stage": ModelFamily.HOSTED,
+                                "decoder": ModelFamily.HOSTED,
+                                "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                                "step_ms": tile_ms,
+                                "is_video": False,
+                                "pil_images": list(images),
+                            }
+                        )
+
+        if first_error is not None:
+            raise first_error
+        if cancelled or _is_cancelled(cancel_event):
+            raise InterruptedError("Hosted generation cancelled")
+    finally:
+        session.close()
 
     return images, batch_size
