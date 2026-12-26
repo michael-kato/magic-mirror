@@ -561,6 +561,8 @@ def load_external_local_model(
         supports_strength=True,
         supports_guidance_scale=True,
         supports_size=True,
+        supports_weight_inspection=True,
+        supports_sculpt=True,
         default_size=meta.get("default_size", 768),
         default_frames=meta.get("default_frames", 17),
         default_fps=meta.get("default_fps", 16),

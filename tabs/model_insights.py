@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 import model_hub
+from backend_contracts import resolve_weight_inspection_capability
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
 from .common import get_shared_ui_task_runner, submit_save_text_report
@@ -65,10 +67,17 @@ class ModelInsightsDrawer(QFrame):
     toast_requested = Signal(str)
     recovery_requested = Signal(object, object)
 
+    _PROBE_TOOLTIP_ENABLED = (
+        "Measure cross-attention W_k/W_v alignment across prompt styles, positive boosters & negative anchors"
+    )
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("InsightsDrawer")
         self.setMinimumWidth(300)
+        self._busy: bool = False
+        self._supports_weight_inspection: bool = True
+        self._weight_inspection_reason: str = ""
         self._last_probe_report: Any = None
         self._last_forensics: CheckpointForensics | None = None
         self._has_valid_report: bool = False
@@ -89,9 +98,7 @@ class ModelInsightsDrawer(QFrame):
 
         self.btn_probe = QPushButton("Probe Active Model")
         self.btn_probe.setObjectName("PrimaryBtn")
-        self.btn_probe.setToolTip(
-            "Measure cross-attention W_k/W_v alignment across prompt styles, positive boosters & negative anchors"
-        )
+        self.btn_probe.setToolTip(self._PROBE_TOOLTIP_ENABLED)
         self.btn_probe.clicked.connect(self.probe_model_requested.emit)
 
         self.btn_inspect_file = QPushButton("Inspect .safetensors…")
@@ -248,8 +255,35 @@ class ModelInsightsDrawer(QFrame):
             r, c = divmod(idx, 2)
             self._booster_grid.addWidget(btn, r, c)
 
+    def _sync_probe_button(self) -> None:
+        can_probe = (not self._busy) and self._supports_weight_inspection
+        self.btn_probe.setEnabled(can_probe)
+        self.btn_probe.setToolTip(
+            self._PROBE_TOOLTIP_ENABLED
+            if self._supports_weight_inspection
+            else (
+                self._weight_inspection_reason
+                or "Probing requires a local PyTorch checkpoint — download a local model via '⬇ Get Models'."
+            )
+        )
+
+    def set_model_capabilities(
+        self,
+        status_or_caps: Mapping[str, Any] | None,
+        *,
+        pipe: Any = None,
+        model_id: str | None = None,
+    ) -> None:
+        self._supports_weight_inspection, self._weight_inspection_reason = resolve_weight_inspection_capability(
+            status_or_caps,
+            pipe=pipe,
+            model_id=model_id,
+        )
+        self._sync_probe_button()
+
     def set_busy(self, busy: bool) -> None:
-        self.btn_probe.setEnabled(not busy)
+        self._busy = bool(busy)
+        self._sync_probe_button()
 
     def set_probe_report(self, report: Any) -> None:
         self._last_probe_report = report

@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend_contracts import resolve_sculpt_capability
 from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import HOSTED_MODEL_PRESETS, get_hosted_preset, is_hosted_model_id, is_hosted_status
@@ -176,6 +177,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._supports_mask: bool = True
         self._supports_strength: bool = True
         self._supports_compare: bool = True
+        self._compare_disabled_reason: str = ""
         self._pending_live_regen = False
         self._no_local_banner_dismissed = False
 
@@ -1560,7 +1562,9 @@ class ImageGenTab(BaseWorkspaceTab):
         )
         self.btn_compare.setEnabled(can_compare)
         self.btn_compare.setToolTip(
-            self._COMPARE_TOOLTIP_ENABLED if self._supports_compare else self._COMPARE_TOOLTIP_DISABLED
+            self._COMPARE_TOOLTIP_ENABLED
+            if self._supports_compare
+            else (self._compare_disabled_reason or self._COMPARE_TOOLTIP_DISABLED)
         )
         is_cpu_builtin = is_builtin_model_id(self.selected_model_id())
         self.nano_panel.setVisible(is_cpu_builtin)
@@ -1797,6 +1801,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Sync capability gating, hosted defaults, and Tiny CPU or GPU defaults."""
+        pipe = getattr(self.engine, "pipe", None)
         caps = status.get("capabilities") or {}
         is_hosted = is_hosted_status(status)
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
@@ -1805,11 +1810,15 @@ class ImageGenTab(BaseWorkspaceTab):
         self._set_mask_supported(bool(caps.get("supports_mask", not (is_hosted or is_builtin))))
         self._supports_image = bool(caps.get("supports_image", not (is_hosted or is_builtin)))
         self._supports_strength = bool(caps.get("supports_strength", not (is_hosted or is_builtin)))
-        self._supports_compare = bool(caps.get("supports_sculpt", not (is_hosted or is_builtin)))
-        min_size = caps.get("min_size", 64 if is_builtin else None)
-        max_size = caps.get("max_size", 256 if is_builtin else None)
+        self._supports_compare, self._compare_disabled_reason = resolve_sculpt_capability(
+            status,
+            pipe=pipe,
+        )
+        min_size = caps.get("min_size")
+        max_size = caps.get("max_size")
         self._apply_size_bounds(min_size, max_size)
         self._sync_capability_controls()
+        self.insights_drawer.set_model_capabilities(status, pipe=pipe)
         if caps.get("sparse_cpu_compressed"):
             rec_sz = int(caps.get("default_size", 256))
             self._set_resolution_widgets(rec_sz, rec_sz)
@@ -1844,7 +1853,9 @@ class ImageGenTab(BaseWorkspaceTab):
         self._supports_image = True
         self._supports_strength = True
         self._supports_compare = True
+        self._compare_disabled_reason = ""
         self._sync_capability_controls()
+        self.insights_drawer.set_model_capabilities(status or {}, pipe=None)
 
     def on_device_changed(self, status: dict[str, Any]) -> None:
         """Sync Tiny CPU or GPU defaults immediately when switching execution device."""

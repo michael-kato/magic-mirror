@@ -306,6 +306,7 @@ def load_hosted_model(
         native_mask=False,
         supports_control_image=False,
         supports_strength=False,
+        supports_weight_inspection=False,
         supports_sculpt=False,
         supports_guidance_scale=is_horde,
         supports_size=True,

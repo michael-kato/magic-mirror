@@ -33,9 +33,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend_contracts import resolve_weight_inspection_capability
 from brain3d import CAT_LABELS, Embedding3DCanvas, friendly_layer_label
 from hosted_backend import is_hosted_status
 from model_atlas import EmbeddingAtlas, clear_snippet_cache
+from native_runtime.nano_flow import is_builtin_model_id
 from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictionaryResult
 from xray import ConceptXRayResult, NegativeLoRASculptor
 
@@ -84,6 +86,9 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.engine = engine
         self._busy = False
         self._is_hosted = False
+        self._is_builtin = False
+        self._supports_weight_inspection = True
+        self._weight_inspection_reason = ""
         self._selected_info: dict[str, Any] | None = None
         self._atlas: EmbeddingAtlas | None = None
         self._dict_res: ModelDictionaryResult | None = None
@@ -867,8 +872,7 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _sync_action_button_states(self) -> None:
         busy = self._busy
-        blocked = busy or self._is_hosted
-        has_model = getattr(self.engine, "pipe", None) is not None and not self._is_hosted
+        has_model = getattr(self.engine, "pipe", None) is not None and self._supports_weight_inspection
         info = self._selected_info
 
         if info is None or info.get("is_demo"):
@@ -1002,7 +1006,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             )
 
     def _sync_inspection_controls(self) -> None:
-        can_inspect = (not self._busy) and (not self._is_hosted)
+        can_inspect = (not self._busy) and self._supports_weight_inspection
         subview_controls = (
             self.edit_search,
             self.combo_heat_mode,
@@ -1034,8 +1038,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         for ctrl in subview_controls:
             ctrl.setEnabled(can_inspect)
 
-        if self._is_hosted:
-            tip = self._HOSTED_INSPECT_TOOLTIP
+        if not self._supports_weight_inspection:
+            tip = self._weight_inspection_reason or self._HOSTED_INSPECT_TOOLTIP
             self.btn_scan.setToolTip(tip)
             self.btn_demo_scan.setToolTip(tip)
             self.btn_search.setToolTip(tip)
@@ -1122,23 +1126,49 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.xray_heatmap.set_data(None, head_scales)
         self.list_top_regions.clear()
         self.list_dict_heads.clear()
-
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        self._is_hosted = is_hosted_status(status) or bool(
-            getattr(getattr(self.engine, "pipe", None), "is_hosted", False)
+        pipe = getattr(self.engine, "pipe", None)
+        caps = status.get("capabilities") or {}
+        mid = str(status.get("model_id") or "")
+        self._is_hosted = is_hosted_status(status) or bool(getattr(pipe, "is_hosted", False))
+        self._is_builtin = (
+            bool(caps.get("is_builtin", False))
+            or is_builtin_model_id(mid)
+            or bool(getattr(pipe, "is_builtin", False))
+        )
+        self._supports_weight_inspection, self._weight_inspection_reason = resolve_weight_inspection_capability(
+            status,
+            pipe=pipe,
+            model_id=mid,
         )
         self._clear_inspection_state()
-        if self._is_hosted:
+        if not self._supports_weight_inspection:
             if self.btn_probe.isChecked():
                 self.btn_probe.setChecked(False)
             if self.chk_auto_resolve.isChecked():
                 self.chk_auto_resolve.setChecked(False)
-            self.lbl_dict_meta.setText(
-                "Free Hosted model active — download a local model via '⬇ Get Models' to decode weights."
-            )
-            self.lbl_atlas_stats.setText(
-                "Hosted model — local model required (Get Models)"
-            )
+            if self._is_hosted:
+                self.lbl_dict_meta.setText(
+                    "Free Hosted model active — download a local model via '⬇ Get Models' to decode weights."
+                )
+                self.lbl_atlas_stats.setText(
+                    "Hosted model — local model required (Get Models)"
+                )
+            elif self._is_builtin:
+                self.lbl_dict_meta.setText(
+                    "Built-in NanoFlow CPU active — download a local PyTorch model via '⬇ Get Models' to decode weights."
+                )
+                self.lbl_atlas_stats.setText(
+                    "NanoFlow CPU — local PyTorch model required"
+                )
+            else:
+                self.lbl_dict_meta.setText(
+                    self._weight_inspection_reason
+                    or "Weight inspection unavailable — download a local PyTorch model via '⬇ Get Models'."
+                )
+                self.lbl_atlas_stats.setText(
+                    "Weight inspection unavailable — local PyTorch model required (Get Models)"
+                )
         else:
             self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
             self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")

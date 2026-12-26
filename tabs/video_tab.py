@@ -748,6 +748,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._apply_size_bounds(min_size, max_size)
         self._is_hosted = is_hosted_status(status)
         self._sync_hosted_capability_state()
+        self.insights_drawer.set_model_capabilities(status, pipe=getattr(self.engine, "pipe", None))
         self._apply_device_defaults(status, force_gpu_restore=False)
 
     def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:

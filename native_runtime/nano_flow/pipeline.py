@@ -19,6 +19,7 @@ except ImportError:  # pragma: no cover - direct script execution fallback
         sys.path.insert(0, _repo_root)
     from domain_types import ModelFamily
 
+from backend_contracts import BackendCapabilities, build_backend_capabilities
 from stream_contracts import _UNSET
 
 from ..tiny_cpu_decode import TieredTinyCPUDecoder
@@ -559,7 +560,7 @@ class NanoFlowPipelineFacade:
 def load_builtin_model(
     model_id: str,
     emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[NanoFlowPipelineFacade, dict[str, Any]]:
+) -> tuple[NanoFlowPipelineFacade, BackendCapabilities]:
     """Instantiate a built-in NanoFlowPipelineFacade on CPU with zero filesystem or network I/O."""
     preset = get_builtin_preset(model_id)
     if preset is None:
@@ -567,40 +568,40 @@ def load_builtin_model(
         raise ValueError(f"Unknown built-in model '{model_id}'. Available: {known}")
 
     facade = NanoFlowPipelineFacade(preset)
-    caps: dict[str, Any] = {
-        "pipeline_class": "NanoFlowPipelineFacade",
-        "is_dit": False,
-        "is_video": True,
-        "is_hosted": False,
-        "is_builtin": True,
-        "short_name": facade.short_name,
-        "arch": preset.get("arch", "Built-in · CPU"),
-        "family": "nanoflow",
-        "latent_channels": 16,
-        "scheduler_class": "FlowMatchHeun",
-        "is_flow_match": True,
-        "supports_prompt": True,
-        "supports_negative_prompt": True,
-        "supports_class_labels": False,
-        "supports_image": True,
-        "native_image": True,
-        "supports_mask": False,
-        "native_mask": False,
-        "supports_control_image": False,
-        "supports_strength": True,
-        "supports_guidance_scale": True,
-        "supports_sculpt": False,
-        "supports_consistency": False,
-        "supports_video_export": False,
-        "supports_size": True,
-        "default_size": int(preset.get("default_size", 512)),
-        "default_frames": int(preset.get("default_frames", 16)),
-        "default_fps": int(preset.get("default_fps", 12)),
-        "class_count": 0,
-        "class_examples": [],
-        "cpu_decode_default": True,
-        "spatial_stride": 8,
-    }
+    caps: BackendCapabilities = build_backend_capabilities(
+        pipeline_class="NanoFlowPipelineFacade",
+        is_dit=False,
+        is_video=True,
+        is_hosted=False,
+        is_builtin=True,
+        short_name=facade.short_name,
+        arch=preset.get("arch", "Built-in · CPU"),
+        family="nanoflow",
+        latent_channels=16,
+        scheduler_class="FlowMatchHeun",
+        is_flow_match=True,
+        supports_prompt=True,
+        supports_negative_prompt=True,
+        supports_class_labels=False,
+        supports_image=True,
+        native_image=True,
+        supports_mask=False,
+        native_mask=False,
+        supports_control_image=False,
+        supports_strength=True,
+        supports_guidance_scale=True,
+        supports_size=True,
+        supports_weight_inspection=False,
+        supports_sculpt=False,
+        default_size=int(preset.get("default_size", 512)),
+        default_frames=int(preset.get("default_frames", 16)),
+        default_fps=int(preset.get("default_fps", 12)),
+        class_count=0,
+        class_examples=[],
+        call_params=["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale"],
+        cpu_decode_default=True,
+        spatial_stride=8,
+    )
     if emit:
         emit({"type": "status", "message": f"Ready — {facade.short_name} (Offline)"})
     return facade, caps
