@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import forensics_contract
 import prompt_probe
 import xray
 from native_runtime.backend import NativeLocalPipelineFacade
@@ -157,14 +158,18 @@ def test_umt5_encode_prompt_batch_chunking_and_edge_cases() -> None:
 def test_probe_wan22_invokes_umt5_stack_once_for_25_phrases() -> None:
     enc = _make_toy_umt5(d_model=32, inner_dim=32, d_ff=64, num_heads=4, num_layers=2, dtype=torch.float32, seed=303)
     denoiser = _ToyDenoiser(text_dim=32, num_layers=3, hidden_dim=32, seed=304).eval()
-    pipe = types.SimpleNamespace(
-        is_native_local=True,
-        is_video_model=True,
-        text_encoder=enc,
-        transformer=denoiser,
-        unet=None,
-        dtype=torch.float32,
-    )
+    pipe = NativeLocalPipelineFacade.__new__(NativeLocalPipelineFacade)
+    pipe.is_native_local = True
+    pipe.is_video_model = True
+    pipe.is_wan22_video = True
+    pipe.text_encoder = enc
+    pipe.tokenizer = enc.tokenizer  # type: ignore[assignment]
+    pipe.dit = denoiser  # type: ignore[assignment]
+    pipe.transformer = denoiser  # type: ignore[assignment]
+    pipe.unet = None
+    pipe.vae = None
+    pipe.device = torch.device("cpu")
+    pipe.dtype = torch.float32
 
     # First compute reference report using sequential single-phrase encoding
     all_items = (
@@ -361,7 +366,7 @@ def test_encode_text_embeddings_batch_batched_and_signature_once() -> None:
         sig_calls += 1
         return orig_sig(obj, *args, **kwargs)
 
-    with patch.object(xray.inspect, "signature", side_effect=spy_sig):
+    with patch.object(forensics_contract.inspect, "signature", side_effect=spy_sig):
         batched = xray.encode_text_embeddings_batch(pipe, phrases, device="cpu", max_batch_size=4)
 
     assert sig_calls == 1, f"Expected inspect.signature once, got {sig_calls}"

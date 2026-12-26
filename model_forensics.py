@@ -425,9 +425,11 @@ def profile_cross_attn_blocks_from_file(path: Path, family: str, max_blocks: int
 
 def profile_cross_attn_blocks_from_pipe(pipe: Any, max_blocks: int = 32) -> list[BlockWeightStat]:
     """Fast per-block W_k / W_v energy & effective-rank profiling from an already-loaded pipeline."""
-    from xray import discover_cross_attn_layers
+    from forensics_contract import adapt_pipeline, require_capability
 
-    layers = discover_cross_attn_layers(pipe)
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "weight_inspection", feature="Model Forensics")
+    layers = adapter.discover_cross_attn_layers()
     if not layers:
         return []
     if len(layers) > max_blocks:

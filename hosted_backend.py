@@ -17,13 +17,18 @@ import io
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
 import requests
 from PIL import Image
 
 from backend_contracts import BackendCapabilities, build_backend_capabilities
+from forensics_contract import (
+    CrossAttnLayerInfo,
+    ForensicsCapabilities,
+    UnsupportedForensicsCapabilityError,
+)
 from logging_utils import log_warning
 from model_schema import ModelSpec
 from stream_contracts import (
@@ -31,6 +36,9 @@ from stream_contracts import (
     StreamDispatchRequest,
     _resolve_stream_dispatch_request,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 HOSTED_MODEL_PREFIX = "hosted:"
 
@@ -153,6 +161,101 @@ class HostedPipelineFacade:
         self.unet = None
         self.vae = None
         self.tokenizer = None
+
+    def capabilities(self) -> ForensicsCapabilities:
+        return ForensicsCapabilities(
+            supports_weight_inspection=False,
+            supports_text_encoding=False,
+            supports_vocab_embeddings=False,
+            supports_native_snippets=False,
+            supports_concept_batch=False,
+            is_video=False,
+            is_hosted=True,
+            latent_channels=0,
+            latent_downsample=0,
+            backend_name="HostedPipelineFacade",
+            unavailable_reason=(
+                f"{self.short_name} is a remote hosted model without local weights or text encoder. "
+                "Download a free local model via '⬇ Get Models' to run forensics and inspection tools."
+            ),
+        )
+
+    def _fail_unsupported(self, capability: str) -> Any:
+        caps = self.capabilities()
+        raise UnsupportedForensicsCapabilityError(
+            capability,
+            caps.backend_name,
+            caps.unavailable_reason,
+        )
+
+    def get_device(self) -> torch.device | None:
+        return None
+
+    def get_denoiser(self) -> torch.nn.Module | None:
+        return None
+
+    def discover_cross_attn_layers(
+        self, text_dim: int | None = None
+    ) -> list[CrossAttnLayerInfo]:
+        return self._fail_unsupported("weight_inspection")
+
+    def extract_tokens(self, text: str) -> tuple[list[str], list[bool]]:
+        words = text.split() or ["<empty>"]
+        return words, [True] * len(words)
+
+    def extract_tokens_batch(
+        self, texts: list[str]
+    ) -> list[tuple[list[str], list[bool]]]:
+        return [self.extract_tokens(t) for t in texts]
+
+    def encode_text(
+        self,
+        text: str,
+        device: torch.device | str | None = None,
+    ) -> tuple[torch.Tensor, list[str], list[bool]]:
+        return self._fail_unsupported("text_encoding")
+
+    def encode_text_batch(
+        self,
+        texts: list[str],
+        device: torch.device | str | None = None,
+        max_batch_size: int = 16,
+    ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
+        return self._fail_unsupported("text_encoding")
+
+    def encode_concepts(
+        self,
+        words: list[str],
+        *,
+        device: torch.device | str | None = None,
+        max_fallback_words: int | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> tuple[list[str], torch.Tensor]:
+        return self._fail_unsupported("text_encoding")
+
+    def encode_probe_phrases(
+        self,
+        texts: list[str],
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        return self._fail_unsupported("text_encoding")
+
+    def extract_raw_vocab_embeddings(
+        self, target_dim: int
+    ) -> tuple[list[str], torch.Tensor] | None:
+        return None
+
+    def render_snippets(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        tier: str = "glimpse",
+        cancel_event: Any = None,
+        on_snippet: Callable[[str, str, Image.Image, int], None] | None = None,
+        guard: Any = None,
+    ) -> list[tuple[str, str, Image.Image]]:
+        return self._fail_unsupported("native_snippets")
 
     def unload(self) -> None:
         """No local GPU resources to release for hosted models."""

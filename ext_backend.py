@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import gc
 import importlib
-import math
 import os
 import sys
 import time
@@ -22,6 +21,16 @@ from PIL import Image
 
 from backend_contracts import BackendCapabilities, build_backend_capabilities
 from device_config import resolve_device_name
+from forensics_contract import (
+    CrossAttnLayerInfo,
+    ForensicsCapabilities,
+    UnsupportedForensicsCapabilityError,
+    align_tokens_to_seq_len,
+    discover_cross_attn_layers_from_module,
+    extract_raw_vocab_from_encoder,
+    extract_tokens_batch_from_tokenizer,
+    extract_tokens_from_tokenizer,
+)
 from logging_utils import log_warning, silence_third_party_loggers, suppress_stdio
 from native_runtime.backend import (
     _AsyncFramePresenter,
@@ -232,6 +241,161 @@ class ExternalPipelineFacade:
     @property
     def denoiser(self) -> torch.nn.Module | None:
         return self.transformer if self.transformer is not None else self.unet
+
+    def capabilities(self) -> ForensicsCapabilities:
+        family = str(self.meta.get("family") or "")
+        is_video = bool(self.meta.get("modality") == "video" or family == "wan22_video")
+        if family == "wan22_video":
+            latent_channels = 48
+            latent_downsample = 16
+        elif family == "sdxl":
+            latent_channels = 4
+            latent_downsample = 8
+        else:
+            latent_channels = 16
+            latent_downsample = 8
+        has_vocab = bool(
+            self.tokenizer is not None
+            and hasattr(self.tokenizer, "get_vocab")
+            and self.clip is not None
+        )
+        return ForensicsCapabilities(
+            supports_weight_inspection=self.denoiser is not None,
+            supports_text_encoding=self.clip is not None,
+            supports_vocab_embeddings=has_vocab,
+            supports_native_snippets=False,
+            supports_concept_batch=False,
+            is_video=is_video,
+            is_hosted=False,
+            latent_channels=latent_channels,
+            latent_downsample=latent_downsample,
+            backend_name="ExternalPipelineFacade",
+        )
+
+    def get_device(self) -> torch.device | None:
+        dm = self.denoiser
+        if dm is not None:
+            p = next(dm.parameters(), None)
+            if p is not None:
+                return p.device
+        return None
+
+    def get_denoiser(self) -> torch.nn.Module | None:
+        return self.denoiser
+
+    def discover_cross_attn_layers(
+        self, text_dim: int | None = None
+    ) -> list[CrossAttnLayerInfo]:
+        return discover_cross_attn_layers_from_module(self.denoiser, text_dim=text_dim)
+
+    def extract_tokens(self, text: str) -> tuple[list[str], list[bool]]:
+        return extract_tokens_from_tokenizer(self.tokenizer, text)
+
+    def extract_tokens_batch(
+        self, texts: list[str]
+    ) -> list[tuple[list[str], list[bool]]]:
+        return extract_tokens_batch_from_tokenizer(self.tokenizer, texts)
+
+    @torch.inference_mode()
+    def encode_text(
+        self,
+        text: str,
+        device: torch.device | str | None = None,
+    ) -> tuple[torch.Tensor, list[str], list[bool]]:
+        if self.clip is None:
+            raise UnsupportedForensicsCapabilityError(
+                "text_encoding",
+                "ExternalPipelineFacade",
+                "ExternalPipelineFacade has no CLIP text encoder loaded.",
+            )
+        (embeds,) = self.encode_prompt(text, device=device)
+        if embeds.ndim == 2:
+            embeds = embeds.unsqueeze(0)
+        tokens, valid_mask = self.extract_tokens(text)
+        tokens, valid_mask = align_tokens_to_seq_len(tokens, valid_mask, embeds.shape[1])
+        return embeds.detach(), tokens, valid_mask
+
+    @torch.inference_mode()
+    def encode_text_batch(
+        self,
+        texts: list[str],
+        device: torch.device | str | None = None,
+        max_batch_size: int = 16,
+    ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
+        return [self.encode_text(t, device=device) for t in texts]
+
+    @torch.inference_mode()
+    def encode_concepts(
+        self,
+        words: list[str],
+        *,
+        device: torch.device | str | None = None,
+        max_fallback_words: int | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> tuple[list[str], torch.Tensor]:
+        selected = list(words)
+        if max_fallback_words is not None and len(selected) > max_fallback_words:
+            step = max(1, len(selected) // max_fallback_words)
+            selected = selected[::step][:max_fallback_words]
+        vecs: list[torch.Tensor] = []
+        for idx, w in enumerate(selected):
+            if status_cb and idx % 16 == 0:
+                status_cb(f"Encoding concepts ({idx + 1}/{len(selected)})…")
+            emb, _, mask = self.encode_text(w, device=device)
+            valid = [i for i, ok in enumerate(mask) if ok]
+            if not valid:
+                valid = [min(1, emb.shape[1] - 1)]
+            vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
+        return selected, torch.stack(vecs, dim=0)
+
+    @torch.inference_mode()
+    def encode_probe_phrases(
+        self,
+        texts: list[str],
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        unique_texts = list(dict.fromkeys(texts))
+        if not unique_texts:
+            return {}
+        out: dict[str, torch.Tensor] = {}
+        for text in unique_texts:
+            emb, _toks, valid_mask = self.encode_text(text, device=device)
+            ctx = emb.float().detach().cpu()[0]
+            if valid_mask and len(valid_mask) == ctx.shape[0] and any(valid_mask):
+                idx = [i for i, ok in enumerate(valid_mask) if ok]
+                ctx = ctx[idx]
+            out[text] = ctx
+        return out
+
+    def extract_raw_vocab_embeddings(
+        self, target_dim: int
+    ) -> tuple[list[str], torch.Tensor] | None:
+        if not self.capabilities().supports_vocab_embeddings:
+            return None
+        te: Any = None
+        csm = getattr(self.clip, "cond_stage_model", None)
+        if csm is not None:
+            for sub in csm.modules():
+                if hasattr(sub, "get_input_embeddings"):
+                    te = sub
+                    break
+        return extract_raw_vocab_from_encoder(te, self.tokenizer, target_dim)
+
+    def render_snippets(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        tier: str = "glimpse",
+        cancel_event: Any = None,
+        on_snippet: Callable[[str, str, Image.Image, int], None] | None = None,
+        guard: Any = None,
+    ) -> list[tuple[str, str, Image.Image]]:
+        raise UnsupportedForensicsCapabilityError(
+            "native_snippets",
+            "ExternalPipelineFacade",
+            "ExternalPipelineFacade does not support native micro-denoise snippet rendering.",
+        )
 
     @torch.inference_mode()
     def encode_prompt(self, prompt: str, device: Any = None, **_kwargs: Any) -> tuple[torch.Tensor]:
