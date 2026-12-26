@@ -95,6 +95,20 @@ class ImageGenTab(BaseWorkspaceTab):
     toast_requested = Signal(str)
 
     _SIZE_STEPS = (64, 96, 128, 192, 256, 512, 640, 768, 1024)
+    _ALL_RESOLUTIONS: tuple[tuple[int, int], ...] = (
+        (64, 64),
+        (96, 96),
+        (128, 128),
+        (192, 192),
+        (256, 256),
+        (512, 512),
+        (640, 384),
+        (640, 640),
+        (704, 480),
+        (768, 768),
+        (832, 480),
+        (1024, 1024),
+    )
     _MASK_TOOLTIP_ENABLED = "Toggle interactive inpainting mask painter"
     _MASK_TOOLTIP_DISABLED = "The active model does not support inpainting masks — download a local model via '⬇ Get Models'."
     _IMG2IMG_TOOLTIP_ENABLED = "Pick an input image for image-to-image generation"
@@ -155,6 +169,10 @@ class ImageGenTab(BaseWorkspaceTab):
             busy=False,
         )
         self._is_hosted: bool = False
+        self._is_builtin: bool = False
+        self._min_size: int | None = None
+        self._max_size: int | None = None
+        self._active_size_steps: list[int] = list(self._SIZE_STEPS)
         self._supports_mask: bool = True
         self._supports_strength: bool = True
         self._supports_compare: bool = True
@@ -716,20 +734,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Exact image resolution")
-        for w, h in (
-            (64, 64),
-            (96, 96),
-            (128, 128),
-            (192, 192),
-            (256, 256),
-            (512, 512),
-            (640, 384),
-            (640, 640),
-            (704, 480),
-            (768, 768),
-            (832, 480),
-            (1024, 1024),
-        ):
+        for w, h in self._ALL_RESOLUTIONS:
             self.combo_res.addItem(f"{w} × {h}", (w, h))
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (768, 768):
@@ -1679,6 +1684,35 @@ class ImageGenTab(BaseWorkspaceTab):
                 self.combo_res.blockSignals(False)
                 break
 
+    def _apply_size_bounds(self, min_size: int | None, max_size: int | None) -> None:
+        self._min_size = int(min_size) if min_size is not None else None
+        self._max_size = int(max_size) if max_size is not None else None
+        allowed_res = [
+            (w, h)
+            for (w, h) in self._ALL_RESOLUTIONS
+            if (self._min_size is None or (w >= self._min_size and h >= self._min_size))
+            and (self._max_size is None or (w <= self._max_size and h <= self._max_size))
+        ] or list(self._ALL_RESOLUTIONS)
+        allowed_steps = [
+            s
+            for s in self._SIZE_STEPS
+            if (self._min_size is None or s >= self._min_size)
+            and (self._max_size is None or s <= self._max_size)
+        ] or list(self._SIZE_STEPS)
+        self._active_size_steps = allowed_steps
+        self.combo_res.blockSignals(True)
+        self.combo_res.clear()
+        for rw, rh in allowed_res:
+            self.combo_res.addItem(f"{rw} × {rh}", (rw, rh))
+        self.combo_res.blockSignals(False)
+        if self._min_size is not None or self._max_size is not None:
+            lo = self._min_size if self._min_size is not None else min(allowed_steps)
+            hi = self._max_size if self._max_size is not None else max(allowed_steps)
+            tip = f"Resolution is limited to {lo}–{hi}px for this model."
+        else:
+            tip = ""
+        self.combo_res.setToolTip(tip)
+
     def _on_res_text_edited(self) -> None:
         w, h = self._current_resolution()
         self._set_resolution_widgets(w, h)
@@ -1765,11 +1799,16 @@ class ImageGenTab(BaseWorkspaceTab):
         """Sync capability gating, hosted defaults, and Tiny CPU or GPU defaults."""
         caps = status.get("capabilities") or {}
         is_hosted = is_hosted_status(status)
+        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
         self._is_hosted = is_hosted
-        self._set_mask_supported(bool(caps.get("supports_mask", not is_hosted)))
-        self._supports_image = bool(caps.get("supports_image", not is_hosted))
-        self._supports_strength = bool(caps.get("supports_strength", not is_hosted))
-        self._supports_compare = bool(caps.get("supports_sculpt", not is_hosted))
+        self._is_builtin = is_builtin
+        self._set_mask_supported(bool(caps.get("supports_mask", not (is_hosted or is_builtin))))
+        self._supports_image = bool(caps.get("supports_image", not (is_hosted or is_builtin)))
+        self._supports_strength = bool(caps.get("supports_strength", not (is_hosted or is_builtin)))
+        self._supports_compare = bool(caps.get("supports_sculpt", not (is_hosted or is_builtin)))
+        min_size = caps.get("min_size", 64 if is_builtin else None)
+        max_size = caps.get("max_size", 256 if is_builtin else None)
+        self._apply_size_bounds(min_size, max_size)
         self._sync_capability_controls()
         if caps.get("sparse_cpu_compressed"):
             rec_sz = int(caps.get("default_size", 256))
