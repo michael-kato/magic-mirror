@@ -1,15 +1,15 @@
 <h2>Model Tuning Cheat Sheet — Resolutions, CFG, CLIP Skip &amp; Skip-Layer Guidance</h2>
 <p class="muted">
-  Tailored to your local architectures (Anima 2B/2.9B DiT, Krea 2 Single-Stream MMDiT, SDXL Illustrious/Pony UNet, and Wan 2.x Video).
+  Tailored to supported local architectures (Anima 2B/2.9B DiT, Krea 2 Single-Stream MMDiT, SDXL Illustrious/Pony UNet, and Wan 2.x Video) plus Built-in NanoFlow CPU, Hosted Cloud Mode, and Model Hub downloads.
   Prioritizes full fine-tuned style fidelity and prompt adherence with zero quality compromises.
 </p>
 
 <table>
   <tr>
     <th style="width:17%">Setting</th>
-    <th style="width:28%">Anima<br><span class="muted">CyberAnima · CakePop · Anima-Gem</span></th>
-    <th style="width:27%">Krea 2<br><span class="muted">Krea2_RealismYogi · Turbo</span></th>
-    <th style="width:28%">SDXL Illustrious<br><span class="muted">prefect_illustrious_v8.fp16</span></th>
+    <th style="width:28%">Anima<br><span class="muted">2B / 2.9B DiT · Qwen3</span></th>
+    <th style="width:27%">Krea 2<br><span class="muted">Single-Stream MMDiT · Turbo</span></th>
+    <th style="width:28%">SDXL Illustrious<br><span class="muted">SDXL UNet · Illustrious / Pony</span></th>
   </tr>
   <tr>
     <td><b>Sweet-Spot Resolutions</b></td>
@@ -96,12 +96,13 @@
   </tr>
 </table>
 
-<h3>CPU Mode, Tiny Presets &amp; Hosted Cloud</h3>
+<h3>Built-in NanoFlow CPU, Tiny Presets &amp; Hosted Cloud</h3>
 <ul>
+  <li><b>Built-in NanoFlow CPU:</b> Works out of the box offline on any CPU with zero downloads required — pick it directly in the Image tab model selector for instant local iteration.</li>
   <li><b>Spatial Floor:</b> Images scale down to <code>64×64</code> (<code>64</code>, <code>96</code>, <code>128</code>, <code>192</code>, <code>256</code> px) for fast CPU iteration without clamping up to 256 px.</li>
   <li><b>Tiny &amp; Micro CPU Presets:</b> Use <b>Tiny CPU 64px</b> (<code>Alt+5</code> — 4 steps, <code>64×64</code>) or <b>Micro CPU 128px</b> (<code>Alt+6</code> — 6 steps, <code>128×128</code>) from the Image tab Presets menu or keyboard.</li>
   <li><b>Fast CPU Decoding:</b> The lightweight <code>tiny_cpu</code> decoder is auto-selected on CPU-only hosts and preserved across workflow presets to avoid heavy VAE decode stalls.</li>
-  <li><b>Hosted Cloud:</b> Open <b>Get Models</b> (Model Hub) to switch to free, zero-signup Hosted Cloud models when you want full-resolution outputs without a local GPU.</li>
+  <li><b>Hosted Cloud &amp; Model Hub:</b> Switch to free, zero-signup <b>Hosted Cloud Mode</b> models for full-resolution outputs without a local GPU, or open <b>Get Models</b> (<b>Model Hub</b>) to download local checkpoints for offline use.</li>
 </ul>
 
 <h3>Video Models (Wan 2.x)</h3>

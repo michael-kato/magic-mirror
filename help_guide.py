@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -28,6 +28,7 @@ INSPECTION_TOOLS_HTML = _HTML_CSS + load_text_asset("help/inspection_tools.html"
 
 
 CLI_FORENSICS_CMD = "python model_forensics.py --all --weights"
+COPY_CLI_BTN_LABEL = "Copy model_forensics.py CLI Command"
 
 SHORTCUTS_ROWS: list[tuple[str, str]] = [
     ("Ctrl + 1 .. 5", "Switch workspace tabs (Image, Video, Comic & Sheet, Model Viewer 3D, Negative Sculpt)"),
@@ -102,10 +103,14 @@ class HelpAboutDialog(QDialog):
         tl.setSpacing(8)
         tl.addWidget(self._make_browser(INSPECTION_TOOLS_HTML, "Weight inspection tools guide"), 1)
         cli_row = QHBoxLayout()
-        self.btn_copy_cli = QPushButton("Copy model_forensics.py CLI Command")
+        self.btn_copy_cli = QPushButton(COPY_CLI_BTN_LABEL)
         self.btn_copy_cli.setObjectName("GhostBtn")
         self.btn_copy_cli.setAccessibleName("Copy model_forensics.py CLI command")
         self.btn_copy_cli.clicked.connect(self._copy_cli_command)
+        self._copy_cli_reset_timer = QTimer(self)
+        self._copy_cli_reset_timer.setSingleShot(True)
+        self._copy_cli_reset_timer.timeout.connect(self._reset_copy_cli_label)
+        self.finished.connect(self._copy_cli_reset_timer.stop)
         cli_row.addWidget(self.btn_copy_cli)
         cli_row.addStretch(1)
         tl.addLayout(cli_row)
@@ -151,8 +156,12 @@ class HelpAboutDialog(QDialog):
         footer.addWidget(btn_close)
         root.addLayout(footer)
 
+    def _reset_copy_cli_label(self) -> None:
+        self.btn_copy_cli.setText(COPY_CLI_BTN_LABEL)
+
     def _copy_cli_command(self) -> None:
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(CLI_FORENSICS_CMD)
             self.btn_copy_cli.setText("✓ Copied CLI Command!")
+            self._copy_cli_reset_timer.start(2000)

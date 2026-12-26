@@ -1069,3 +1069,53 @@ def test_all_tabs_gate_hosted_capabilities_and_reset_cpu_resolution_defaults(
                 assert ctrl.isEnabled() is True
         finally:
             win.close()
+
+
+def test_hosted_unsupported_on_error_opens_image_tab_without_rerunning_action(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from error_recovery import map_exception_to_recovery
+    from magic_mirror import WorkspaceTabId
+
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    eng = DiffusionEngine()
+    eng.load_model("hosted:pollinations:flux", allow_online=True)
+
+    with (
+        patch.object(magic_mirror, "DiffusionEngine", return_value=eng),
+        patch.object(magic_mirror, "apply_safe_vram_ceiling"),
+        patch.object(magic_mirror.ResourceGuard, "start_polling"),
+        patch.object(magic_mirror.ResourceGuard, "stop_polling"),
+        patch.object(eng, "list_local_assets", return_value={"models": [], "text_encoders": [], "vaes": []}),
+    ):
+        win = magic_mirror.MagicMirrorWindow()
+        try:
+            win.show()
+            qapp.processEvents()
+
+            win.switch_to_tab(WorkspaceTabId.MODEL_VIEWER)
+            assert win.tabs.currentWidget() is win.viewer_tab
+
+            rerun_calls: list[str] = []
+            win._last_retry_cb = lambda: rerun_calls.append("rerun")
+
+            info = map_exception_to_recovery(
+                RuntimeError("3D Atlas inspects local model weights and cannot run on a remote hosted model."),
+                operation="scan_3d",
+            )
+            assert info.category == "hosted_unsupported"
+            assert info.retry_label == "Open Image Tab"
+
+            win._on_error(info)
+            assert win.recovery_banner.isVisible()
+            assert win.recovery_banner.current_info is not None
+            assert win.recovery_banner.current_info.category == "hosted_unsupported"
+            assert win.recovery_banner.btn_retry.text() == "Open Image Tab"
+
+            win.recovery_banner.btn_retry.click()
+            assert win.tabs.currentWidget() is win.image_tab
+            assert rerun_calls == []
+        finally:
+            win.close()
+

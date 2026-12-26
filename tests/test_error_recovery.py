@@ -626,3 +626,114 @@ def test_main_window_recovery_banner_retry_preserves_allow_online(qapp: QApplica
             assert loaded_calls[3] == ("/local/models/cosmos.safetensors", "auto", None, None, False)
         finally:
             win.close()
+
+
+def test_network_offline_guidance_reflects_cpu_hub_and_hosted() -> None:
+    info = map_exception_to_recovery(
+        RuntimeError("Cannot reach HuggingFace with local_files_only=True"),
+        operation="load_model",
+    )
+    assert info.category == "network_offline"
+    lower = info.guidance.lower()
+    assert "offline-only" not in lower
+    assert "local checkpoint" in lower
+    assert "built-in nanoflow cpu" in lower
+    assert "model hub" in lower
+    assert "get models" in lower
+    assert "hosted cloud" in lower
+
+
+def test_help_guide_html_refreshed_and_copy_cli_resets(qapp: QApplication) -> None:
+    import help_guide
+
+    personal_checkpoints = (
+        "CyberAnima",
+        "CakePop",
+        "Anima-Gem",
+        "Krea2_RealismYogi",
+        "prefect_illustrious_v8.fp16",
+    )
+    for name in personal_checkpoints:
+        assert name not in help_guide.MODEL_CHEAT_SHEET_HTML
+        assert name not in help_guide.PROMPT_BLUEPRINTS_HTML
+
+    assert "ComfyUI/models" not in help_guide.INSPECTION_TOOLS_HTML
+    for html in (
+        help_guide.INSPECTION_TOOLS_HTML,
+        help_guide.MODEL_CHEAT_SHEET_HTML,
+        help_guide.PROMPT_BLUEPRINTS_HTML,
+    ):
+        assert "Built-in NanoFlow CPU" in html
+        assert "Hosted Cloud" in html
+        assert "Model Hub" in html
+
+    dlg = help_guide.HelpAboutDialog()
+    try:
+        assert dlg.btn_copy_cli.text() == "Copy model_forensics.py CLI Command"
+        assert dlg._copy_cli_reset_timer.parent() is dlg
+
+        dlg.btn_copy_cli.click()
+        assert QApplication.clipboard().text() == help_guide.CLI_FORENSICS_CMD
+        assert dlg.btn_copy_cli.text() == "✓ Copied CLI Command!"
+        assert dlg._copy_cli_reset_timer.isActive()
+        assert dlg._copy_cli_reset_timer.interval() == 2000
+
+        # Simulate timer expiry -> restores default label
+        dlg._copy_cli_reset_timer.stop()
+        dlg._copy_cli_reset_timer.timeout.emit()
+        assert dlg.btn_copy_cli.text() == "Copy model_forensics.py CLI Command"
+
+        # Closing dialog cancels any pending label reset safely
+        dlg.btn_copy_cli.click()
+        assert dlg._copy_cli_reset_timer.isActive()
+        dlg.accept()
+        assert not dlg._copy_cli_reset_timer.isActive()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_tab_recovery_requested_routes_hosted_unsupported_and_preserves_override(
+    qapp: QApplication,
+) -> None:
+    import magic_mirror
+    from magic_mirror import WorkspaceTabId
+
+    eng = _make_mock_engine(pipe=None)
+    with (
+        patch.object(magic_mirror, "DiffusionEngine", return_value=eng),
+        patch.object(magic_mirror, "apply_safe_vram_ceiling"),
+        patch.object(magic_mirror.ResourceGuard, "start_polling"),
+        patch.object(magic_mirror.ResourceGuard, "stop_polling"),
+    ):
+        win = magic_mirror.MagicMirrorWindow()
+        try:
+            win.show()
+            qapp.processEvents()
+
+            hosted_info = map_exception_to_recovery(
+                RuntimeError("This feature cannot run on a remote hosted model."),
+                operation="scan_3d",
+            )
+            assert hosted_info.category == "hosted_unsupported"
+
+            # 1) retry_cb=None defaults to switching to Image Generation
+            win.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
+            assert win.tabs.currentWidget() is win.video_tab
+            win._on_tab_recovery_requested(hosted_info, None)
+            assert win.recovery_banner.isVisible()
+            assert win.recovery_banner.btn_retry.text() == "Open Image Tab"
+            win.recovery_banner.btn_retry.click()
+            assert win.tabs.currentWidget() is win.image_tab
+
+            # 2) Explicit callable retry_cb takes precedence over default routing
+            override_calls: list[str] = []
+            win.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
+            win._on_tab_recovery_requested(hosted_info, lambda: override_calls.append("custom"))
+            win.recovery_banner.btn_retry.click()
+            assert override_calls == ["custom"]
+            assert win.tabs.currentWidget() is win.video_tab
+        finally:
+            win.close()
+

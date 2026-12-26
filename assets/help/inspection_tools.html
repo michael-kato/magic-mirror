@@ -2,7 +2,7 @@
 
 <h3>1. Zero-VRAM Safetensors Forensics (Instant — No GPU Required)</h3>
 <ul>
-  <li><b>In the UI:</b> Open the inline <b>Model Insights</b> drawer inside <b>🖼 Image Generation</b> or <b>🎬 Video Generation</b> and click <b>Inspect .safetensors…</b> to pick any checkpoint in <code>ComfyUI/models</code>.</li>
+  <li><b>In the UI:</b> Open the inline <b>Model Insights</b> drawer inside <b>🖼 Image Generation</b> or <b>🎬 Video Generation</b> and click <b>Inspect .safetensors…</b> to pick any local <code>.safetensors</code> checkpoint (including downloads from <b>Model Hub</b> / <b>Get Models</b>). For GPU-less or quick-start workflows, you can also run <b>Built-in NanoFlow CPU</b> (CPU Execution Mode) or zero-signup <b>Hosted Cloud Mode</b>.</li>
   <li>Reads safetensors headers &amp; embedded <code>__metadata__</code> in &lt;20 ms: trained tag frequencies/trigger words (<code>ss_tag_frequency</code>), trained resolution buckets (<code>ss_bucket_info</code>), <code>ss_clip_skip</code>, <code>v_pred</code> vs <code>eps</code>, parameter count, quantization, and exact tuning recommendations.</li>
 </ul>
 
