@@ -460,6 +460,10 @@ def test_magic_mirror_window_async_startup_and_manual_browse_preservation(
             staticmethod(lambda *a, **kw: (str(manual_ckpt), "Models (*.safetensors *.ckpt)")),
         )
         win.image_tab._on_browse_model()
+        browse_deadline = time.perf_counter() + 5.0
+        while win.image_tab.selected_model_id() != str(manual_ckpt) and time.perf_counter() < browse_deadline:
+            app.processEvents()
+            time.sleep(0.01)
         assert win.image_tab.selected_model_id() == str(manual_ckpt)
 
         # Release background discovery and pump Qt events until assets_ready fires

@@ -24,7 +24,7 @@ from error_recovery import map_exception_to_recovery
 from logging_utils import record_diagnostic
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
-from .common import get_shared_ui_task_runner
+from .common import get_shared_ui_task_runner, submit_save_text_report
 from .export_service import CATEGORY_REPORTS, build_export_path, set_export_dir
 
 
@@ -351,15 +351,25 @@ class ModelInsightsDrawer(QFrame):
         )
         if not path:
             return
-        try:
-            Path(path).write_text(text, encoding="utf-8")
-        except Exception as exc:
-            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
-            info = map_exception_to_recovery(exc, operation="save_report", context={"path": str(path)})
-            self.recovery_requested.emit(info, self._on_export_report)
-            return
-        set_export_dir(CATEGORY_REPORTS, path)
-        self.toast_requested.emit(f"Saved report: {Path(path).name}")
+        self.btn_export_report.setEnabled(False)
+
+        def _on_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_REPORTS, dest)
+            self.toast_requested.emit(f"Saved report: {dest.name}")
+
+        submit_save_text_report(
+            path,
+            text,
+            owner=self,
+            key="export_report",
+            on_success=_on_saved,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_export_report),
+            on_finally=self._update_report_actions_enabled,
+        )
+
+    def closeEvent(self, event: Any) -> None:
+        get_shared_ui_task_runner().invalidate_owner(self)
+        super().closeEvent(event)
 
     def _on_apply_neg(self) -> None:
         if self._recommended_neg:
