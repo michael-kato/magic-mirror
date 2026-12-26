@@ -1071,7 +1071,7 @@ def generate_stream_for_engine(
             offload_mode=req.offload_mode,
             text_encoder_path=req.text_encoder_path,
             vae_path=req.vae_path,
-            allow_online=deps.is_hosted_model_id(req.model_id),
+            allow_online=bool(req.allow_online or deps.is_hosted_model_id(req.model_id)),
         )
     elif engine.pipe is None:
         raise ValueError(

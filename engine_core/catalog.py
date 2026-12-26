@@ -264,3 +264,4 @@ class GenerateRequest:
     teacache: bool = False
     liteca_mode: str = "balanced"  # "off" | "balanced" | "fast" (only active when teacache=True)
     crisp_stages: bool = True
+    allow_online: bool = False

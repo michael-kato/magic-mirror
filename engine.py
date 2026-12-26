@@ -6,10 +6,9 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 
 configure_gpu_env()
 
-from logging_utils import configure_logging, configure_logging_env
+from logging_utils import configure_logging_env
 
 configure_logging_env()
-configure_logging()
 
 import threading
 from collections.abc import Callable
@@ -110,9 +109,6 @@ from native_runtime import (
     run_native_stream,
 )
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
-
-# Re-apply quiet logging after importing diffusers/transformers so their loggers & progress bars stay silent
-configure_logging()
 
 
 def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtype, bool, str]:
