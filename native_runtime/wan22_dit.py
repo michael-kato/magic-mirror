@@ -15,7 +15,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 
 from domain_types import ModelFamily
+from gpu_accel import has_active_hooks
 from resource_guard import (
     MemorySafetyError,
     MemoryWatchdogContext,
@@ -107,11 +108,21 @@ class WanFP32LayerNorm(nn.Module):
             self.register_parameter("weight", None)
             self.register_parameter("bias", None)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if _use_fp32_modulation():
-            w = self.weight.to(device=x.device, dtype=torch.float32) if self.weight is not None else None
-            b = self.bias.to(device=x.device, dtype=torch.float32) if self.bias is not None else None
-            return F.layer_norm(x.float(), (self.dim,), w, b, self.eps)
+    def forward(self, x: torch.Tensor, *, fp32_modulation: bool | None = None) -> torch.Tensor:
+        use_fp32 = _use_fp32_modulation() if fp32_modulation is None else fp32_modulation
+        if use_fp32:
+            w = (
+                self.weight
+                if (self.weight is not None and self.weight.device == x.device and self.weight.dtype == torch.float32)
+                else (self.weight.to(device=x.device, dtype=torch.float32) if self.weight is not None else None)
+            )
+            b = (
+                self.bias
+                if (self.bias is not None and self.bias.device == x.device and self.bias.dtype == torch.float32)
+                else (self.bias.to(device=x.device, dtype=torch.float32) if self.bias is not None else None)
+            )
+            x_f = x if x.dtype == torch.float32 else x.float()
+            return F.layer_norm(x_f, (self.dim,), w, b, self.eps)
         w = (
             self.weight
             if (self.weight is not None and self.weight.device == x.device and self.weight.dtype == x.dtype)
@@ -208,42 +219,47 @@ def _apply_per_frame_shift_scale(
     x: torch.Tensor,
     shift: torch.Tensor,
     scale: torch.Tensor,
+    *,
+    fp32_modulation: bool | None = None,
 ) -> torch.Tensor:
     """
     Apply per-frame `(shift, scale)` modulation of shape `(B, T, C)` to `x` of shape
-    `(B, seq_len, C)` via 4D broadcasting over `(B, T, S_spatial, C)` without
-    materializing full-sequence modulation copies. Runs in native `x.dtype` by default,
-    or in float32 when `MAGIC_MIRROR_WAN22_FP32_MODULATION=1` is set.
+    `(B, seq_len, C)` via 4D broadcasting over `(B, T, S_spatial, C)` using fused
+    `torch.addcmul` without materializing full-sequence intermediate buffers. Runs in
+    native `x.dtype` by default, or in float32 when `MAGIC_MIRROR_WAN22_FP32_MODULATION=1`
+    is set.
     """
     b, seq_len, c = x.shape
     t = shift.shape[1]
     if scale.shape[1] != t:
         raise ValueError(f"shift and scale frame count mismatch: {t} vs {scale.shape[1]}")
-    if _use_fp32_modulation():
-        x_work = x.float()
-        shift_work = shift.to(device=x.device, dtype=torch.float32)
-        scale_work = scale.to(device=x.device, dtype=torch.float32)
+    use_fp32 = _use_fp32_modulation() if fp32_modulation is None else fp32_modulation
+    if use_fp32:
+        work_dtype = torch.float32
+        x_work = x if x.dtype == torch.float32 else x.float()
     else:
+        work_dtype = x.dtype
         x_work = x
-        shift_work = (
-            shift
-            if (shift.device == x.device and shift.dtype == x.dtype)
-            else shift.to(device=x.device, dtype=x.dtype)
-        )
-        scale_work = (
-            scale
-            if (scale.device == x.device and scale.dtype == x.dtype)
-            else scale.to(device=x.device, dtype=x.dtype)
-        )
+    shift_work = (
+        shift
+        if (shift.device == x.device and shift.dtype == work_dtype)
+        else shift.to(device=x.device, dtype=work_dtype)
+    )
+    scale_work = (
+        scale
+        if (scale.device == x.device and scale.dtype == work_dtype)
+        else scale.to(device=x.device, dtype=work_dtype)
+    )
+    scale_plus_one = scale_work + 1.0
     if t == 1 or t == seq_len:
-        return x_work * (1.0 + scale_work) + shift_work
+        return torch.addcmul(shift_work, x_work, scale_plus_one)
     if t <= 0 or seq_len % t != 0:
         raise ValueError(
             f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
         )
     s_spatial = seq_len // t
     x_4d = x_work.reshape(b, t, s_spatial, c)
-    out = x_4d * (1.0 + scale_work.unsqueeze(2)) + shift_work.unsqueeze(2)
+    out = torch.addcmul(shift_work.unsqueeze(2), x_4d, scale_plus_one.unsqueeze(2))
     return out.reshape(b, seq_len, c)
 
 
@@ -251,28 +267,44 @@ def _apply_per_frame_gate_residual(
     x: torch.Tensor,
     y: torch.Tensor,
     gate: torch.Tensor,
+    *,
+    fp32_modulation: bool | None = None,
 ) -> torch.Tensor:
     """
     Apply per-frame gated residual `x + y * gate` via 4D broadcasting over
-    `(B, T, S_spatial, C)` without materializing full-sequence gate copies, returning
-    `x.dtype`. Accumulates in native `x.dtype` by default, or in float32 when
-    `MAGIC_MIRROR_WAN22_FP32_MODULATION=1` is set.
+    `(B, T, S_spatial, C)` using fused `torch.addcmul` without materializing
+    full-sequence gate or product copies, returning `x.dtype`. Accumulates in native
+    `x.dtype` by default, or in float32 when `MAGIC_MIRROR_WAN22_FP32_MODULATION=1` is set.
     """
     b, seq_len, c = x.shape
     t = gate.shape[1]
-    if _use_fp32_modulation():
-        gate_f = gate.to(device=x.device, dtype=torch.float32)
+    use_fp32 = _use_fp32_modulation() if fp32_modulation is None else fp32_modulation
+    if use_fp32:
+        x_work = x if x.dtype == torch.float32 else x.float()
+        y_work = (
+            y
+            if (y.device == x.device and y.dtype == torch.float32)
+            else y.to(device=x.device, dtype=torch.float32)
+        )
+        gate_work = (
+            gate
+            if (gate.device == x.device and gate.dtype == torch.float32)
+            else gate.to(device=x.device, dtype=torch.float32)
+        )
         if t == 1 or t == seq_len:
-            return (x.float() + y.float() * gate_f).to(x.dtype)
+            out = torch.addcmul(x_work, y_work, gate_work)
+            return out if out.dtype == x.dtype else out.to(x.dtype)
         if t <= 0 or seq_len % t != 0:
             raise ValueError(
                 f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
             )
         s_spatial = seq_len // t
-        x_4d = x.float().reshape(b, t, s_spatial, c)
-        y_4d = y.float().reshape(b, t, s_spatial, c)
-        out = x_4d + y_4d * gate_f.unsqueeze(2)
-        return out.reshape(b, seq_len, c).to(x.dtype)
+        out = torch.addcmul(
+            x_work.reshape(b, t, s_spatial, c),
+            y_work.reshape(b, t, s_spatial, c),
+            gate_work.unsqueeze(2),
+        ).reshape(b, seq_len, c)
+        return out if out.dtype == x.dtype else out.to(x.dtype)
 
     y_work = y if (y.device == x.device and y.dtype == x.dtype) else y.to(device=x.device, dtype=x.dtype)
     gate_work = (
@@ -281,16 +313,17 @@ def _apply_per_frame_gate_residual(
         else gate.to(device=x.device, dtype=x.dtype)
     )
     if t == 1 or t == seq_len:
-        return x + y_work * gate_work
+        return torch.addcmul(x, y_work, gate_work)
     if t <= 0 or seq_len % t != 0:
         raise ValueError(
             f"Sequence length {seq_len} is not divisible by per-frame modulation length {t}"
         )
     s_spatial = seq_len // t
-    x_4d = x.reshape(b, t, s_spatial, c)
-    y_4d = y_work.reshape(b, t, s_spatial, c)
-    out = x_4d + y_4d * gate_work.unsqueeze(2)
-    return out.reshape(b, seq_len, c)
+    return torch.addcmul(
+        x.reshape(b, t, s_spatial, c),
+        y_work.reshape(b, t, s_spatial, c),
+        gate_work.unsqueeze(2),
+    ).reshape(b, seq_len, c)
 
 
 class Wan22Block(nn.Module):
@@ -316,27 +349,69 @@ class Wan22Block(nn.Module):
         x: (B, L, C)
         e: (B, 6, C) [uniform timestep] OR (B, T, 6, C) [per-frame TI2V timestep]
         """
-        mod_p = self.modulation.to(device=x.device, dtype=torch.float32)
+        fp32_mod = _use_fp32_modulation()
+        mod_p = self.modulation
+        if mod_p.device != x.device or mod_p.dtype != torch.float32:
+            mod_p = mod_p.to(device=x.device, dtype=torch.float32)
+        e_f = e if (e.device == x.device and e.dtype == torch.float32) else e.to(device=x.device, dtype=torch.float32)
         if e.ndim == 4:
-            # (B, T, 6, C) -> 6 x (B, T, C)
-            s0, sc0, g0, s1, sc1, g1 = (mod_p.unsqueeze(0) + e.float()).unbind(dim=2)
+            # (B, T, 6, C) -> 6 x (B, T, C); single cast before unbind avoids 6 strided casts
+            mod = mod_p.unsqueeze(0) + e_f
+            if not fp32_mod and x.dtype != torch.float32:
+                mod = mod.to(dtype=x.dtype)
+            s0, sc0, g0, s1, sc1, g1 = mod.unbind(dim=2)
         else:
             # (B, 6, C) -> 6 x (B, 1, C)
-            s0, sc0, g0, s1, sc1, g1 = (mod_p + e.float()).chunk(6, dim=1)
+            mod = mod_p + e_f
+            if not fp32_mod and x.dtype != torch.float32:
+                mod = mod.to(dtype=x.dtype)
+            s0, sc0, g0, s1, sc1, g1 = mod.chunk(6, dim=1)
 
         # 1. Self-attention
-        h = _apply_per_frame_shift_scale(self.norm1(x), s0, sc0).to(x.dtype)
+        h = _apply_per_frame_shift_scale(
+            self.norm1(x, fp32_modulation=fp32_mod), s0, sc0, fp32_modulation=fp32_mod
+        )
+        if h.dtype != x.dtype:
+            h = h.to(x.dtype)
         y = self.self_attn(h, freqs_cos, freqs_sin)
-        x = _apply_per_frame_gate_residual(x, y, g0)
+        x = _apply_per_frame_gate_residual(x, y, g0, fp32_modulation=fp32_mod)
         del h, y
 
         # 2. Cross-attention
-        x = x + self.cross_attn(self.norm3(x).to(x.dtype), context)
+        h_cross = self.norm3(x, fp32_modulation=fp32_mod)
+        if h_cross.dtype != x.dtype:
+            h_cross = h_cross.to(x.dtype)
+        x = x + self.cross_attn(h_cross, context)
+        del h_cross
 
         # 3. Feed-forward
-        h = _apply_per_frame_shift_scale(self.norm2(x), s1, sc1).to(x.dtype)
+        h = _apply_per_frame_shift_scale(
+            self.norm2(x, fp32_modulation=fp32_mod), s1, sc1, fp32_modulation=fp32_mod
+        )
+        if h.dtype != x.dtype:
+            h = h.to(x.dtype)
         y = self.ffn(h)
-        x = _apply_per_frame_gate_residual(x, y, g1)
+        x = _apply_per_frame_gate_residual(x, y, g1, fp32_modulation=fp32_mod)
+        return x
+
+
+class _Wan22BlockSegment(nn.Module):
+    """Sequential runner over a contiguous slice of Wan22Blocks (cleanly compilable around ring-drain boundaries)."""
+
+    def __init__(self, blocks: list[nn.Module]) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(blocks)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        e: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        context: torch.Tensor,
+    ) -> torch.Tensor:
+        for blk in self.blocks:
+            x = blk(x, e, freqs_cos, freqs_sin, context)
         return x
 
 
@@ -352,12 +427,30 @@ class Wan22Head(nn.Module):
         x: (B, L, C)
         t_emb: (B, C) or (B, T, C)
         """
-        mod_p = self.modulation.to(device=x.device, dtype=torch.float32)
+        fp32_mod = _use_fp32_modulation()
+        mod_p = self.modulation
+        if mod_p.device != x.device or mod_p.dtype != torch.float32:
+            mod_p = mod_p.to(device=x.device, dtype=torch.float32)
+        t_f = (
+            t_emb
+            if (t_emb.device == x.device and t_emb.dtype == torch.float32)
+            else t_emb.to(device=x.device, dtype=torch.float32)
+        )
         if t_emb.ndim == 3:
-            shift, scale = (mod_p.unsqueeze(0) + t_emb.float().unsqueeze(2)).unbind(dim=2)
+            mod = mod_p.unsqueeze(0) + t_f.unsqueeze(2)
+            if not fp32_mod and x.dtype != torch.float32:
+                mod = mod.to(dtype=x.dtype)
+            shift, scale = mod.unbind(dim=2)
         else:
-            shift, scale = (mod_p + t_emb.float().unsqueeze(1)).chunk(2, dim=1)
-        h = _apply_per_frame_shift_scale(self.norm(x), shift, scale).to(x.dtype)
+            mod = mod_p + t_f.unsqueeze(1)
+            if not fp32_mod and x.dtype != torch.float32:
+                mod = mod.to(dtype=x.dtype)
+            shift, scale = mod.chunk(2, dim=1)
+        h = _apply_per_frame_shift_scale(
+            self.norm(x, fp32_modulation=fp32_mod), shift, scale, fp32_modulation=fp32_mod
+        )
+        if h.dtype != x.dtype:
+            h = h.to(x.dtype)
         return self.head(h)
 
 
@@ -405,6 +498,66 @@ class Wan22TI2VDiT(nn.Module):
         self.head = Wan22Head(dim, out_channels, patch_size, eps=eps)
 
         self._rope_cache: dict[tuple[int, int, int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._compiled_segments: dict[tuple[int, int], Any] = {}
+        self._compiled_head: Any = None
+        self._compile_enabled: bool = False
+        self._compile_mode: str = "default"
+        self._compile_dynamic: bool = True
+        self._compile_segment_size: int = 3
+        self._compile_fp32_mod: bool | None = None
+
+    def _clear_compiled_cache(self) -> None:
+        self._compiled_segments.clear()
+        self._compiled_head = None
+        self._compile_fp32_mod = None
+
+    def enable_compile(self, mode: str = "default", dynamic: bool = True) -> None:
+        """Enable segmented torch.compile over 3-block Wan22Block ranges and Wan22Head (CUDA & ROCm)."""
+        self._compile_mode = mode
+        self._compile_dynamic = dynamic
+        self._compile_enabled = True
+        self._clear_compiled_cache()
+
+    def disable_compile(self) -> None:
+        """Disable segmented torch.compile and clear cached compiled callables."""
+        self._compile_enabled = False
+        self._clear_compiled_cache()
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False) -> Any:
+        self._clear_compiled_cache()
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def _run_block_range(
+        self,
+        start: int,
+        end: int,
+        x: torch.Tensor,
+        e_proj: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        ctx: torch.Tensor,
+        use_compiled: bool,
+    ) -> torch.Tensor:
+        if use_compiled:
+            key = (start, end)
+            runner = self._compiled_segments.get(key)
+            if runner is None:
+                seg = _Wan22BlockSegment(list(self.blocks[start:end]))
+                runner = torch.compile(seg, mode=self._compile_mode, dynamic=self._compile_dynamic)
+                self._compiled_segments[key] = runner
+            return runner(x, e_proj, freqs_cos, freqs_sin, ctx)
+        for bi in range(start, end):
+            x = self.blocks[bi](x, e_proj, freqs_cos, freqs_sin, ctx)
+        return x
+
+    def _run_head(self, x: torch.Tensor, t_emb: torch.Tensor, use_compiled: bool) -> torch.Tensor:
+        if use_compiled:
+            runner = self._compiled_head
+            if runner is None:
+                runner = torch.compile(self.head, mode=self._compile_mode, dynamic=self._compile_dynamic)
+                self._compiled_head = runner
+            return runner(x, t_emb)
+        return self.head(x, t_emb)
 
     def _get_rope_3d(
         self,
@@ -493,16 +646,27 @@ class Wan22TI2VDiT(nn.Module):
         # 4. 3D RoPE
         freqs_cos, freqs_sin = self._get_rope_3d(ppf, pph, ppw, x.device, dtype=x.dtype)
 
-        # 5. Transformer blocks (Linux ROCm desktop ring drain keeps Xorg/Cinnamon responsive)
+        # 5. Transformer blocks in 3-block segments (keeps Linux ROCm ring drain outside compiled graphs)
         should_drain = _should_drain_gpu_ring(x.device, t_lat)
-        for bi, blk in enumerate(self.blocks):
-            x = blk(x, e_proj, freqs_cos, freqs_sin, ctx)
-            if should_drain and ((bi + 1) % 3 == 0):
+        use_compiled = self._compile_enabled and (not has_active_hooks(self.blocks))
+        if use_compiled:
+            fp32_mod = _use_fp32_modulation()
+            if self._compile_fp32_mod is not None and self._compile_fp32_mod != fp32_mod:
+                self._clear_compiled_cache()
+            self._compile_fp32_mod = fp32_mod
+
+        num_blocks = len(self.blocks)
+        seg_size = self._compile_segment_size
+        for start in range(0, num_blocks, seg_size):
+            end = min(start + seg_size, num_blocks)
+            x = self._run_block_range(start, end, x, e_proj, freqs_cos, freqs_sin, ctx, use_compiled)
+            if should_drain and (end % seg_size == 0):
                 torch.cuda.synchronize()
                 time.sleep(0.003)
 
         # 6. Head & unpatchify
-        out = self.head(x, t_emb)  # (B, ppf*pph*ppw, 48*pt*ph*pw)
+        use_compiled_head = use_compiled and (not has_active_hooks((self.head,)))
+        out = self._run_head(x, t_emb, use_compiled_head)  # (B, ppf*pph*ppw, 48*pt*ph*pw)
         out = out.view(b, ppf, pph, ppw, pt, ph, pw, self.out_channels)
         out = out.permute(0, 7, 1, 4, 2, 5, 3, 6).contiguous()
         return out.view(b, self.out_channels, t_lat, h_lat, w_lat)
@@ -524,6 +688,8 @@ def _assign_wan_tensor(
     dtype: torch.dtype,
 ) -> bool:
     """Assign one loaded tensor (quantized or dense) into Wan22TI2VDiT. Returns True if consumed."""
+    if model._compiled_segments or model._compiled_head is not None:
+        model._clear_compiled_cache()
     k = _strip_wan_prefix(key)
 
     if k == "patch_embedding.weight":
