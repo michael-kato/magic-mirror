@@ -636,8 +636,15 @@ def test_device_selector_bidirectional_tab_defaults_tiny_presets_and_comic_prefl
             assert win.image_tab.combo_res.currentData() == (128, 128)
             assert win.image_tab.spin_steps.value() == 6
 
+            from native_runtime.nano_flow import is_builtin_model_id
+
             assert win.video_tab.combo_decoder.currentData() == "tiny_cpu"
-            assert win.video_tab.combo_res.currentData() == (128, 192)
+            expected_video_cpu_res = (
+                (128, 128)
+                if is_builtin_model_id(win.video_tab.selected_model_id())
+                else (128, 192)
+            )
+            assert win.video_tab.combo_res.currentData() == expected_video_cpu_res
             assert win.video_tab.spin_frames.value() == 1
             assert win.video_tab.spin_steps.value() == 6
 
@@ -673,6 +680,7 @@ def test_device_selector_bidirectional_tab_defaults_tiny_presets_and_comic_prefl
             win.comic_tab.on_model_loaded({"model_id": "comic-cpu", "cpu_decode_default": True})
             assert win.image_tab.combo_decoder.currentData() == "tiny_cpu"
             assert win.video_tab.combo_decoder.currentData() == "tiny_cpu"
+            assert win.video_tab.combo_res.currentData() == (128, 192)
             assert win.comic_tab.combo_decoder.currentData() == "tiny_cpu"
 
             win.settings_store.set_model_settings("img-gpu-saved", {"steps": 18})

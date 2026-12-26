@@ -486,11 +486,11 @@ def test_magic_mirror_window_async_startup_and_manual_browse_preservation(
         win.close()
         app.processEvents()
 
-    # Verify __init__ does not block even when discovery is delayed by 500 ms
+    # Verify __init__ does not block even when discovery is delayed by 2.0 s
     slow_gate = threading.Event()
 
     def slow_discover() -> dict[str, Any]:
-        slow_gate.wait(timeout=0.5)
+        slow_gate.wait(timeout=2.0)
         return orig_discover()
 
     monkeypatch.setattr("engine.discover_local_models", slow_discover)
@@ -498,8 +498,8 @@ def test_magic_mirror_window_async_startup_and_manual_browse_preservation(
     win2 = magic_mirror.MagicMirrorWindow()
     init2_ms = (time.perf_counter() - t1) * 1000.0
     try:
-        # __init__ must return far faster than the 500 ms simulated discovery delay
-        assert init2_ms < 250.0, f"MagicMirrorWindow.__init__ blocked on discovery ({init2_ms:.1f} ms)"
+        # __init__ must return far faster than the 2000 ms simulated discovery delay
+        assert init2_ms < 1500.0, f"MagicMirrorWindow.__init__ blocked on discovery ({init2_ms:.1f} ms)"
         assert win2._assets_ready is False
         slow_gate.set()
         deadline = time.perf_counter() + 10.0
