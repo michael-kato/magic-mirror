@@ -508,7 +508,7 @@ def _run_builtin_generation(
                 labels=labels,
                 stage="cpu",
                 token_maps=None,
-                decoder=PreviewDecoder.TINY_CPU,
+                decoder=PreviewDecoder.CPU,
             ),
         )
     except InterruptedError:

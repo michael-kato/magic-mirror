@@ -1,4 +1,4 @@
-"""Unified tiered CPU decoder facade (auto-selects Tier 2 INT8 TAE -> Tier 1 Micro)."""
+"""Unified tiered CPU decoder facade (auto-selects Tier 2 INT8 TAE -> Tier 1 Color)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,17 +7,17 @@ from typing import TYPE_CHECKING, Any
 from PIL import Image
 
 from .buffers import _infer_nested_shape, _normalize_family_name
-from .micro_decoder import MicroCPUColorDecoder
+from .color_decoder import CPUColorDecoder
 
 if TYPE_CHECKING:
-    from .tae_decoder import TinyCPUTAEDecoder
+    from .tae_decoder import CPUTAEDecoder
 
 
-class TieredTinyCPUDecoder:
+class TieredCPUDecoder:
     """
-    Unified tiered tiny CPU decoder for native runtime models (Cosmos 16-ch & Wan 2.2 48-ch):
-      - Tier 1 (`MicroCPUColorDecoder`): Always available, < 4 KB weights, pure NumPy + Pillow.
-      - Tier 2 (`TinyCPUTAEDecoder`): Loaded when `taew2_1.safetensors` is available for 16-ch
+    Unified tiered CPU decoder for native runtime models (Cosmos 16-ch & Wan 2.2 48-ch):
+      - Tier 1 (`CPUColorDecoder`): Always available, < 4 KB weights, pure NumPy + Pillow.
+      - Tier 2 (`CPUTAEDecoder`): Loaded when `taew2_1.safetensors` is available for 16-ch
         Cosmos/Wan 2.1 models (INT8 quantized ~10 MB RAM + tiled CPU execution).
     """
 
@@ -34,15 +34,18 @@ class TieredTinyCPUDecoder:
         enhance: bool = True,
     ) -> None:
         self.family = _normalize_family_name(family)
-        self.tier = str(tier or "auto").strip().lower()
-        if self.tier not in ("auto", "micro", "tae"):
-            raise ValueError(f"Unsupported tier {tier!r} (expected 'auto', 'micro', or 'tae')")
+        raw_tier = str(tier or "auto").strip().lower()
+        if raw_tier == "micro":
+            raw_tier = "color"
+        self.tier = raw_tier
+        if self.tier not in ("auto", "color", "tae"):
+            raise ValueError(f"Unsupported tier {tier!r} (expected 'auto', 'color', or 'tae')")
         self.tae_path = str(tae_path) if tae_path else None
         self.quantize_int8 = bool(quantize_int8)
         self.tile_latent = int(tile_latent)
         self.overlap_latent = int(overlap_latent)
-        self.micro = MicroCPUColorDecoder(family=self.family, enhance=enhance)
-        self.tae: TinyCPUTAEDecoder | None = None
+        self.color = CPUColorDecoder(family=self.family, enhance=enhance)
+        self.tae: CPUTAEDecoder | None = None
         self._tae_load_attempted = False
 
         if self.tier == "tae":
@@ -50,10 +53,10 @@ class TieredTinyCPUDecoder:
         elif self.tier == "auto" and not lazy_tae and self.tae_path and self.family != "wan22":
             self._ensure_tae(required=False)
 
-    def _ensure_tae(self, *, required: bool = False) -> TinyCPUTAEDecoder | None:
+    def _ensure_tae(self, *, required: bool = False) -> CPUTAEDecoder | None:
         if self.tae is not None:
             return self.tae
-        if self.tier == "micro":
+        if self.tier == "color":
             return None
         if self._tae_load_attempted and not required:
             return None
@@ -62,13 +65,13 @@ class TieredTinyCPUDecoder:
         if not self.tae_path or not Path(self.tae_path).is_file():
             if required:
                 raise FileNotFoundError(
-                    "Tier 2 Tiny CPU TAE requested, but taew2_1.safetensors was not found."
+                    "Tier 2 CPU TAE requested, but taew2_1.safetensors was not found."
                 )
             return None
         try:
-            from .tae_decoder import load_tiny_cpu_tae
+            from .tae_decoder import load_cpu_tae
 
-            self.tae = load_tiny_cpu_tae(
+            self.tae = load_cpu_tae(
                 self.tae_path,
                 quantize_int8=self.quantize_int8,
                 tile_latent=self.tile_latent,
@@ -81,7 +84,7 @@ class TieredTinyCPUDecoder:
             return None
 
     def _can_use_tae_for_channels(self, channels: int) -> bool:
-        if self.tier == "micro" or channels != 16:
+        if self.tier == "color" or channels != 16:
             return False
         return self._ensure_tae(required=(self.tier == "tae")) is not None
 
@@ -90,7 +93,7 @@ class TieredTinyCPUDecoder:
         if self.tae is not None:
             return True
         return bool(
-            self.tier != "micro"
+            self.tier != "color"
             and self.family != "wan22"
             and self.tae_path
             and Path(self.tae_path).is_file()
@@ -98,15 +101,15 @@ class TieredTinyCPUDecoder:
 
     @property
     def active_tier_name(self) -> str:
-        if self.tier == "micro":
-            return "tiny_cpu_micro"
+        if self.tier == "color":
+            return "cpu_color"
         if self.has_tae:
-            return "tiny_cpu_tae"
-        return "tiny_cpu_micro"
+            return "cpu_tae"
+        return "cpu_color"
 
     @property
     def resident_bytes(self) -> int:
-        total = self.micro.resident_bytes()
+        total = self.color.resident_bytes()
         if self.tae is not None:
             total += self.tae.resident_bytes()
         return total
@@ -115,10 +118,10 @@ class TieredTinyCPUDecoder:
     def summary(self) -> str:
         if self.tae is not None:
             mb = self.tae.resident_bytes() / 1e6
-            return f"INT8 TAEW2.1 ({mb:.1f} MB, tile={self.tile_latent}) + Micro (<4 KB)"
+            return f"INT8 TAEW2.1 ({mb:.1f} MB, tile={self.tile_latent}) + Color (<4 KB)"
         if self.has_tae:
-            return "INT8 TAEW2.1 (lazy, ~10 MB) + Micro (<4 KB)"
-        return f"Micro 0-weight ({self.micro.resident_bytes() / 1024:.1f} KB)"
+            return "INT8 TAEW2.1 (lazy, ~10 MB) + Color (<4 KB)"
+        return f"CPU Color 0-weight ({self.color.resident_bytes() / 1024:.1f} KB)"
 
     @staticmethod
     def _channels_of(latents: Any) -> int:
@@ -141,8 +144,8 @@ class TieredTinyCPUDecoder:
         normalized: bool = True,
         max_preview_side: int = 256,
     ) -> tuple[list[Image.Image], str]:
-        """Ultra-fast live step preview on CPU (always sub-5 ms Tier 1 micro decode)."""
-        pils = self.micro.decode_image_pils(
+        """Fast live step preview on CPU (always sub-5 ms Tier 1 color decode)."""
+        pils = self.color.decode_image_pils(
             latents,
             width=width,
             height=height,
@@ -150,7 +153,7 @@ class TieredTinyCPUDecoder:
             enhance=False,
             max_side=max_preview_side,
         )
-        return pils, "tiny_cpu_micro"
+        return pils, "cpu_color"
 
     def decode_crisp(
         self,
@@ -164,10 +167,10 @@ class TieredTinyCPUDecoder:
         ch = self._channels_of(latents)
         if self._can_use_tae_for_channels(ch):
             assert self.tae is not None
-            return self.tae.decode_image_pils(latents, width=width, height=height, normalized=normalized), "tiny_cpu_tae"
+            return self.tae.decode_image_pils(latents, width=width, height=height, normalized=normalized), "cpu_tae"
         return (
-            self.micro.decode_image_pils(latents, width=width, height=height, normalized=normalized, enhance=True),
-            "tiny_cpu_micro",
+            self.color.decode_image_pils(latents, width=width, height=height, normalized=normalized, enhance=True),
+            "cpu_color",
         )
 
     def decode_final(
@@ -190,8 +193,8 @@ class TieredTinyCPUDecoder:
         normalized: bool = True,
         max_preview_side: int = 320,
     ) -> tuple[list[list[Image.Image]], str]:
-        """Ultra-fast live video step preview on CPU (pure NumPy + Pillow, zero VRAM)."""
-        vids = self.micro.decode_video_pils(
+        """Fast live video step preview on CPU (pure NumPy + Pillow, zero VRAM)."""
+        vids = self.color.decode_video_pils(
             latents_5d,
             width=width,
             height=height,
@@ -200,7 +203,7 @@ class TieredTinyCPUDecoder:
             enhance=False,
             max_side=max_preview_side,
         )
-        return vids, "tiny_cpu_micro"
+        return vids, "cpu_color"
 
     def decode_video_final(
         self,
@@ -220,8 +223,8 @@ class TieredTinyCPUDecoder:
         if self._can_use_tae_for_channels(ch):
             assert self.tae is not None
             vids = self.tae.decode_video_pils(latents_5d, width=width, height=height, normalized=normalized)
-            return vids, "tiny_cpu_tae"
-        vids = self.micro.decode_video_pils(
+            return vids, "cpu_tae"
+        vids = self.color.decode_video_pils(
             latents_5d,
             width=width,
             height=height,
@@ -230,4 +233,4 @@ class TieredTinyCPUDecoder:
             normalized=normalized,
             enhance=True,
         )
-        return vids, "tiny_cpu_micro"
+        return vids, "cpu_color"

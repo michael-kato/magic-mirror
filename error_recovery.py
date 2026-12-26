@@ -319,7 +319,7 @@ def map_exception_to_recovery(
         return RecoveryInfo(
             title="Model files not available offline",
             guidance=(
-                "Select a local checkpoint, use Built-in NanoFlow CPU, or connect online "
+                "Select a local checkpoint, use Built-in CPU, or connect online "
                 "to use Model Hub (Get Models) and Hosted Cloud models."
             ),
             category="network_offline",

@@ -62,7 +62,7 @@ from engine import DiffusionEngine
 from error_recovery import RecoveryInfo, RecoveryOperation, map_exception_to_recovery
 from help_guide import HelpAboutDialog
 from hosted_backend import is_hosted_model_id
-from native_runtime.nano_flow import is_builtin_model_id
+from native_runtime.cpu_flow import is_builtin_model_id
 from resource_guard import (
     GuardPolicy,
     PreflightParams,
@@ -1074,7 +1074,7 @@ class MagicMirrorWindow(QMainWindow):
             elif getattr(pipe, "is_builtin", False) is True:
                 msg = (
                     "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
-                    "Built-in NanoFlow CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
+                    "Built-in CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
                 )
             else:
                 msg = (
@@ -1103,7 +1103,7 @@ class MagicMirrorWindow(QMainWindow):
             self._pending_post_load_cb = None
             info = map_exception_to_recovery(
                 "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
-                "Built-in NanoFlow CPU preset. Download a local model via '⬇ Get Models' to inspect its weights.",
+                "Built-in CPU preset. Download a local model via '⬇ Get Models' to inspect its weights.",
                 operation=operation,
             )
             self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)

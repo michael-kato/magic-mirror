@@ -75,7 +75,7 @@ def _build_int8_conv2d_cls() -> type[Any]:
 
     class Int8Conv2d(nn.Module):
         """
-        Per-output-channel symmetric INT8 weight-compressed Conv2d for tiny CPU RAM footprint.
+        Per-output-channel symmetric INT8 weight-compressed Conv2d for minimal CPU RAM footprint.
         Reduces TAEW2.1 weight memory by 4x (39.4 MB FP32 -> ~10.0 MB INT8) with < 0.0005 error.
         """
 
@@ -169,7 +169,7 @@ def _make_tile_feather_1d(length: int, pad_start: int, pad_end: int) -> np.ndarr
     return w
 
 
-class TinyCPUTAEDecoder:
+class CPUTAEDecoder:
     """
     CPU-optimized Tier 2 neural decoder wrapping TAEW2.1 (`taew2_1.safetensors`):
       - Per-channel INT8 weight compression (~10.0 MB resident vs 39.4 MB FP32 / 254 MB WanVAE)
@@ -242,9 +242,9 @@ class TinyCPUTAEDecoder:
         elif z.ndim == 5:
             z = z[:, :, 0]
         elif z.ndim != 4:
-            raise ValueError(f"TinyCPUTAEDecoder expects 3D/4D/5D latent, got shape {tuple(z.shape)}")
+            raise ValueError(f"CPUTAEDecoder expects 3D/4D/5D latent, got shape {tuple(z.shape)}")
         if z.shape[1] != 16:
-            raise ValueError(f"TinyCPUTAEDecoder expects 16 latent channels, got {z.shape[1]}")
+            raise ValueError(f"CPUTAEDecoder expects 16 latent channels, got {z.shape[1]}")
         if not normalized:
             z = (z - self._mean) / self._std
         return z
@@ -427,7 +427,7 @@ class TinyCPUTAEDecoder:
             if z.ndim == 4:
                 z = z.unsqueeze(2)
             if z.shape[1] != 16:
-                raise ValueError(f"TinyCPUTAEDecoder video expects 16 channels, got {z.shape[1]}")
+                raise ValueError(f"CPUTAEDecoder video expects 16 channels, got {z.shape[1]}")
             if not normalized:
                 z = (z - self._mean.unsqueeze(2)) / self._std.unsqueeze(2)
             if z.shape[2] == 1:
@@ -456,20 +456,20 @@ class TinyCPUTAEDecoder:
         return out
 
 
-def load_tiny_cpu_tae(
+def load_cpu_tae(
     path: str | Path,
     *,
     quantize_int8: bool = True,
     tile_latent: int = 32,
     overlap_latent: int = 4,
     compute_dtype: Any = None,
-) -> TinyCPUTAEDecoder:
+) -> CPUTAEDecoder:
     """Load local `taew2_1.safetensors` into a CPU-optimized INT8 + tiled decoder."""
     import torch
     load_taew21 = _import_taew21().load_taew21
 
     base = load_taew21(str(path), dtype=torch.float32)
-    return TinyCPUTAEDecoder(
+    return CPUTAEDecoder(
         base,
         quantize_int8=quantize_int8,
         tile_latent=tile_latent,

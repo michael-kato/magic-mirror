@@ -1,4 +1,4 @@
-"""CLI entry point for `python -m native_runtime.nano_flow`."""
+"""CLI entry point for `python -m native_runtime.cpu_decode`."""
 from __future__ import annotations
 
 from .cli import main

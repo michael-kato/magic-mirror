@@ -1,4 +1,4 @@
-"""Standalone latent file I/O, GIF export, and CLI entry point for tiny_cpu_decode."""
+"""Standalone latent file I/O, GIF export, and CLI entry point for cpu_decode."""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - numpy-free sandbox fallback
 from PIL import Image
 
 from .buffers import _PureLatentBuffer, _make_seeded_pure_latent, _to_numpy_f32
-from .tiered_decoder import TieredTinyCPUDecoder
+from .tiered_decoder import TieredCPUDecoder
 
 
 def _load_npy_pure(path: Path) -> _PureLatentBuffer:
@@ -86,14 +86,14 @@ def _save_video_gif(frames: list[Image.Image], out_path: Path, fps: int = 16) ->
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="tiny_cpu_decode",
-        description="Ultra-small tiered CPU latent decoder for Cosmos (16-ch) and Wan 2.2 (48-ch).",
+        prog="cpu_decode",
+        description="Lightweight tiered CPU latent decoder for Cosmos (16-ch) and Wan 2.2 (48-ch).",
     )
     parser.add_argument("input", nargs="?", help="Path to latent file (.npy, .npz, .safetensors, .pt)")
     parser.add_argument("-o", "--output", help="Output path (.png for image, .gif or dir for video)")
     parser.add_argument("--key", default=None, help="Tensor key inside .npz / .safetensors / .pt dict")
     parser.add_argument("--family", default="auto", choices=("auto", "wan21", "cosmos", "wan22"))
-    parser.add_argument("--tier", default="auto", choices=("auto", "micro", "tae"))
+    parser.add_argument("--tier", default="auto", choices=("auto", "color", "tae"))
     parser.add_argument("--tae-path", default=None, help="Path to local taew2_1.safetensors for Tier 2 neural decode")
     parser.add_argument("--width", type=int, default=None, help="Override output width in pixels")
     parser.add_argument("--height", type=int, default=None, help="Override output height in pixels")
@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark", action="store_true", help="Run a built-in CPU decode latency benchmark")
     args = parser.parse_args(argv)
 
-    decoder = TieredTinyCPUDecoder(
+    decoder = TieredCPUDecoder(
         family=args.family,
         tae_path=args.tae_path,
         tier=args.tier,
