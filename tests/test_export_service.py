@@ -653,3 +653,180 @@ def test_model_insights_drawer_copy_and_export_report(
         drawer._on_export_report()
     _drain_ui_tasks(qapp)
     assert len(recoveries) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Video frame PNG export, Image tab deactivation, and 1-panel comic layout
+# ---------------------------------------------------------------------------
+
+
+def test_video_tab_save_frame_png_metadata_and_remembered_dir(
+    qapp: QApplication, tmp_path: Path, isolated_settings: QSettings
+) -> None:
+    from tabs.video_tab import VideoGenTab
+
+    eng = _make_mock_engine()
+    start_dir = tmp_path / "vid_start"
+    new_dir = tmp_path / "vid_saved"
+    start_dir.mkdir()
+    new_dir.mkdir()
+    export_service.set_export_dir(export_service.CATEGORY_VIDEOS, start_dir)
+
+    tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
+    tab.edit_prompt.setText("Golden desert dunes at dusk")
+    tab.edit_neg.setText("flicker, blur")
+    tab.spin_steps.setValue(18)
+    tab.spin_cfg.setValue(4.5)
+    tab.spin_frames.setValue(16)
+    tab.spin_fps.setValue(12)
+    tab._active_seeds = [9001]
+    tab._history = [
+        {
+            "pil_videos": [
+                [
+                    Image.new("RGB", (40, 24), (10, 20, 30)),
+                    Image.new("RGB", (40, 24), (40, 50, 60)),
+                ]
+            ]
+        }
+    ]
+    tab._step_idx = 0
+    tab._vid_frame_idx = 1
+
+    target = new_dir / "saved_frame.png"
+    captured_defaults: list[str] = []
+
+    def _fake_save(_p, _t, default_path, _f):
+        captured_defaults.append(default_path)
+        return str(target), "PNG Image (*.png)"
+
+    with patch.object(QFileDialog, "getSaveFileName", side_effect=_fake_save):
+        tab.save_frame_png()
+    _drain_ui_tasks(qapp)
+
+    assert target.is_file()
+    assert Path(captured_defaults[0]).parent == start_dir
+    assert "golden_desert_dunes_at_dusk" in Path(captured_defaults[0]).name
+    assert "frame2" in Path(captured_defaults[0]).name
+    assert "seed9001" in Path(captured_defaults[0]).name
+    assert re.search(r"_\d{8}_\d{6}\.png$", captured_defaults[0])
+    assert export_service.get_export_dir(export_service.CATEGORY_VIDEOS) == new_dir
+
+    with Image.open(target) as loaded:
+        assert "parameters" in loaded.info
+        parsed = json.loads(loaded.info["magic_mirror_metadata"])
+        assert parsed["prompt"] == "Golden desert dunes at dusk"
+        assert parsed["negative_prompt"] == "flicker, blur"
+        assert parsed["seed"] == 9001
+        assert parsed["steps"] == 18
+        assert parsed["guidance_scale"] == 4.5
+        assert parsed["width"] == 40 and parsed["height"] == 24
+        assert parsed["model_id"] == "sdxl-turbo-fp16.safetensors"
+        assert parsed["frame_index"] == 2
+        assert parsed["num_frames"] == 16
+        assert parsed["fps"] == 12
+
+    # Edge case: empty _active_seeds and negative spin_seed omits seed
+    tab._active_seeds = []
+    tab.spin_seed.setValue(-1)
+    no_seed_target = new_dir / "no_seed_frame.png"
+
+    def _fake_save_no_seed(_p, _t, default_path, _f):
+        captured_defaults.append(default_path)
+        return str(no_seed_target), "PNG Image (*.png)"
+
+    with patch.object(QFileDialog, "getSaveFileName", side_effect=_fake_save_no_seed):
+        tab.save_frame_png()
+    _drain_ui_tasks(qapp)
+
+    assert no_seed_target.is_file()
+    assert Path(captured_defaults[1]).parent == new_dir
+    assert "seed" not in Path(captured_defaults[1]).name
+    with Image.open(no_seed_target) as loaded_no_seed:
+        parsed_no_seed = json.loads(loaded_no_seed.info["magic_mirror_metadata"])
+        assert "seed" not in parsed_no_seed
+
+
+def test_image_tab_on_deactivated_stops_timers_and_prevents_cross_tab_cancel(
+    qapp: QApplication,
+) -> None:
+    from tabs.image_tab import ImageGenTab
+
+    eng = _make_mock_engine()
+    tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
+    tab.edit_prompt.setText("Aurora over snowy mountains")
+    tab.btn_live_mode.setChecked(True)
+    tab._history = [
+        {"pil_images": [Image.new("RGB", (16, 16), (1, 2, 3))]},
+        {"pil_images": [Image.new("RGB", (16, 16), (4, 5, 6))]},
+    ]
+    tab._step_idx = 0
+
+    cancels: list[bool] = []
+    generates: list[dict[str, Any]] = []
+    tab.cancel_requested.connect(lambda: cancels.append(True))
+    tab.generate_requested.connect(generates.append)
+
+    tab._live_timer.start()
+    tab._replay_timer.start()
+    tab.btn_replay.setText("⏸ Pause")
+    tab._pending_live_regen = True
+    tab._busy = True
+
+    tab.on_deactivated()
+
+    assert not tab._tab_active
+    assert not tab._live_timer.isActive()
+    assert not tab._replay_timer.isActive()
+    assert tab.btn_replay.text() == "▶ Replay"
+    assert not tab._pending_live_regen
+
+    # Triggering live regen while deactivated and busy must not cancel another tab's job
+    tab._trigger_live_regen()
+    assert cancels == []
+    assert not tab._pending_live_regen
+
+    # Transitioning idle while deactivated must not start generation even if flag was set
+    tab._pending_live_regen = True
+    tab.on_busy_changed(False)
+    assert generates == []
+
+    # Triggering live regen while deactivated and idle must not start generation
+    tab._trigger_live_regen()
+    assert generates == []
+
+    # Re-activating restores Live Mode behavior
+    tab.on_activated()
+    assert tab._tab_active
+    tab._trigger_live_regen()
+    assert len(generates) == 1
+
+
+def test_comic_tab_single_panel_page_metadata_clamps_columns(
+    qapp: QApplication, tmp_path: Path, isolated_settings: QSettings
+) -> None:
+    from tabs.comic_tab import ComicTab
+
+    eng = _make_mock_engine()
+    tab = ComicTab(eng, {"models": []})
+    tab.edit_char.setText("Clockwork owl courier")
+    tab._panel_edits[0].setText("landing on a lantern post")
+    tab._last_seeds = [1234]
+    tab._final_pils = [Image.new("RGB", (32, 32), (20, 30, 40))]
+
+    page_out = tmp_path / "single_panel_page.png"
+    with patch.object(QFileDialog, "getSaveFileName", return_value=(str(page_out), "PNG (*.png)")):
+        tab._on_save_page()
+    _drain_ui_tasks(qapp)
+
+    assert page_out.is_file()
+    with Image.open(page_out) as im:
+        parsed = json.loads(im.info["magic_mirror_metadata"])
+        assert parsed["panel_count"] == 1
+        assert parsed["panel_layout"] == "1x1 (1 panels)"
+
+    # Edge case: empty _final_pils still clamps panel_count >= 1
+    tab._final_pils = []
+    meta_empty = tab._build_comic_metadata(None, cols=2)
+    assert meta_empty["panel_count"] >= 1
+
