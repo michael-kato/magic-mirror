@@ -172,8 +172,6 @@ def compress_loaded_model_for_cpu(
         raise RuntimeError("Load a local image model first before compressing for CPU.")
     if getattr(pipe, "is_hosted", False):
         raise RuntimeError("Free Hosted models run remotely and cannot be compressed locally.")
-    if getattr(pipe, "is_builtin", False):
-        raise RuntimeError("Built-in CPU is already a procedural stub — load a real local model (e.g. Anima or SDXL) first.")
     if getattr(pipe, "is_video_model", False):
         raise RuntimeError("Sparse CPU override currently targets loaded image models (Anima/Cosmos or SDXL/SD 1.5).")
 

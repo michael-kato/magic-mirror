@@ -103,6 +103,21 @@ MODEL_HOSTING_SITES: list[dict[str, str]] = [
 
 CURATED_FREE_MODELS: list[dict[str, Any]] = [
     {
+        "id": "IDKiro/sdxs-512-0.9",
+        "name": "SDXS-512-0.9 (1-Step CPU UNet)",
+        "modality": "image",
+        "kind": "hf_repo",
+        "host": "Hugging Face",
+        "size_label": "~1.4 GB",
+        "dest_subdir": "",
+        "folder_name": "sdxs-512-0.9",
+        "page_url": "https://huggingface.co/IDKiro/sdxs-512-0.9",
+        "description": (
+            "True 1-step distilled Stable Diffusion UNet with built-in AutoencoderTiny VAE (CFG 0.0, 1 step). "
+            "Fastest genuine local diffusion model for CPU-only machines."
+        ),
+    },
+    {
         "id": "stabilityai/sd-turbo",
         "name": "SD-Turbo (Fast Image UNet)",
         "modality": "image",

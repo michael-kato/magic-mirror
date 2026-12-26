@@ -4,8 +4,7 @@ Authoritative stdlib-only domain vocabularies for Magic Mirror.
 Centralizes the four core string vocabularies as Python 3.12 ``enum.StrEnum``
 types so LLM agents, human engineers, and runtime modules share a single source
 of truth with zero third-party dependencies (safe for CPU-only / PyTorch-less /
-NumPy-less sandboxes such as ``native_runtime/cpu_decode/`` and
-``native_runtime/cpu_flow/``).
+NumPy-less sandboxes such as ``native_runtime/cpu_decode/``).
 
 Because ``StrEnum`` subclasses ``str``, every member is wire-compatible with
 raw strings in JSON payloads, saved presets, Qt signal arguments, dict lookups,

@@ -2,15 +2,17 @@
 
 Live streaming diffusion & **Diffusion Transformer (DiT)** studio, **Wan 2.x** video & **Cosmos** comic workbench, and **3D Model Viewer** that displays images and video frames **as the model visualizes and refines them step-by-step**, in **1×1**, **2×2**, or **3×3 parallel grid** mode.
 
-## Modular 5-Tab Desktop Studio (`magic_mirror.py`)
+## Modular 7-Tab Desktop Studio (`magic_mirror.py`)
 
 `magic_mirror.py` launches the native PySide6 desktop studio (extensible via `tabs/`):
 
 1. **Image Generation** (`tabs/image_tab.py`) — Full-canvas live streaming image studio (1×1..N×N grid, img2img, inpaint mask, Model Insights drawer, A/B compare, free zero-signup hosted models & Model Hub downloader).
 2. **Video Generation** (`tabs/video_tab.py`) — Dedicated temporal diffusion studio for Wan 2.x (Frames, FPS, T2V & I2V start frame, Model Insights, MP4/GIF export).
-3. **Comic & Sheet** (`tabs/comic_tab.py`) — Consistent multi-panel character sheets and storyboards using zero-training Shared Self-Attention KV Injection & Reference Lock.
-4. **Model Viewer 3D** (`tabs/model_viewer_tab.py`, `brain3d.py`) — Interactive 3D Embedding Atlas word-search heatmap, 2D Brain X-Ray, and Reverse Model Dictionary.
-5. **Negative Sculpt** (`tabs/sculpt_tab.py`, `xray.py`) — Closed-form Negative Concept LoRA (`.safetensors`) builder and interactive attention-head dampening.
+3. **Video Redraw** (`tabs/video_redraw_tab.py`, `engine_core/video_redraw.py`) — Redraw every N-th frame of an input video with an image diffusion model and re-mux original audio.
+4. **Comic & Sheet** (`tabs/comic_tab.py`) — Consistent multi-panel character sheets and storyboards using zero-training Shared Self-Attention KV Injection & Reference Lock.
+5. **Model Viewer 3D** (`tabs/model_viewer_tab.py`, `brain3d.py`) — Interactive 3D Embedding Atlas word-search heatmap, 2D Brain X-Ray, and Reverse Model Dictionary.
+6. **Negative Sculpt** (`tabs/sculpt_tab.py`, `xray.py`) — Closed-form Negative Concept LoRA (`.safetensors`) builder and interactive attention-head dampening.
+7. **Prompt Generator** (`tabs/prompt_generator_tab.py`, `prompt_generator.py`) — Weight-driven 10-category prompt generator and orthogonal style presets computed from loaded model cross-attention weights.
 
 ## Universal DiT, Native Runtime & Multimodal Input Support
 
@@ -94,13 +96,14 @@ uv run --no-sync python -m ui_mcp.cli steps.json   # Run a scripted UI click-thr
 
 ## Repository Layout
 
-- `magic_mirror.py` — Active 5-tab PySide6 desktop studio entry point.
-- `engine.py`, `engine_core/`, `ext_backend.py`, `hosted_backend.py`, `model_hub.py` — Diffusion orchestration (`CATALOG_MODEL_PRESETS`), internal loader/streaming/preview modules (`engine_core/`), live streaming hooks, optional external backend, free zero-signup hosted models (`HOSTED_MODEL_PRESETS`), and anonymous model downloader.
+- `magic_mirror.py` — Active 7-tab PySide6 desktop studio entry point.
+- `engine.py`, `engine_core/`, `ext_backend.py`, `hosted_backend.py`, `model_hub.py` — Diffusion orchestration (`CATALOG_MODEL_PRESETS`), internal loader/streaming/preview/video-redraw modules (`engine_core/`), live streaming hooks, optional external backend, free zero-signup hosted models (`HOSTED_MODEL_PRESETS`), and anonymous model downloader.
 - `resource_guard/` — Cross-platform VRAM/RAM telemetry, preflight admission policy, OOM watchdog, and safe GPU process eviction.
-- `tabs/` — Modular workspace tabs (`image_tab.py`, `video_tab.py`, `comic_tab.py`, `model_viewer_tab.py`, `sculpt_tab.py`), Model Hub dialog, and shared widgets.
+- `tabs/` — Modular workspace tabs (`image_tab.py`, `video_tab.py`, `video_redraw_tab.py`, `comic_tab.py`, `model_viewer_tab.py`, `sculpt_tab.py`, `prompt_generator_tab.py`), Model Hub dialog, and shared widgets.
 - `native_runtime/` — Offline pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, CPU latent decoding (`native_runtime/cpu_decode/`), and text/VAE runtimes.
-- `xray.py`, `lora_sculptor.py`, `reverse_lens.py`, `model_atlas.py`, `model_forensics.py`, `prompt_probe.py`, `brain3d.py` — Interpretability, negative concept LoRA sculpting, weight forensics, prompt probing (`PROMPT_FAMILY_PRESETS`), and 3D visualization.
+- `xray.py`, `lora_sculptor.py`, `reverse_lens.py`, `model_atlas.py`, `model_forensics.py`, `prompt_probe.py`, `prompt_generator.py`, `brain3d.py` — Interpretability, negative concept LoRA sculpting, weight forensics, prompt probing (`PROMPT_FAMILY_PRESETS`), weight-driven prompt generation, and 3D visualization.
 - `ui_mcp/` — Qt-native App UI automation MCP server & CLI (synthetic mouse clicks, typing, screenshots without OS mouse control).
+- `examples/` — Standalone proof-of-concept CLI demos (`poc_prompt_generator.py`).
 - `scripts/` — Local discovery and atlas benchmarks (`benchmark_discovery.py`, `benchmark_atlas_weight_energies.py`) and doc-inventory verification (`check_doc_inventory.py`).
 
 For a complete subsystem and module reference, see [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md).

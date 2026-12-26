@@ -1,6 +1,6 @@
 # Magic Mirror Architecture
 
-This document maps all 24 root Python modules and the seven active packages (`assets/`, `engine_core/`, `native_runtime/`, `resource_guard/`, `scripts/`, `tabs/`, and `ui_mcp/`) in `magic-mirror`.
+This document maps all 25 root Python modules and the eight active packages/directories (`assets/`, `engine_core/`, `examples/`, `native_runtime/`, `resource_guard/`, `scripts/`, `tabs/`, and `ui_mcp/`) in `magic-mirror`.
 
 ## High-Level Data Flow
 
@@ -9,16 +9,16 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
   └── magic_mirror.py  (PySide6 QMainWindow, device toggle, top-bar guard)
         ├── app_worker.py (MirrorWorker & startup asset discovery thread)
         ├── assets/    (tokenized QSS theme template & help HTML/CSS)
-        ├── tabs/      (5 workspace tabs + shared widgets, settings store, export service, drawers & Model Hub dialog)
+        ├── tabs/      (7 workspace tabs + shared widgets, settings store, export service, drawers & Model Hub dialog)
         ├── help_guide.py
         ├── model_hub.py (free no-sign-up model catalog & streaming downloader)
         ├── domain_types.py / model_schema.py / backend_contracts.py / stream_contracts.py / forensics_contract.py
         ├── device_config.py / resource_guard/ / vram_eviction.py / error_recovery.py / logging_utils.py / gpu_accel.py
         ├── brain3d.py (3D interactive canvas embedded in Model Viewer tab)
-        ├── xray.py / lora_sculptor.py / reverse_lens.py / model_atlas.py / model_forensics.py / prompt_probe.py
+        ├── xray.py / lora_sculptor.py / reverse_lens.py / model_atlas.py / model_forensics.py / prompt_probe.py / prompt_generator.py
         ├── ui_mcp/    (Qt-native App UI automation MCP server & CLI testing layer)
         └── engine.py  (DiffusionEngine, GenerateRequest, CATALOG_MODEL_PRESETS)
-              ├── engine_core/    (catalog, labels, loader, single-file loader, preview, sparse CPU, streaming)
+              ├── engine_core/    (catalog, labels, loader, single-file loader, preview, sparse CPU, streaming, video redraw)
               ├── diffusers pipelines (HF models, live scheduler/transformer hooks)
               ├── native_runtime/ (pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, CPU decode)
               ├── hosted_backend.py (free zero-signup Pollinations & AI Horde image endpoints)
@@ -27,13 +27,13 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 
 ---
 
-## Root Modules by Domain (24 Modules)
+## Root Modules by Domain (25 Modules)
 
 ### 1. UI Entry Point & Worker
 
 | Module | Status | Responsibility |
 | --- | --- | --- |
-| `magic_mirror.py` | **Active** | Primary PySide6 desktop studio. Hosts the 5-tab workspace (`Image Generation`, `Video Generation`, `Comic & Sheet`, `Model Viewer 3D`, `Negative Sculpt`), keyboard shortcuts, execution device selector, and global resource guard bar. *(Legacy `viewer.py` has been retired.)* |
+| `magic_mirror.py` | **Active** | Primary PySide6 desktop studio. Hosts the 7-tab workspace (`Image Generation`, `Video Generation`, `Video Redraw`, `Comic & Sheet`, `Model Viewer 3D`, `Negative Sculpt`, `Prompt Generator`), keyboard shortcuts, execution device selector, and global resource guard bar. *(Legacy `viewer.py` has been retired.)* |
 | `app_worker.py` | **Active** | Background Qt worker (`MirrorWorker`) executing model loading, streaming generation, and forensics off the UI thread, plus startup asset discovery (`_AssetDiscoveryThread`). |
 
 ### 2. Shared Domain Types & Contracts
@@ -65,6 +65,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `model_atlas.py` | 3D `EmbeddingAtlas` builder and disk cache: encodes semantic concept banks in the loaded model's text-encoder space, scores denoiser weight response energy, and computes real-time word-search heatmaps and progressive image snippet previews. |
 | `model_forensics.py` | Zero-VRAM `.safetensors` header/metadata inspector and streaming per-block cross-attention energy/effective-rank profiler (CLI and in-app) for Anima, Krea 2, SDXL/Illustrious/Pony, Cosmos, Wan, and FLUX checkpoints. |
 | `prompt_probe.py` | Text-activation prober measuring `W_K`/`W_V` cross-attention response across prompt styles, boosters, motion cues, and negative anchors. Defines `PROMPT_FAMILY_PRESETS` (`dict[str, dict[str, Any]]`, aliased as `MODEL_PRESETS`) and `get_family_presets(family)`. |
+| `prompt_generator.py` | Weight-driven prompt generator extracting real cross-attention (`W_K` routing + `W_V` steering) activation scores from loaded local diffusion models across 10 structured prompt categories and orthogonal style presets. |
 
 ### 5. 3D Visualization
 
@@ -90,7 +91,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 
 ---
 
-## Subpackages & Directories (7 Active Packages)
+## Subpackages & Directories (8 Active Packages/Directories)
 
 ### `assets/` — Static UI Stylesheets & Help Markup (1 Module)
 
@@ -100,7 +101,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `assets/magic_mirror.qss` | Tokenized dark-studio Qt Style Sheet template rendered with `THEME_TOKENS` by `tabs/theme.py` (re-exported via `tabs/common.py`). |
 | `assets/help/*` | Extracted help CSS (`help.css`) and HTML content (`model_cheat_sheet.html`, `prompt_blueprints.html`, `inspection_tools.html`, `about.html`). |
 
-### `engine_core/` — Internal Engine Domain Modules (8 Modules)
+### `engine_core/` — Internal Engine Domain Modules (9 Modules)
 
 | Module | Responsibility |
 | --- | --- |
@@ -112,6 +113,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `engine_core/single_file_loader.py` | Offline-capable single-file Diffusers loader for local SDXL and SD 1.5 `.safetensors`/`.ckpt` checkpoints (`detect_single_file_arch`, `ensure_local_diffusers_config`, `load_single_file_diffusers_pipeline`). |
 | `engine_core/sparse_cpu.py` | In-memory Sparse CPU denoiser compression (`SparseCompressionReport`, `compress_loaded_model_for_cpu`) that accelerates CPU inference without modifying checkpoint files on disk. |
 | `engine_core/streaming.py` | Multi-backend live step streaming orchestration (`StreamDeps`, `prepare_grid_and_seeds`, `sculptor_context`, `spatial_attention_context`, `build_step_payload`, `finalize_stream_run`) for hosted, native/external, and Diffusers pipelines. |
+| `engine_core/video_redraw.py` | Video-to-video every-N-th frame redraw pipeline using an image diffusion model (`VideoMetadata`, frame extraction, redraw orchestration, and original audio muxing). |
 
 ### `resource_guard/` — Cross-Platform Telemetry, Admission Policy & GPU Eviction (6 Modules)
 
@@ -124,7 +126,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `resource_guard/watchdog.py` | Shared guard singleton (`get_shared_guard`, `set_shared_guard`), host OOM protection (`protect_host_from_oom`, `emergency_release_memory`, `assert_memory_safe`, `assert_ram_for_file`), and `MemoryWatchdogContext`. |
 | `resource_guard/eviction.py` | Per-process GPU VRAM discovery and safe eviction (`list_vram_processes`, `evict_vram_processes`, `evict_vram_process`) combining AMD ROCm KFD sysfs, Linux DRM fdinfo, and optional `nvidia-smi` with compositor/ancestor protection. |
 
-### `tabs/` — Modular PySide6 Workspace Tabs (17 Modules)
+### `tabs/` — Modular PySide6 Workspace Tabs (19 Modules)
 
 | Module | Responsibility |
 | --- | --- |
@@ -139,24 +141,25 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `tabs/settings_store.py` | Versioned, typed user settings store (`AppSettingsStore`, `AppSettingsData`, `GuardPolicySettings`) with atomic JSON persistence and legacy settings migration. |
 | `tabs/image_tab.py` | **Tab 1 — Image Generation**: Full-canvas live streaming image diffusion studio (1×1..N×N grid, img2img, inpaint mask, A/B compare, `CATALOG_MODEL_PRESETS`, `HOSTED_MODEL_PRESETS`, and local models). |
 | `tabs/video_tab.py` | **Tab 2 — Video Generation**: Dedicated temporal diffusion studio (Wan 2.x, T2V/I2V start frame, FPS/frames, MP4/GIF export). |
-| `tabs/comic_tab.py` | **Tab 3 — Comic & Sheet**: Multi-panel consistent-character Cosmos workflow using Shared Self-Attention KV Injection and Reference Lock. |
-| `tabs/model_viewer_tab.py` | **Tab 4 — Model Viewer 3D**: Full-viewport 3D Embedding Atlas word-search heatmap, 2D Brain X-Ray, and Reverse Model Dictionary explorer. |
-| `tabs/sculpt_tab.py` | **Tab 5 — Negative Sculpt**: Dedicated Negative Concept LoRA builder and interactive attention-head dampening workspace. |
+| `tabs/video_redraw_tab.py` | **Tab 3 — Video Redraw**: Every-N-th frame image diffusion video-to-video redraw workspace with live preview and original audio re-muxing. |
+| `tabs/comic_tab.py` | **Tab 4 — Comic & Sheet**: Multi-panel consistent-character Cosmos workflow using Shared Self-Attention KV Injection and Reference Lock. |
+| `tabs/model_viewer_tab.py` | **Tab 5 — Model Viewer 3D**: Full-viewport 3D Embedding Atlas word-search heatmap, 2D Brain X-Ray, and Reverse Model Dictionary explorer. |
+| `tabs/sculpt_tab.py` | **Tab 6 — Negative Sculpt**: Dedicated Negative Concept LoRA builder and interactive attention-head dampening workspace. |
+| `tabs/prompt_generator_tab.py` | **Tab 7 — Prompt Generator**: Weight-driven 10-category prompt builder and orthogonal style preset studio backed by `prompt_generator.py`. |
 | `tabs/model_insights.py` | Reusable collapsible side drawer for inline forensics, prompt probing, and activation insights inside Image and Video tabs. |
 | `tabs/guard_dialog.py` | System Guard & Diagnostics dialog opened from the global top-bar Guard pill. |
 | `tabs/model_hub_dialog.py` | Model Hub & Downloader dialog providing curated free no-sign-up downloads, hosting site links, and background download progress. |
 
-### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (17 Top-Level Modules, 2 Subpackages — 33 Modules Total)
+### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (17 Top-Level Modules, 1 Subpackage — 25 Modules Total)
 
 | Module | Responsibility |
 | --- | --- |
-| `native_runtime/__init__.py` | Lazy public runtime exports (`NativeLocalPipelineFacade`, `StreamDispatchRequest`, `CPUFlowPipeline`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`). |
+| `native_runtime/__init__.py` | Lazy public runtime exports (`NativeLocalPipelineFacade`, `StreamDispatchRequest`, `discover_local_models`, `is_native_supported`, `load_native_local_model`, `run_native_stream`). |
 | `native_runtime/asset_scan.py` | Canonical stdlib-only local asset file scanner and matcher (`scan_asset_files`, `find_matching_asset`) with zero `torch`/`numpy` imports. |
 | `native_runtime/backend.py` | Local checkpoint discovery/classification, `NativeLocalPipelineFacade`, model loading, and streaming execution for Cosmos Image and Wan models. |
 | `native_runtime/consistent_char.py` | Zero-training consistent-character and comic panel sampler for `CosmosImageDiT` via position-free Shared Self-Attention KV Injection. |
 | `native_runtime/cosmos_dit.py` | Standalone pure-PyTorch Cosmos Image DiT (`MiniTrainDIT` + `LLMAdapter`) auto-detecting 2B and 2.9B `.safetensors` checkpoints. |
 | `native_runtime/cpu_decode/` | Self-contained two-tier CPU latent decoder subpackage for GPU-less devices: `__init__.py` (thin facade with lazy Tier 2/CLI exports), `__main__.py`, `specs.py` (calibrated Wan 2.1/2.2 projection tables & `_FAMILY_SPECS`), `buffers.py` (device policy & pure-Python/NumPy tensor helpers), `color_decoder.py` (Tier 1 `CPUColorDecoder`), `tae_decoder.py` (Tier 2 lazy-torch INT8 `CPUTAEDecoder` & `load_cpu_tae`), `tiered_decoder.py` (`TieredCPUDecoder` orchestration), `cli.py` (latent file I/O, GIF export & `main`). |
-| `native_runtime/cpu_flow/` | Zero-dependency pure-Python + Pillow CPU flow-matching image generator subpackage: `__init__.py` (thin facade with lazy CLI exports), `__main__.py`, `tensor.py` (`CPUTensor` & Wan 2.1 pseudoinverse), `prompt.py` (`CPUPromptConditioning`, `CPUPromptEncoder`), `noise.py` (2D value noise, fBm & prior synthesis), `model.py` (`build_flow_sigmas_pure`, `CPUFlowModel`), `pipeline.py` (`CPUGenerationResult`, `CPUFlowPipeline`, `generate_cpu_image`), `cli.py` (`run_sandbox_benchmark`, `main`). |
 | `native_runtime/gguf_loader.py` | Pure-PyTorch GGUF v3 reader and compact quantized Linear layers (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`) with in-place on-the-fly dequantization. |
 | `native_runtime/latent_tables.py` | Canonical stdlib-only latent RGB projection and normalization tables shared across preview and CPU decode paths. |
 | `native_runtime/liteca.py` | LiteCa low-rank AdaLN gate feature caching + online Test-Time Correction (TTC) for Cosmos DiT. |
@@ -180,6 +183,12 @@ All end-to-end UI, engine, and runtime verification runs against the real PySide
 | `ui_mcp/driver.py` | `MagicMirrorUIDriver` driving the live PySide6 `MagicMirrorWindow` via `PySide6.QtTest` synthetic clicks, typing, tab switches, widget inspection, and PNG screenshots. |
 | `ui_mcp/server.py` | Zero-dependency Stdio JSON-RPC 2.0 MCP server (`StdioMCPServer`, configured in `mcp_config.json`) exposing `MagicMirrorUIDriver` tools to coding agents. |
 | `ui_mcp/cli.py` | Scriptable and interactive stdio MCP client (`MCPStdioClient`, `main`) for running automated UI click-through test scripts (e.g. `uv run --no-sync python -m ui_mcp.cli steps.json`). |
+
+### `examples/` — Proof-of-Concept CLI Demos (1 Module)
+
+| Module | Responsibility |
+| --- | --- |
+| `examples/poc_prompt_generator.py` | Standalone CLI proof-of-concept probing a local diffusion model's cross-attention weights (`W_K`/`W_V`), printing weight-ranked options across all 10 categories, building orthogonal style presets, and optionally rendering sample outputs. |
 
 ### `scripts/` — Benchmarks, Utilities & CI Checks (3 Modules)
 
