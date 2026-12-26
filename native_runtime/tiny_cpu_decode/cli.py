@@ -16,6 +16,8 @@ except ImportError:  # pragma: no cover - numpy-free sandbox fallback
 
 from PIL import Image
 
+from domain_types import ModelFamily, PreviewDecoder
+
 from .buffers import _PureLatentBuffer, _make_seeded_pure_latent, _to_numpy_f32
 from .tiered_decoder import TieredTinyCPUDecoder
 
@@ -92,8 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("input", nargs="?", help="Path to latent file (.npy, .npz, .safetensors, .pt)")
     parser.add_argument("-o", "--output", help="Output path (.png for image, .gif or dir for video)")
     parser.add_argument("--key", default=None, help="Tensor key inside .npz / .safetensors / .pt dict")
-    parser.add_argument("--family", default="auto", choices=("auto", "wan21", "cosmos", "wan22"))
-    parser.add_argument("--tier", default="auto", choices=("auto", "micro", "tae"))
+    parser.add_argument("--family", default="auto", choices=("auto", ModelFamily.WAN21, "cosmos", ModelFamily.WAN22))
+    parser.add_argument("--tier", default="auto", choices=("auto", "micro", PreviewDecoder.TAE))
     parser.add_argument("--tae-path", default=None, help="Path to local taew2_1.safetensors for Tier 2 neural decode")
     parser.add_argument("--width", type=int, default=None, help="Override output width in pixels")
     parser.add_argument("--height", type=int, default=None, help="Override output height in pixels")

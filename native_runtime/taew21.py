@@ -14,6 +14,8 @@ import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file as safetensors_load_file
 
+from .asset_scan import find_matching_asset
+
 
 class Clamp(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -203,17 +205,15 @@ class TAEW21Decoder(nn.Module):
         return [[Image.fromarray(arr[bi, fi]) for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
 
 
-def find_taew21_path(vae_dirs: list[Path]) -> str | None:
+def find_taew21_path(vae_dirs: list[Path], scanned_files: list[Path] | None = None) -> str | None:
     """Auto-discover local taew2_1.safetensors / lighttaew2_1.safetensors in local VAE dirs."""
-    for d in vae_dirs:
-        if not d.is_dir():
-            continue
-        for f in sorted(d.iterdir()):
-            if f.is_file() and f.suffix.lower() == ".safetensors":
-                nl = f.name.lower()
-                if "taew2_1" in nl or "taew21" in nl or "lighttaew2" in nl:
-                    return str(f)
-    return None
+    return find_matching_asset(
+        vae_dirs,
+        preferred_substrings=("taew2_1", "taew21", "lighttaew2"),
+        scanned_files=scanned_files,
+        extensions=(".safetensors",),
+        fallback_first=False,
+    )
 
 
 def load_taew21(path: str, dtype: torch.dtype = torch.bfloat16) -> TAEW21Decoder:

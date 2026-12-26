@@ -12,6 +12,8 @@ except ImportError:  # pragma: no cover - numpy-free sandbox fallback
 
 from PIL import Image, ImageFilter
 
+from domain_types import ModelFamily
+
 from .buffers import (
     _compute_target_size,
     _normalize_family_name,
@@ -59,9 +61,9 @@ class MicroCPUColorDecoder:
                 )
             return self.family, spec
         if channels == 16:
-            return "wan21", _FAMILY_SPECS["wan21"]
+            return ModelFamily.WAN21, _FAMILY_SPECS[ModelFamily.WAN21]
         if channels == 48:
-            return "wan22", _FAMILY_SPECS["wan22"]
+            return ModelFamily.WAN22, _FAMILY_SPECS[ModelFamily.WAN22]
         raise ValueError(
             f"Unsupported native latent channel count: {channels} (expected 16 for Cosmos/Wan 2.1 or 48 for Wan 2.2)"
         )

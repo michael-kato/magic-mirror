@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
@@ -13,7 +14,6 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
-    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -92,14 +92,7 @@ def _inferno_color(t: float) -> QColor:
     return _INFERNO_LUT[idx]
 
 
-def _pil_to_qpixmap(img: Image.Image) -> QPixmap:
-    rgb = img if img.mode == "RGB" else img.convert("RGB")
-    raw = rgb.tobytes()
-    qimg = QImage(raw, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
-    return QPixmap.fromImage(qimg)
-
-
-def _friendly_layer_label(layer_idx: int, total_layers: int) -> str:
+def friendly_layer_label(layer_idx: int, total_layers: int) -> str:
     if total_layers <= 1:
         return "Core Layer"
     frac = layer_idx / max(1, total_layers - 1)
@@ -110,6 +103,9 @@ def _friendly_layer_label(layer_idx: int, total_layers: int) -> str:
     else:
         zone = "Late · Fine Detail"
     return f"Layer {layer_idx + 1} of {total_layers}  ({zone})"
+
+
+_friendly_layer_label = friendly_layer_label
 
 
 class Embedding3DCanvas(QWidget):
@@ -273,6 +269,24 @@ class Embedding3DCanvas(QWidget):
 
     def resume_timers(self) -> None:
         self._sync_anim_timer()
+
+    def mark_resolving(self, keys: str | Iterable[str], *, update: bool = True) -> None:
+        """Mark one or more snippet keys as actively resolving and sync animation timer."""
+        if isinstance(keys, str):
+            self.resolving_keys.add(keys.lower())
+        else:
+            for key in keys:
+                self.resolving_keys.add(str(key).lower())
+        self._sync_anim_timer()
+        if update:
+            self.update()
+
+    def clear_resolving_keys(self) -> None:
+        """Clear any pending resolving snippet indicators and sync animation timer."""
+        if self.resolving_keys:
+            self.resolving_keys.clear()
+            self._sync_anim_timer()
+            self.update()
 
     def set_auto_rotate(self, enabled: bool) -> None:
         self.auto_rotate = bool(enabled)
@@ -559,15 +573,16 @@ class Embedding3DCanvas(QWidget):
         self._atlas_cache_source = atlas
         self._heatmap_values_source = None
         self._heatmap_values_list = None
-        if atlas is None:
+        raw_coords = getattr(atlas, "global_coords", None)
+        if atlas is None or raw_coords is None:
             self._atlas_coords_f64 = None
             self._atlas_static_nodes = []
             self._atlas_base_infos = []
             self._atlas_visible_nodes = []
             return
-        n_words = len(atlas.words)
+        n_words = min(len(atlas.words), len(raw_coords))
         if n_words > 0:
-            coords_f64 = np.ascontiguousarray(atlas.global_coords[:n_words], dtype=np.float64)
+            coords_f64 = np.ascontiguousarray(raw_coords[:n_words], dtype=np.float64)
         else:
             coords_f64 = np.empty((0, 3), dtype=np.float64)
         self._atlas_coords_f64 = coords_f64
@@ -1850,3 +1865,8 @@ class Embedding3DCanvas(QWidget):
         self.distance = max(1.15, min(7.0, self.distance * factor))
         self.update()
         self._settle_timer.start()
+
+
+from tabs.common import pil_to_qpixmap  # noqa: E402
+
+_pil_to_qpixmap = pil_to_qpixmap

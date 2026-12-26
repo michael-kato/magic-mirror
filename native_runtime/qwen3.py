@@ -15,17 +15,14 @@ from transformers import Qwen2Tokenizer, T5TokenizerFast
 
 from resource_guard import assert_ram_for_file
 
+from .torch_primitives import BaseRMSNorm
+
 TOKENIZER_ROOT = Path(__file__).resolve().parent / "tokenizers"
 
 
-class RMSNorm(nn.Module):
+class RMSNorm(BaseRMSNorm):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(x.dtype)
+        super().__init__(dim, eps=eps, cast_mode="fp32_fused")
 
 
 def _apply_split_half_rope(

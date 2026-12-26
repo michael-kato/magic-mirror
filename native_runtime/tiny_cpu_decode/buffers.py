@@ -11,6 +11,8 @@ try:
 except ImportError:  # pragma: no cover - numpy-free sandbox fallback
     np = None  # type: ignore[assignment]
 
+from domain_types import PreviewDecoder, normalize_native_latent_family
+
 
 # ---------------------------------------------------------------------------
 # Device / Policy Helpers
@@ -35,9 +37,9 @@ def should_use_tiny_cpu_decode(
       - Non-CUDA / GPU-less device (`device_type != "cuda"`) -> True automatically
     """
     req = str(requested_decoder or "").strip().lower()
-    if req == "tiny_cpu":
+    if req == PreviewDecoder.TINY_CPU:
         return True
-    if req == "vae":
+    if req == PreviewDecoder.VAE:
         return False
     if env_cpu_decode_enabled():
         return True
@@ -45,14 +47,7 @@ def should_use_tiny_cpu_decode(
 
 
 def _normalize_family_name(family: str | None) -> str:
-    f = str(family or "auto").strip().lower()
-    if f in ("auto", ""):
-        return "auto"
-    if f in ("wan21", "wan2.1", "cosmos", "cosmos_image", "qwen", "16", "16ch"):
-        return "wan21"
-    if f in ("wan22", "wan2.2", "wan22_video", "ti2v", "48", "48ch"):
-        return "wan22"
-    raise ValueError(f"Unsupported native latent family: {family!r} (expected 'auto', 'wan21', or 'wan22')")
+    return normalize_native_latent_family(family)
 
 
 class _PureLatentBuffer:

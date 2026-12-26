@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
+from domain_types import ModelFamily, PreviewDecoder
+
 from .buffers import _infer_nested_shape, _normalize_family_name
 from .micro_decoder import MicroCPUColorDecoder
 
@@ -35,7 +37,7 @@ class TieredTinyCPUDecoder:
     ) -> None:
         self.family = _normalize_family_name(family)
         self.tier = str(tier or "auto").strip().lower()
-        if self.tier not in ("auto", "micro", "tae"):
+        if self.tier not in ("auto", "micro", PreviewDecoder.TAE):
             raise ValueError(f"Unsupported tier {tier!r} (expected 'auto', 'micro', or 'tae')")
         self.tae_path = str(tae_path) if tae_path else None
         self.quantize_int8 = bool(quantize_int8)
@@ -45,9 +47,9 @@ class TieredTinyCPUDecoder:
         self.tae: TinyCPUTAEDecoder | None = None
         self._tae_load_attempted = False
 
-        if self.tier == "tae":
+        if self.tier == PreviewDecoder.TAE:
             self._ensure_tae(required=True)
-        elif self.tier == "auto" and not lazy_tae and self.tae_path and self.family != "wan22":
+        elif self.tier == "auto" and not lazy_tae and self.tae_path and self.family != ModelFamily.WAN22:
             self._ensure_tae(required=False)
 
     def _ensure_tae(self, *, required: bool = False) -> TinyCPUTAEDecoder | None:
@@ -83,7 +85,7 @@ class TieredTinyCPUDecoder:
     def _can_use_tae_for_channels(self, channels: int) -> bool:
         if self.tier == "micro" or channels != 16:
             return False
-        return self._ensure_tae(required=(self.tier == "tae")) is not None
+        return self._ensure_tae(required=(self.tier == PreviewDecoder.TAE)) is not None
 
     @property
     def has_tae(self) -> bool:
@@ -91,7 +93,7 @@ class TieredTinyCPUDecoder:
             return True
         return bool(
             self.tier != "micro"
-            and self.family != "wan22"
+            and self.family != ModelFamily.WAN22
             and self.tae_path
             and Path(self.tae_path).is_file()
         )

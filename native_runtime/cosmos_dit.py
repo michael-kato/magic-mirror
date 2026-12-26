@@ -16,22 +16,12 @@ from safetensors.torch import load_file as safetensors_load_file
 from gpu_accel import has_active_hooks
 from resource_guard import assert_ram_for_file
 from .liteca import LiteCaState
+from .torch_primitives import BaseRMSNorm
 
 
-def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    # Native F.rms_norm accumulates variance in FP32 internally without allocating full FP32 tensor copies.
-    w = weight if weight.dtype == x.dtype else weight.to(dtype=x.dtype)
-    return F.rms_norm(x, (x.shape[-1],), w, eps)
-
-
-class SimpleRMSNorm(nn.Module):
+class SimpleRMSNorm(BaseRMSNorm):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _rms_norm(x, self.weight, self.eps)
+        super().__init__(dim, eps=eps, cast_mode="native")
 
 
 def _safe_sdpa(

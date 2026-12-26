@@ -18,6 +18,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from .builtin import (
+    BUILTIN_MODEL_PREFIX,
+    BUILTIN_MODEL_PRESETS,
+    NANOFLOW_MODEL_ID,
+    NanoFlowPipelineFacade,
+    _BUILTIN_PRESET_MAP,
+    get_builtin_preset,
+    is_builtin_model_id,
+    load_builtin_model,
+    run_builtin_stream,
+)
 from .model import NanoFlowModel, build_flow_sigmas_pure
 from .noise import (
     _fbm_2d,
@@ -28,6 +39,7 @@ from .noise import (
 )
 from .pipeline import (
     NanoFlowPipeline,
+    NanoGenerationConfig,
     NanoGenerationResult,
     _compute_image_fidelity_metrics,
     _refine_pil_fidelity,
@@ -60,8 +72,13 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "BUILTIN_MODEL_PREFIX",
+    "BUILTIN_MODEL_PRESETS",
+    "NANOFLOW_MODEL_ID",
     "NanoFlowModel",
     "NanoFlowPipeline",
+    "NanoFlowPipelineFacade",
+    "NanoGenerationConfig",
     "NanoGenerationResult",
     "NanoPromptConditioning",
     "NanoPromptEncoder",
@@ -69,6 +86,10 @@ __all__ = [
     "build_flow_sigmas_pure",
     "encode_rgb_field_to_wan21_latent",
     "generate_nano_image",
+    "get_builtin_preset",
+    "is_builtin_model_id",
+    "load_builtin_model",
     "main",
+    "run_builtin_stream",
     "run_sandbox_benchmark",
 ]

@@ -16,6 +16,14 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from resource_guard import assert_memory_safe, assert_ram_for_file
 
+from .latent_tables import (
+    WAN21_LATENT_RGB_16CH,
+    WAN21_LATENT_RGB_BIAS,
+    WAN21_LATENTS_MEAN,
+    WAN21_LATENTS_STD,
+)
+from .torch_primitives import BaseWanLatentFormat
+
 CACHE_T = 2
 
 
@@ -27,64 +35,17 @@ def _next_causal_cache(prev: Any, x: torch.Tensor) -> torch.Tensor:
         return torch.cat([prev[:, :, -need:, :, :].to(device=cur.device, dtype=cur.dtype), cur], dim=2)
     return cur
 
-# Official Wan 2.1 16-channel latent -> RGB projection (used by Cosmos, Krea 2, Wan 2.1)
-WAN21_LATENT_RGB_16CH = (
-    (-0.1299, -0.1692, 0.2932),
-    (0.0671, 0.0406, 0.0442),
-    (0.3568, 0.2548, 0.1747),
-    (0.0372, 0.2344, 0.1420),
-    (0.0313, 0.0189, -0.0328),
-    (0.0296, -0.0956, -0.0665),
-    (-0.3477, -0.4059, -0.2925),
-    (0.0166, 0.1902, 0.1975),
-    (-0.0412, 0.0267, -0.1364),
-    (-0.1293, 0.0740, 0.1636),
-    (0.0680, 0.3019, 0.1128),
-    (0.0032, 0.0581, 0.0639),
-    (-0.1251, 0.0927, 0.1699),
-    (0.0060, -0.0633, 0.0005),
-    (0.3477, 0.2275, 0.2950),
-    (0.1984, 0.0913, 0.1861),
-)
-WAN21_LATENT_RGB_BIAS = (-0.1835, -0.0868, -0.3360)
-
-WAN21_LATENTS_MEAN = (
-    -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
-    0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
-)
-WAN21_LATENTS_STD = (
-    2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
-    3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
-)
-
 _RGB_PROJ_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
-class Wan21LatentFormat:
+class Wan21LatentFormat(BaseWanLatentFormat):
     latent_channels = 16
     latent_dimensions = 3
     spacial_downscale_ratio = 8
     temporal_downscale_ratio = 4
 
     def __init__(self) -> None:
-        self.mean = torch.tensor(WAN21_LATENTS_MEAN, dtype=torch.float32).view(1, 16, 1, 1, 1)
-        self.std = torch.tensor(WAN21_LATENTS_STD, dtype=torch.float32).view(1, 16, 1, 1, 1)
-
-    def process_in(self, latent: torch.Tensor) -> torch.Tensor:
-        mean = self.mean.to(device=latent.device, dtype=latent.dtype)
-        std = self.std.to(device=latent.device, dtype=latent.dtype)
-        if latent.ndim == 4:
-            mean = mean.squeeze(2)
-            std = std.squeeze(2)
-        return (latent - mean) / std
-
-    def process_out(self, latent: torch.Tensor) -> torch.Tensor:
-        mean = self.mean.to(device=latent.device, dtype=latent.dtype)
-        std = self.std.to(device=latent.device, dtype=latent.dtype)
-        if latent.ndim == 4:
-            mean = mean.squeeze(2)
-            std = std.squeeze(2)
-        return latent * std + mean
+        super().__init__(WAN21_LATENTS_MEAN, WAN21_LATENTS_STD)
 
 
 def latent_to_rgb_uint8_gpu(
