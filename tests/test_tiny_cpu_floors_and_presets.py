@@ -412,9 +412,11 @@ def test_resource_guard_preflight_and_token_count_tiny_floors() -> None:
 
 def test_image_tab_tiny_presets_slider_sync_and_cpu_defaults(qapp: QApplication) -> None:
     """ImageGenTab exposes sub-256px sizes, syncs 640x640, preserves tiny_cpu on presets, and applies CPU defaults."""
+    from tabs.settings_store import AppSettingsStore
+
     fake_engine = SimpleNamespace(capabilities={})
-    model_settings: dict[str, dict[str, Any]] = {}
-    tab = ImageGenTab(fake_engine, {"models": [], "text_encoders": [], "vaes": []}, model_settings, lambda: None)
+    settings_store = AppSettingsStore.in_memory()
+    tab = ImageGenTab(fake_engine, {"models": [], "text_encoders": [], "vaes": []}, settings_store)
 
     # Sub-256px steps and resolutions exist, and GPU defaults remain unchanged
     for sz in (64, 96, 128, 192, 640):
@@ -460,7 +462,7 @@ def test_image_tab_tiny_presets_slider_sync_and_cpu_defaults(qapp: QApplication)
     assert tab.combo_decoder.currentData() == "tiny_cpu"
 
     # Saved per-model overrides take precedence over automatic CPU-tiny defaults
-    model_settings["saved-cpu-model"] = {"width": 512, "height": 512, "steps": 14, "decoder": "vae"}
+    settings_store.set_model_settings("saved-cpu-model", {"width": 512, "height": 512, "steps": 14, "decoder": "vae"})
     tab.combo_res.setCurrentIndex(_find_combo_data(tab.combo_res, (512, 512)))
     tab.spin_steps.setValue(14)
     tab.combo_decoder.setCurrentIndex(tab.combo_decoder.findData("vae"))
@@ -472,9 +474,11 @@ def test_image_tab_tiny_presets_slider_sync_and_cpu_defaults(qapp: QApplication)
 
 def test_video_and_comic_tabs_tiny_presets_and_cpu_defaults(qapp: QApplication) -> None:
     """VideoGenTab and ComicTab expose tiny options and apply CPU defaults without clobbering saved settings."""
+    from tabs.settings_store import AppSettingsStore
+
     fake_engine = SimpleNamespace(capabilities={})
-    vid_settings: dict[str, dict[str, Any]] = {}
-    vid_tab = VideoGenTab(fake_engine, {"models": [], "text_encoders": [], "vaes": []}, vid_settings, lambda: None)
+    vid_store = AppSettingsStore.in_memory()
+    vid_tab = VideoGenTab(fake_engine, {"models": [], "text_encoders": [], "vaes": []}, vid_store)
 
     for res in ((128, 128), (128, 192), (192, 128), (256, 160), (256, 256)):
         assert _find_combo_data(vid_tab.combo_res, res) >= 0
@@ -492,7 +496,7 @@ def test_video_and_comic_tabs_tiny_presets_and_cpu_defaults(qapp: QApplication) 
     assert vid_tab.combo_decoder.currentData() == "tiny_cpu"
 
     # Saved per-model overrides take precedence on Video tab
-    vid_settings["wan-saved"] = {"width": 640, "height": 384, "num_frames": 17, "steps": 12, "decoder": "vae"}
+    vid_store.set_model_settings("wan-saved", {"width": 640, "height": 384, "num_frames": 17, "steps": 12, "decoder": "vae"})
     vid_tab.combo_res.setCurrentIndex(_find_combo_data(vid_tab.combo_res, (640, 384)))
     vid_tab.spin_frames.setValue(17)
     vid_tab.spin_steps.setValue(12)
@@ -504,8 +508,8 @@ def test_video_and_comic_tabs_tiny_presets_and_cpu_defaults(qapp: QApplication) 
     assert vid_tab.combo_decoder.currentData() == "vae"
 
     # Comic tab
-    comic_settings: dict[str, dict[str, Any]] = {}
-    comic_tab = ComicTab(fake_engine, {"models": []}, comic_settings, lambda: None)
+    comic_store = AppSettingsStore.in_memory()
+    comic_tab = ComicTab(fake_engine, {"models": []}, comic_store)
     for res in ((128, 128), (192, 192), (256, 256)):
         assert _find_combo_data(comic_tab.combo_res, res) >= 0
     assert comic_tab.combo_count.findData(1) >= 0
@@ -524,7 +528,7 @@ def test_video_and_comic_tabs_tiny_presets_and_cpu_defaults(qapp: QApplication) 
     assert len(comic_tab._tiles) == 1
 
     # Saved per-model overrides take precedence on Comic tab
-    comic_settings["cosmos-saved"] = {"width": 512, "height": 512, "steps": 12, "panels": 2}
+    comic_store.set_model_settings("cosmos-saved", {"width": 512, "height": 512, "steps": 12, "panels": 2})
     comic_tab.combo_res.setCurrentIndex(_find_combo_data(comic_tab.combo_res, (512, 512)))
     comic_tab.spin_steps.setValue(12)
     comic_tab.combo_count.setCurrentIndex(comic_tab.combo_count.findData(2))

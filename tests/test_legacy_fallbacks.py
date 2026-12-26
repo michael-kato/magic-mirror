@@ -210,11 +210,7 @@ class TestAssetDiscoveryThreadFallback(unittest.TestCase):
         cls.magic_mirror_mod = _import_magic_mirror_module()
 
     def _run_discovery(self, discover_fn: Any) -> list[Any]:
-        received: list[Any] = []
-        thread = self.magic_mirror_mod._AssetDiscoveryThread(discover_fn)
-        thread.assets_ready.connect(received.append)
-        thread.run()
-        return received
+        return [self.magic_mirror_mod._discover_local_assets_safe(discover_fn)]
 
     def test_emits_discovered_assets_dict_on_success(self) -> None:
         expected = {

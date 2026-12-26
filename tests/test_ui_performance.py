@@ -254,7 +254,7 @@ def test_video_tab_caches_frame_pixmaps_and_clears_on_run_start(qapp: QApplicati
     monkeypatch.setattr(vt, "pil_to_qpixmap", counting_vt_conv)
     monkeypatch.setattr(tc, "pil_to_qpixmap", counting_tc_conv)
 
-    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []})
     frames = [_make_img((128, 96), ((i * 10) % 256, 30, 70)) for i in range(25)]
 
     tab.handle_stream_event({"type": "run_start", "run_id": "run1", "seeds": [1]})
@@ -284,7 +284,7 @@ def test_video_tab_caches_frame_pixmaps_and_clears_on_run_start(qapp: QApplicati
 # ---------------------------------------------------------------------------
 
 def test_video_tab_pauses_and_resumes_on_tab_switch(qapp: QApplication) -> None:
-    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []})
     frames = [_make_img((64, 64), (i * 20, 40, 80)) for i in range(5)]
 
     tab.handle_stream_event({"type": "run_start", "run_id": "run_pause", "seeds": [7]})
@@ -392,7 +392,7 @@ def test_video_tab_81_frame_loop_reuses_caches_and_skips_redundant_updates(
     monkeypatch.setattr(tc, "pil_to_qpixmap", counting_tc_conv)
     monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
 
-    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []})
     tab.tile.resize(320, 180)
     frames = [_make_img((256, 144), ((i * 3) % 256, (i * 7) % 256, 90)) for i in range(81)]
 
@@ -532,7 +532,7 @@ def test_picture_tile_progress_guard_and_long_clip_cache_expansion(
     monkeypatch.setattr(vt, "pil_to_qpixmap", counting_vt_conv)
     monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
 
-    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []})
     tab.tile.resize(240, 160)
     long_frames = [_make_img((128, 96), (i % 256, 60, 120)) for i in range(100)]
     tab.handle_stream_event({"type": "run_start", "run_id": "run100", "seeds": [9]})
@@ -574,7 +574,7 @@ def test_video_tab_1280x704_steady_state_tick_latency(
     monkeypatch.setattr(vt, "pil_to_qpixmap", counting_vt_conv)
     monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
 
-    tab = vt.VideoGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab = vt.VideoGenTab(_DummyEngine(), {"models": []})
     tab.tile.resize(640, 360)
     n_frames = 25
     frames = [_make_img((1280, 704), ((i * 9) % 256, 80, (i * 5) % 256)) for i in range(n_frames)]
@@ -881,7 +881,7 @@ def test_image_tab_replay_scrub_and_word_glow_reuse_caches(
     monkeypatch.setattr(tc, "pil_to_qpixmap", counting_tc_conv)
     monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
 
-    tab = it.ImageGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab = it.ImageGenTab(_DummyEngine(), {"models": []})
     grid = 2
     n_tiles = grid * grid
     n_steps = 6
@@ -1070,7 +1070,7 @@ def test_image_tab_768x768_grid_steady_state_tick_latency(
     monkeypatch.setattr(it, "pil_to_qpixmap", counting_it_conv)
     monkeypatch.setattr(QPixmap, "scaled", counting_scaled)
 
-    tab = it.ImageGenTab(_DummyEngine(), {"models": []}, {}, lambda: None)
+    tab = it.ImageGenTab(_DummyEngine(), {"models": []})
     grid = 2
     n_tiles = grid * grid
     n_steps = 5

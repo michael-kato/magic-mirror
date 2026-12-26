@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +11,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEventLoop, QPoint, Qt
 from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtWidgets import QApplication, QMenu, QScrollArea
 
 import magic_mirror
-from tabs.common import MAGIC_MIRROR_STYLE, PictureTile
+from tabs.common import MAGIC_MIRROR_STYLE, PictureTile, get_shared_ui_task_runner
 
 
 @pytest.fixture(scope="session")
@@ -31,6 +32,16 @@ def _flush_events(qapp: QApplication, rounds: int = 3) -> None:
     for _ in range(rounds):
         qapp.sendPostedEvents()
         qapp.processEvents()
+
+
+def _drain_ui_tasks(qapp: QApplication, timeout_s: float = 5.0) -> None:
+    runner = get_shared_ui_task_runner()
+    deadline = time.monotonic() + timeout_s
+    while runner.active_count() > 0:
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for async UI task")
+        qapp.processEvents(QEventLoop.ProcessEventsFlag.WaitForMoreEvents, 10)
+    _flush_events(qapp)
 
 
 @pytest.fixture(scope="module")
@@ -314,6 +325,7 @@ def test_video_tab_tile_actions_double_click_and_handoffs(
         lambda *_a, **_k: (str(dbl_png), "PNG Image (*.png)"),
     )
     vid_tab.tile.double_clicked.emit(0)
+    _drain_ui_tasks(qapp)
     assert dbl_png.is_file()
     with Image.open(dbl_png) as saved:
         assert saved.getpixel((0, 0)) == (10, 200, 20)
@@ -326,6 +338,7 @@ def test_video_tab_tile_actions_double_click_and_handoffs(
         lambda *_a, **_k: (str(act_png), "PNG Image (*.png)"),
     )
     vid_tab.tile.context_action.emit(0, TILE_ACTION_SAVE)
+    _drain_ui_tasks(qapp)
     assert act_png.is_file()
 
     recoveries: list[Any] = []
@@ -333,6 +346,7 @@ def test_video_tab_tile_actions_double_click_and_handoffs(
     fake_err = map_exception_to_recovery(OSError("Disk full"))
     monkeypatch.setattr(video_tab_mod, "safe_save_image", lambda *_a, **_k: fake_err)
     vid_tab.tile.context_action.emit(0, TILE_ACTION_SAVE)
+    _drain_ui_tasks(qapp)
     assert len(recoveries) == 1
     assert recoveries[0][0] is fake_err
 

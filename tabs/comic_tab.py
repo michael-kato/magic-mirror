@@ -29,7 +29,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
+from error_recovery import RecoveryInfo, map_exception_to_recovery
+from hosted_backend import is_hosted_model_id, is_hosted_status
+from logging_utils import record_diagnostic
 from native_runtime.consistent_char import compose_comic_page
+from native_runtime.nano_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -40,16 +45,21 @@ from .common import (
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
     PictureTile,
+    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    submit_open_image,
+    submit_save_image,
 )
 from .export_service import (
     CATEGORY_COMICS,
+    ExportNameSpec,
     build_export_path,
     set_export_dir,
 )
+from .settings_store import AppSettingsStore, coerce_tab_settings_args
 
 
 STORY_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -143,18 +153,22 @@ class ComicTab(BaseWorkspaceTab):
         self,
         engine: Any,
         local_assets: dict[str, Any],
-        model_settings: dict[str, dict[str, Any]],
-        save_settings_cb: Any,
+        settings_store: AppSettingsStore | dict[str, Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        resolved_store, resolved_parent = coerce_tab_settings_args(settings_store, parent)
+        super().__init__(resolved_parent)
         self.engine = engine
         self._local_assets = local_assets
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
+        self._assets_loaded: bool = bool(
+            local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
+        )
+        self._settings_store: AppSettingsStore = resolved_store
         self._preset_by_id: dict[str, dict[str, Any]] = {}
 
         self._busy = False
+        self._cpu_decode_default: bool = False
+        self._is_hosted = False
         self._panel_edits: list[QLineEdit] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
@@ -186,6 +200,7 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_model = QComboBox()
         self.combo_model.setAccessibleName("Cosmos model selector")
         self.combo_model.setMinimumWidth(240)
+        self.combo_model.currentIndexChanged.connect(lambda _idx: self._sync_hosted_capability_state())
         mlbl.setBuddy(self.combo_model)
         self.btn_load = QPushButton("Load Model")
         self.btn_load.setObjectName("TealBtn")
@@ -270,6 +285,8 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Panel resolution")
         for w, h in (
+            (64, 64),
+            (96, 96),
             (128, 128),
             (192, 192),
             (256, 256),
@@ -400,7 +417,7 @@ class ComicTab(BaseWorkspaceTab):
 
         neg_lbl = QLabel("Avoid (Negative Prompt)")
         neg_lbl.setObjectName("MutedText")
-        self.edit_neg = QLineEdit(get_family_presets("cosmos_image")["default_negative"])
+        self.edit_neg = QLineEdit(get_family_presets(ModelFamily.COSMOS_IMAGE)["default_negative"])
         self.edit_neg.setAccessibleName("Comic negative prompt")
         neg_lbl.setBuddy(self.edit_neg)
         ll.addWidget(neg_lbl)
@@ -411,9 +428,9 @@ class ComicTab(BaseWorkspaceTab):
         dec_lbl = QLabel("Decoder")
         dec_lbl.setObjectName("MutedText")
         self.combo_decoder = QComboBox()
-        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", "latent_rgb")
-        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
-        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", PreviewDecoder.LATENT_RGB)
+        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         dec_row.addWidget(dec_lbl)
         dec_row.addWidget(self.combo_decoder, 1)
         ll.addLayout(dec_row)
@@ -463,23 +480,53 @@ class ComicTab(BaseWorkspaceTab):
     # Model & Panel Slot Management
     # ------------------------------------------------------------------
 
-    def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode and tiny CPU comic defaults on GPU-less devices unless saved overrides exist."""
-        if not status.get("cpu_decode_default"):
+    _HOSTED_COMIC_TOOLTIP = (
+        "Comic & Sheet requires a local Cosmos Image model and cannot run on a remote hosted model — "
+        "download a local model via '⬇ Get Models'."
+    )
+
+    def _sync_hosted_capability_state(self) -> None:
+        mid = self.selected_model_id()
+        blocked = self._is_hosted and (not mid or is_hosted_model_id(mid))
+        if self._busy:
+            self.btn_gen.setEnabled(True)
+            self.btn_gen.setToolTip("Stop current comic generation")
             return
-        idx = self.combo_decoder.findData("tiny_cpu")
-        if idx >= 0:
-            self.combo_decoder.blockSignals(True)
-            self.combo_decoder.setCurrentIndex(idx)
-            self.combo_decoder.blockSignals(False)
+        self.btn_gen.setEnabled(not blocked)
+        self.btn_gen.setToolTip(self._HOSTED_COMIC_TOOLTIP if blocked else "")
+
+    def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
+        """Apply tiny CPU comic defaults when entering CPU mode or restore GPU defaults on GPU mode."""
+        is_cpu_default = bool(
+            status.get(
+                "cpu_decode_default",
+                str(status.get("device") or "").strip().lower() == "cpu" and not is_hosted_status(status),
+            )
+        )
+        was_cpu_default = self._cpu_decode_default
+        self._cpu_decode_default = is_cpu_default
+
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.TINY_CPU:
+            return
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
-        saved_raw = self._model_settings.get(mid) if mid else None
-        saved = saved_raw if isinstance(saved_raw, dict) else {}
+        saved = self._settings_store.get_model_settings(mid) if mid else {}
+
+        target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
+        target_res = (128, 128) if is_cpu_default else (512, 512)
+        target_steps = 4 if is_cpu_default else 16
+        target_panels = 1 if is_cpu_default else 4
+
+        if "decoder" not in saved:
+            idx = self.combo_decoder.findData(target_dec)
+            if idx >= 0:
+                self.combo_decoder.blockSignals(True)
+                self.combo_decoder.setCurrentIndex(idx)
+                self.combo_decoder.blockSignals(False)
 
         if "width" not in saved and "height" not in saved:
             for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (128, 128):
+                if self.combo_res.itemData(i) == target_res:
                     self.combo_res.blockSignals(True)
                     self.combo_res.setCurrentIndex(i)
                     self.combo_res.blockSignals(False)
@@ -487,17 +534,38 @@ class ComicTab(BaseWorkspaceTab):
 
         if "steps" not in saved:
             self.spin_steps.blockSignals(True)
-            self.spin_steps.setValue(4)
+            self.spin_steps.setValue(target_steps)
             self.spin_steps.blockSignals(False)
 
         if "panels" not in saved and "panel_count" not in saved:
-            idx_cnt = self.combo_count.findData(1)
+            idx_cnt = self.combo_count.findData(target_panels)
             if idx_cnt >= 0 and self.combo_count.currentIndex() != idx_cnt:
                 self.combo_count.setCurrentIndex(idx_cnt)
 
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Sync hosted capability gating and auto-select Tiny CPU or GPU comic defaults."""
+        self._is_hosted = is_hosted_status(status)
+        self._sync_hosted_capability_state()
+        if self._is_hosted and not self.selected_model_id():
+            self.lbl_status.setText(
+                "Free Hosted model active — Comic & Sheet requires a local Cosmos Image model. "
+                "Download one via '⬇ Get Models'."
+            )
+        elif not self._is_hosted:
+            self.lbl_status.setText("Load any native Cosmos Image checkpoint and click Generate Panels.")
+        self._apply_device_defaults(status, force_gpu_restore=False)
+
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Sync Tiny CPU or GPU comic defaults immediately when switching execution device."""
+        self._apply_device_defaults(status, force_gpu_restore=True)
+
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        was_loaded = self._assets_loaded
         prev_mid = self.selected_model_id()
         self._local_assets = local_assets
+        self._assets_loaded = True
+        if not was_loaded and is_builtin_model_id(prev_mid) and (local_assets.get("models") or []):
+            prev_mid = ""
         self._populate_models(preserve_selection=prev_mid)
 
     def _populate_models(self, preserve_selection: str = "") -> None:
@@ -505,19 +573,33 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_model.clear()
         self._preset_by_id.clear()
         all_m = list(self._local_assets.get("models") or [])
-        cosmos_m = [m for m in all_m if m.get("family") == "cosmos_image"]
-        other_m = [m for m in all_m if m.get("family") != "cosmos_image" and not is_video_model_meta(m)]
+        cosmos_m = [m for m in all_m if m.get("family") == ModelFamily.COSMOS_IMAGE]
+        other_m = [m for m in all_m if m.get("family") != ModelFamily.COSMOS_IMAGE and not is_video_model_meta(m)]
         for m in cosmos_m + other_m:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
+        if self._assets_loaded:
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for bpreset in BUILTIN_MODEL_PRESETS:
+                self._preset_by_id[bpreset["id"]] = bpreset
+                self.combo_model.addItem(bpreset["name"], bpreset["id"])
         if preserve_selection:
             idx = self.combo_model.findData(preserve_selection)
             if idx >= 0:
                 self.combo_model.setCurrentIndex(idx)
         self.combo_model.blockSignals(False)
+        self._sync_hosted_capability_state()
 
     def selected_model_id(self) -> str:
         return str(self.combo_model.currentData() or "")
+
+    def select_model_by_id(self, model_id: str) -> bool:
+        idx = self.combo_model.findData(model_id)
+        if idx >= 0:
+            self.combo_model.setCurrentIndex(idx)
+            return True
+        return False
 
     def _rebuild_panel_slots(self, count: int) -> None:
         old_texts = [e.text() for e in self._panel_edits]
@@ -599,6 +681,8 @@ class ComicTab(BaseWorkspaceTab):
             self.setTabOrder(first, second)
 
     def _on_panel_count_changed(self) -> None:
+        if self._busy:
+            return
         n = int(self.combo_count.currentData() or 4)
         self._rebuild_panel_slots(n)
 
@@ -610,6 +694,8 @@ class ComicTab(BaseWorkspaceTab):
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
 
     def _apply_story_preset(self, name: str, cfg: dict[str, Any], silent: bool = False) -> None:
+        if self._busy:
+            return
         panels = list(cfg.get("panels") or [])
         n = len(panels)
         self.combo_count.blockSignals(True)
@@ -639,6 +725,8 @@ class ComicTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_reference_image(self, pil_img: Image.Image, label: str = "Locked character") -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_ref")
+        self.btn_pick_ref.setEnabled(True)
         self._ref_pil = pil_img.copy().convert("RGB")
         pix = pil_to_qpixmap(self._ref_pil).scaled(
             38, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -657,12 +745,18 @@ class ComicTab(BaseWorkspaceTab):
         path, _ = QFileDialog.getOpenFileName(self, "Pick Character Reference Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
             return
-        img, err = safe_open_image(path, convert_rgb=True)
-        if err is not None or img is None:
-            if err is not None:
-                self.recovery_requested.emit(err, self._on_pick_ref)
-            return
-        self.set_reference_image(img, Path(path).name)
+        file_name = Path(path).name
+        self.btn_pick_ref.setEnabled(False)
+        submit_open_image(
+            path,
+            owner=self,
+            key="pick_ref",
+            convert_rgb=True,
+            open_fn=safe_open_image,
+            on_success=lambda img, name=file_name: self.set_reference_image(img, name),
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_ref),
+            on_finally=lambda: self.btn_pick_ref.setEnabled(True),
+        )
 
     def _on_lock_selected_panel(self) -> None:
         if 0 <= self._selected_panel < len(self._final_pils):
@@ -670,6 +764,8 @@ class ComicTab(BaseWorkspaceTab):
             self.toast_requested.emit(f"Locked Panel {self._selected_panel + 1} as cross-page character reference")
 
     def _on_clear_ref(self) -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_ref")
+        self.btn_pick_ref.setEnabled(True)
         self._ref_pil = None
         self.lbl_ref_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
         self.lbl_ref_thumb.setText("AUTO")
@@ -689,6 +785,23 @@ class ComicTab(BaseWorkspaceTab):
             self.toast_requested.emit(msg)
             return
         self.load_model_requested.emit(mid, "auto", None, None)
+
+    def trigger_primary_action(self) -> bool:
+        self._on_generate_clicked()
+        return True
+
+    def trigger_save(self) -> bool:
+        self._on_save_page()
+        return True
+
+    def prompt_redaction_texts(self) -> list[str]:
+        texts: list[str] = []
+        for widget in (getattr(self, "edit_char", None), getattr(self, "edit_neg", None), *getattr(self, "_panel_edits", ())):
+            if widget is not None and hasattr(widget, "text"):
+                txt = str(widget.text() or "").strip()
+                if len(txt) >= 3:
+                    texts.append(txt)
+        return texts
 
     def _on_generate_clicked(self) -> None:
         if self._busy:
@@ -721,7 +834,7 @@ class ComicTab(BaseWorkspaceTab):
             "cfg": float(self.spin_cfg.value()),
             "consistency": float(self.slider_cons.value()) / 100.0,
             "style": str(self.combo_style.currentData() or "concat_rope"),
-            "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
+            "preview_decoder": str(self.combo_decoder.currentData() or PreviewDecoder.LATENT_RGB),
             "reference_pil": self._ref_pil,
         }
         self._final_pils = []
@@ -741,17 +854,26 @@ class ComicTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        self.btn_load.setEnabled(not busy)
-        self.btn_presets.setEnabled(not busy)
+        for ctrl in (
+            self.btn_load,
+            self.btn_presets,
+            self.combo_count,
+            self.combo_model,
+            self.combo_res,
+            self.btn_pick_ref,
+            self.btn_clear_ref,
+        ):
+            ctrl.setEnabled(not busy)
+        self._sync_hosted_capability_state()
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
-        if t == "status":
+        if t == StreamEventType.STATUS:
             msg = str(ev.get("message") or "").strip()
             if msg:
                 self.lbl_status.setText(msg)
             return
-        if t == "step":
+        if t == StreamEventType.STEP:
             imgs = ev.get("pil_images") or []
             step = ev.get("step", 0)
             tot = ev.get("total_steps", 0)
@@ -788,7 +910,7 @@ class ComicTab(BaseWorkspaceTab):
 
     def _build_comic_metadata(
         self,
-        im: Image.Image,
+        im: Image.Image | None = None,
         *,
         panel_idx: int | None = None,
         cols: int | None = None,
@@ -796,7 +918,7 @@ class ComicTab(BaseWorkspaceTab):
         model_id = self.selected_model_id() or str(getattr(self.engine, "model_id", "") or "")
         char_txt = self.edit_char.text().strip()
         panel_count = len(self._final_pils) or int(self.combo_count.currentData() or 4)
-        w, h = im.size
+        w, h = im.size if im is not None else (0, 0)
         meta: dict[str, Any] = {
             "character_prompt": char_txt,
             "negative_prompt": self.edit_neg.text().strip(),
@@ -836,21 +958,32 @@ class ComicTab(BaseWorkspaceTab):
         slug_src = meta.get("panel_prompt") or meta.get("character_prompt") or "comic"
         default_path = build_export_path(
             CATEGORY_COMICS,
-            slug_src,
-            "png",
-            suffix=f"panel{idx + 1}",
-            seed=meta.get("seed"),
-            fallback=f"panel_{idx + 1}",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext="png",
+                suffix=f"panel{idx + 1}",
+                seed=meta.get("seed"),
+                fallback=f"panel_{idx + 1}",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(self, f"Save Panel {idx + 1}", default_path, "PNG (*.png)")
         if not path:
             return
-        err = safe_save_image(im, path, metadata=meta)
-        if err is not None:
-            self.recovery_requested.emit(err, lambda i=idx: self._save_panel(i))
-            return
-        set_export_dir(CATEGORY_COMICS, path)
-        self.toast_requested.emit(f"Saved {Path(path).name}")
+
+        def _on_panel_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_COMICS, dest)
+            self.toast_requested.emit(f"Saved {dest.name}")
+
+        submit_save_image(
+            im,
+            path,
+            metadata=meta,
+            owner=self,
+            key=f"save_panel_{idx}",
+            save_fn=safe_save_image,
+            on_success=_on_panel_saved,
+            on_error=lambda info, i=idx: self.recovery_requested.emit(info, lambda idx_retry=i: self._save_panel(idx_retry)),
+        )
 
     def _panel_prompt_text(self, idx: int) -> str:
         char_txt = self.edit_char.text().strip()
@@ -892,22 +1025,48 @@ class ComicTab(BaseWorkspaceTab):
         slug_src = self.edit_char.text().strip() or "comic_page"
         default_path = build_export_path(
             CATEGORY_COMICS,
-            slug_src,
-            "png",
-            suffix="page",
-            seed=self._panel_seed(0),
-            fallback="comic_page",
+            ExportNameSpec(
+                slug_source=slug_src,
+                ext="png",
+                suffix="page",
+                seed=self._panel_seed(0),
+                fallback="comic_page",
+            ),
         )
         path, _ = QFileDialog.getSaveFileName(self, "Save Composed Comic Page", default_path, "PNG (*.png)")
         if not path:
             return
-        cols = 2 if len(self._final_pils) <= 4 else 3
-        labels = [f"Panel {i + 1}" for i in range(len(self._final_pils))] if self.chk_labels.isChecked() else None
-        page = compose_comic_page(self._final_pils, cols=cols, labels=labels)
-        meta = self._build_comic_metadata(page, cols=cols)
-        err = safe_save_image(page, path, metadata=meta)
-        if err is not None:
-            self.recovery_requested.emit(err, self._on_save_page)
-            return
-        set_export_dir(CATEGORY_COMICS, path)
-        self.toast_requested.emit(f"Saved comic page: {Path(path).name}")
+        panels = list(self._final_pils)
+        cols = 2 if len(panels) <= 4 else 3
+        labels = [f"Panel {i + 1}" for i in range(len(panels))] if self.chk_labels.isChecked() else None
+        meta = self._build_comic_metadata(None, cols=cols)
+        dest = Path(path)
+        self.btn_save_page.setEnabled(False)
+
+        def _compose_and_save() -> RecoveryInfo | None:
+            page = compose_comic_page(panels, cols=cols, labels=labels)
+            w, h = page.size
+            meta["width"] = int(w)
+            meta["height"] = int(h)
+            return safe_save_image(page, dest, metadata=meta)
+
+        def _on_done(err: RecoveryInfo | None) -> None:
+            if err is not None:
+                self.recovery_requested.emit(err, self._on_save_page)
+                return
+            set_export_dir(CATEGORY_COMICS, dest)
+            self.toast_requested.emit(f"Saved comic page: {dest.name}")
+
+        def _on_exc(exc: Exception) -> None:
+            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+            info = map_exception_to_recovery(exc, operation="save_image", context={"path": str(dest)})
+            self.recovery_requested.emit(info, self._on_save_page)
+
+        get_shared_ui_task_runner().submit(
+            _compose_and_save,
+            owner=self,
+            key="save_page",
+            on_success=_on_done,
+            on_error=_on_exc,
+            on_finally=lambda: self.btn_save_page.setEnabled(bool(self._final_pils) and not self._busy),
+        )

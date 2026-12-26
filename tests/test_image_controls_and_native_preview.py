@@ -36,8 +36,6 @@ def _make_image_tab(qapp: QApplication) -> ImageGenTab:
     tab = ImageGenTab(
         engine=SimpleNamespace(),
         local_assets={},
-        model_settings={},
-        save_settings_cb=lambda: None,
     )
     return tab
 

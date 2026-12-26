@@ -324,9 +324,15 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
         _wait_until(lambda: evicted_pids == [7001] and dlg.btn_evict_selected.isEnabled())
         assert evicted_pids == [7001]
 
-        # Clicking Unload Mirror Model calls unload callback
+        # Clicking Unload Mirror Model calls unload callback asynchronously
         dlg.btn_unload_mirror.click()
+        _wait_until(
+            lambda: unloaded_mirror["called"] is True
+            and not dlg._unload_busy
+            and dlg.btn_refresh_vram.isEnabled()
+            and dlg.btn_refresh_stats.isEnabled()
+        )
+        assert not dlg.btn_unload_mirror.isEnabled()
         assert unloaded_mirror["called"] is True
-        _wait_until(lambda: dlg.btn_refresh_vram.isEnabled() and dlg.btn_refresh_stats.isEnabled())
     finally:
         dlg.close()

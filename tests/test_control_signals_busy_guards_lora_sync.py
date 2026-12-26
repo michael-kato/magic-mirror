@@ -238,21 +238,26 @@ def test_sculpt_tab_busy_guards_disable_reset_heads_and_compare(qapp: QApplicati
     engine = _make_dummy_engine()
     engine.sculptor.set_head_scale(1, 2, 0.25)
     tab = SculptTab(engine)
+    reset_signals: list[bool] = []
+    tab.reset_heads_requested.connect(lambda: reset_signals.append(True))
 
     tab.on_busy_changed(True)
     assert tab.btn_reset_heads.isEnabled() is False
     assert tab.btn_compare.isEnabled() is False
 
-    # Guard prevents resetting heads while busy
+    # Guard prevents emitting reset_heads_requested while busy
     tab._on_reset_heads()
+    assert reset_signals == []
     assert (1, 2) in engine.sculptor.head_scales
 
     tab.on_busy_changed(False)
     assert tab.btn_reset_heads.isEnabled() is True
     assert tab.btn_compare.isEnabled() is True
 
+    # SculptTab emits signal rather than mutating engine.sculptor directly
     tab._on_reset_heads()
-    assert engine.sculptor.head_scales == {}
+    assert reset_signals == [True]
+    assert (1, 2) in engine.sculptor.head_scales
 
 
 def test_window_erase_and_carve_blocked_when_busy(qapp: QApplication) -> None:
@@ -422,3 +427,106 @@ def test_static_ast_verification_checks() -> None:
         for n in ast.walk(load_lora_fn)
     )
     assert uses_safe_open and reads_metadata
+
+
+def test_sculpt_tab_save_preflight_guards_no_model_and_no_exportable_state(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QFileDialog
+    from error_recovery import RecoveryInfo
+
+    dlg_mock = MagicMock(return_value=("/tmp/should_not_open.safetensors", ""))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", dlg_mock)
+
+    # 1) No loaded model -> emits model_missing recovery, does not open dialog or emit save_lora_requested
+    eng_no_model = SimpleNamespace(pipe=None, model_id="test-model", sculptor=NegativeLoRASculptor())
+    eng_no_model.sculptor.rules = [SuppressionRule(erase="watermark", label="watermark")]
+    tab_no_model = SculptTab(eng_no_model)
+    saved: list[str] = []
+    recoveries: list[RecoveryInfo] = []
+    tab_no_model.save_lora_requested.connect(saved.append)
+    tab_no_model.recovery_requested.connect(lambda info, _cb: recoveries.append(info))
+
+    tab_no_model._on_save_clicked()
+    dlg_mock.assert_not_called()
+    assert saved == []
+    assert len(recoveries) == 1
+    assert recoveries[0].category == "model_missing"
+    assert recoveries[0].operation == "save_lora"
+
+    # 2) Loaded model, but no active rules, lora_weights, or shrunk head_scales
+    eng_empty = _make_dummy_engine()
+    eng_empty.sculptor.rules = [SuppressionRule(erase="watermark", enabled=False)]
+    eng_empty.sculptor.head_scales = {(0, 0): 1.0}
+    tab_empty = SculptTab(eng_empty)
+    saved_empty: list[str] = []
+    recoveries_empty: list[RecoveryInfo] = []
+    tab_empty.save_lora_requested.connect(saved_empty.append)
+    tab_empty.recovery_requested.connect(lambda info, _cb: recoveries_empty.append(info))
+
+    tab_empty._on_save_clicked()
+    dlg_mock.assert_not_called()
+    assert saved_empty == []
+    assert len(recoveries_empty) == 1
+    assert recoveries_empty[0].category == "lora"
+    assert recoveries_empty[0].operation == "save_lora"
+
+
+def test_sculpt_tab_remove_and_clear_rules_preflight_guards(qapp: QApplication) -> None:
+    # 1) Removing/clearing rules emits worker signals rather than mutating sculptor directly on UI thread
+    eng = SimpleNamespace(pipe=None, model_id="test-model", sculptor=NegativeLoRASculptor())
+    eng.sculptor.rules = [
+        SuppressionRule(erase="watermark", label="watermark"),
+        SuppressionRule(erase="blurry", label="blurry"),
+    ]
+    tab = SculptTab(eng)
+    removed: list[int] = []
+    cleared: list[bool] = []
+    recoveries: list[object] = []
+    tab.remove_rule_requested.connect(removed.append)
+    tab.clear_rules_requested.connect(lambda: cleared.append(True))
+    tab.recovery_requested.connect(lambda info, _cb: recoveries.append(info))
+
+    tab.list_rules.setCurrentRow(0)
+    tab._on_remove_selected()
+    assert removed == [0]
+    assert len(eng.sculptor.rules) == 2  # worker owns mutation under lock
+    assert recoveries == []
+
+    tab._on_clear_rules()
+    assert cleared == [True]
+    assert recoveries == []
+
+    # 2) Empty rules: neither remove nor clear emits worker signals
+    eng.sculptor.rules.clear()
+    tab.refresh_view()
+    removed.clear()
+    cleared.clear()
+    tab._on_remove_selected()
+    tab._on_clear_rules()
+    assert removed == []
+    assert cleared == []
+
+
+def test_mirror_worker_load_lora_rejects_hosted_model(qapp: QApplication) -> None:
+    from error_recovery import RecoveryInfo
+
+    hosted_pipe = SimpleNamespace(is_hosted=True)
+    sculptor = MagicMock()
+    eng = SimpleNamespace(pipe=hosted_pipe, model_id="hosted:pollinations:flux", device="cpu", sculptor=sculptor)
+    worker = magic_mirror.MirrorWorker(eng, MagicMock())
+
+    errors: list[RecoveryInfo] = []
+    done: list[bool] = []
+    worker.error.connect(errors.append)
+    worker.busy_done.connect(lambda: done.append(True))
+
+    worker.load_lora("/tmp/test_neg.safetensors")
+
+    sculptor.load_lora.assert_not_called()
+    assert len(done) == 1
+    assert len(errors) == 1
+    assert errors[0].operation == "load_lora"
+    assert "inspects local model weights" in errors[0].details
+    assert "cannot run on a remote hosted model" in errors[0].details
+
