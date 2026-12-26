@@ -1,0 +1,507 @@
+"""Shared streaming PictureTile, inline RecoveryBanner, and morph clock widgets for Magic Mirror tabs."""
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable
+from types import ModuleType
+from typing import Any
+import weakref
+
+from PIL import Image
+from PySide6.QtCore import QCoreApplication, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QWidget,
+)
+from shiboken6 import isValid
+
+from error_recovery import RecoveryInfo
+
+__all__ = [
+    "TILE_ACTION_SAVE",
+    "TILE_ACTION_COPY",
+    "TILE_ACTION_INPUT",
+    "TILE_ACTION_SEND_VIDEO",
+    "TILE_ACTION_COMPARE",
+    "TILE_ACTIONS",
+    "_SharedMorphClock",
+    "get_shared_morph_clock",
+    "RecoveryBanner",
+    "PictureTile",
+]
+
+TILE_ACTION_SAVE = "save"
+TILE_ACTION_COPY = "copy"
+TILE_ACTION_INPUT = "input"
+TILE_ACTION_SEND_VIDEO = "send_video"
+TILE_ACTION_COMPARE = "compare"
+TILE_ACTIONS: tuple[str, ...] = (
+    TILE_ACTION_SAVE,
+    TILE_ACTION_COPY,
+    TILE_ACTION_INPUT,
+    TILE_ACTION_SEND_VIDEO,
+    TILE_ACTION_COMPARE,
+)
+
+
+def _common_module() -> ModuleType:
+    """Resolve `tabs.common` lazily to avoid circular imports and preserve monkeypatch seams."""
+    from . import common
+
+    return common
+
+
+class _SharedMorphClock:
+    """Single 16 ms QTimer shared across all actively morphing PictureTile widgets."""
+
+    def __init__(self, interval_ms: int = 16) -> None:
+        self._interval_ms = interval_ms
+        self._timer: QTimer | None = None
+        self._active: dict[int, weakref.ref[PictureTile]] = {}
+
+    def _ensure_timer(self) -> QTimer:
+        if self._timer is None or not isValid(self._timer):
+            self._timer = QTimer(QCoreApplication.instance())
+            self._timer.setInterval(self._interval_ms)
+            self._timer.timeout.connect(self._on_tick)
+        return self._timer
+
+    def register(self, tile: PictureTile) -> None:
+        tid = id(tile)
+        if tid not in self._active:
+            self._active[tid] = weakref.ref(tile, lambda _ref, k=tid: self._remove_key(k))
+            if not tile._morph_destroyed_hooked:
+                tile._morph_destroyed_hooked = True
+                tile.destroyed.connect(lambda _obj=None, k=tid: self._remove_key(k))
+        timer = self._ensure_timer()
+        if self._active and not timer.isActive():
+            timer.start(self._interval_ms)
+
+    def unregister(self, tile: PictureTile) -> None:
+        self._remove_key(id(tile))
+
+    def _remove_key(self, tid: int) -> None:
+        self._active.pop(tid, None)
+        if not self._active and self._timer is not None and isValid(self._timer) and self._timer.isActive():
+            self._timer.stop()
+
+    def is_active(self) -> bool:
+        return self._timer is not None and isValid(self._timer) and self._timer.isActive()
+
+    def active_count(self) -> int:
+        return len(self._active)
+
+    def _on_tick(self) -> None:
+        stale: list[int] = []
+        tiles: list[PictureTile] = []
+        for tid, ref in list(self._active.items()):
+            tile = ref()
+            if tile is None or not isValid(tile):
+                stale.append(tid)
+            else:
+                tiles.append(tile)
+        for tid in stale:
+            self._active.pop(tid, None)
+        for tile in tiles:
+            if isValid(tile):
+                tile._on_morph_tick()
+        if not self._active and self._timer is not None and isValid(self._timer) and self._timer.isActive():
+            self._timer.stop()
+
+
+_SHARED_MORPH_CLOCK: _SharedMorphClock | None = None
+
+
+def get_shared_morph_clock() -> _SharedMorphClock:
+    """Return the process-wide shared morph clock for PictureTile widgets."""
+    global _SHARED_MORPH_CLOCK
+    if _SHARED_MORPH_CLOCK is None:
+        _SHARED_MORPH_CLOCK = _SharedMorphClock(interval_ms=16)
+    return _SHARED_MORPH_CLOCK
+
+
+class RecoveryBanner(QFrame):
+    """Compact single-row non-blocking inline error recovery banner."""
+
+    retry_clicked = Signal()
+    copy_clicked = Signal()
+    help_clicked = Signal(int)
+    dismissed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ErrorBanner")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMaximumHeight(44)
+
+        self._info: RecoveryInfo | None = None
+        self._retry_cb: Callable[[], None] | None = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 6, 10, 6)
+        lay.setSpacing(10)
+
+        self.lbl_icon = QLabel("⚠")
+        self.lbl_icon.setObjectName("ErrorBannerIcon")
+        self.lbl_icon.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        self.lbl_title = QLabel("")
+        self.lbl_title.setObjectName("ErrorBannerTitle")
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+        self.lbl_guidance = QLabel("")
+        self.lbl_guidance.setObjectName("ErrorBannerBody")
+        self.lbl_guidance.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.lbl_guidance.setMinimumWidth(80)
+
+        self.btn_retry = QPushButton("↻ Retry")
+        self.btn_retry.setObjectName("ErrorRetryBtn")
+        self.btn_retry.setAccessibleName("Retry failed operation")
+        self.btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_retry.clicked.connect(self._on_retry_clicked)
+
+        self.btn_copy = QPushButton("Copy Details")
+        self.btn_copy.setObjectName("ErrorCopyBtn")
+        self.btn_copy.setAccessibleName("Copy error details to clipboard")
+        self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy.clicked.connect(self._on_copy_clicked)
+
+        self.btn_help = QPushButton("Help")
+        self.btn_help.setObjectName("ErrorHelpBtn")
+        self.btn_help.setAccessibleName("Open troubleshooting help")
+        self.btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_help.clicked.connect(self._on_help_clicked)
+
+        self.btn_dismiss = QPushButton("✕")
+        self.btn_dismiss.setObjectName("ErrorDismissBtn")
+        self.btn_dismiss.setAccessibleName("Dismiss error banner")
+        self.btn_dismiss.setToolTip("Dismiss error banner")
+        self.btn_dismiss.setFixedWidth(28)
+        self.btn_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dismiss.clicked.connect(self.dismiss)
+
+        lay.addWidget(self.lbl_icon)
+        lay.addWidget(self.lbl_title)
+        lay.addWidget(self.lbl_guidance, 1)
+        lay.addWidget(self.btn_retry)
+        lay.addWidget(self.btn_copy)
+        lay.addWidget(self.btn_help)
+        lay.addWidget(self.btn_dismiss)
+
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(lambda: self.btn_copy.setText("Copy Details"))
+
+        self._full_guidance = ""
+        self.hide()
+
+    @property
+    def current_info(self) -> RecoveryInfo | None:
+        return self._info
+
+    def show_recovery(
+        self,
+        info: RecoveryInfo,
+        *,
+        retry_cb: Callable[[], None] | None = None,
+    ) -> None:
+        """Display or replace the active recovery banner."""
+        self._info = info
+        self._retry_cb = retry_cb
+        self._full_guidance = info.guidance
+        self.lbl_title.setText(info.title)
+        self.lbl_title.setToolTip(info.title)
+        self.lbl_guidance.setToolTip(info.guidance)
+        self._update_elided_guidance()
+
+        if retry_cb is not None:
+            label = info.retry_label or "Retry"
+            self.btn_retry.setText(f"↻ {label}" if label == "Retry" else label)
+            self.btn_retry.setVisible(True)
+        else:
+            self.btn_retry.setVisible(False)
+
+        self.btn_copy.setText("Copy Details")
+        self.show()
+
+    def dismiss(self) -> None:
+        """Hide the banner and emit dismissed if it was visible."""
+        was_visible = self.isVisible()
+        self._info = None
+        self._retry_cb = None
+        self._full_guidance = ""
+        self.hide()
+        if was_visible:
+            self.dismissed.emit()
+
+    def mark_copied(self) -> None:
+        self.btn_copy.setText("Copied")
+        self._copy_reset_timer.start(1500)
+
+    def _update_elided_guidance(self) -> None:
+        if not self._full_guidance:
+            self.lbl_guidance.setText("")
+            return
+        avail = max(120, self.lbl_guidance.width())
+        elided = self.lbl_guidance.fontMetrics().elidedText(
+            self._full_guidance, Qt.TextElideMode.ElideRight, avail
+        )
+        self.lbl_guidance.setText(elided)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._update_elided_guidance()
+
+    def _on_retry_clicked(self) -> None:
+        cb = self._retry_cb
+        self.dismiss()
+        self.retry_clicked.emit()
+        if cb is not None:
+            cb()
+
+    def _on_copy_clicked(self) -> None:
+        self.copy_clicked.emit()
+
+    def _on_help_clicked(self) -> None:
+        tab_idx = self._info.help_tab if self._info is not None else 0
+        self.help_clicked.emit(tab_idx)
+
+
+class PictureTile(QFrame):
+    """Clean aspect-preserving live streaming picture / video tile with smooth morphing."""
+
+    clicked = Signal(int)
+    double_clicked = Signal(int)
+    context_action = Signal(int, str)  # (tile_idx, action_name)
+
+    def __init__(self, index: int, placeholder: str = "Your picture or video will stream here", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.index = index
+        self.setObjectName("TileFrame")
+        self.setProperty("selected", False)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(140, 140)
+        self._pix: QPixmap | None = None
+        self._prev_pix: QPixmap | None = None
+        self._scale_cache: OrderedDict[tuple[int, int, int, Qt.TransformationMode], QPixmap] = OrderedDict()
+        self._max_scale_cache: int = 4
+        self._morph_t: float = 1.0
+        self._morph_suppressed: bool = False
+        self._morph_destroyed_hooked: bool = False
+        self._caption: str = ""
+        self._placeholder: str = placeholder
+        self._fast_scale: bool = False
+        self._progress: float = 0.0
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_scale_cache_capacity(self, capacity: int) -> None:
+        self._max_scale_cache = max(1, int(capacity))
+        while len(self._scale_cache) > self._max_scale_cache:
+            self._scale_cache.popitem(last=False)
+
+    def clear_scale_cache(self) -> None:
+        self._scale_cache.clear()
+
+    def _invalidate_scale_cache(self) -> None:
+        self.clear_scale_cache()
+
+    def _get_scaled_pixmap(
+        self,
+        pix: QPixmap,
+        size: QSize,
+        mode: Qt.TransformationMode,
+        *,
+        is_prev: bool = False,
+    ) -> QPixmap:
+        del is_prev
+        key = (pix.cacheKey(), size.width(), size.height(), mode)
+        cached = self._scale_cache.get(key)
+        if cached is not None:
+            self._scale_cache.move_to_end(key)
+            return cached
+        scaled = pix.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, mode)
+        self._scale_cache[key] = scaled
+        self._scale_cache.move_to_end(key)
+        while len(self._scale_cache) > self._max_scale_cache:
+            self._scale_cache.popitem(last=False)
+        return scaled
+
+    def _is_morph_suppressed(self) -> bool:
+        if self._morph_suppressed:
+            return True
+        base_tab_cls = _common_module().BaseWorkspaceTab
+        p = self.parentWidget()
+        while p is not None:
+            if isinstance(p, base_tab_cls):
+                return not p._tab_active
+            p = p.parentWidget()
+        return False
+
+    def pause_morph(self) -> None:
+        """Pause active morphing (e.g. when the enclosing tab is hidden)."""
+        self._morph_suppressed = True
+        get_shared_morph_clock().unregister(self)
+
+    def resume_morph(self) -> None:
+        """Resume any paused morphing when the enclosing tab becomes active again."""
+        self._morph_suppressed = False
+        if self._prev_pix is not None and self._morph_t < 1.0:
+            get_shared_morph_clock().register(self)
+
+    def set_progress(self, frac: float) -> None:
+        clamped = max(0.0, min(1.0, float(frac)))
+        if clamped == self._progress:
+            return
+        self._progress = clamped
+        self.update()
+
+    def _on_morph_tick(self) -> None:
+        self._morph_t = min(1.0, self._morph_t + 0.25)
+        if self._morph_t >= 1.0:
+            get_shared_morph_clock().unregister(self)
+            self._prev_pix = None
+        self.update()
+
+    def set_selected(self, sel: bool) -> None:
+        self.setProperty("selected", sel)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def set_pixmap(
+        self,
+        pix: QPixmap | None,
+        caption: str = "",
+        fast_scale: bool = False,
+        morph: bool = False,
+    ) -> None:
+        self._caption = caption
+        self._fast_scale = fast_scale
+        clock = get_shared_morph_clock()
+        if pix is None:
+            clock.unregister(self)
+            self._prev_pix = None
+            self._pix = None
+            self._invalidate_scale_cache()
+            self._morph_t = 1.0
+            self.update()
+            return
+
+        if morph and self._pix is not None and not pix.isNull():
+            self._prev_pix = self._pix
+            self._pix = pix
+            self._morph_t = 0.20
+            if not self._is_morph_suppressed():
+                clock.register(self)
+            else:
+                clock.unregister(self)
+            self.update()
+        else:
+            clock.unregister(self)
+            self._prev_pix = None
+            self._pix = pix
+            self._morph_t = 1.0
+            self.update()
+
+    def set_content(
+        self,
+        img: Image.Image | QPixmap | None,
+        caption: str = "",
+        fast_scale: bool = False,
+        morph: bool = False,
+    ) -> None:
+        if img is None or isinstance(img, QPixmap):
+            self.set_pixmap(img, caption=caption, fast_scale=fast_scale, morph=morph)
+            return
+        self.set_pixmap(_common_module().pil_to_qpixmap(img), caption=caption, fast_scale=fast_scale, morph=morph)
+
+    def set_placeholder(self, text: str) -> None:
+        self._placeholder = text
+        self.update()
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._invalidate_scale_cache()
+
+    def paintEvent(self, event: Any) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self._fast_scale)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect().adjusted(2, 2, -2, -2)
+
+        if self._pix is None:
+            p.setPen(QColor("#5b6888"))
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._placeholder)
+        else:
+            mode = (
+                Qt.TransformationMode.FastTransformation
+                if self._fast_scale
+                else Qt.TransformationMode.SmoothTransformation
+            )
+            if self._prev_pix is not None and self._morph_t < 1.0:
+                prev_s = self._get_scaled_pixmap(self._prev_pix, rect.size(), mode, is_prev=True)
+                px = rect.left() + (rect.width() - prev_s.width()) // 2
+                py = rect.top() + (rect.height() - prev_s.height()) // 2
+                p.setOpacity(1.0)
+                p.drawPixmap(px, py, prev_s)
+                p.setOpacity(self._morph_t)
+            scaled = self._get_scaled_pixmap(self._pix, rect.size(), mode, is_prev=False)
+            x = rect.left() + (rect.width() - scaled.width()) // 2
+            y = rect.top() + (rect.height() - scaled.height()) // 2
+            p.drawPixmap(x, y, scaled)
+            p.setOpacity(1.0)
+
+        if self._caption:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(8, 10, 18, 195))
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(self._caption)
+            badge = QRectF(rect.left() + 8, rect.bottom() - fm.height() - 12, tw + 16, fm.height() + 6)
+            p.drawRoundedRect(badge, 6, 6)
+            p.setPen(QColor("#dbe4fa"))
+            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, self._caption)
+
+        if 0.0 < self._progress < 1.0:
+            bar_h = 3.0
+            bar_y = rect.bottom() - bar_h
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 28))
+            p.drawRect(QRectF(rect.left(), bar_y, rect.width(), bar_h))
+            p.setBrush(QColor("#46e0cd"))
+            p.drawRect(QRectF(rect.left(), bar_y, rect.width() * self._progress, bar_h))
+        p.end()
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.index)
+
+    def mouseDoubleClickEvent(self, _event: Any) -> None:
+        self.double_clicked.emit(self.index)
+
+    def contextMenuEvent(self, event: Any) -> None:
+        if self._pix is None:
+            return
+        self.clicked.emit(self.index)
+        menu = _common_module().QMenu(self)
+        act_save = menu.addAction("Save PNG…   (Ctrl+S)")
+        act_copy = menu.addAction("Copy Image")
+        act_input = menu.addAction("Use as Input Image")
+        act_to_vid = menu.addAction("Send to Video Start Frame (I2V)")
+        menu.addSeparator()
+        act_cmp = menu.addAction("Compare vs Original   (Ctrl+D)")
+        chosen = menu.exec(event.globalPos())
+        if chosen == act_save:
+            self.context_action.emit(self.index, TILE_ACTION_SAVE)
+        elif chosen == act_copy:
+            self.context_action.emit(self.index, TILE_ACTION_COPY)
+        elif chosen == act_input:
+            self.context_action.emit(self.index, TILE_ACTION_INPUT)
+        elif chosen == act_to_vid:
+            self.context_action.emit(self.index, TILE_ACTION_SEND_VIDEO)
+        elif chosen == act_cmp:
+            self.context_action.emit(self.index, TILE_ACTION_COMPARE)

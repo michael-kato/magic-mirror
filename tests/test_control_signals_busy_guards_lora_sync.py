@@ -414,11 +414,11 @@ def test_static_ast_verification_checks() -> None:
     )
     assert on_busy_calls_sync and sync_sets_btn_erase and erase_checks_busy
 
-    # 3) xray.load_lora uses safe_open and reads metadata()
-    xray_src = (ROOT / "xray.py").read_text(encoding="utf-8")
-    xray_tree = ast.parse(xray_src)
+    # 3) NegativeLoRASculptor.load_lora uses safe_open and reads metadata()
+    sculptor_src = (ROOT / "lora_sculptor.py").read_text(encoding="utf-8")
+    sculptor_tree = ast.parse(sculptor_src)
     load_lora_fn = next(
-        node for node in ast.walk(xray_tree) if isinstance(node, ast.FunctionDef) and node.name == "load_lora"
+        node for node in ast.walk(sculptor_tree) if isinstance(node, ast.FunctionDef) and node.name == "load_lora"
     )
     uses_safe_open = any(
         isinstance(n, ast.Attribute) and n.attr == "safe_open"
