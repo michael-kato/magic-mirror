@@ -1,12 +1,18 @@
 """Pure-Python flow-matching sigma schedule and AdaLN-Zero micro-DiT velocity model."""
 from __future__ import annotations
 
-import array
 import math
 import random
 
+from PIL import Image
+
 from .prompt import NanoPromptConditioning
-from .tensor import NanoTensor
+from .tensor import (
+    NanoTensor,
+    _eval_image_math,
+    _f_planes_to_tensor_data,
+    _tensor_to_f_planes,
+)
 
 
 def build_flow_sigmas_pure(
@@ -90,6 +96,146 @@ class NanoFlowModel:
             gates.append(0.08 * sigma * math.tanh(silu))
         return scales, gates
 
+    def _fused_cfg_coefficients(
+        self,
+        sigma: float,
+        cond_pos: NanoPromptConditioning,
+        cond_neg: NanoPromptConditioning | None = None,
+        eff_cfg: float = 1.0,
+    ) -> tuple[list[float], list[float], list[float], list[float] | None]:
+        """
+        Fold positive and optional negative AdaLN scales/gates into per-channel
+        effective linear coefficients so CFG requires a single Laplacian pass.
+        """
+        inv_sigma = 1.0 / max(1e-4, float(sigma))
+        scales_pos, gates_pos = self._timestep_adaln(sigma, cond_pos.embedding)
+
+        if cond_neg is not None and eff_cfg > 1.001:
+            scales_neg, gates_neg = self._timestep_adaln(sigma, cond_neg.embedding)
+            w_pos = float(eff_cfg)
+            w_neg = 1.0 - w_pos
+            x_coeffs = [
+                inv_sigma * (w_pos * s_pos + w_neg * s_neg)
+                for s_pos, s_neg in zip(scales_pos, scales_neg)
+            ]
+            gate_coeffs = [
+                w_pos * g_pos + w_neg * g_neg
+                for g_pos, g_neg in zip(gates_pos, gates_neg)
+            ]
+            pos_prior_coeffs = [-inv_sigma * w_pos * s_pos for s_pos in scales_pos]
+            neg_prior_coeffs: list[float] | None = [-inv_sigma * w_neg * s_neg for s_neg in scales_neg]
+            return x_coeffs, gate_coeffs, pos_prior_coeffs, neg_prior_coeffs
+
+        x_coeffs = [inv_sigma * s_pos for s_pos in scales_pos]
+        pos_prior_coeffs = [-inv_sigma * s_pos for s_pos in scales_pos]
+        return x_coeffs, gates_pos, pos_prior_coeffs, None
+
+    def _spatial_laplacian_planes(
+        self,
+        x_planes: list[Image.Image],
+        padded_scratch: Image.Image | None = None,
+    ) -> list[Image.Image]:
+        """
+        Compute the replicate-border-padded 5-point spatial Laplacian
+        `x - (left + right + up + down + 4*x) / 8 = 0.5*x - 0.125*(left + right + up + down)`
+        for each channel plane using Pillow 'F'-mode C operations.
+        """
+        if not x_planes:
+            return []
+        lat_w, lat_h = x_planes[0].size
+        padded = padded_scratch
+        if padded is None or padded.size != (lat_w + 2, lat_h + 2) or padded.mode != "F":
+            padded = Image.new("F", (lat_w + 2, lat_h + 2))
+
+        lap_planes: list[Image.Image] = []
+        for plane in x_planes:
+            padded.paste(plane, (1, 1))
+            padded.paste(plane.crop((0, 0, lat_w, 1)), (1, 0))
+            padded.paste(plane.crop((0, lat_h - 1, lat_w, lat_h)), (1, lat_h + 1))
+            padded.paste(plane.crop((0, 0, 1, lat_h)), (0, 1))
+            padded.paste(plane.crop((lat_w - 1, 0, lat_w, lat_h)), (lat_w + 1, 1))
+
+            left = padded.crop((0, 1, lat_w, lat_h + 1))
+            right = padded.crop((2, 1, lat_w + 2, lat_h + 1))
+            up = padded.crop((1, 0, lat_w + 1, lat_h))
+            down = padded.crop((1, 2, lat_w + 1, lat_h + 2))
+
+            lap_planes.append(
+                _eval_image_math(
+                    lambda a: 0.5 * a["x"] - 0.125 * (a["l"] + a["r"] + a["u"] + a["d"]),
+                    "0.5 * x - 0.125 * (l + r + u + d)",
+                    x=plane,
+                    l=left,
+                    r=right,
+                    u=up,
+                    d=down,
+                )
+            )
+        return lap_planes
+
+    def predict_velocity_planes(
+        self,
+        x_planes: list[Image.Image],
+        sigma: float,
+        prior_pos_planes: list[Image.Image],
+        cond_pos: NanoPromptConditioning,
+        *,
+        prior_neg_planes: list[Image.Image] | None = None,
+        cond_neg: NanoPromptConditioning | None = None,
+        eff_cfg: float = 1.0,
+        padded_scratch: Image.Image | None = None,
+    ) -> list[Image.Image]:
+        """
+        Predict rectified-flow velocity directly on Pillow 'F'-mode planes,
+        fusing positive and negative CFG passes into a single spatial Laplacian.
+        """
+        use_cfg = cond_neg is not None and prior_neg_planes is not None and eff_cfg > 1.001
+        x_coeffs, gate_coeffs, pos_prior_coeffs, neg_prior_coeffs = self._fused_cfg_coefficients(
+            sigma,
+            cond_pos,
+            cond_neg if use_cfg else None,
+            eff_cfg if use_cfg else 1.0,
+        )
+        lap_planes = self._spatial_laplacian_planes(x_planes, padded_scratch=padded_scratch)
+
+        vel_planes: list[Image.Image] = []
+        if use_cfg and prior_neg_planes is not None and neg_prior_coeffs is not None:
+            for ch in range(len(x_planes)):
+                vel_planes.append(
+                    _eval_image_math(
+                        lambda a: (
+                            a["cx"] * a["x"]
+                            + a["cg"] * a["lap"]
+                            + a["cp"] * a["pp"]
+                            + a["cm"] * a["pn"]
+                        ),
+                        "cx * x + cg * lap + cp * pp + cm * pn",
+                        x=x_planes[ch],
+                        lap=lap_planes[ch],
+                        pp=prior_pos_planes[ch],
+                        pn=prior_neg_planes[ch],
+                        cx=x_coeffs[ch],
+                        cg=gate_coeffs[ch],
+                        cp=pos_prior_coeffs[ch],
+                        cm=neg_prior_coeffs[ch],
+                    )
+                )
+        else:
+            for ch in range(len(x_planes)):
+                vel_planes.append(
+                    _eval_image_math(
+                        lambda a: a["cx"] * a["x"] + a["cg"] * a["lap"] + a["cp"] * a["pp"],
+                        "cx * x + cg * lap + cp * pp",
+                        x=x_planes[ch],
+                        lap=lap_planes[ch],
+                        pp=prior_pos_planes[ch],
+                        cx=x_coeffs[ch],
+                        cg=gate_coeffs[ch],
+                        cp=pos_prior_coeffs[ch],
+                    )
+                )
+        return vel_planes
+
     def predict_velocity(
         self,
         latent_x: NanoTensor,
@@ -102,38 +248,12 @@ class NanoFlowModel:
         Combines exact flow direction (x_t - x0) / sigma with an AdaLN-gated
         spatial-channel smoothing residual so each step genuinely denoises.
         """
-        _, channels, lat_h, lat_w = latent_x.shape
-        plane_size = lat_h * lat_w
-        inv_sigma = 1.0 / max(1e-4, float(sigma))
-        scales, gates = self._timestep_adaln(sigma, cond.embedding)
-
-        x_data = latent_x.data
-        x0_data = prior_x0.data
-        vel_data = array.array("f", [0.0]) * (channels * plane_size)
-
-        for ch in range(channels):
-            offset = ch * plane_size
-            ch_scale = scales[ch]
-            ch_gate = gates[ch]
-
-            for y_idx in range(lat_h):
-                row = offset + y_idx * lat_w
-                row_up = offset + (y_idx - 1 if y_idx > 0 else 0) * lat_w
-                row_dn = offset + (y_idx + 1 if y_idx + 1 < lat_h else lat_h - 1) * lat_w
-
-                for x_idx in range(lat_w):
-                    idx = row + x_idx
-                    x_val = x_data[idx]
-                    base_v = (x_val - x0_data[idx]) * inv_sigma
-
-                    # Separable 5-point spatial Laplacian residual gated by AdaLN
-                    left_val = x_data[row + (x_idx - 1 if x_idx > 0 else 0)]
-                    right_val = x_data[row + (x_idx + 1 if x_idx + 1 < lat_w else lat_w - 1)]
-                    up_val = x_data[row_up + x_idx]
-                    dn_val = x_data[row_dn + x_idx]
-                    local_avg = (left_val + right_val + up_val + dn_val + 4.0 * x_val) * 0.125
-                    residual = (x_val - local_avg) * ch_gate
-
-                    vel_data[idx] = base_v * ch_scale + residual
-
-        return NanoTensor(latent_x.shape, vel_data)
+        x_planes = _tensor_to_f_planes(latent_x)
+        prior_planes = _tensor_to_f_planes(prior_x0)
+        vel_planes = self.predict_velocity_planes(
+            x_planes,
+            sigma,
+            prior_planes,
+            cond,
+        )
+        return NanoTensor(latent_x.shape, _f_planes_to_tensor_data(vel_planes))

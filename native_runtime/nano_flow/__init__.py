@@ -19,7 +19,13 @@ from __future__ import annotations
 from typing import Any
 
 from .model import NanoFlowModel, build_flow_sigmas_pure
-from .noise import _fbm_2d, _hash_grid_2d, _synthesize_prior_latent, _value_noise_2d
+from .noise import (
+    _fbm_2d,
+    _fbm_grid_2d,
+    _hash_grid_2d,
+    _synthesize_prior_latent,
+    _value_noise_2d,
+)
 from .pipeline import (
     NanoFlowPipeline,
     NanoGenerationResult,
@@ -28,7 +34,14 @@ from .pipeline import (
     generate_nano_image,
 )
 from .prompt import NanoPromptConditioning, NanoPromptEncoder
-from .tensor import NanoTensor, encode_rgb_field_to_wan21_latent
+from .tensor import (
+    _HAS_IMAGEMATH_LAMBDA_EVAL,
+    NanoTensor,
+    _eval_image_math,
+    _f_planes_to_tensor_data,
+    _tensor_to_f_planes,
+    encode_rgb_field_to_wan21_latent,
+)
 
 _CLI_EXPORTS = frozenset(
     {

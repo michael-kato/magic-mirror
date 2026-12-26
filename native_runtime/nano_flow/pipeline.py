@@ -1,10 +1,10 @@
 """End-to-end pure-Python + Pillow flow-matching pipeline and fidelity post-processing."""
 from __future__ import annotations
 
-import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import math
+import sys
 import time
 from typing import Any
 
@@ -14,7 +14,12 @@ from ..tiny_cpu_decode.tiered_decoder import TieredTinyCPUDecoder
 from .model import NanoFlowModel, build_flow_sigmas_pure
 from .noise import _synthesize_prior_latent
 from .prompt import NanoPromptConditioning, NanoPromptEncoder
-from .tensor import NanoTensor
+from .tensor import (
+    NanoTensor,
+    _eval_image_math,
+    _f_planes_to_tensor_data,
+    _tensor_to_f_planes,
+)
 
 
 @dataclass
@@ -161,67 +166,125 @@ class NanoFlowPipeline:
         cfg_scale = max(1.0, float(cfg))
         sampler_key = str(sampler or "heun").strip().lower()
 
+        # Effective guidance blend capped for numerical stability on pure-Python solver
+        eff_cfg = 1.0 + min(2.5, (cfg_scale - 1.0) * 0.25)
+        use_cfg = eff_cfg > 1.001
+
+        pkg = sys.modules.get("native_runtime.nano_flow")
+        synth_prior = (
+            getattr(pkg, "_synthesize_prior_latent", _synthesize_prior_latent)
+            if pkg is not None
+            else _synthesize_prior_latent
+        )
+
         # 1) Prompt encoding + latent prior conditioning
         t_enc_start = time.perf_counter()
         cond_pos = self.encoder.encode(prompt, is_negative=False)
-        cond_neg = self.encoder.encode(negative_prompt, is_negative=True)
-        prior_pos = _synthesize_prior_latent(cond_pos, lat_h, lat_w, seed=seed)
-        prior_neg = _synthesize_prior_latent(cond_neg, lat_h, lat_w, seed=seed + 1337)
+        prior_pos = synth_prior(cond_pos, lat_h, lat_w, seed=seed)
+        cond_neg: NanoPromptConditioning | None = None
+        prior_neg: NanoTensor | None = None
+        if use_cfg:
+            cond_neg = self.encoder.encode(negative_prompt, is_negative=True)
+            prior_neg = synth_prior(cond_neg, lat_h, lat_w, seed=seed + 1337)
         encode_ms = (time.perf_counter() - t_enc_start) * 1000.0
 
-        # 2) Flow-matching denoising loop
+        # 2) Flow-matching denoising loop (fused CFG + Heun on Pillow 'F' planes)
         t_samp_start = time.perf_counter()
         schedule = "karras" if sampler_key == "dpmpp_2m" else "simple"
         sigmas = build_flow_sigmas_pure(num_steps, shift=shift, schedule=schedule)
         x_lat = NanoTensor.randn((1, 16, lat_h, lat_w), seed=seed)
 
+        x_planes = _tensor_to_f_planes(x_lat)
+        prior_pos_planes = _tensor_to_f_planes(prior_pos)
+        prior_neg_planes = (
+            _tensor_to_f_planes(prior_neg) if (use_cfg and prior_neg is not None) else None
+        )
+        cond_neg_arg = cond_neg if (use_cfg and cond_neg is not None) else None
+        channels = len(x_planes)
+        padded_scratch = Image.new("F", (lat_w + 2, lat_h + 2))
+
         # Anchor initial latent at sigma[0] noise level
         sigma0 = sigmas[0]
         if sigma0 < 0.999:
-            for idx in range(x_lat.numel):
-                x_lat.data[idx] *= sigma0
-
-        # Effective guidance blend capped for numerical stability on pure-Python solver
-        eff_cfg = 1.0 + min(2.5, (cfg_scale - 1.0) * 0.25)
+            x_planes = [
+                _eval_image_math(
+                    lambda a: a["x"] * a["s"],
+                    "x * s",
+                    x=plane,
+                    s=sigma0,
+                )
+                for plane in x_planes
+            ]
 
         for step_idx in range(num_steps):
             sig = sigmas[step_idx]
             sig_next = sigmas[step_idx + 1]
             dt = sig_next - sig
 
-            v_pos = self.model.predict_velocity(x_lat, sig, prior_pos, cond_pos)
-            if eff_cfg > 1.001:
-                v_neg = self.model.predict_velocity(x_lat, sig, prior_neg, cond_neg)
-                v_cfg_data = array.array("f", [0.0]) * x_lat.numel
-                for idx in range(x_lat.numel):
-                    vn = v_neg.data[idx]
-                    v_cfg_data[idx] = vn + eff_cfg * (v_pos.data[idx] - vn)
-                v_cfg = NanoTensor(x_lat.shape, v_cfg_data)
-            else:
-                v_cfg = v_pos
+            v_cfg = self.model.predict_velocity_planes(
+                x_planes,
+                sig,
+                prior_pos_planes,
+                cond_pos,
+                prior_neg_planes=prior_neg_planes,
+                cond_neg=cond_neg_arg,
+                eff_cfg=eff_cfg,
+                padded_scratch=padded_scratch,
+            )
 
             if sampler_key == "heun" and sig_next > 1e-4:
                 # 2nd-order Heun predictor-corrector step
-                x_pred = x_lat.clone()
-                for idx in range(x_lat.numel):
-                    x_pred.data[idx] += dt * v_cfg.data[idx]
-                v_pos_next = self.model.predict_velocity(x_pred, sig_next, prior_pos, cond_pos)
-                if eff_cfg > 1.001:
-                    v_neg_next = self.model.predict_velocity(x_pred, sig_next, prior_neg, cond_neg)
-                    for idx in range(x_lat.numel):
-                        vn2 = v_neg_next.data[idx]
-                        v2 = vn2 + eff_cfg * (v_pos_next.data[idx] - vn2)
-                        x_lat.data[idx] += 0.5 * dt * (v_cfg.data[idx] + v2)
-                else:
-                    for idx in range(x_lat.numel):
-                        x_lat.data[idx] += 0.5 * dt * (v_cfg.data[idx] + v_pos_next.data[idx])
+                x_pred = [
+                    _eval_image_math(
+                        lambda a: a["x"] + a["dt"] * a["v"],
+                        "x + dt * v",
+                        x=x_planes[ch],
+                        v=v_cfg[ch],
+                        dt=dt,
+                    )
+                    for ch in range(channels)
+                ]
+                v_next = self.model.predict_velocity_planes(
+                    x_pred,
+                    sig_next,
+                    prior_pos_planes,
+                    cond_pos,
+                    prior_neg_planes=prior_neg_planes,
+                    cond_neg=cond_neg_arg,
+                    eff_cfg=eff_cfg,
+                    padded_scratch=padded_scratch,
+                )
+                half_dt = 0.5 * dt
+                x_planes = [
+                    _eval_image_math(
+                        lambda a: a["x"] + a["hdt"] * (a["v1"] + a["v2"]),
+                        "x + hdt * (v1 + v2)",
+                        x=x_planes[ch],
+                        v1=v_cfg[ch],
+                        v2=v_next[ch],
+                        hdt=half_dt,
+                    )
+                    for ch in range(channels)
+                ]
             else:
-                for idx in range(x_lat.numel):
-                    x_lat.data[idx] += dt * v_cfg.data[idx]
+                x_planes = [
+                    _eval_image_math(
+                        lambda a: a["x"] + a["dt"] * a["v"],
+                        "x + dt * v",
+                        x=x_planes[ch],
+                        v=v_cfg[ch],
+                        dt=dt,
+                    )
+                    for ch in range(channels)
+                ]
 
             if on_step is not None:
+                x_lat.data = _f_planes_to_tensor_data(x_planes)
                 prev_pils, _ = self.decoder.decode_preview(x_lat, width=out_w, height=out_h)
                 on_step(step_idx + 1, num_steps, sig_next, x_lat, prev_pils[0] if prev_pils else None)
+
+        if on_step is None:
+            x_lat.data = _f_planes_to_tensor_data(x_planes)
 
         sample_ms = (time.perf_counter() - t_samp_start) * 1000.0
 

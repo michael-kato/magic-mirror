@@ -112,7 +112,7 @@ class NanoPromptEncoder:
         elif token_set & {"mountain", "mountains", "alpine", "peak", "valley", "hill", "hills", "lake"}:
             archetype = "landscape"
         elif not tokens:
-            archetype = "orb" if not is_negative else "landscape"
+            archetype = "orb" if not is_negative else "neutral"
 
         is_night = bool(token_set & {"night", "midnight", "moon", "moonlit", "dark", "stars", "space", "cyberpunk", "neon"})
         is_sunset = bool(token_set & {"sunset", "dusk", "golden", "twilight", "dawn", "sunrise"})
@@ -194,7 +194,7 @@ class NanoPromptEncoder:
             or (token_set & {"lake", "water", "river", "ocean", "sea", "reflection", "pond", "calm"})
         )
         has_stars = bool(is_night or archetype == "space" or ("stars" in token_set))
-        has_clouds = not bool(token_set & {"clear", "cloudless"}) and archetype != "space"
+        has_clouds = not bool(token_set & {"clear", "cloudless"}) and archetype not in ("space", "neutral")
 
         light_x = 0.28 + ((prompt_hash & 0xFF) / 255.0) * 0.44
         light_y = 0.24 + (((prompt_hash >> 8) & 0xFF) / 255.0) * 0.18

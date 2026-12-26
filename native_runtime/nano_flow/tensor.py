@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import array
+from collections.abc import Callable
 import random
+import sys
+from typing import Any
+
+from PIL import Image, ImageMath
 
 from ..tiny_cpu_decode.specs import (
     WAN21_LATENT_RGB_16CH,
@@ -53,6 +58,51 @@ class NanoTensor:
 
     def clone(self) -> NanoTensor:
         return NanoTensor(self.shape, array.array("f", self.data))
+
+
+_HAS_IMAGEMATH_LAMBDA_EVAL = hasattr(ImageMath, "lambda_eval")
+
+
+def _eval_image_math(
+    fn: Callable[[dict[str, Any]], Any],
+    expr: str,
+    **kwargs: Any,
+) -> Image.Image:
+    """Evaluate a Pillow float32 ImageMath expression across Pillow >=10.0.0."""
+    pkg = sys.modules.get("native_runtime.nano_flow")
+    use_lambda = (
+        getattr(pkg, "_HAS_IMAGEMATH_LAMBDA_EVAL", _HAS_IMAGEMATH_LAMBDA_EVAL)
+        if pkg is not None
+        else _HAS_IMAGEMATH_LAMBDA_EVAL
+    )
+    if use_lambda:
+        result = ImageMath.lambda_eval(fn, **kwargs)
+    else:
+        result = ImageMath.eval(expr, **kwargs)  # type: ignore[attr-defined]
+    return result  # type: ignore[return-value]
+
+
+def _tensor_to_f_planes(tensor: NanoTensor) -> list[Image.Image]:
+    """Convert a (1, C, H, W) float32 NanoTensor into C Pillow 'F'-mode plane images."""
+    _, channels, lat_h, lat_w = tensor.shape
+    plane_bytes = lat_h * lat_w * 4
+    raw_view = memoryview(tensor.data).cast("B")
+    return [
+        Image.frombytes(
+            "F",
+            (lat_w, lat_h),
+            raw_view[ch * plane_bytes : (ch + 1) * plane_bytes].tobytes(),
+        )
+        for ch in range(channels)
+    ]
+
+
+def _f_planes_to_tensor_data(planes: list[Image.Image]) -> array.array:
+    """Pack C Pillow 'F'-mode plane images into a contiguous float32 array('f')."""
+    out = array.array("f")
+    for plane in planes:
+        out.frombytes(plane.tobytes())
+    return out
 
 
 # ---------------------------------------------------------------------------

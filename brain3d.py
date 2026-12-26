@@ -185,10 +185,48 @@ class Embedding3DCanvas(QWidget):
         self._bg_cache_pixmap: QPixmap | None = None
         self._bg_cache_size: tuple[int, int] = (0, 0)
         self._halo_cache: dict[tuple[int, int, int], QPixmap] = {}
+        self._orb_cache: dict[tuple[int, int, int], QPixmap] = {}
         self._label_width_cache: dict[str, int] = {}
         self._label_font = QFont()
         self._label_font.setPointSize(8)
         self._label_font.setWeight(QFont.Weight.Medium)
+
+        # Cached layers 3D geometry (keyed by tuple(layer_heads))
+        self._layers_geom_key: tuple[int, ...] | None = None
+        self._layers_all_coords: np.ndarray | None = None
+        self._layers_geom_meta: dict[str, Any] = {}
+
+        # Cached dictionary metadata and per-head query heat
+        self._dict_meta_source: ModelDictionaryResult | None = None
+        self._dict_max_energy: float = 1.0
+        self._head_short_words: dict[tuple[int, int], str] = {}
+        self._head_heat_cache: dict[tuple[int, int], float] = {}
+        self._head_heat_cache_key: tuple[int, int, str] | None = None
+        self._head_heat_cache_refs: tuple[ModelDictionaryResult | None, ConceptXRayResult | None] = (None, None)
+
+        # Cached contiguous float64 coordinates & static word metadata for embedding/neighborhood modes
+        self._atlas_cache_source: EmbeddingAtlas | None = None
+        self._atlas_coords_f64: np.ndarray | None = None
+        self._atlas_static_nodes: list[
+            tuple[int, str, str, tuple[Any, ...], str, tuple[float, float, float], float, QColor]
+        ] = []
+        self._atlas_base_infos: list[dict[str, Any]] = []
+        self._atlas_visible_nodes: list[dict[str, Any]] = []
+        self._nbr_cache_source: tuple[Any, Any, Any] | None = None
+        self._nbr_valid_indices: list[int] = []
+        self._nbr_coords_f64: np.ndarray | None = None
+        self._nbr_pos3: list[tuple[float, float, float]] = []
+        self._nbr_infos: list[dict[str, Any]] = []
+        self._nbr_visible_nodes: list[dict[str, Any]] = []
+        self._galaxy_cache_source: ConceptGalaxyLayout | None = None
+        self._galaxy_coords_f64: np.ndarray | None = None
+        self._galaxy_static_nodes: list[
+            tuple[int, str, str, tuple[Any, ...], str, tuple[float, float, float], float, QColor]
+        ] = []
+        self._galaxy_base_infos: list[dict[str, Any]] = []
+        self._galaxy_visible_nodes: list[dict[str, Any]] = []
+        self._heatmap_values_source: np.ndarray | None = None
+        self._heatmap_values_list: list[float] | None = None
 
         # Hit targets & viewport visibility cache rebuilt on paint
         self._hit_targets: list[dict[str, Any]] = []
@@ -246,6 +284,7 @@ class Embedding3DCanvas(QWidget):
 
     def set_search_text(self, text: str) -> None:
         self.search_text = text.strip()
+        self._invalidate_head_heat_cache()
         self._sync_anim_timer()
         self.update()
 
@@ -314,10 +353,15 @@ class Embedding3DCanvas(QWidget):
         self.galaxy = galaxy
         self.head_scales = head_scales
         self.erased_words = {w.strip().lower() for w in erased_words if w.strip()}
+        self._refresh_dict_metadata()
+        self._invalidate_head_heat_cache()
         if atlas is not None:
             self.atlas = atlas
             if self.heatmap_values is None or len(self.heatmap_values) != len(atlas.words):
                 self.heatmap_values = atlas.weight_energy.copy()
+            self._rebuild_atlas_cache()
+            self._rebuild_nbr_cache()
+        self._rebuild_galaxy_cache()
         self._sync_anim_timer()
         self.update()
 
@@ -330,6 +374,10 @@ class Embedding3DCanvas(QWidget):
             self.nbr_coords = None
         else:
             self.heatmap_values = None
+            self.nbr_indices = None
+            self.nbr_coords = None
+        self._rebuild_atlas_cache()
+        self._rebuild_nbr_cache()
         self.update()
 
     def set_heatmap_query_result(self, res: dict[str, Any]) -> None:
@@ -337,6 +385,8 @@ class Embedding3DCanvas(QWidget):
         self.heatmap_values = res.get("heat")
         self.nbr_indices = res.get("nbr_indices")
         self.nbr_coords = res.get("nbr_coords")
+        self._invalidate_head_heat_cache()
+        self._rebuild_nbr_cache()
         self._sync_anim_timer()
         self.update()
         if self.isVisible():
@@ -485,20 +535,333 @@ class Embedding3DCanvas(QWidget):
         z_w = x1 * sy_r + z1 * cy
         return (float(x_w), float(y_w), float(z_w))
 
+    def _invalidate_head_heat_cache(self) -> None:
+        self._head_heat_cache.clear()
+        self._head_heat_cache_key = None
+        self._head_heat_cache_refs = (None, None)
+
+    def _refresh_dict_metadata(self) -> None:
+        self._dict_meta_source = self.dict_res
+        if self.dict_res is not None and self.dict_res.entries:
+            self._dict_max_energy = max(e.total_energy for e in self.dict_res.entries) or 1.0
+        else:
+            self._dict_max_energy = 1.0
+        if self.dict_res is not None:
+            self._head_short_words = {
+                key: (", ".join(w for w, _ in entry.axes[0].pos_words[:3]) if entry.axes else "")
+                for key, entry in self.dict_res.entry_map.items()
+            }
+        else:
+            self._head_short_words = {}
+
+    def _rebuild_atlas_cache(self) -> None:
+        atlas = self.atlas
+        self._atlas_cache_source = atlas
+        self._heatmap_values_source = None
+        self._heatmap_values_list = None
+        if atlas is None:
+            self._atlas_coords_f64 = None
+            self._atlas_static_nodes = []
+            self._atlas_base_infos = []
+            self._atlas_visible_nodes = []
+            return
+        n_words = len(atlas.words)
+        if n_words > 0:
+            coords_f64 = np.ascontiguousarray(atlas.global_coords[:n_words], dtype=np.float64)
+        else:
+            coords_f64 = np.empty((0, 3), dtype=np.float64)
+        self._atlas_coords_f64 = coords_f64
+        we_list = np.asarray(atlas.weight_energy[:n_words], dtype=np.float64).tolist() if n_words > 0 else []
+        coords_list = coords_f64.tolist()
+        static_nodes: list[
+            tuple[int, str, str, tuple[Any, ...], str, tuple[float, float, float], float, QColor]
+        ] = []
+        base_infos: list[dict[str, Any]] = []
+        visible_nodes: list[dict[str, Any]] = []
+        bright_target = QColor(255, 244, 195)
+        for idx in range(n_words):
+            word = atlas.words[idx]
+            wl = word.lower()
+            key = ("word", wl)
+            cat = atlas.categories[idx]
+            xyz = coords_list[idx]
+            pos3 = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+            w_energy = float(we_list[idx])
+            cat_c = CAT_COLORS.get(cat, CAT_COLORS["other"])
+            browse_col = _lerp_color(cat_c, bright_target, max(0.0, (w_energy - 0.55) * 0.65))
+            static_nodes.append((idx, word, wl, key, cat, pos3, w_energy, browse_col))
+            base_infos.append(
+                {
+                    "kind": "word",
+                    "key": key,
+                    "atlas_idx": idx,
+                    "word": word,
+                    "category": cat,
+                    "heat": w_energy,
+                    "weight_energy": w_energy,
+                    "pos3": pos3,
+                    "erased": False,
+                    "snippet_tier": None,
+                    "snippet_pil": None,
+                    "is_demo": False,
+                }
+            )
+            visible_nodes.append(
+                {
+                    "word": word,
+                    "sx": 0.0,
+                    "sy": 0.0,
+                    "sz": 0.0,
+                    "heat": w_energy,
+                    "selected": False,
+                }
+            )
+        self._atlas_static_nodes = static_nodes
+        self._atlas_base_infos = base_infos
+        self._atlas_visible_nodes = visible_nodes
+
+    def _rebuild_nbr_cache(self) -> None:
+        atlas = self.atlas
+        nbr_indices = self.nbr_indices
+        nbr_coords = self.nbr_coords
+        self._nbr_cache_source = (atlas, nbr_indices, nbr_coords)
+        self._heatmap_values_source = None
+        self._heatmap_values_list = None
+        if atlas is None or nbr_indices is None or nbr_coords is None:
+            self._nbr_valid_indices = []
+            self._nbr_coords_f64 = None
+            self._nbr_pos3 = []
+            self._nbr_infos = []
+            self._nbr_visible_nodes = []
+            return
+        if self._atlas_cache_source is not atlas:
+            self._rebuild_atlas_cache()
+        n_words = len(atlas.words)
+        valid_pos: list[int] = []
+        valid_indices: list[int] = []
+        for pos_i, idx in enumerate(nbr_indices):
+            if 0 <= idx < n_words:
+                valid_pos.append(pos_i)
+                valid_indices.append(idx)
+        if not valid_pos:
+            self._nbr_valid_indices = []
+            self._nbr_coords_f64 = None
+            self._nbr_pos3 = []
+            self._nbr_infos = []
+            self._nbr_visible_nodes = []
+            return
+        coords_f64 = np.ascontiguousarray(np.asarray(nbr_coords, dtype=np.float64)[valid_pos], dtype=np.float64)
+        coords_list = coords_f64.tolist()
+        nbr_pos3: list[tuple[float, float, float]] = []
+        nbr_infos: list[dict[str, Any]] = []
+        nbr_visible: list[dict[str, Any]] = []
+        static_nodes = self._atlas_static_nodes
+        for rank_i, idx in enumerate(valid_indices):
+            _, word, _wl, key, cat, _gpos, w_energy, _bcol = static_nodes[idx]
+            xyz = coords_list[rank_i]
+            pos3 = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+            nbr_pos3.append(pos3)
+            nbr_infos.append(
+                {
+                    "kind": "word",
+                    "key": key,
+                    "atlas_idx": idx,
+                    "word": word,
+                    "category": cat,
+                    "heat": w_energy,
+                    "weight_energy": w_energy,
+                    "pos3": pos3,
+                    "erased": False,
+                    "snippet_tier": None,
+                    "snippet_pil": None,
+                    "is_demo": False,
+                }
+            )
+            nbr_visible.append(
+                {
+                    "word": word,
+                    "sx": 0.0,
+                    "sy": 0.0,
+                    "sz": 0.0,
+                    "heat": w_energy,
+                    "selected": False,
+                }
+            )
+        self._nbr_valid_indices = valid_indices
+        self._nbr_coords_f64 = coords_f64
+        self._nbr_pos3 = nbr_pos3
+        self._nbr_infos = nbr_infos
+        self._nbr_visible_nodes = nbr_visible
+
+    def _rebuild_galaxy_cache(self) -> None:
+        galaxy = self.galaxy
+        self._galaxy_cache_source = galaxy
+        if galaxy is None or not galaxy.stars:
+            self._galaxy_coords_f64 = None
+            self._galaxy_static_nodes = []
+            self._galaxy_base_infos = []
+            self._galaxy_visible_nodes = []
+            return
+        coords_f64 = np.ascontiguousarray([st.pos for st in galaxy.stars], dtype=np.float64)
+        static_nodes: list[
+            tuple[int, str, str, tuple[Any, ...], str, tuple[float, float, float], float, QColor]
+        ] = []
+        base_infos: list[dict[str, Any]] = []
+        visible_nodes: list[dict[str, Any]] = []
+        for idx, st in enumerate(galaxy.stars):
+            wl = st.word.lower()
+            key = ("word", wl)
+            cat_c = CAT_COLORS.get(st.category, CAT_COLORS["other"])
+            static_nodes.append((idx, st.word, wl, key, st.category, st.pos, 0.5, cat_c))
+            base_infos.append(
+                {
+                    "kind": "word",
+                    "key": key,
+                    "atlas_idx": idx,
+                    "word": st.word,
+                    "category": st.category,
+                    "heat": 0.35,
+                    "weight_energy": 0.5,
+                    "pos3": st.pos,
+                    "erased": False,
+                    "snippet_tier": None,
+                    "snippet_pil": None,
+                    "is_demo": False,
+                }
+            )
+            visible_nodes.append(
+                {
+                    "word": st.word,
+                    "sx": 0.0,
+                    "sy": 0.0,
+                    "sz": 0.0,
+                    "heat": 0.35,
+                    "selected": False,
+                }
+            )
+        self._galaxy_coords_f64 = coords_f64
+        self._galaxy_static_nodes = static_nodes
+        self._galaxy_base_infos = base_infos
+        self._galaxy_visible_nodes = visible_nodes
+
+    def _ensure_layers_geometry_cache(self, layer_heads: list[int]) -> None:
+        geom_key = tuple(layer_heads)
+        if self._layers_geom_key == geom_key and self._layers_all_coords is not None:
+            return
+
+        n_layers = max(1, len(layer_heads))
+        y_span = 1.95
+        segs = 44
+        pts_per_ring = segs + 1
+        stride = 1 if n_layers <= 16 else (2 if n_layers <= 28 else 4)
+
+        coords_rows: list[tuple[float, float, float]] = [
+            (0.0, -y_span * 0.56, 0.0),
+            (0.0, y_span * 0.56, 0.0),
+        ]
+
+        ring_start = len(coords_rows)
+        layer_fracs: list[float] = []
+        layer_ys: list[float] = []
+        layer_radii: list[float] = []
+        layer_ring_colors: list[QColor] = []
+        layer_base_colors: list[QColor] = []
+        ring_c0 = QColor(82, 128, 255, 62)
+        ring_c1 = QColor(56, 214, 196, 62)
+        orb_c0 = QColor(118, 108, 255)
+        orb_c1 = QColor(56, 214, 196)
+
+        ring_angles = [(si / segs) * math.pi * 2.0 for si in range(pts_per_ring)]
+        ring_cos = [math.cos(a) for a in ring_angles]
+        ring_sin = [math.sin(a) for a in ring_angles]
+
+        for li in range(n_layers):
+            frac = li / max(1, n_layers - 1)
+            y = -y_span * 0.5 + frac * y_span
+            radius = 0.88 + 0.16 * math.cos(frac * math.pi * 2.0)
+            layer_fracs.append(frac)
+            layer_ys.append(y)
+            layer_radii.append(radius)
+            layer_ring_colors.append(_lerp_color(ring_c0, ring_c1, frac))
+            layer_base_colors.append(_lerp_color(orb_c0, orb_c1, frac))
+            for si in range(pts_per_ring):
+                coords_rows.append((ring_cos[si] * radius, y, ring_sin[si] * radius))
+
+        label_start = len(coords_rows)
+        label_texts: list[str] = []
+        for li in range(n_layers):
+            if li % stride == 0 or li == n_layers - 1:
+                coords_rows.append((-layer_radii[li] - 0.18, layer_ys[li], 0.0))
+                label_texts.append("Input" if li == 0 else ("Output" if li == n_layers - 1 else f"L{li + 1}"))
+
+        head_start = len(coords_rows)
+        head_offsets: list[tuple[int, int]] = []
+        prev_head_indices: list[int] = []
+        for li in range(n_layers):
+            n_h = layer_heads[li] if li < len(layer_heads) else 0
+            start_i = len(coords_rows) - head_start
+            head_offsets.append((start_i, n_h))
+            radius = layer_radii[li]
+            y = layer_ys[li]
+            prev_start, prev_count = head_offsets[li - 1] if li > 0 else (0, 0)
+            for hi in range(n_h):
+                ang = (hi / max(1, n_h)) * math.pi * 2.0 + li * 0.18
+                coords_rows.append((math.cos(ang) * radius, y, math.sin(ang) * radius))
+                if li > 0 and prev_count > 0:
+                    pj = int((hi / max(1, n_h)) * prev_count) % prev_count
+                    prev_head_indices.append(prev_start + pj)
+                else:
+                    prev_head_indices.append(-1)
+
+        self._layers_all_coords = np.ascontiguousarray(coords_rows, dtype=np.float64)
+        self._layers_geom_meta = {
+            "n_layers": n_layers,
+            "pts_per_ring": pts_per_ring,
+            "ring_start": ring_start,
+            "label_start": label_start,
+            "label_texts": label_texts,
+            "head_start": head_start,
+            "head_offsets": head_offsets,
+            "prev_head_indices": prev_head_indices,
+            "layer_fracs": layer_fracs,
+            "layer_ring_colors": layer_ring_colors,
+            "layer_base_colors": layer_base_colors,
+        }
+        self._layers_geom_key = geom_key
+
     def _head_heat(self, li: int, hi: int, entry: HeadDictionaryEntry | None) -> float:
+        q = (self.active_query or self.search_text).strip().lower()
+        cache_key = (id(self.dict_res), id(self.xray_res), q)
+        if self._head_heat_cache_key != cache_key:
+            self._head_heat_cache.clear()
+            self._head_heat_cache_key = cache_key
+            self._head_heat_cache_refs = (self.dict_res, self.xray_res)
+
+        head_key = (li, hi)
+        cached = self._head_heat_cache.get(head_key)
+        if cached is not None:
+            return cached
+
+        heat = 0.0
         if self.xray_res is not None:
             if 0 <= li < self.xray_res.scores_norm.shape[0] and 0 <= hi < self.xray_res.layer_heads[li]:
-                return float(self.xray_res.scores_norm[li, hi])
-        q = (self.active_query or self.search_text).strip().lower()
+                heat = float(self.xray_res.scores_norm[li, hi])
+                self._head_heat_cache[head_key] = heat
+                return heat
         if q and entry is not None:
             for ax in entry.axes:
                 for w, sim in ax.pos_words:
                     if q in w.lower():
-                        return min(1.0, max(0.55, sim * 6.0))
+                        heat = min(1.0, max(0.55, sim * 6.0))
+                        self._head_heat_cache[head_key] = heat
+                        return heat
                 for w, _ in ax.neg_words:
                     if q in w.lower():
-                        return 0.4
-        return 0.0
+                        heat = 0.4
+                        self._head_heat_cache[head_key] = heat
+                        return heat
+        self._head_heat_cache[head_key] = heat
+        return heat
 
     def _is_word_erased(self, word: str) -> bool:
         if not self.erased_words:
@@ -542,90 +905,112 @@ class Embedding3DCanvas(QWidget):
             is_demo = True
 
         n_layers = max(1, len(layer_names))
-        y_span = 1.95
-        ring_positions: list[list[tuple[float, float, float, float]]] = []
+        self._ensure_layers_geometry_cache(layer_heads)
+        assert self._layers_all_coords is not None
+        meta = self._layers_geom_meta
 
-        spine_pts = [
-            self._project(0.0, -y_span * 0.56, 0.0, w, h, trig),
-            self._project(0.0, y_span * 0.56, 0.0, w, h, trig),
-        ]
+        if self._dict_meta_source is not self.dict_res:
+            self._refresh_dict_metadata()
+        max_energy = self._dict_max_energy
+        short_words_map = self._head_short_words
+
+        # Batch-project spine, all ring vertices, all layer labels, and all heads in one NumPy pass
+        sx_arr, sy_arr, sz_arr, sc_arr = self._project_batch(self._layers_all_coords, w, h, trig)
+        sx_list = sx_arr.tolist()
+        sy_list = sy_arr.tolist()
+        sz_list = sz_arr.tolist()
+        sc_list = sc_arr.tolist()
+
         draw_items.append(
             {
                 "kind": "line",
-                "z": (spine_pts[0][2] + spine_pts[1][2]) * 0.5 + 0.5,
-                "p1": QPointF(spine_pts[0][0], spine_pts[0][1]),
-                "p2": QPointF(spine_pts[1][0], spine_pts[1][1]),
+                "z": (sz_list[0] + sz_list[1]) * 0.5 + 0.5,
+                "p1": QPointF(sx_list[0], sy_list[0]),
+                "p2": QPointF(sx_list[1], sy_list[1]),
                 "color": QColor(120, 140, 220, 38),
                 "width": 1.6,
             }
         )
 
-        max_energy = 1.0
-        if self.dict_res and self.dict_res.entries:
-            max_energy = max(e.total_energy for e in self.dict_res.entries) or 1.0
+        pts_per_ring: int = meta["pts_per_ring"]
+        ring_start: int = meta["ring_start"]
+        label_start: int = meta["label_start"]
+        label_texts: list[str] = meta["label_texts"]
+        head_start: int = meta["head_start"]
+        head_offsets: list[tuple[int, int]] = meta["head_offsets"]
+        prev_head_indices: list[int] = meta["prev_head_indices"]
+        layer_fracs: list[float] = meta["layer_fracs"]
+        layer_ring_colors: list[QColor] = meta["layer_ring_colors"]
+        layer_base_colors: list[QColor] = meta["layer_base_colors"]
 
         for li in range(n_layers):
-            frac = li / max(1, n_layers - 1)
-            y = -y_span * 0.5 + frac * y_span
-            radius = 0.88 + 0.16 * math.cos(frac * math.pi * 2.0)
+            r0 = ring_start + li * pts_per_ring
+            r1 = r0 + pts_per_ring
+            pts_2d = [QPointF(sx_list[k], sy_list[k]) for k in range(r0, r1)]
+            z_avg = sum(sz_list[r0:r1]) / pts_per_ring
+            draw_items.append(
+                {"kind": "ring", "z": z_avg + 0.08, "pts": pts_2d, "color": layer_ring_colors[li], "width": 1.25}
+            )
 
-            segs = 44
-            pts_2d = []
-            z_avg = 0.0
-            for si in range(segs + 1):
-                ang = (si / segs) * math.pi * 2.0
-                sx, sy, sz, _ = self._project(math.cos(ang) * radius, y, math.sin(ang) * radius, w, h, trig)
-                pts_2d.append(QPointF(sx, sy))
-                z_avg += sz
-            z_avg /= len(pts_2d)
+        for idx_l, label_txt in enumerate(label_texts):
+            lk = label_start + idx_l
+            draw_items.append(
+                {
+                    "kind": "layer_label",
+                    "z": sz_list[lk] + 0.2,
+                    "pos": QPointF(sx_list[lk], sy_list[lk]),
+                    "text": label_txt,
+                }
+            )
 
-            ring_col = _lerp_color(QColor(82, 128, 255, 62), QColor(56, 214, 196, 62), frac)
-            draw_items.append({"kind": "ring", "z": z_avg + 0.08, "pts": pts_2d, "color": ring_col, "width": 1.25})
+        erased_tint = QColor(255, 92, 118, 135)
+        head_scales = self.head_scales
+        selected_key = self.selected_key
+        hover_key = self.hover_key
+        pulse_phase = self.pulse_phase
+        is_generating = self.is_generating
 
-            stride = 1 if n_layers <= 16 else (2 if n_layers <= 28 else 4)
-            if li % stride == 0 or li == n_layers - 1:
-                lx, ly, lz, _ = self._project(-radius - 0.18, y, 0.0, w, h, trig)
-                label_txt = "Input" if li == 0 else ("Output" if li == n_layers - 1 else f"L{li + 1}")
-                draw_items.append({"kind": "layer_label", "z": lz + 0.2, "pos": QPointF(lx, ly), "text": label_txt})
-
-            n_h = layer_heads[li]
-            cur_ring_pts: list[tuple[float, float, float, float]] = []
+        for li in range(n_layers):
+            frac = layer_fracs[li]
+            base_col = layer_base_colors[li]
+            layer_name = layer_names[li]
+            h_offset, n_h = head_offsets[li]
             for hi in range(n_h):
-                ang = (hi / max(1, n_h)) * math.pi * 2.0 + li * 0.18
-                wx = math.cos(ang) * radius
-                wz = math.sin(ang) * radius
-                sx, sy, sz, sc = self._project(wx, y, wz, w, h, trig)
-                cur_ring_pts.append((sx, sy, sz, sc))
+                h_local = h_offset + hi
+                hk = head_start + h_local
+                sx = sx_list[hk]
+                sy = sy_list[hk]
+                sz = sz_list[hk]
+                sc = sc_list[hk]
 
                 entry = entry_map.get((li, hi))
-                scale_val = float(self.head_scales.get((li, hi), 1.0))
+                scale_val = float(head_scales.get((li, hi), 1.0))
                 heat = self._head_heat(li, hi, entry)
                 if is_demo:
-                    heat = max(0.0, 0.5 + 0.5 * math.sin(li * 0.7 + hi * 1.1 + self.pulse_phase * 0.4) - 0.4)
+                    heat = max(0.0, 0.5 + 0.5 * math.sin(li * 0.7 + hi * 1.1 + pulse_phase * 0.4) - 0.4)
 
                 e_frac = (entry.total_energy / max_energy) if entry is not None else 0.7
                 base_r = (0.048 + 0.036 * e_frac) * sc
                 if heat > 0.45:
-                    base_r *= 1.0 + 0.35 * heat + (0.08 * math.sin(self.pulse_phase + hi) if not is_demo else 0.0)
+                    base_r *= 1.0 + 0.35 * heat + (0.08 * math.sin(pulse_phase + hi) if not is_demo else 0.0)
                 if scale_val < 0.99:
                     base_r *= 0.62 + 0.38 * scale_val
                 base_r = max(4.5, min(26.0, base_r))
 
-                base_col = _lerp_color(QColor(118, 108, 255), QColor(56, 214, 196), frac)
                 if heat > 0.15:
                     orb_col = _lerp_color(base_col, _inferno_color(heat), min(1.0, heat * 1.15))
                 else:
                     orb_col = base_col
                 if scale_val < 0.99:
-                    orb_col = _lerp_color(QColor(255, 92, 118, 135), orb_col, scale_val * 0.5)
+                    orb_col = _lerp_color(erased_tint, orb_col, scale_val * 0.5)
 
                 key = ("head", li, hi)
-                short_words = ", ".join(w for w, _ in entry.axes[0].pos_words[:3]) if (entry and entry.axes) else ""
+                short_words = short_words_map.get((li, hi), "")
                 info = {
                     "kind": "head",
                     "key": key,
                     "layer_idx": li,
-                    "layer_name": layer_names[li],
+                    "layer_name": layer_name,
                     "total_layers": n_layers,
                     "head_idx": hi,
                     "entry": entry,
@@ -636,44 +1021,44 @@ class Embedding3DCanvas(QWidget):
                     "is_demo": is_demo,
                 }
 
-                if li > 0 and ring_positions:
-                    prev_ring = ring_positions[-1]
-                    pj = int((hi / max(1, n_h)) * len(prev_ring)) % len(prev_ring)
-                    px, py, pz, _ = prev_ring[pj]
-                    pulse = 0.5 + 0.5 * math.sin(self.pulse_phase * 1.3 - frac * 6.0 + hi)
-                    alpha = int(18 + (58 * heat) + (42 * pulse if self.is_generating else 0))
+                prev_local = prev_head_indices[h_local]
+                if prev_local >= 0:
+                    pk = head_start + prev_local
+                    pulse = 0.5 + 0.5 * math.sin(pulse_phase * 1.3 - frac * 6.0 + hi)
+                    alpha = int(18 + (58 * heat) + (42 * pulse if is_generating else 0))
                     if scale_val < 0.5:
                         alpha = int(alpha * 0.25)
                     tcol = QColor(255, 200, 110, min(190, alpha)) if heat > 0.45 else QColor(110, 160, 255, min(140, alpha))
                     draw_items.append(
                         {
                             "kind": "line",
-                            "z": (sz + pz) * 0.5 + 0.14,
-                            "p1": QPointF(px, py),
+                            "z": (sz + sz_list[pk]) * 0.5 + 0.14,
+                            "p1": QPointF(sx_list[pk], sy_list[pk]),
                             "p2": QPointF(sx, sy),
                             "color": tcol,
                             "width": 1.0 + 1.4 * heat,
                         }
                     )
 
+                is_sel = key == selected_key
+                is_hov = key == hover_key
+                pos_pt = QPointF(sx, sy)
                 draw_items.append(
                     {
                         "kind": "orb",
                         "z": sz,
-                        "pos": QPointF(sx, sy),
+                        "pos": pos_pt,
                         "r": base_r,
                         "color": orb_col,
                         "heat": heat,
                         "scale": scale_val,
-                        "selected": key == self.selected_key,
-                        "hovered": key == self.hover_key,
-                        "label": short_words if (key == self.selected_key or key == self.hover_key) else "",
+                        "selected": is_sel,
+                        "hovered": is_hov,
+                        "label": short_words if (is_sel or is_hov) else "",
                         "info": info,
                     }
                 )
-                hit_targets.append({"pos": QPointF(sx, sy), "r": max(11.0, base_r + 4.0), "z": sz, "info": info})
-
-            ring_positions.append(cur_ring_pts)
+                hit_targets.append({"pos": pos_pt, "r": max(11.0, base_r + 4.0), "z": sz, "info": info})
 
         return draw_items, hit_targets
 
@@ -747,50 +1132,52 @@ class Embedding3DCanvas(QWidget):
                 hit_targets.append({"pos": QPointF(sx, sy), "r": max(12.0, r + 5.0), "z": sz, "info": info})
             return draw_items, hit_targets
 
-        # Build coordinate list from Atlas (preferred) or legacy Galaxy fallback
-        nodes_to_draw: list[tuple[int, str, str, tuple[float, float, float], float, float]] = []
+        # Reuse cached contiguous float64 coordinates and static node metadata
         coords_arr: np.ndarray | None = None
+        is_nbr_mode = False
+        use_atlas = False
+        heat_list: list[float] = []
+        static_nodes: list[
+            tuple[int, str, str, tuple[Any, ...], str, tuple[float, float, float], float, QColor]
+        ] = []
+        base_infos: list[dict[str, Any]] = []
+        vis_nodes: list[dict[str, Any]] = []
+        nbr_indices_valid: list[int] = []
+
         if self.atlas is not None:
-            heat_arr = self.heatmap_values if (self.heatmap_values is not None and len(self.heatmap_values) == len(self.atlas.words)) else self.atlas.weight_energy
+            use_atlas = True
+            if self._atlas_cache_source is not self.atlas:
+                self._rebuild_atlas_cache()
+            heat_arr = (
+                self.heatmap_values
+                if (self.heatmap_values is not None and len(self.heatmap_values) == len(self.atlas.words))
+                else self.atlas.weight_energy
+            )
+            if self._heatmap_values_source is not heat_arr or self._heatmap_values_list is None:
+                self._heatmap_values_source = heat_arr
+                self._heatmap_values_list = np.asarray(heat_arr, dtype=np.float64).tolist()
+            heat_list = self._heatmap_values_list
+            static_nodes = self._atlas_static_nodes
+
             if self.view_mode == "neighborhood" and self.nbr_indices is not None and self.nbr_coords is not None:
-                valid_pos: list[int] = []
-                for pos_i, idx in enumerate(self.nbr_indices):
-                    if idx < len(self.atlas.words):
-                        xyz = self.nbr_coords[pos_i]
-                        valid_pos.append(pos_i)
-                        nodes_to_draw.append(
-                            (
-                                idx,
-                                self.atlas.words[idx],
-                                self.atlas.categories[idx],
-                                (float(xyz[0]), float(xyz[1]), float(xyz[2])),
-                                float(heat_arr[idx]),
-                                float(self.atlas.weight_energy[idx]),
-                            )
-                        )
-                if valid_pos:
-                    coords_arr = np.asarray(self.nbr_coords, dtype=np.float64)[valid_pos]
+                if self._nbr_cache_source != (self.atlas, self.nbr_indices, self.nbr_coords):
+                    self._rebuild_nbr_cache()
+                is_nbr_mode = True
+                nbr_indices_valid = self._nbr_valid_indices
+                coords_arr = self._nbr_coords_f64
+                base_infos = self._nbr_infos
+                vis_nodes = self._nbr_visible_nodes
             else:
-                n_words = len(self.atlas.words)
-                for idx in range(n_words):
-                    xyz = self.atlas.global_coords[idx]
-                    nodes_to_draw.append(
-                        (
-                            idx,
-                            self.atlas.words[idx],
-                            self.atlas.categories[idx],
-                            (float(xyz[0]), float(xyz[1]), float(xyz[2])),
-                            float(heat_arr[idx]),
-                            float(self.atlas.weight_energy[idx]),
-                        )
-                    )
-                if n_words > 0:
-                    coords_arr = np.asarray(self.atlas.global_coords[:n_words], dtype=np.float64)
+                coords_arr = self._atlas_coords_f64
+                base_infos = self._atlas_base_infos
+                vis_nodes = self._atlas_visible_nodes
         elif self.galaxy is not None:
-            for idx, st in enumerate(self.galaxy.stars):
-                nodes_to_draw.append((idx, st.word, st.category, st.pos, 0.35, 0.5))
-            if nodes_to_draw:
-                coords_arr = np.array([n[3] for n in nodes_to_draw], dtype=np.float64)
+            if self._galaxy_cache_source is not self.galaxy:
+                self._rebuild_galaxy_cache()
+            coords_arr = self._galaxy_coords_f64
+            static_nodes = self._galaxy_static_nodes
+            base_infos = self._galaxy_base_infos
+            vis_nodes = self._galaxy_visible_nodes
 
         # Subtle coordinate axis crosshair for spatial grounding in 3D
         origin = self._project(0.0, 0.0, 0.0, w, h, trig)
@@ -811,7 +1198,8 @@ class Embedding3DCanvas(QWidget):
                 }
             )
 
-        # Batch-project all node coordinates with NumPy
+        # Batch-project all cached node coordinates with NumPy
+        n_nodes = len(nbr_indices_valid) if is_nbr_mode else len(static_nodes)
         if coords_arr is not None and len(coords_arr) > 0:
             sx_arr, sy_arr, sz_arr, sc_arr = self._project_batch(coords_arr, w, h, trig)
             sx_list = sx_arr.tolist()
@@ -823,64 +1211,71 @@ class Embedding3DCanvas(QWidget):
 
         # In neighborhood mode, connect center query node to its hottest semantic neighbors
         center_proj: tuple[float, float, float] | None = None
-        if self.view_mode == "neighborhood" and nodes_to_draw:
+        if is_nbr_mode and n_nodes > 0:
             center_proj = (sx_list[0], sy_list[0], sz_list[0])
 
         word_proj_map: dict[str, tuple[float, float, float]] = {}
+        has_erased = bool(self.erased_words)
+        has_snippets = bool(self.snippets)
+        has_resolving = bool(self.resolving_keys)
+        snippets = self.snippets
+        resolving_keys = self.resolving_keys
+        selected_key = self.selected_key
+        hover_key = self.hover_key
+        show_billboards = self.show_billboards
+        billboard_scale = self.billboard_scale
+        pulse_phase = self.pulse_phase
+        near_z_cutoff = self.distance * 0.78
+        erased_col = QColor(255, 86, 112, 130)
+        exact_col = QColor(255, 246, 174)
+        self._visible_word_nodes = vis_nodes if n_nodes > 0 else []
 
-        for rank_i, (atlas_idx, word, cat, pos3, heat, w_energy) in enumerate(nodes_to_draw):
+        for rank_i in range(n_nodes):
+            node_idx = nbr_indices_valid[rank_i] if is_nbr_mode else rank_i
+            _atlas_idx, word, wl, key, _cat, _pos3, _w_energy, browse_col = static_nodes[node_idx]
+            heat = heat_list[node_idx] if use_atlas else 0.35
+
             sx = sx_list[rank_i]
             sy = sy_list[rank_i]
             sz = sz_list[rank_i]
             sc = sc_list[rank_i]
-            wl = word.lower()
             word_proj_map[wl] = (sx, sy, sz)
 
             is_exact = bool(q_active and wl == q_active) or bool(q_typed and q_typed in wl)
-            erased = self._is_word_erased(word)
-            key = ("word", wl)
-            is_sel = key == self.selected_key
-            is_hov = key == self.hover_key
-            is_resolving = wl in self.resolving_keys
-            snip = self.snippets.get(wl)  # (tier, QPixmap, PIL) or None
+            erased = self._is_word_erased(word) if has_erased else False
+            is_sel = key == selected_key
+            is_hov = key == hover_key
+            is_resolving = (wl in resolving_keys) if has_resolving else False
+            snip = snippets.get(wl) if has_snippets else None  # (tier, QPixmap, PIL) or None
 
-            # Color: Inferno heatmap when searching, category color when browsing
+            # Color: Inferno heatmap when searching, precomputed category color when browsing
             if erased:
-                col = QColor(255, 86, 112, 130)
+                col = erased_col
             elif is_exact:
-                col = QColor(255, 246, 174)
+                col = exact_col
             elif has_heatmap:
                 col = _inferno_color(heat)
             else:
-                cat_c = CAT_COLORS.get(cat, CAT_COLORS["other"])
-                # Gently brighten high-weight-energy concepts
-                col = _lerp_color(cat_c, QColor(255, 244, 195), max(0.0, (w_energy - 0.55) * 0.65))
+                col = browse_col
 
-            info = {
-                "kind": "word",
-                "key": key,
-                "atlas_idx": atlas_idx,
-                "word": word,
-                "category": cat,
-                "heat": heat,
-                "weight_energy": w_energy,
-                "pos3": pos3,
-                "erased": erased,
-                "snippet_tier": snip[0] if snip else None,
-                "snippet_pil": snip[2] if snip else None,
-                "is_demo": False,
-            }
+            info = base_infos[rank_i]
+            info["heat"] = heat
+            info["erased"] = erased
+            if snip is not None:
+                info["snippet_tier"] = snip[0]
+                info["snippet_pil"] = snip[2]
+            elif info["snippet_tier"] is not None:
+                info["snippet_tier"] = None
+                info["snippet_pil"] = None
 
-            self._visible_word_nodes.append(
-                {
-                    "word": word,
-                    "sx": sx,
-                    "sy": sy,
-                    "sz": sz,
-                    "heat": heat,
-                    "selected": is_sel,
-                }
-            )
+            vnode = vis_nodes[rank_i]
+            vnode["sx"] = sx
+            vnode["sy"] = sy
+            vnode["sz"] = sz
+            vnode["heat"] = heat
+            vnode["selected"] = is_sel
+
+            pos_pt = QPointF(sx, sy)
 
             # Soft radial filaments in neighborhood mode for the hottest 14 neighbors
             if center_proj is not None and 0 < rank_i <= 14:
@@ -890,19 +1285,17 @@ class Embedding3DCanvas(QWidget):
                         "kind": "line",
                         "z": (sz + center_proj[2]) * 0.5 + 0.12,
                         "p1": QPointF(center_proj[0], center_proj[1]),
-                        "p2": QPointF(sx, sy),
+                        "p2": pos_pt,
                         "color": QColor(255, 198, 108, min(145, a_f)),
                         "width": 0.9 + 1.1 * heat,
                     }
                 )
 
             # Should this node render as a resolved 3D image-snippet billboard?
-            use_billboard = self.show_billboards and (snip is not None)
-            if use_billboard:
-                assert snip is not None
+            if show_billboards and (snip is not None):
                 tier, pix, _ = snip
                 # Perspective-scaled card size boosted for hot/selected/hovered cards
-                base_card = (0.145 + 0.085 * heat) * sc * self.billboard_scale
+                base_card = (0.145 + 0.085 * heat) * sc * billboard_scale
                 if is_sel or is_hov:
                     base_card *= 1.38
                 elif is_exact:
@@ -913,7 +1306,7 @@ class Embedding3DCanvas(QWidget):
                     {
                         "kind": "billboard",
                         "z": sz,
-                        "pos": QPointF(sx, sy),
+                        "pos": pos_pt,
                         "size": card_sz,
                         "pixmap": pix,
                         "tier": tier,
@@ -926,14 +1319,14 @@ class Embedding3DCanvas(QWidget):
                         "info": info,
                     }
                 )
-                hit_targets.append({"pos": QPointF(sx, sy), "r": max(16.0, card_sz * 0.56), "z": sz, "info": info})
+                hit_targets.append({"pos": pos_pt, "r": max(16.0, card_sz * 0.56), "z": sz, "info": info})
             else:
                 # Glowing heatmap star / orb
                 base_r = (0.019 + 0.022 * heat) * sc
                 if is_exact:
                     base_r *= 1.5
                 elif is_resolving:
-                    base_r *= 1.25 + 0.2 * math.sin(self.pulse_phase * 2.2)
+                    base_r *= 1.25 + 0.2 * math.sin(pulse_phase * 2.2)
                 r = max(3.2, min(16.0, base_r))
                 show_lbl = (
                     is_exact
@@ -942,13 +1335,13 @@ class Embedding3DCanvas(QWidget):
                     or is_hov
                     or is_resolving
                     or (has_heatmap and heat > 0.68)
-                    or sz < self.distance * 0.78
+                    or sz < near_z_cutoff
                 )
                 draw_items.append(
                     {
                         "kind": "star",
                         "z": sz,
-                        "pos": QPointF(sx, sy),
+                        "pos": pos_pt,
                         "r": r,
                         "color": col,
                         "highlight": is_exact or (has_heatmap and heat > 0.72),
@@ -961,7 +1354,7 @@ class Embedding3DCanvas(QWidget):
                         "info": info,
                     }
                 )
-                hit_targets.append({"pos": QPointF(sx, sy), "r": max(10.0, r + 5.0), "z": sz, "info": info})
+                hit_targets.append({"pos": pos_pt, "r": max(10.0, r + 5.0), "z": sz, "info": info})
 
         # Draw active 3D Space Probe (interpolated point between words!)
         if self.probe_info is not None:
@@ -1085,6 +1478,36 @@ class Embedding3DCanvas(QWidget):
             self._halo_cache[key] = pix
         return pix
 
+    def _get_orb_pixmap(self, color: QColor) -> QPixmap:
+        key = (color.red() & 0xF0, color.green() & 0xF0, color.blue() & 0xF0)
+        pix = self._orb_cache.get(key)
+        if pix is None:
+            size = 64
+            half = size * 0.5
+            pix = QPixmap(size, size)
+            pix.fill(Qt.GlobalColor.transparent)
+            op = QPainter(pix)
+            op.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            base_c = QColor(key[0], key[1], key[2])
+            core_grad = QRadialGradient(QPointF(half - half * 0.3, half - half * 0.35), half * 1.25)
+            hi_c = _lerp_color(base_c, QColor(255, 255, 255), 0.65)
+            hi_c.setAlpha(245)
+            mid_c = QColor(base_c)
+            mid_c.setAlpha(225)
+            dk_c = _lerp_color(base_c, QColor(10, 12, 24), 0.55)
+            dk_c.setAlpha(210)
+            core_grad.setColorAt(0.0, hi_c)
+            core_grad.setColorAt(0.45, mid_c)
+            core_grad.setColorAt(1.0, dk_c)
+            op.setPen(Qt.PenStyle.NoPen)
+            op.setBrush(QBrush(core_grad))
+            op.drawEllipse(QPointF(half, half), half - 0.5, half - 0.5)
+            op.end()
+            if len(self._orb_cache) >= 256:
+                self._orb_cache.clear()
+            self._orb_cache[key] = pix
+        return pix
+
     def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1121,6 +1544,7 @@ class Embedding3DCanvas(QWidget):
         fm = QFontMetrics(self._label_font)
         deferred_labels: list[tuple[QPointF, float, str, bool, float, str]] = []
         halo_src = QRectF(0.0, 0.0, 48.0, 48.0)
+        orb_src = QRectF(0.0, 0.0, 64.0, 64.0)
 
         for it in items:
             kind = it["kind"]
@@ -1221,18 +1645,14 @@ class Embedding3DCanvas(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
 
                 if kind == "orb":
-                    core_grad = QRadialGradient(QPointF(pos.x() - r * 0.3, pos.y() - r * 0.35), r * 1.25)
-                    hi_c = _lerp_color(base_c, QColor(255, 255, 255), 0.65)
-                    hi_c.setAlpha(int(245 * depth_fade))
-                    mid_c = QColor(base_c)
-                    mid_c.setAlpha(int(225 * depth_fade))
-                    dk_c = _lerp_color(base_c, QColor(10, 12, 24), 0.55)
-                    dk_c.setAlpha(int(210 * depth_fade))
-                    core_grad.setColorAt(0.0, hi_c)
-                    core_grad.setColorAt(0.45, mid_c)
-                    core_grad.setColorAt(1.0, dk_c)
-                    p.setBrush(QBrush(core_grad))
-                    p.drawEllipse(pos, r, r)
+                    orb_pix = self._get_orb_pixmap(base_c)
+                    p.setOpacity(depth_fade)
+                    p.drawPixmap(
+                        QRectF(pos.x() - r, pos.y() - r, r * 2.0, r * 2.0),
+                        orb_pix,
+                        orb_src,
+                    )
+                    p.setOpacity(1.0)
                 else:
                     sc_c = QColor(base_c)
                     sc_c.setAlpha(int((248 if (selected or hovered or it.get("highlight")) else 192) * depth_fade))
