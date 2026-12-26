@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 from PySide6.QtWidgets import QApplication
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -20,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from native_runtime import backend as backend_mod
+from native_runtime import wan_vae as wan_vae_mod
 from native_runtime.sampler import sample_flow_streaming
 from native_runtime.tiny_cpu_decode import TieredTinyCPUDecoder
 from tabs.image_tab import ImageGenTab
@@ -407,3 +410,227 @@ def test_sample_flow_streaming_xt_passes_noisy_x_at_512px_and_larger() -> None:
     )
     assert len(preview_xt_small) == 2
     assert all(stage == "xt" for _, stage in preview_xt_small)
+
+
+@pytest.mark.parametrize(
+    ("preview_decoder", "with_tae"),
+    [
+        ("latent_rgb", True),
+        ("taesd", False),
+        ("", False),
+    ],
+)
+def test_run_native_stream_latent_rgb_and_no_tae_fallback_use_submit_gpu_uint8(
+    monkeypatch: pytest.MonkeyPatch, preview_decoder: str, with_tae: bool
+) -> None:
+    """latent_rgb and no-TAE fallback must route through submit_gpu_uint8 without calling latent_to_rgb_pils."""
+    monkeypatch.delenv("MAGIC_MIRROR_CPU_DECODE", raising=False)
+    assert not hasattr(backend_mod, "latent_to_rgb_pils")
+
+    facade = _make_stub_facade(with_tae=with_tae, with_vae=True, cpu_default=False)
+    torch.manual_seed(7)
+    fixed_lat = torch.randn((1, 16, 1, 32, 32), dtype=torch.float32)
+    expected_rgb = wan_vae_mod.latent_to_rgb_uint8_gpu(fixed_lat, 512, 512, max_preview_side=256).numpy()
+
+    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
+        kwargs["emit_preview"](fixed_lat, 0, "noise", 512, 512)
+        assert kwargs["emit_crisp_stage"] is not None
+        kwargs["emit_crisp_stage"](fixed_lat, 1, "stage", 512, 512)
+        return fixed_lat
+
+    gpu_submissions: list[tuple[torch.Tensor, dict[str, Any]]] = []
+    pil_submissions: list[tuple[list[Image.Image], dict[str, Any]]] = []
+    orig_submit_gpu = backend_mod._AsyncFramePresenter.submit_gpu_uint8
+    orig_submit_pils = backend_mod._AsyncFramePresenter.submit_pils
+
+    def _spy_submit_gpu(self: Any, u8_gpu: torch.Tensor, ev_meta: dict[str, Any]) -> None:
+        gpu_submissions.append((u8_gpu, dict(ev_meta)))
+        orig_submit_gpu(self, u8_gpu, ev_meta)
+
+    def _spy_submit_pils(self: Any, pils: list[Image.Image], ev_meta: dict[str, Any]) -> None:
+        pil_submissions.append((pils, dict(ev_meta)))
+        orig_submit_pils(self, pils, ev_meta)
+
+    events: list[dict[str, Any]] = []
+    req = _make_native_req(preview_decoder, crisp_stages=True)
+    with (
+        patch.object(backend_mod, "sample_flow_streaming", side_effect=_fake_sampler),
+        patch.object(
+            wan_vae_mod,
+            "latent_to_rgb_pils",
+            side_effect=AssertionError("latent_to_rgb_pils must not be called in run_native_stream"),
+        ),
+        patch.object(backend_mod._AsyncFramePresenter, "submit_gpu_uint8", _spy_submit_gpu),
+        patch.object(backend_mod._AsyncFramePresenter, "submit_pils", _spy_submit_pils),
+    ):
+        backend_mod.run_native_stream(
+            facade=facade,  # type: ignore[arg-type]
+            caps={},
+            req=req,
+            prompts=["sunset"],
+            labels=["Seed 1"],
+            seeds=[1],
+            width=512,
+            height=512,
+            input_pil=None,
+            mask_pil=None,
+            cancel_event=threading.Event(),
+            emit=events.append,
+        )
+
+    assert len(pil_submissions) == 0
+    assert len(gpu_submissions) == 2
+    for u8_gpu, ev_meta in gpu_submissions:
+        assert isinstance(u8_gpu, torch.Tensor)
+        assert u8_gpu.dtype == torch.uint8
+        assert u8_gpu.is_contiguous()
+        assert u8_gpu.shape == (1, 256, 256, 3)
+        assert ev_meta["decoder"] == "latent_rgb"
+
+    assert len(events) == 2
+    for ev in events:
+        assert ev["decoder"] == "latent_rgb"
+        assert len(ev["pil_images"]) == 1
+        np.testing.assert_array_equal(np.asarray(ev["pil_images"][0]), expected_rgb[0])
+
+
+def test_run_native_stream_latent_rgb_cuda_non_blocking_async_presenter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CUDA latent_rgb previews must use pinned non_blocking=True copy and CUDA Event sync off the sampling thread."""
+    monkeypatch.delenv("MAGIC_MIRROR_CPU_DECODE", raising=False)
+
+    class _FakeDevice:
+        def __init__(self, dev_type: str) -> None:
+            self.type = dev_type
+
+    class _FakeCudaTensor:
+        def __init__(self, data: torch.Tensor) -> None:
+            self._data = data.contiguous()
+            self.device = _FakeDevice("cuda")
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def cpu(self) -> torch.Tensor:
+            raise AssertionError("Synchronous .cpu() called on CUDA latent_rgb preview tensor!")
+
+        def numpy(self) -> np.ndarray:
+            raise AssertionError("Synchronous .numpy() called on CUDA latent_rgb preview tensor!")
+
+    orig_torch_empty = torch.empty
+
+    class _FakePinnedBuffer(torch.Tensor):
+        @staticmethod
+        def __new__(cls, shape: tuple[int, ...]) -> "_FakePinnedBuffer":
+            obj = orig_torch_empty(shape, dtype=torch.uint8).as_subclass(cls)
+            obj.copy_calls = []  # type: ignore[attr-defined]
+            return obj
+
+        def copy_(self, src: Any, non_blocking: bool = False) -> "_FakePinnedBuffer":  # type: ignore[override]
+            self.copy_calls.append(non_blocking)  # type: ignore[attr-defined]
+            if isinstance(src, _FakeCudaTensor):
+                super().copy_(src._data, non_blocking=False)
+            else:
+                super().copy_(src, non_blocking=non_blocking)
+            return self
+
+    event_log: list[tuple[str, int]] = []
+
+    class _FakeCudaEvent:
+        def record(self) -> None:
+            event_log.append(("record", threading.get_ident()))
+
+        def synchronize(self) -> None:
+            event_log.append(("synchronize", threading.get_ident()))
+
+    created_bufs: list[_FakePinnedBuffer] = []
+
+    def _fake_empty(shape: tuple[int, ...], *, dtype: Any = None, pin_memory: bool = False) -> _FakePinnedBuffer:
+        assert dtype == torch.uint8
+        assert pin_memory is True
+        buf = _FakePinnedBuffer(shape)
+        created_bufs.append(buf)
+        return buf
+
+    class _TinyDiT(torch.nn.Module):
+        def forward(self, x: torch.Tensor, t: torch.Tensor, cond: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
+            return x * 0.05
+
+    facade = _make_stub_facade(with_tae=False, with_vae=True, cpu_default=False)
+    facade.dit = _TinyDiT()
+    req = _make_native_req("latent_rgb", crisp_stages=True)
+    req.steps = 3
+    req.half_step_cfg = True
+
+    orig_u8 = backend_mod.latent_to_rgb_uint8_gpu
+
+    def _fake_latent_u8(*args: Any, **kwargs: Any) -> _FakeCudaTensor:
+        return _FakeCudaTensor(orig_u8(*args, **kwargs))
+
+    emitted: list[dict[str, Any]] = []
+    emit_tids: list[int] = []
+
+    def _emit(ev: dict[str, Any]) -> None:
+        emit_tids.append(threading.get_ident())
+        emitted.append(ev)
+
+    sampling_tid = threading.get_ident()
+    with (
+        patch.object(backend_mod, "latent_to_rgb_uint8_gpu", side_effect=_fake_latent_u8),
+        patch.object(backend_mod.torch, "empty", side_effect=_fake_empty),
+        patch.object(backend_mod.torch.cuda, "Event", side_effect=_FakeCudaEvent),
+    ):
+        pils, steps_done = backend_mod.run_native_stream(
+            facade=facade,  # type: ignore[arg-type]
+            caps={},
+            req=req,
+            prompts=["sunset"],
+            labels=["Seed 1"],
+            seeds=[11],
+            width=512,
+            height=512,
+            input_pil=None,
+            mask_pil=None,
+            cancel_event=threading.Event(),
+            emit=_emit,
+        )
+
+    assert steps_done == 3
+    assert len(pils) == 1
+    assert len(emitted) >= 3  # noise + intermediate steps / half-steps
+
+    # All emit() calls ran off the sampling thread
+    assert all(tid != sampling_tid for tid in emit_tids)
+
+    # All CUDA D2H copies used pinned buffers with non_blocking=True
+    assert len(created_bufs) > 0
+    assert all(all(nb is True for nb in buf.copy_calls) for buf in created_bufs)
+
+    # CUDA events were recorded on the sampling thread and synchronized on the presenter thread
+    record_tids = [tid for kind, tid in event_log if kind == "record"]
+    sync_tids = [tid for kind, tid in event_log if kind == "synchronize"]
+    assert len(record_tids) == len(emitted)
+    assert len(sync_tids) == len(emitted)
+    assert all(tid == sampling_tid for tid in record_tids)
+    assert all(tid != sampling_tid for tid in sync_tids)
+
+    expected_keys = {
+        "type",
+        "run_id",
+        "step",
+        "total_steps",
+        "stage",
+        "decoder",
+        "elapsed_ms",
+        "step_ms",
+        "is_video",
+        "pil_images",
+    }
+    for ev in emitted:
+        assert set(ev.keys()) == expected_keys
+        assert ev["type"] == "step"
+        assert ev["decoder"] == "latent_rgb"
+        assert ev["is_video"] is False
+        assert len(ev["pil_images"]) == 1
+        assert isinstance(ev["pil_images"][0], Image.Image)
+        assert ev["pil_images"][0].size == (256, 256)
