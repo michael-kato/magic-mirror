@@ -97,6 +97,23 @@ class MirrorWorker(QObject):
         finally:
             self.busy_done.emit()
 
+    @Slot(float)
+    def compress_model_for_cpu(self, sparsity: float = 0.0) -> None:
+        try:
+            self.snippet_cancel.set()
+            self.active_atlas = None
+            st = self.engine.compress_loaded_for_cpu(
+                sparsity=float(sparsity),
+                quantize_int8=True,
+                emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
+            )
+            self.guard.set_execution_device("cpu")
+            self.model_loaded.emit(st)
+        except Exception as exc:
+            self._emit_error(RecoveryOperation.LOAD_MODEL, exc)
+        finally:
+            self.busy_done.emit()
+
     @Slot(str, object)
     def generate(self, target_tab: str, kw: dict[str, Any]) -> None:
         try:
@@ -217,7 +234,7 @@ class MirrorWorker(QObject):
         if getattr(pipe, "is_builtin", False):
             raise RuntimeError(
                 f"{feature} inspects local PyTorch checkpoint weights and is not available for the "
-                "Built-in NanoFlow CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
+                "Built-in CPU stub. Load a local model or download one via '⬇ Get Models'."
             )
         adapter = adapt_pipeline(pipe)
         if not adapter.capabilities().supports_weight_inspection:
