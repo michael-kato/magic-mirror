@@ -454,6 +454,7 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.carve_axis_requested.connect(self._on_carve_axis)
         self.viewer_tab.shrink_head_requested.connect(self._on_shrink_head)
         self.viewer_tab.restore_head_requested.connect(self._on_restore_head)
+        self.viewer_tab.sculpt_heads_requested.connect(self._on_sculpt_heads_batch)
         self.viewer_tab.dampen_settings_changed.connect(self._on_dampen_settings_changed)
         self.viewer_tab.auto_shrink_requested.connect(self._on_auto_shrink_hot_regions)
         self.viewer_tab.reset_regions_requested.connect(self._on_reset_regions)
@@ -1613,6 +1614,15 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             return
         self.engine.sculptor.set_head_scale(li, hi, 1.0)
+        self._sync_sculpt_across_tabs()
+        if getattr(self.engine, "pipe", None) is not None:
+            self._start_attach_sculptor()
+
+    def _on_sculpt_heads_batch(self, updates: list[tuple[int, int, float]]) -> None:
+        if self._busy or not updates:
+            return
+        for li, hi, scale in updates:
+            self.engine.sculptor.set_head_scale(int(li), int(hi), float(scale))
         self._sync_sculpt_across_tabs()
         if getattr(self.engine, "pipe", None) is not None:
             self._start_attach_sculptor()

@@ -66,6 +66,7 @@ class ModelViewerTab(BaseWorkspaceTab):
     carve_axis_requested = Signal(int, int, str, object)
     shrink_head_requested = Signal(int, int, float)
     restore_head_requested = Signal(int, int)
+    sculpt_heads_requested = Signal(object)
     dampen_settings_changed = Signal(str, bool)
     auto_shrink_requested = Signal(object, float, float)
     reset_regions_requested = Signal()
@@ -593,7 +594,7 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.xray_scroll.setWidgetResizable(True)
         self.xray_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.xray_heatmap = XRayHeatmapWidget()
-        self.xray_heatmap.cell_sculpted.connect(self._on_heatmap_cell_sculpted)
+        self.xray_heatmap.cells_sculpted.connect(self._on_heatmap_cells_sculpted)
         self.xray_scroll.setWidget(self.xray_heatmap)
 
         self.xray_view_stack.addWidget(self.xray_empty_overlay)
@@ -1642,6 +1643,11 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.restore_head_requested.emit(layer_idx, head_idx)
         else:
             self.shrink_head_requested.emit(layer_idx, head_idx, scale)
+
+    def _on_heatmap_cells_sculpted(self, updates: list[tuple[int, int, float]]) -> None:
+        if self._busy or not updates:
+            return
+        self.sculpt_heads_requested.emit(list(updates))
 
     def _on_dampen_settings_changed(self) -> None:
         if self._busy:

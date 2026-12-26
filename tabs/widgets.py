@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QResizeEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QLabel,
     QPushButton,
@@ -137,6 +138,7 @@ class XRayHeatmapWidget(QWidget):
     """
 
     cell_sculpted = Signal(int, int, float)  # (layer_idx, head_idx, scale)
+    cells_sculpted = Signal(object)  # list[tuple[int, int, float]]
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -146,6 +148,7 @@ class XRayHeatmapWidget(QWidget):
         self._hover_cell: tuple[int, int] | None = None
         self._drag_button: Qt.MouseButton | None = None
         self._last_painted_cell: tuple[int, int] | None = None
+        self._pending_stroke: dict[tuple[int, int], float] = {}
 
         self._left_margin = 92
         self._top_margin = 22
@@ -162,6 +165,8 @@ class XRayHeatmapWidget(QWidget):
         xray_result: ConceptXRayResult | None,
         head_scales: dict[tuple[int, int], float],
     ) -> None:
+        if xray_result is not self.xray_result:
+            self._reset_drag_state()
         self.xray_result = xray_result
         self.head_scales = head_scales
         if xray_result is not None:
@@ -204,6 +209,18 @@ class XRayHeatmapWidget(QWidget):
             return (li, hi)
         return None
 
+    def _reset_drag_state(self) -> None:
+        self._drag_button = None
+        self._last_painted_cell = None
+        self._pending_stroke.clear()
+        self.update()
+
+    def _effective_scale(self, li: int, hi: int) -> float:
+        key = (li, hi)
+        if key in self._pending_stroke:
+            return float(self._pending_stroke[key])
+        return float(self.head_scales.get(key, 1.0))
+
     def _apply_brush_at(self, pos: QPointF, button: Qt.MouseButton) -> None:
         hit = self._hit_test(pos)
         if hit is None or hit == self._last_painted_cell:
@@ -211,13 +228,14 @@ class XRayHeatmapWidget(QWidget):
         self._last_painted_cell = hit
         li, hi = hit
         target = self.brush_scale if button == Qt.MouseButton.LeftButton else 1.0
-        self.cell_sculpted.emit(li, hi, target)
+        self._pending_stroke[(li, hi)] = target
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             self._drag_button = event.button()
             self._last_painted_cell = None
+            self._pending_stroke.clear()
             self._apply_brush_at(event.position(), event.button())
         super().mousePressEvent(event)
 
@@ -229,14 +247,17 @@ class XRayHeatmapWidget(QWidget):
             self.update()
 
         if self._drag_button is not None:
-            self._apply_brush_at(pos, self._drag_button)
+            if bool(event.buttons() & self._drag_button):
+                self._apply_brush_at(pos, self._drag_button)
+            else:
+                self._reset_drag_state()
 
         if hit is not None and self.xray_result is not None:
             li, hi = hit
             lname = self.xray_result.layer_names[li]
             score = float(self.xray_result.scores_norm[li, hi])
             raw = float(self.xray_result.scores_raw[li, hi])
-            scale = float(self.head_scales.get((li, hi), 1.0))
+            scale = self._effective_scale(li, hi)
             tip = (
                 f"<b>{lname}</b> · Head H{hi}<br>"
                 f"Concept Score: <b>{score:.2f}</b> (raw {raw:.2f})<br>"
@@ -248,14 +269,36 @@ class XRayHeatmapWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        self._drag_button = None
-        self._last_painted_cell = None
+        if self._drag_button is not None and event.button() == self._drag_button:
+            batch = [(li, hi, scale) for (li, hi), scale in self._pending_stroke.items()]
+            self._drag_button = None
+            self._last_painted_cell = None
+            self._pending_stroke.clear()
+            self.update()
+            if batch:
+                self.cells_sculpted.emit(batch)
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event: Any) -> None:
         self._hover_cell = None
-        self.update()
+        if self._drag_button is not None and not bool(QApplication.mouseButtons() & self._drag_button):
+            self._reset_drag_state()
+        else:
+            self.update()
         super().leaveEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.EnabledChange and not self.isEnabled():
+            self._reset_drag_state()
+        super().changeEvent(event)
+
+    def focusOutEvent(self, event: Any) -> None:
+        self._reset_drag_state()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event: Any) -> None:
+        self._reset_drag_state()
+        super().hideEvent(event)
 
     def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
@@ -323,7 +366,7 @@ class XRayHeatmapWidget(QWidget):
                 )
                 p.fillRect(rect, QColor(int(r), int(g), int(b)))
 
-                scale = float(self.head_scales.get((li, hi), 1.0))
+                scale = self._effective_scale(li, hi)
                 if scale < 0.999:
                     dim_alpha = int(85 + 125 * (1.0 - scale))
                     p.fillRect(rect, QColor(8, 10, 16, min(225, dim_alpha)))
