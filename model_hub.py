@@ -240,6 +240,102 @@ class DownloadCancelledError(Exception):
     """Raised when the user cancels an active model download."""
 
 
+class InsufficientDiskSpaceError(RuntimeError):
+    """Raised when the destination volume lacks enough free space for a download."""
+
+
+DISK_SPACE_SAFETY_BUFFER_BYTES: int = 512 * 1024 * 1024  # 512 MiB safety buffer
+_SIZE_LABEL_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b", flags=re.IGNORECASE)
+_SIZE_UNIT_MULT: dict[str, int] = {
+    "B": 1,
+    "KB": 1024,
+    "MB": 1024**2,
+    "GB": 1024**3,
+    "TB": 1024**4,
+}
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format a byte count into a human-readable string (e.g. '2.5 GB', '512 MB')."""
+    val = max(0, int(num_bytes))
+    if val >= 1024**3:
+        return f"{val / (1024**3):.2f} GB"
+    if val >= 1024**2:
+        return f"{val / (1024**2):.0f} MB"
+    if val >= 1024:
+        return f"{val / 1024:.0f} KB"
+    return f"{val} B"
+
+
+def parse_size_label_bytes(size_label: str) -> int:
+    """Parse an approximate size label such as '~2.5 GB' into bytes (0 if unknown)."""
+    m = _SIZE_LABEL_RE.search(str(size_label or ""))
+    if not m:
+        return 0
+    amount = float(m.group(1))
+    unit = m.group(2).upper()
+    return int(round(amount * _SIZE_UNIT_MULT.get(unit, 1)))
+
+
+def _existing_ancestor(path: Path) -> Path:
+    cur = Path(path).expanduser()
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    return cur
+
+
+def check_disk_space(
+    dest_dir: Path,
+    required_bytes: int,
+    *,
+    safety_buffer_bytes: int = DISK_SPACE_SAFETY_BUFFER_BYTES,
+) -> tuple[bool, int, int]:
+    """
+    Check whether ``dest_dir``'s volume has at least ``required_bytes + safety_buffer_bytes`` free.
+
+    Returns ``(has_enough, free_bytes, needed_bytes)``.
+    """
+    probe_dir = _existing_ancestor(dest_dir)
+    usage = shutil.disk_usage(probe_dir)
+    free_bytes = int(usage.free)
+    needed_bytes = max(0, int(required_bytes)) + max(0, int(safety_buffer_bytes))
+    return (free_bytes >= needed_bytes, free_bytes, needed_bytes)
+
+
+def assert_disk_space(
+    dest_dir: Path,
+    required_bytes: int,
+    *,
+    safety_buffer_bytes: int = DISK_SPACE_SAFETY_BUFFER_BYTES,
+) -> None:
+    """Raise ``InsufficientDiskSpaceError`` if free disk space is below ``required_bytes + buffer``."""
+    ok, free_bytes, needed_bytes = check_disk_space(
+        dest_dir,
+        required_bytes,
+        safety_buffer_bytes=safety_buffer_bytes,
+    )
+    if not ok:
+        raise InsufficientDiskSpaceError(
+            f"Not enough free disk space in {dest_dir}: need at least {format_bytes(needed_bytes)} "
+            f"(including safety buffer), only {format_bytes(free_bytes)} available."
+        )
+
+
+def resolve_curated_entry_path(entry: dict[str, Any], dest_root: Path) -> Path:
+    """Return the expected local folder or file path for a curated catalog entry under ``dest_root``."""
+    root = Path(dest_root).expanduser()
+    subdir = str(entry.get("dest_subdir") or "").strip()
+    dest_dir = root / subdir if subdir else root
+    if entry.get("kind") == "hf_repo":
+        folder_name = sanitize_filename(
+            str(entry.get("folder_name") or str(entry.get("id") or "").split("/")[-1]),
+            fallback="hf_model",
+        )
+        return dest_dir / folder_name
+    filename = sanitize_filename(str(entry.get("filename") or "model.safetensors"))
+    return dest_dir / filename
+
+
 @dataclass(frozen=True)
 class DownloadTarget:
     """Normalized download target resolved from user input (URL or repo ID)."""
@@ -467,6 +563,7 @@ def download_file_url(
     dest_dir: Path,
     *,
     filename: str = "",
+    overwrite: bool = False,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     timeout_s: float = 30.0,
@@ -477,6 +574,12 @@ def download_file_url(
     Writes atomically via a ``.part`` temporary file and removes it if cancelled or failed.
     """
     dest_dir = Path(dest_dir).expanduser()
+    if filename:
+        pre_path = dest_dir / sanitize_filename(filename)
+        if pre_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"Destination file already exists: {pre_path}. Pass overwrite=True to replace it."
+            )
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     headers = {
@@ -505,6 +608,10 @@ def download_file_url(
             cd_name = _filename_from_content_disposition(resp.headers.get("Content-Disposition"))
             chosen_name = sanitize_filename(filename or cd_name or urlparse(resp.url).path.rsplit("/", 1)[-1])
             final_path = dest_dir / chosen_name
+            if final_path.exists() and not overwrite:
+                raise FileExistsError(
+                    f"Destination file already exists: {final_path}. Pass overwrite=True to replace it."
+                )
             part_path = dest_dir / f".{chosen_name}.part"
 
             total_bytes = 0
@@ -512,6 +619,8 @@ def download_file_url(
                 total_bytes = int(resp.headers.get("Content-Length") or 0)
             except ValueError:
                 total_bytes = 0
+
+            assert_disk_space(dest_dir, total_bytes)
 
             downloaded = 0
             t0 = time.monotonic()
@@ -545,6 +654,10 @@ def download_file_url(
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("Download cancelled by user.")
 
+        if final_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"Destination file already exists: {final_path}. Pass overwrite=True to replace it."
+            )
         os.replace(part_path, final_path)
         part_path = None
         if progress_cb:
@@ -565,6 +678,7 @@ def download_hf_repo(
     *,
     folder_name: str = "",
     allow_patterns: list[str] | None = None,
+    overwrite: bool = False,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> Path:
@@ -577,6 +691,10 @@ def download_hf_repo(
     dest_dir = Path(dest_dir).expanduser()
     clean_folder = sanitize_filename(folder_name or repo_id.split("/", 1)[-1], fallback="hf_model")
     target_dir = dest_dir / clean_folder
+    if target_dir.exists() and not overwrite:
+        raise FileExistsError(
+            f"Destination folder already exists: {target_dir}. Pass overwrite=True to replace it."
+        )
     tmp_dir = dest_dir / f".{clean_folder}.downloading"
 
     prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
@@ -644,6 +762,7 @@ def download_hf_repo(
                 selected.append((rf, int(getattr(s, "size", 0) or 0)))
 
         total_bytes = sum(sz for _, sz in selected)
+        assert_disk_space(dest_dir, total_bytes)
         downloaded_total = 0
 
         if tmp_dir.exists():
@@ -687,12 +806,17 @@ def download_hf_repo(
                 file_url,
                 out_file.parent,
                 filename=out_file.name,
+                overwrite=True,
                 cancel_event=cancel_event,
                 progress_cb=_on_file_progress,
             )
             downloaded_total += saved.stat().st_size if saved.is_file() else 0
 
         if target_dir.exists():
+            if not overwrite:
+                raise FileExistsError(
+                    f"Destination folder already exists: {target_dir}. Pass overwrite=True to replace it."
+                )
             shutil.rmtree(target_dir, ignore_errors=True)
         os.replace(tmp_dir, target_dir)
         if progress_cb:
@@ -718,6 +842,7 @@ def execute_download(
     dest_dir: Path,
     *,
     allow_patterns: list[str] | None = None,
+    overwrite: bool = False,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> Path:
@@ -728,6 +853,7 @@ def execute_download(
             dest_dir,
             folder_name=target.suggested_name,
             allow_patterns=allow_patterns,
+            overwrite=overwrite,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
         )
@@ -736,6 +862,7 @@ def execute_download(
             target.source,
             dest_dir,
             filename=target.suggested_name,
+            overwrite=overwrite,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
         )
