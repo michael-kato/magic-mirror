@@ -372,6 +372,13 @@ class PictureTile(QFrame):
         self.style().unpolish(self)
         self.style().polish(self)
 
+    def set_header(self, title: str, subtitle: str = "") -> None:
+        caption = f"{title} · {subtitle}" if subtitle else str(title)
+        if caption == self._caption:
+            return
+        self._caption = caption
+        self.update()
+
     def set_pixmap(
         self,
         pix: QPixmap | None,
