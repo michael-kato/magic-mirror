@@ -493,3 +493,273 @@ def test_tiled_int8_weight_cache_reuse_bit_exact_and_cleanup() -> None:
     fp32_u8 = fp32_tae.decode_image_u8(z_multi, normalized=True)
     assert fp32_u8.shape == (1, 192, 160, 3)
 
+
+def _reference_unpruned_decode_video(model: TAEW21Decoder, z_5d: torch.Tensor) -> torch.Tensor:
+    """Independent baseline unpruned NCHW single-pass reference matching pre-streaming TAEW21Decoder."""
+    from native_runtime.taew21 import MemBlock, TGrow
+
+    b, c, t_lat, h, w = z_5d.shape
+    x = z_5d.permute(0, 2, 1, 3, 4).reshape(b * t_lat, c, h, w).contiguous()
+    cur_t = t_lat
+    with torch.inference_mode():
+        for layer in model.decoder:
+            if isinstance(layer, MemBlock):
+                ch, hh, ww = x.shape[1], x.shape[2], x.shape[3]
+                x_bt = x.view(b, cur_t, ch, hh, ww)
+                past = torch.cat([torch.zeros_like(x_bt[:, :1]), x_bt[:, :-1]], dim=1).reshape_as(x)
+                x = layer(x, past)
+            elif isinstance(layer, TGrow):
+                ch, hh, ww = x.shape[1], x.shape[2], x.shape[3]
+                y = layer.conv(x)
+                cur_t *= layer.stride
+                x = y.view(b, cur_t, ch, hh, ww).reshape(b * cur_t, ch, hh, ww)
+            else:
+                x = layer(x)
+        out = x.view(b, cur_t, 3, x.shape[-2], x.shape[-1])
+        out = out[:, 3:] if cur_t > 3 else out[:, -1:]
+        return out.clamp_(0.0, 1.0)
+
+
+@pytest.mark.parametrize("t_lat", [2, 4, 7])
+def test_streaming_video_decode_numerical_parity(t_lat: int) -> None:
+    """Untiled streaming decode (chunk_t_lat=1 and 2) matches unpruned single-pass FP32 within < 1e-5."""
+    torch.manual_seed(100 + t_lat)
+    base_tae = TAEW21Decoder(latent_channels=16).eval()
+    z = torch.randn(1, 16, t_lat, 8, 8, dtype=torch.float32)
+
+    ref = _reference_unpruned_decode_video(base_tae, z)
+    assert ref.shape == (1, 4 * t_lat - 3, 3, 64, 64)
+
+    # Full-sequence pruned decode_video (NCHW) matches unpruned reference
+    pruned_nchw = base_tae.decode_video(z)
+    assert (pruned_nchw - ref).abs().max().item() < 1e-5
+
+    # Untiled FP32 TinyCPUTAEDecoder (channels_last) streaming with chunk_t_lat=1 and chunk_t_lat=2
+    for chunk_t in (1, 2):
+        tae_fp32 = TinyCPUTAEDecoder(
+            TAEW21Decoder(latent_channels=16).eval(),
+            quantize_int8=False,
+            tile_latent=0,
+            chunk_t_lat=chunk_t,
+            compute_dtype=torch.float32,
+        )
+        tae_fp32.model.load_state_dict(base_tae.state_dict(), strict=True)
+        tae_fp32.model.to(memory_format=torch.channels_last)
+        with torch.inference_mode():
+            streamed = tae_fp32._decode_video_tiled_f32(z)
+        assert streamed.shape == ref.shape
+        assert (streamed - ref).abs().max().item() < 1e-5
+
+    # Untiled INT8 TinyCPUTAEDecoder streaming matches FP32 reference within < 1.5 mean abs px
+    tae_int8 = TinyCPUTAEDecoder(
+        TAEW21Decoder(latent_channels=16).eval(),
+        quantize_int8=False,
+        tile_latent=0,
+        chunk_t_lat=1,
+        compute_dtype=torch.float32,
+    )
+    tae_int8.model.load_state_dict(base_tae.state_dict(), strict=True)
+    tae_int8 = TinyCPUTAEDecoder(
+        tae_int8.model,
+        quantize_int8=True,
+        tile_latent=0,
+        chunk_t_lat=1,
+        compute_dtype=torch.float32,
+    )
+    pils = tae_int8.decode_video_pils(z, normalized=True)
+    assert len(pils) == 1
+    assert len(pils[0]) == 4 * t_lat - 3
+    got_u8 = np.stack([np.asarray(im, dtype=np.uint8) for im in pils[0]], axis=0)
+    ref_u8 = ref[0].mul(255.0).round().to(torch.uint8).permute(0, 2, 3, 1).numpy()
+    mean_abs_px = float(np.mean(np.abs(got_u8.astype(np.float32) - ref_u8.astype(np.float32))))
+    assert mean_abs_px < 1.5
+
+    # Invalid mem_states length raises ValueError
+    with pytest.raises(ValueError, match="Expected 9 MemBlock carry states"):
+        base_tae.decode_video_chunk(z[:, :, :1], mem_states=[None, None])
+
+
+def test_tiled_video_decode_visual_parity_and_batch_support() -> None:
+    """Overlap-feathered tiled video decode matches untiled FP32 reference within < 2.0 mean abs px."""
+    torch.manual_seed(2026)
+    base_tae = TAEW21Decoder(latent_channels=16).eval()
+    z = torch.randn(1, 16, 3, 24, 20, dtype=torch.float32)
+
+    ref = _reference_unpruned_decode_video(base_tae, z)
+    ref_u8 = ref.mul(255.0).round().to(torch.uint8).permute(0, 1, 3, 4, 2).numpy()
+    assert ref_u8.shape == (1, 9, 192, 160, 3)
+
+    tae_copy = TAEW21Decoder(latent_channels=16).eval()
+    tae_copy.load_state_dict(base_tae.state_dict(), strict=True)
+    tiled_tae = TinyCPUTAEDecoder(
+        tae_copy,
+        quantize_int8=True,
+        tile_latent=12,
+        overlap_latent=4,
+        chunk_t_lat=1,
+        compute_dtype=torch.float32,
+    )
+    vids = tiled_tae.decode_video_pils(z, normalized=True)
+    assert len(vids) == 1
+    assert len(vids[0]) == 9
+    assert vids[0][0].size == (160, 192)
+
+    got_u8 = np.stack([np.asarray(im, dtype=np.uint8) for im in vids[0]], axis=0)[None, ...]
+    assert got_u8.shape == (1, 9, 192, 160, 3)
+    mean_abs_px = float(np.mean(np.abs(got_u8.astype(np.float32) - ref_u8.astype(np.float32))))
+    assert mean_abs_px < 2.0
+
+    # Verify T_lat == 1 continues routing to decode_image_pils
+    with patch.object(tiled_tae, "decode_image_pils", wraps=tiled_tae.decode_image_pils) as spy_img:
+        vids_t1 = tiled_tae.decode_video_pils(z[:, :, :1], normalized=True)
+    assert spy_img.call_count == 1
+    assert len(vids_t1) == 1 and len(vids_t1[0]) == 1
+
+    # Verify B=2 batch parity for streaming chunk decode
+    z_b2 = torch.randn(2, 16, 2, 8, 8, dtype=torch.float32)
+    ref_b2 = _reference_unpruned_decode_video(base_tae, z_b2)
+    fp32_b2 = TinyCPUTAEDecoder(
+        TAEW21Decoder(latent_channels=16).eval(),
+        quantize_int8=False,
+        tile_latent=0,
+        chunk_t_lat=1,
+        compute_dtype=torch.float32,
+    )
+    fp32_b2.model.load_state_dict(base_tae.state_dict(), strict=True)
+    fp32_b2.model.to(memory_format=torch.channels_last)
+    with torch.inference_mode():
+        got_b2 = fp32_b2._decode_video_tiled_f32(z_b2)
+    assert got_b2.shape == (2, 5, 3, 64, 64)
+    assert (got_b2 - ref_b2).abs().max().item() < 1e-5
+
+
+def test_video_decode_int8_cache_hygiene_and_exception_cleanup() -> None:
+    """Multi-tile, multi-chunk video decode dequantizes each Int8Conv2d once and cleans up on error."""
+    torch.manual_seed(303)
+    base_tae = TAEW21Decoder(latent_channels=16).eval()
+    tiled_tae = TinyCPUTAEDecoder(
+        base_tae,
+        quantize_int8=True,
+        tile_latent=12,
+        overlap_latent=4,
+        chunk_t_lat=1,
+        compute_dtype=torch.float32,
+    )
+    assert tiled_tae.quantized_layers == 31
+    resident_before = tiled_tae.resident_bytes()
+    state_keys_before = set(tiled_tae.model.state_dict().keys())
+
+    # 24x20 with tile=12, overlap=4 -> 6 spatial tiles; T_lat=3 with chunk_t_lat=1 -> 18 chunk calls
+    z_vid = torch.randn(1, 16, 3, 24, 20, dtype=torch.float32)
+
+    int8_cls = type(tiled_tae._int8_layers[0])
+    orig_dequant = int8_cls._dequantize_weight
+    call_counts: dict[int, int] = {}
+
+    def _counting_dequant(self: Any) -> torch.Tensor:
+        call_counts[id(self)] = call_counts.get(id(self), 0) + 1
+        return orig_dequant(self)
+
+    with patch.object(int8_cls, "_dequantize_weight", _counting_dequant):
+        vids = tiled_tae.decode_video_pils(z_vid, normalized=True)
+
+    assert len(vids[0]) == 9
+    assert len(call_counts) == 31
+    assert all(count == 1 for count in call_counts.values())
+    assert all(layer._cached_weight is None for layer in tiled_tae._int8_layers)
+    assert tiled_tae.resident_bytes() == resident_before
+    assert set(tiled_tae.model.state_dict().keys()) == state_keys_before
+
+    # Simulated exception mid-video clears all cached weights via finally
+    chunks_seen = 0
+    orig_chunk = tiled_tae.model.decode_video_chunk
+
+    def _failing_chunk(*args: Any, **kwargs: Any) -> Any:
+        nonlocal chunks_seen
+        chunks_seen += 1
+        assert all(layer._cached_weight is not None for layer in tiled_tae._int8_layers)
+        if chunks_seen == 3:
+            raise RuntimeError("simulated mid-video cancellation")
+        return orig_chunk(*args, **kwargs)
+
+    with patch.object(tiled_tae.model, "decode_video_chunk", side_effect=_failing_chunk):
+        with pytest.raises(RuntimeError, match="simulated mid-video cancellation"):
+            tiled_tae.decode_video_pils(z_vid, normalized=True)
+
+    assert chunks_seen == 3
+    assert all(layer._cached_weight is None for layer in tiled_tae._int8_layers)
+    assert tiled_tae.resident_bytes() == resident_before
+    assert set(tiled_tae.model.state_dict().keys()) == state_keys_before
+
+
+def test_video_decode_channels_last_layout_and_stage4_warmup_pruning() -> None:
+    """Verify channels_last reaches all 35 Conv2d ops on CPU and Stage 4 prunes 3 warmup frames."""
+    torch.manual_seed(404)
+    base_tae = TAEW21Decoder(latent_channels=16).eval()
+    tiled_tae = TinyCPUTAEDecoder(
+        base_tae,
+        quantize_int8=True,
+        tile_latent=0,
+        chunk_t_lat=1,
+        compute_dtype=torch.float32,
+    )
+    int8_cls = type(tiled_tae._int8_layers[0])
+
+    # Register hooks on every nn.Conv2d and Int8Conv2d inside tiled_tae.model
+    observed_layouts: dict[str, list[bool]] = {}
+    stage4_batch_sizes: list[int] = []
+    handles = []
+
+    for name, mod in tiled_tae.model.named_modules():
+        if isinstance(mod, (torch.nn.Conv2d, int8_cls)):
+            observed_layouts[name] = []
+
+            def _make_hook(mod_name: str) -> Any:
+                def _hook(_m: Any, inputs: tuple[torch.Tensor, ...]) -> None:
+                    inp = inputs[0]
+                    is_cl = inp.is_contiguous(memory_format=torch.channels_last) and not inp.is_contiguous()
+                    observed_layouts[mod_name].append(is_cl)
+                    if mod_name == "decoder.20":
+                        stage4_batch_sizes.append(int(inp.shape[0]))
+
+                return _hook
+
+            handles.append(mod.register_forward_pre_hook(_make_hook(name)))
+
+    try:
+        z_vid = torch.randn(1, 16, 3, 8, 8, dtype=torch.float32)
+        vids = tiled_tae.decode_video_pils(z_vid, normalized=True)
+    finally:
+        for h in handles:
+            h.remove()
+
+    assert len(vids[0]) == 9
+    # All 35 Conv2d/Int8Conv2d modules were invoked and received channels_last activations
+    assert len(observed_layouts) == 35
+    for name, flags in observed_layouts.items():
+        assert len(flags) > 0, f"Conv module {name} was never called"
+        assert all(flags), f"Conv module {name} received non-channels_last input: {flags}"
+
+    # Stage 4 warmup pruning: chunk 0 (t0=0, chunk_t_lat=1) runs decoder[20] on 1 frame (not 4),
+    # chunks 1 and 2 run decoder[20] on 4 frames each.
+    assert stage4_batch_sizes == [1, 4, 4]
+
+    # Contiguous NCHW TAEW21Decoder keeps NCHW activations (no unnecessary channels_last copies)
+    nchw_tae = TAEW21Decoder(latent_channels=16).eval()
+    nchw_flags: list[bool] = []
+    nchw_stage4_b: list[int] = []
+    h1 = nchw_tae.decoder[1].register_forward_pre_hook(
+        lambda _m, inp: nchw_flags.append(inp[0].is_contiguous() and not inp[0].is_contiguous(memory_format=torch.channels_last))
+    )
+    h2 = nchw_tae.decoder[20].register_forward_pre_hook(lambda _m, inp: nchw_stage4_b.append(int(inp[0].shape[0])))
+    try:
+        out_nchw = nchw_tae.decode_video(torch.randn(1, 16, 2, 8, 8, dtype=torch.float32))
+    finally:
+        h1.remove()
+        h2.remove()
+    assert out_nchw.shape == (1, 5, 3, 64, 64)
+    assert nchw_flags == [True]
+    # Full decode_video with T_lat=2 prunes 3 warmup frames -> 5 frames enter decoder[20] (not 8)
+    assert nchw_stage4_b == [5]
+
+

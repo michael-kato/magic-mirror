@@ -186,6 +186,7 @@ class TinyCPUTAEDecoder:
         quantize_int8: bool = True,
         tile_latent: int = 32,
         overlap_latent: int = 4,
+        chunk_t_lat: int = 1,
         compute_dtype: Any = None,
     ) -> None:
         import torch
@@ -194,6 +195,7 @@ class TinyCPUTAEDecoder:
         self.compute_dtype = compute_dtype if compute_dtype is not None else _pick_cpu_compute_dtype(torch)
         self.tile_latent = max(0, int(tile_latent))
         self.overlap_latent = max(0, int(overlap_latent))
+        self.chunk_t_lat = max(1, int(chunk_t_lat))
         if self.tile_latent > 0 and self.overlap_latent >= self.tile_latent:
             self.overlap_latent = max(0, self.tile_latent // 4)
 
@@ -247,6 +249,41 @@ class TinyCPUTAEDecoder:
             z = (z - self._mean) / self._std
         return z
 
+    def _tile_starts(self, dim: int) -> list[int]:
+        tile = self.tile_latent
+        if tile <= 0 or dim <= tile:
+            return [0]
+        stride = max(1, tile - self.overlap_latent)
+        starts = list(range(0, max(1, dim - tile + 1), stride))
+        if starts[-1] + tile < dim:
+            starts.append(dim - tile)
+        return starts
+
+    def _iter_spatial_tiles(self, h: int, w: int) -> Iterator[tuple[int, int, int, int, int, int, int, int, Any]]:
+        """Yield (y0, y1, x0, x1, oy0, oy1, ox0, ox1, mask_4d) for overlap-feathered spatial tiling."""
+        torch = self._torch
+        tile = self.tile_latent
+        ov = self.overlap_latent
+        scale = self.spatial_scale
+        y_starts = self._tile_starts(h)
+        x_starts = self._tile_starts(w)
+
+        for yi, y0 in enumerate(y_starts):
+            y1 = min(h, y0 + tile)
+            oy0, oy1 = y0 * scale, y1 * scale
+            pad_top = ov * scale if yi > 0 else 0
+            pad_bot = ov * scale if yi < len(y_starts) - 1 else 0
+            wy = _make_tile_feather_1d(oy1 - oy0, pad_top, pad_bot)
+
+            for xi, x0 in enumerate(x_starts):
+                x1 = min(w, x0 + tile)
+                ox0, ox1 = x0 * scale, x1 * scale
+                pad_left = ov * scale if xi > 0 else 0
+                pad_right = ov * scale if xi < len(x_starts) - 1 else 0
+                wx = _make_tile_feather_1d(ox1 - ox0, pad_left, pad_right)
+                mask = torch.from_numpy((wy[:, None] * wx[None, :])[None, None, :, :])
+                yield y0, y1, x0, x1, oy0, oy1, ox0, ox1, mask
+
     def _decode_2d_tiled_f32(self, z_f32: Any) -> Any:
         """Decode (B, 16, H, W) CPU float32 -> (B, 3, 8H, 8W) CPU float32 in [0, 1] with bounded RAM."""
         torch = self._torch
@@ -259,46 +296,78 @@ class TinyCPUTAEDecoder:
             z_in = z_f32.to(dtype=self.compute_dtype).contiguous(memory_format=torch.channels_last)
             return self.model.decode_2d(z_in).float()
 
-        tile = self.tile_latent
-        ov = self.overlap_latent
-        stride = max(1, tile - ov)
-
-        def _tile_starts(dim: int) -> list[int]:
-            if dim <= tile:
-                return [0]
-            starts = list(range(0, max(1, dim - tile + 1), stride))
-            if starts[-1] + tile < dim:
-                starts.append(dim - tile)
-            return starts
-
-        y_starts = _tile_starts(h)
-        x_starts = _tile_starts(w)
-
         accum = torch.zeros((b, 3, out_h, out_w), dtype=torch.float32)
         weight = torch.zeros((1, 1, out_h, out_w), dtype=torch.float32)
 
         with self._cached_dequantized_weights():
-            for yi, y0 in enumerate(y_starts):
-                y1 = min(h, y0 + tile)
-                oy0, oy1 = y0 * scale, y1 * scale
-                pad_top = ov * scale if yi > 0 else 0
-                pad_bot = ov * scale if yi < len(y_starts) - 1 else 0
-                wy = _make_tile_feather_1d(oy1 - oy0, pad_top, pad_bot)
+            for y0, y1, x0, x1, oy0, oy1, ox0, ox1, mask in self._iter_spatial_tiles(h, w):
+                patch = z_f32[:, :, y0:y1, x0:x1].to(dtype=self.compute_dtype).contiguous(
+                    memory_format=torch.channels_last
+                )
+                dec_patch = self.model.decode_2d(patch).float()  # (B, 3, ph, pw)
+                accum[:, :, oy0:oy1, ox0:ox1] += dec_patch * mask
+                weight[:, :, oy0:oy1, ox0:ox1] += mask
 
-                for xi, x0 in enumerate(x_starts):
-                    x1 = min(w, x0 + tile)
-                    ox0, ox1 = x0 * scale, x1 * scale
-                    pad_left = ov * scale if xi > 0 else 0
-                    pad_right = ov * scale if xi < len(x_starts) - 1 else 0
-                    wx = _make_tile_feather_1d(ox1 - ox0, pad_left, pad_right)
+        return (accum / weight.clamp_min(1e-6)).clamp_(0.0, 1.0)
 
-                    patch = z_f32[:, :, y0:y1, x0:x1].to(dtype=self.compute_dtype).contiguous(
-                        memory_format=torch.channels_last
+    def _decode_video_tiled_f32(self, z_5d_f32: Any, *, chunk_t_lat: int | None = None) -> Any:
+        """
+        Decode (B, 16, T_lat, H, W) CPU float32 -> (B, 4*T_lat - 3, 3, 8H, 8W) CPU float32 in [0, 1]
+        streaming across spatial tiles (outer loop) and causal temporal chunks (inner loop) with
+        cached INT8 weights and channels_last activations.
+        """
+        torch = self._torch
+        b, _, t_lat, h, w = z_5d_f32.shape
+        if t_lat == 1:
+            return self._decode_2d_tiled_f32(z_5d_f32[:, :, 0]).unsqueeze(1)
+
+        scale = self.spatial_scale
+        out_h, out_w = h * scale, w * scale
+        t_out = 4 * t_lat - 3
+        t_chunk = max(1, int(chunk_t_lat if chunk_t_lat is not None else self.chunk_t_lat))
+        use_spatial_tiling = self.tile_latent > 0 and (h > self.tile_latent or w > self.tile_latent)
+
+        if not use_spatial_tiling:
+            out = torch.empty((b, t_out, 3, out_h, out_w), dtype=torch.float32)
+            with self._cached_dequantized_weights():
+                mem_states: list[Any] | None = None
+                out_cursor = 0
+                for t0 in range(0, t_lat, t_chunk):
+                    t1 = min(t_lat, t0 + t_chunk)
+                    chunk_in = z_5d_f32[:, :, t0:t1].to(dtype=self.compute_dtype)
+                    dec_chunk, mem_states = self.model.decode_video_chunk(
+                        chunk_in,
+                        mem_states=mem_states,
+                        trim_warmup=(t0 == 0),
                     )
-                    dec_patch = self.model.decode_2d(patch).float()  # (B, 3, ph, pw)
-                    mask = torch.from_numpy((wy[:, None] * wx[None, :])[None, None, :, :])
-                    accum[:, :, oy0:oy1, ox0:ox1] += dec_patch * mask
-                    weight[:, :, oy0:oy1, ox0:ox1] += mask
+                    dec_f32 = dec_chunk.float()
+                    chunk_out_t = dec_f32.shape[1]
+                    out[:, out_cursor : out_cursor + chunk_out_t] = dec_f32
+                    out_cursor += chunk_out_t
+            return out.clamp_(0.0, 1.0)
+
+        accum = torch.zeros((b, t_out, 3, out_h, out_w), dtype=torch.float32)
+        weight = torch.zeros((1, 1, 1, out_h, out_w), dtype=torch.float32)
+
+        with self._cached_dequantized_weights():
+            for y0, y1, x0, x1, oy0, oy1, ox0, ox1, mask_4d in self._iter_spatial_tiles(h, w):
+                mask_5d = mask_4d.unsqueeze(1)  # (1, 1, 1, ph, pw)
+                mem_states = None
+                out_cursor = 0
+                for t0 in range(0, t_lat, t_chunk):
+                    t1 = min(t_lat, t0 + t_chunk)
+                    patch = z_5d_f32[:, :, t0:t1, y0:y1, x0:x1].to(dtype=self.compute_dtype)
+                    dec_chunk, mem_states = self.model.decode_video_chunk(
+                        patch,
+                        mem_states=mem_states,
+                        trim_warmup=(t0 == 0),
+                    )
+                    dec_f32 = dec_chunk.float()
+                    chunk_out_t = dec_f32.shape[1]
+                    accum[:, out_cursor : out_cursor + chunk_out_t, :, oy0:oy1, ox0:ox1] += dec_f32 * mask_5d
+                    out_cursor += chunk_out_t
+                mem_states = None
+                weight[:, :, :, oy0:oy1, ox0:ox1] += mask_5d
 
         return (accum / weight.clamp_min(1e-6)).clamp_(0.0, 1.0)
 
@@ -364,7 +433,7 @@ class TinyCPUTAEDecoder:
             if z.shape[2] == 1:
                 pils = self.decode_image_pils(z[:, :, 0], width=width, height=height, normalized=True)
                 return [[im] for im in pils]
-            rgb = self.model.decode_video(z.to(dtype=self.compute_dtype)).float()  # (B, T_out, 3, 8H, 8W)
+            rgb = self._decode_video_tiled_f32(z)  # (B, T_out, 3, 8H, 8W)
             arr = (
                 rgb.mul_(255.0)
                 .round_()
