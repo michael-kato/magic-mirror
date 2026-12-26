@@ -37,7 +37,7 @@ SHORTCUTS_ROWS: list[tuple[str, str]] = [
     ("Ctrl + D", "A/B Compare vs Original (Image tab)"),
     ("Ctrl + S", "Save active tab output (Image PNG, Video MP4, Comic page, or Negative LoRA)"),
     ("Ctrl + Z", "Undo last erased concept (when focus is outside text inputs)"),
-    ("Alt + 1 .. 6", "Image presets — Draft, Survey 3×3, Balanced, Detail, Tiny CPU 64px, Micro CPU 128px (Image tab)"),
+    ("Alt + 1 .. 6", "Image presets — Draft, Survey 3×3, Balanced, Detail, CPU Fast 256px, CPU Crisp 512px (Image tab)"),
     ("3D Drag / Right-Drag / Wheel", "Orbit / Pan / Zoom in Model Viewer 3D"),
     ("3D Shift + Click", "Drop a 3D Space Probe between words to blend & preview"),
     ("F1", "Open Help, Model Guide & Shortcuts"),

@@ -97,7 +97,7 @@ class SculptTab(BaseWorkspaceTab):
         self.spin_rank.setRange(2, 32)
         self.spin_rank.setValue(8)
 
-        self.btn_add = QPushButton("Add & Apply Rule")
+        self.btn_add = QPushButton("Add && Apply Rule")
         self.btn_add.setObjectName("EraseBtn")
         self.btn_add.setAccessibleName("Add and apply suppression rule")
         self.btn_add.clicked.connect(self._on_add_rule)

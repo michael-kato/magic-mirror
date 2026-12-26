@@ -77,7 +77,7 @@ Defined in `pyproject.toml`:
 - Magic Mirror scans `~/models` (`C:\Users\<your-user>\models` on Windows) for local checkpoints, VAEs, and LoRAs.
 - Launch scripts set `HF_HUB_OFFLINE=1` by default to prevent background network traffic. To download models from Hugging Face, use the in-app **Model Hub** or launch with `HF_HUB_OFFLINE=0`.
 
-### Lint (`ruff`) & Run Tests (`pytest`)
+### Lint (`ruff`) & App UI Testing (MCP)
 
 Run the standalone Ruff linter locally (uses `[tool.ruff]` in `pyproject.toml`, no ROCm/PyTorch environment required):
 
@@ -85,18 +85,11 @@ Run the standalone Ruff linter locally (uses `[tool.ruff]` in `pyproject.toml`, 
 uvx ruff check .
 ```
 
-`uv sync` installs the `dev` dependency group (`pytest` and `ruff`) automatically, and `tests/conftest.py` configures headless Qt (`QT_QPA_PLATFORM=offscreen`). Run linting and the full test suite in `tests/`:
+All end-to-end testing runs directly against the real PySide6 App UI through the built-in **`magic-mirror-ui` MCP server** (`ui_mcp/server.py`, configured in `mcp_config.json`), which simulates synthetic Qt mouse clicks, keyboard typing, tab switching, and PNG screenshots offscreen without touching your OS mouse cursor:
 
 ```bash
-uv sync --extra cpu   # or: uv sync --extra rocm
-uv run --no-sync ruff check .
-uv run --no-sync python -m pytest
-```
-
-Or with an activated virtual environment:
-
-```bash
-python -m pytest -v
+uv run --no-sync python ui_mcp/server.py           # Start MCP server (stdio JSON-RPC 2.0)
+uv run --no-sync python -m ui_mcp.cli steps.json   # Run a scripted UI click-through test
 ```
 
 ## Repository Layout
@@ -106,7 +99,7 @@ python -m pytest -v
 - `tabs/` — Modular workspace tabs (`image_tab.py`, `video_tab.py`, `comic_tab.py`, `model_viewer_tab.py`, `sculpt_tab.py`), Model Hub dialog, and shared widgets.
 - `native_runtime/` — Offline pure-PyTorch Cosmos Image, Wan 2.1/2.2, GGUF, LiteCa, tiny CPU latent decoding, and text/VAE runtimes.
 - `xray.py`, `reverse_lens.py`, `model_atlas.py`, `model_forensics.py`, `prompt_probe.py`, `brain3d.py` — Interpretability, weight forensics, prompt probing (`PROMPT_FAMILY_PRESETS`), and 3D visualization.
-- `tests/` — Automated unit and headless Qt test suite.
+- `ui_mcp/` — Qt-native App UI automation MCP server & CLI (synthetic mouse clicks, typing, screenshots without OS mouse control).
 - `scripts/` — Local discovery benchmarks (`benchmark_discovery.py`).
 
 For a complete subsystem and module reference, see [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md).

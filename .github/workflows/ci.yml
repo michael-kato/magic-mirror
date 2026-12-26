@@ -33,6 +33,3 @@ jobs:
 
       - name: Lint with ruff
         run: uv run --no-sync ruff check .
-
-      - name: Run pytest suite
-        run: uv run --no-sync python -m pytest

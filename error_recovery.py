@@ -155,13 +155,35 @@ def map_exception_to_recovery(
             operation=op,
         )
 
+    # 1.5) Unsupported / external-runtime-only checkpoint format
+    if (
+        "optional external fallback backend" in lower
+        or "magic_mirror_ext_backend" in lower
+        or "unsupported checkpoint" in lower
+    ):
+        return RecoveryInfo(
+            title="Checkpoint format not natively supported",
+            guidance=(
+                "This checkpoint uses a custom quantized/external format. Choose a native Cosmos/Anima, "
+                "SDXL/SD 1.5, Wan 2.2 Video, or Built-in CPU model — or set MAGIC_MIRROR_EXT_BACKEND."
+            ),
+            category="unsupported_checkpoint",
+            retry_label="Open Image Tab",
+            help_tab=HELP_TAB_CHEAT_SHEET,
+            details=sanitized_details,
+            operation=op,
+        )
+
     # 2) No model loaded
     if (
-        "load a model first" in lower
-        or "load an image or video model first" in lower
-        or "load a native cosmos" in lower
-        or "no model loaded" in lower
-        or "pipe is none" in lower
+        op != RecoveryOperation.LOAD_MODEL
+        and (
+            "load a model first" in lower
+            or "load an image or video model first" in lower
+            or "load a native cosmos" in lower
+            or "no model loaded" in lower
+            or "pipe is none" in lower
+        )
     ):
         return RecoveryInfo(
             title="No model loaded yet",
