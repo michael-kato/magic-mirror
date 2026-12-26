@@ -7,7 +7,7 @@ import math
 import re
 
 @dataclass
-class NanoPromptConditioning:
+class CPUPromptConditioning:
     """Structured prompt conditioning vector and parsed scene semantics."""
 
     text: str
@@ -126,7 +126,7 @@ def _rotate_hue_rgb(
     return (min(1.0, max(0.0, nr)), min(1.0, max(0.0, ng)), min(1.0, max(0.0, nb)))
 
 
-class NanoPromptEncoder:
+class CPUPromptEncoder:
     """Zero-dependency semantic + hashed-vector prompt encoder."""
 
     embed_dim: int = 64
@@ -140,7 +140,7 @@ class NanoPromptEncoder:
         mood_override: str | None = None,
         prompt_strength: float = 1.0,
         detail_strength: float | None = None,
-    ) -> NanoPromptConditioning:
+    ) -> CPUPromptConditioning:
         clean_text = (prompt or "").strip()
         tokens = re.findall(r"[a-z0-9]+", clean_text.lower())
         token_set = set(tokens)
@@ -374,7 +374,7 @@ class NanoPromptEncoder:
         else:
             detail_val = 0.40 if not is_negative else 0.05
 
-        return NanoPromptConditioning(
+        return CPUPromptConditioning(
             text=clean_text,
             embedding=tuple(vec),
             archetype=archetype,

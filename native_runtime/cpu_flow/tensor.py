@@ -8,14 +8,14 @@ from typing import Any
 
 from PIL import Image, ImageMath
 
-from ..tiny_cpu_decode import (
+from ..cpu_decode import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
     _randn_f32_array,
 )
 
 
-class NanoTensor:
+class CPUTensor:
     """Compact float32 N-D tensor backed by stdlib `array('f')` (zero NumPy/Torch)."""
 
     __slots__ = ("shape", "data")
@@ -36,21 +36,21 @@ class NanoTensor:
         return total
 
     @classmethod
-    def zeros(cls, shape: tuple[int, ...]) -> NanoTensor:
+    def zeros(cls, shape: tuple[int, ...]) -> CPUTensor:
         total = 1
         for dim in shape:
             total *= int(dim)
         return cls(shape, array.array("f", [0.0]) * total)
 
     @classmethod
-    def randn(cls, shape: tuple[int, ...], seed: int = 0) -> NanoTensor:
+    def randn(cls, shape: tuple[int, ...], seed: int = 0) -> CPUTensor:
         total = 1
         for dim in shape:
             total *= int(dim)
         return cls(shape, _randn_f32_array(total, seed=seed))
 
-    def clone(self) -> NanoTensor:
-        return NanoTensor(self.shape, array.array("f", self.data))
+    def clone(self) -> CPUTensor:
+        return CPUTensor(self.shape, array.array("f", self.data))
 
 
 _HAS_IMAGEMATH_LAMBDA_EVAL = hasattr(ImageMath, "lambda_eval")
@@ -62,7 +62,7 @@ def _eval_image_math(
     **kwargs: Any,
 ) -> Image.Image:
     """Evaluate a Pillow float32 ImageMath expression across Pillow >=10.0.0."""
-    pkg = sys.modules.get("native_runtime.nano_flow")
+    pkg = sys.modules.get("native_runtime.cpu_flow")
     use_lambda = getattr(pkg, "_HAS_IMAGEMATH_LAMBDA_EVAL", _HAS_IMAGEMATH_LAMBDA_EVAL) if pkg is not None else _HAS_IMAGEMATH_LAMBDA_EVAL
     if use_lambda:
         result = ImageMath.lambda_eval(fn, **kwargs)
@@ -71,8 +71,8 @@ def _eval_image_math(
     return result  # type: ignore[return-value]
 
 
-def _tensor_to_f_planes(tensor: NanoTensor) -> list[Image.Image]:
-    """Convert a (1, C, H, W) float32 NanoTensor into C Pillow 'F'-mode plane images."""
+def _tensor_to_f_planes(tensor: CPUTensor) -> list[Image.Image]:
+    """Convert a (1, C, H, W) float32 CPUTensor into C Pillow 'F'-mode plane images."""
     _, channels, lat_h, lat_w = tensor.shape
     plane_bytes = lat_h * lat_w * 4
     raw_view = memoryview(tensor.data).cast("B")
@@ -94,8 +94,8 @@ def _f_planes_to_tensor_data(planes: list[Image.Image]) -> array.array:
     return out
 
 
-def _tensor_to_f_strip(tensor: NanoTensor) -> Image.Image:
-    """Pack a (1, C, H, W) float32 NanoTensor into one (W, C * H) Pillow 'F'-mode strip."""
+def _tensor_to_f_strip(tensor: CPUTensor) -> Image.Image:
+    """Pack a (1, C, H, W) float32 CPUTensor into one (W, C * H) Pillow 'F'-mode strip."""
     _, channels, lat_h, lat_w = tensor.shape
     return Image.frombytes("F", (lat_w, channels * lat_h), tensor.data.tobytes())
 
@@ -167,7 +167,7 @@ def encode_rgb_field_to_wan21_latent(
     rgb_b: list[float],
     lat_h: int,
     lat_w: int,
-) -> NanoTensor:
+) -> CPUTensor:
     """Encode planar [-1, 1] RGB fields into a normalized (1, 16, H, W) Wan 2.1 latent."""
     plane_size = lat_h * lat_w
     bias_r, bias_g, bias_b = WAN21_LATENT_RGB_BIAS
@@ -183,7 +183,7 @@ def encode_rgb_field_to_wan21_latent(
             latent_data[offset + idx] = (
                 centered_r[idx] * pr + centered_g[idx] * pg + centered_b[idx] * pb
             )
-    return NanoTensor((1, 16, lat_h, lat_w), latent_data)
+    return CPUTensor((1, 16, lat_h, lat_w), latent_data)
 
 
 # ---------------------------------------------------------------------------

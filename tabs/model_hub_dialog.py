@@ -112,7 +112,7 @@ class ModelHubDialog(QDialog):
 
     models_changed = Signal(str)        # emitted with newly downloaded path (or "" on manual rescan)
     use_hosted_requested = Signal(str)  # emitted with hosted model ID (e.g. "hosted:pollinations:flux")
-    use_builtin_requested = Signal(str)  # emitted with built-in model ID (e.g. "builtin:nanoflow")
+    use_builtin_requested = Signal(str)  # emitted with built-in model ID (e.g. "builtin:cpu")
 
     def __init__(
         self,
@@ -785,12 +785,12 @@ class ModelHubDialog(QDialog):
                 return
             self._cancel_confirmed = True
             try:
-                self.use_builtin_requested.emit("builtin:nanoflow")
+                self.use_builtin_requested.emit("builtin:cpu")
                 self.accept()
             finally:
                 self._cancel_confirmed = False
             return
-        self.use_builtin_requested.emit("builtin:nanoflow")
+        self.use_builtin_requested.emit("builtin:cpu")
         self.accept()
 
     def _on_use_hosted_clicked(self) -> None:

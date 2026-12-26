@@ -34,7 +34,7 @@ from error_recovery import RecoveryInfo, map_exception_to_recovery
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from logging_utils import record_diagnostic
 from native_runtime.consistent_char import compose_comic_page
-from native_runtime.nano_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
+from native_runtime.cpu_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -168,7 +168,7 @@ class ComicTab(BaseWorkspaceTab):
     )
     _CONSISTENCY_TOOLTIP_DISABLED = (
         "Cross-panel character consistency, style mode, and reference locking require a local Cosmos Image model — "
-        "Built-in NanoFlow CPU renders each panel independently."
+        "Built-in CPU renders each panel independently."
     )
 
     def __init__(
@@ -454,7 +454,7 @@ class ComicTab(BaseWorkspaceTab):
         dec_lbl.setObjectName("MutedText")
         self.combo_decoder = QComboBox()
         self.combo_decoder.addItem("Auto (Full VAE on GPU / CPU Decode)", PreviewDecoder.LATENT_RGB)
-        self.combo_decoder.addItem("CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("CPU Decode (No VAE)", PreviewDecoder.CPU)
         self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         dec_row.addWidget(dec_lbl)
         dec_row.addWidget(self.combo_decoder, 1)
@@ -521,7 +521,7 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_gen.setToolTip(self._HOSTED_COMIC_TOOLTIP if blocked else "")
 
     def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
-        """Apply tiny CPU comic defaults when entering CPU mode or restore GPU defaults on GPU mode."""
+        """Apply CPU comic defaults when entering CPU mode or restore GPU defaults on GPU mode."""
         is_cpu_default = bool(
             status.get(
                 "cpu_decode_default",
@@ -531,13 +531,13 @@ class ComicTab(BaseWorkspaceTab):
         was_cpu_default = self._cpu_decode_default
         self._cpu_decode_default = is_cpu_default
 
-        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.TINY_CPU:
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.CPU:
             return
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved = self._settings_store.get_model_settings(mid) if mid else {}
 
-        target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
+        target_dec = PreviewDecoder.CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
         target_res = (512, 512)
         target_steps = 8 if is_cpu_default else 16
         target_panels = 4
@@ -610,13 +610,13 @@ class ComicTab(BaseWorkspaceTab):
             lo = self._min_size if self._min_size is not None else min(min(w, h) for w, h in allowed)
             hi = self._max_size if self._max_size is not None else max(max(w, h) for w, h in allowed)
             self.combo_res.setToolTip(
-                f"Panel resolution is limited to {lo}–{hi}px for Built-in NanoFlow CPU — load a local Cosmos Image model for higher resolutions."
+                f"Panel resolution is limited to {lo}–{hi}px for Built-in CPU — load a local Cosmos Image model for higher resolutions."
             )
         else:
             self.combo_res.setToolTip("")
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Sync hosted/builtin capability gating and auto-select Tiny CPU or GPU comic defaults."""
+        """Sync hosted/builtin capability gating and auto-select CPU or GPU comic defaults."""
         caps = status.get("capabilities") or {}
         is_hosted = is_hosted_status(status)
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
@@ -635,7 +635,7 @@ class ComicTab(BaseWorkspaceTab):
             )
         elif self._is_builtin:
             self.lbl_status.setText(
-                "Built-in NanoFlow CPU active (offline, up to 256×256) — "
+                "Built-in CPU active (offline, up to 256×256) — "
                 "panels render independently without Cosmos character consistency."
             )
         elif not self._is_hosted:
@@ -649,7 +649,7 @@ class ComicTab(BaseWorkspaceTab):
         self.lbl_status.setText("Load any native Cosmos Image checkpoint and click Generate Panels.")
 
     def on_device_changed(self, status: dict[str, Any]) -> None:
-        """Sync Tiny CPU or GPU comic defaults immediately when switching execution device."""
+        """Sync CPU or GPU comic defaults immediately when switching execution device."""
         self._apply_device_defaults(status, force_gpu_restore=True)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
@@ -988,7 +988,7 @@ class ComicTab(BaseWorkspaceTab):
                 dec_note = f" ({dec})" if dec else ""
                 if self._is_builtin or not self._supports_consistency:
                     self.lbl_status.setText(
-                        f"Done{dec_note} — {len(imgs)} NanoFlow CPU panels ready (independent offline renders). "
+                        f"Done{dec_note} — {len(imgs)} Built-in CPU panels ready (independent offline renders). "
                         "Save the comic page PNG or load a local Cosmos Image model for cross-panel consistency."
                     )
                 else:

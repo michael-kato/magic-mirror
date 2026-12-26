@@ -36,24 +36,24 @@ except ImportError:  # pragma: no cover - direct script execution fallback
 
 
 def env_cpu_decode_enabled() -> bool:
-    """Return True when MAGIC_MIRROR_CPU_DECODE forces tiny CPU decode mode."""
+    """Return True when MAGIC_MIRROR_CPU_DECODE forces CPU decode mode."""
     val = os.environ.get("MAGIC_MIRROR_CPU_DECODE", "").strip().lower()
     return val in ("1", "true", "yes", "on")
 
 
-def should_use_tiny_cpu_decode(
+def should_use_cpu_decode(
     device_type: str,
     requested_decoder: str | None = None,
 ) -> bool:
     """
-    Decide whether native runtime should use the tiered tiny CPU decoder:
-      - Explicit `"tiny_cpu"` request -> always True
+    Decide whether native runtime should use the tiered CPU decoder:
+      - Explicit `"cpu"` request -> always True
       - Explicit `"vae"` request -> always False (respect user override for full VAE)
       - `MAGIC_MIRROR_CPU_DECODE=1` -> True
       - Non-CUDA / GPU-less device (`device_type != "cuda"`) -> True automatically
     """
     req = str(requested_decoder or "").strip().lower()
-    if req == PreviewDecoder.TINY_CPU:
+    if req == PreviewDecoder.CPU:
         return True
     if req == PreviewDecoder.VAE:
         return False
@@ -100,7 +100,7 @@ def _flatten_nested_floats(obj: Any, out: array.array) -> None:
 
 
 def _to_pure_f32(latents: Any) -> tuple[tuple[int, ...], array.array]:
-    """Convert a latent buffer, NanoTensor, torch Tensor, or nested list to (shape, array('f'))."""
+    """Convert a latent buffer, CPUTensor, torch Tensor, or nested list to (shape, array('f'))."""
     if hasattr(latents, "shape") and hasattr(latents, "data") and isinstance(latents.data, array.array):
         shape = tuple(int(dim) for dim in latents.shape)
         buf = latents.data if latents.data.typecode == "f" else array.array("f", latents.data)
@@ -181,7 +181,7 @@ def _make_seeded_pure_latent(shape: tuple[int, ...], seed: int = 0) -> _PureLate
 
 
 def _to_numpy_f32(latents: Any) -> Any:
-    """Convert a NumPy array, NanoTensor, or PyTorch tensor (without importing torch) to contiguous float32."""
+    """Convert a NumPy array, CPUTensor, or PyTorch tensor (without importing torch) to contiguous float32."""
     if np is None:
         raise ImportError("NumPy is not installed in this environment.")
     if isinstance(latents, np.ndarray):
