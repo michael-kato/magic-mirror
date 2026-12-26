@@ -1106,10 +1106,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             return sc.get_head_scales()
         return dict(getattr(sc, "head_scales", {}) or {})
 
-    def on_model_loaded(self, status: dict[str, Any]) -> None:
-        self._is_hosted = is_hosted_status(status) or bool(
-            getattr(getattr(self.engine, "pipe", None), "is_hosted", False)
-        )
+    def _clear_inspection_state(self) -> None:
         self._atlas = None
         self._dict_res = None
         self._xray_res = None
@@ -1125,6 +1122,12 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.xray_heatmap.set_data(None, head_scales)
         self.list_top_regions.clear()
         self.list_dict_heads.clear()
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        self._is_hosted = is_hosted_status(status) or bool(
+            getattr(getattr(self.engine, "pipe", None), "is_hosted", False)
+        )
+        self._clear_inspection_state()
         if self._is_hosted:
             if self.btn_probe.isChecked():
                 self.btn_probe.setChecked(False)
@@ -1139,6 +1142,16 @@ class ModelViewerTab(BaseWorkspaceTab):
         else:
             self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
             self.lbl_atlas_stats.setText("Model loaded — scanning 3D embedding space…")
+        self._sync_inspection_controls()
+        self._sync_action_button_states()
+        self._sync_empty_overlays()
+        self._sync_demo_state()
+
+    def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:
+        self._is_hosted = False
+        self._clear_inspection_state()
+        self.lbl_dict_meta.setText("Not decoded yet — click Decode Model or Scan Model.")
+        self.lbl_atlas_stats.setText("Load a model and click Scan Model to map embeddings in 3D")
         self._sync_inspection_controls()
         self._sync_action_button_states()
         self._sync_empty_overlays()

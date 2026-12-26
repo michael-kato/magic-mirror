@@ -71,6 +71,11 @@ class MirrorWorker(QObject):
         record_diagnostic(f"worker:{operation}", type(exc).__name__, str(exc), level="error")
         self.error.emit(map_exception_to_recovery(exc, operation=operation))
 
+    def clear_model_caches(self) -> None:
+        """Cancel pending 3D snippet jobs and drop cached 3D atlas state."""
+        self.snippet_cancel.set()
+        self.active_atlas = None
+
     @Slot(str, str, object, object, bool)
     def load_model(
         self,
@@ -81,8 +86,7 @@ class MirrorWorker(QObject):
         allow_online: bool = False,
     ) -> None:
         try:
-            self.snippet_cancel.set()
-            self.active_atlas = None
+            self.clear_model_caches()
             self.status_msg.emit(f"Loading {Path(model_id).name}…")
             st = self.engine.load_model(
                 model_id,
@@ -94,6 +98,14 @@ class MirrorWorker(QObject):
             )
             self.model_loaded.emit(st)
         except Exception as exc:
+            if getattr(self.engine, "pipe", None) is None and not getattr(self.engine, "model_id", None):
+                st = (
+                    self.engine.get_status()
+                    if hasattr(self.engine, "get_status")
+                    else {"device": getattr(self.engine, "device", "cpu"), "model_id": None, "capabilities": {}}
+                )
+                snap = self.guard.sample_now() if self.guard is not None else None
+                self.model_unloaded.emit(st, snap)
             self._emit_error(RecoveryOperation.LOAD_MODEL, exc)
         finally:
             self.busy_done.emit()
@@ -362,8 +374,7 @@ class MirrorWorker(QObject):
     @Slot()
     def unload_model(self) -> None:
         try:
-            self.snippet_cancel.set()
-            self.active_atlas = None
+            self.clear_model_caches()
             self.status_msg.emit("Unloading model…")
             st = self.engine.unload_model(
                 emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
@@ -378,17 +389,25 @@ class MirrorWorker(QObject):
     @Slot(str, bool)
     def set_device(self, requested: str, had_model: bool) -> None:
         try:
-            self.snippet_cancel.set()
-            self.active_atlas = None
+            prev_device = str(getattr(self.engine, "device", "cpu"))
             self.status_msg.emit(f"Switching device to {requested}…")
             st = self.engine.set_device(requested)
             new_device = str(st.get("device") or self.engine.device)
+            device_changed = new_device != prev_device
+            unloaded_local = (
+                bool(had_model)
+                and device_changed
+                and getattr(self.engine, "pipe", None) is None
+                and not st.get("model_id")
+            )
+            if device_changed and (unloaded_local or getattr(self.engine, "pipe", None) is None):
+                self.clear_model_caches()
             if self.guard is not None:
                 self.guard.set_execution_device(new_device)
             if new_device == "cuda" and self.guard is not None:
                 apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
             snap = self.guard.sample_now() if self.guard is not None else None
-            self.device_switched.emit(st, requested, had_model, snap)
+            self.device_switched.emit(st, requested, unloaded_local, snap)
         except Exception as exc:
             record_diagnostic("worker:set_device", type(exc).__name__, str(exc), level="error")
             self.device_switch_failed.emit(str(exc))

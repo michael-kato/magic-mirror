@@ -642,6 +642,12 @@ class ComicTab(BaseWorkspaceTab):
             self.lbl_status.setText("Load any native Cosmos Image checkpoint and click Generate Panels.")
         self._apply_device_defaults(status, force_gpu_restore=False)
 
+    def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:
+        """Reset hosted capability gating and restore idle status prompt."""
+        self._is_hosted = False
+        self._sync_hosted_capability_state()
+        self.lbl_status.setText("Load any native Cosmos Image checkpoint and click Generate Panels.")
+
     def on_device_changed(self, status: dict[str, Any]) -> None:
         """Sync Tiny CPU or GPU comic defaults immediately when switching execution device."""
         self._apply_device_defaults(status, force_gpu_restore=True)

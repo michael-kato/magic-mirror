@@ -750,6 +750,12 @@ class VideoGenTab(BaseWorkspaceTab):
         self._sync_hosted_capability_state()
         self._apply_device_defaults(status, force_gpu_restore=False)
 
+    def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:
+        """Reset video and hosted capability locks back to idle defaults."""
+        self._is_hosted = False
+        self._set_video_capabilities(is_video=True, supports_image=True)
+        self._sync_hosted_capability_state()
+
     def on_device_changed(self, status: dict[str, Any]) -> None:
         """Sync Tiny CPU or GPU video defaults immediately when switching execution device."""
         self._apply_device_defaults(status, force_gpu_restore=True)

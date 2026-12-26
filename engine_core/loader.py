@@ -359,19 +359,43 @@ def _is_already_loaded(
     )
 
 
-def _reset_engine_before_load(engine: Any) -> None:
+def _clear_engine_model_state_locked(engine: Any) -> None:
+    """Clear active pipelines, metadata, and caches while ``engine._lock`` is held."""
     engine.sculptor.clear_hooks()
     if engine.pipe is not None and hasattr(engine.pipe, "unload"):
-        engine.pipe.unload()
+        try:
+            engine.pipe.unload()
+        except Exception:
+            log_warning("pipe.unload() failed during model unload")
     for attr in ("pipe", "_img2img_pipe", "_inpaint_pipe", "_i2v_pipe", "taesd"):
         obj = getattr(engine, attr, None)
         if obj is not None:
             del obj
             setattr(engine, attr, None)
+    cache = getattr(engine, "_fallback_rgb_cache", None)
+    if cache is not None:
+        cache.clear()
     engine.taesd_id = None
+    engine.model_id = None
+    engine.family = None
+    engine.text_encoder_path = None
+    engine.vae_path = None
+    engine.capabilities = {}
+    engine.default_scheduler_cls = None
+    engine.default_scheduler_config = None
     gc.collect()
-    if engine.device == "cuda":
-        torch.cuda.empty_cache()
+    if engine.device == "cuda" and torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+
+def _reset_engine_before_load(engine: Any) -> None:
+    _clear_engine_model_state_locked(engine)
+    engine.active_offload = "cpu" if engine.device == "cpu" else "gpu"
 
 
 def _load_builtin_into_engine(
@@ -742,34 +766,8 @@ def unload_model_from_engine(
     """Unload any active model/pipelines and release PyTorch CUDA/ROCm VRAM cache."""
     engine.cancel()
     with engine._lock:
-        engine.sculptor.clear_hooks()
-        if engine.pipe is not None and hasattr(engine.pipe, "unload"):
-            try:
-                engine.pipe.unload()
-            except Exception:
-                log_warning("pipe.unload() failed during model unload")
-        for attr in ("pipe", "_img2img_pipe", "_inpaint_pipe", "_i2v_pipe", "taesd"):
-            obj = getattr(engine, attr, None)
-            if obj is not None:
-                del obj
-                setattr(engine, attr, None)
-        engine._fallback_rgb_cache.clear()
-        engine.taesd_id = None
-        engine.model_id = None
-        engine.family = None
-        engine.text_encoder_path = None
-        engine.vae_path = None
-        engine.capabilities = {}
-        engine.default_scheduler_cls = None
-        engine.default_scheduler_config = None
-        gc.collect()
-        if engine.device == "cuda" and torch.cuda.is_available():
-            try:
-                torch.cuda.empty_cache()
-                if hasattr(torch.cuda, "ipc_collect"):
-                    torch.cuda.ipc_collect()
-            except Exception:
-                pass
+        _clear_engine_model_state_locked(engine)
+        engine.active_offload = "cpu" if engine.device == "cpu" else "gpu"
         engine.status_message = (
             "Model unloaded · RAM freed" if engine.device == "cpu" else "Model unloaded · VRAM freed"
         )
@@ -788,15 +786,22 @@ def set_engine_device(
     """Switch compute device cleanly while idle, unloading any active local model first."""
     if engine.loading or engine.generating:
         raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
-    keep_hosted = isinstance(engine.pipe, HostedPipelineFacade)
-    if not keep_hosted and (engine.pipe is not None or engine.model_id is not None):
-        engine.unload_model()
     with engine._lock:
         if engine.loading or engine.generating:
             raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
-        engine.device, engine.default_fp16, engine.bf16_ok, engine.device_name = (
+        new_device, new_fp16, new_bf16_ok, new_device_name = (
             detect_device() if device is None else detect_device(device)
         )
+        if new_device == engine.device:
+            return engine.get_status(query_cuda=(engine.device == "cuda"))
+        keep_hosted = isinstance(engine.pipe, HostedPipelineFacade)
+        if not keep_hosted and (engine.pipe is not None or engine.model_id is not None):
+            engine.cancel()
+            _clear_engine_model_state_locked(engine)
+        engine.device = new_device
+        engine.default_fp16 = new_fp16
+        engine.bf16_ok = new_bf16_ok
+        engine.device_name = new_device_name
         engine.dtype = engine.default_fp16
         engine._cached_vram_gb = (None, None)
         if keep_hosted and isinstance(engine.pipe, HostedPipelineFacade):

@@ -59,6 +59,7 @@ class SystemGuardDialog(QDialog):
     """Dialog for VRAM process eviction, ResourceGuard policy controls, live telemetry, and engine status."""
 
     vram_changed = Signal(str)
+    model_unloaded = Signal(object, object)  # (status, ResourceSnapshot | None)
 
     def __init__(
         self,
@@ -534,17 +535,21 @@ class SystemGuardDialog(QDialog):
         self._update_evict_buttons()
         self._set_evict_feedback("Unloading Magic Mirror model…")
 
-        def _run_unload() -> tuple[ResourceSnapshot, ResourceSnapshot]:
+        def _run_unload() -> tuple[dict[str, Any] | None, ResourceSnapshot, ResourceSnapshot]:
             before = self.guard.sample_now()
             if self._unload_model_cb is not None:
-                self._unload_model_cb()
+                status = self._unload_model_cb()
             elif hasattr(self.engine, "unload_model"):
-                self.engine.unload_model()
+                status = self.engine.unload_model()
+            else:
+                status = None
             after = self.guard.sample_now()
-            return before, after
+            return status, before, after
 
-        def _on_unload_success(pair: tuple[ResourceSnapshot, ResourceSnapshot]) -> None:
-            before, after = pair
+        def _on_unload_success(
+            result: tuple[dict[str, Any] | None, ResourceSnapshot, ResourceSnapshot],
+        ) -> None:
+            status, before, after = result
             delta_txt = ""
             if before.vram_free_gb is not None and after.vram_free_gb is not None:
                 freed = max(0.0, after.vram_free_gb - before.vram_free_gb)
@@ -553,6 +558,16 @@ class SystemGuardDialog(QDialog):
             self._set_evict_feedback(msg)
             self.btn_unload_mirror.setEnabled(self._has_loaded_model())
             self.refresh_diagnostics()
+            st = (
+                status
+                if isinstance(status, dict)
+                else (
+                    self.engine.get_status()
+                    if hasattr(self.engine, "get_status")
+                    else {"model_id": None, "capabilities": {}}
+                )
+            )
+            self.model_unloaded.emit(st, after)
             self.vram_changed.emit(msg)
 
         def _on_unload_error(exc: Exception) -> None:

@@ -1837,6 +1837,15 @@ class ImageGenTab(BaseWorkspaceTab):
         sparsity = float(self.combo_sparse_level.currentData() or 0.0)
         self.compress_cpu_requested.emit(sparsity)
 
+    def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:
+        """Reset hosted and model capability gates back to idle defaults."""
+        self._is_hosted = False
+        self._set_mask_supported(True)
+        self._supports_image = True
+        self._supports_strength = True
+        self._supports_compare = True
+        self._sync_capability_controls()
+
     def on_device_changed(self, status: dict[str, Any]) -> None:
         """Sync Tiny CPU or GPU defaults immediately when switching execution device."""
         self._apply_device_defaults(status, force_gpu_restore=True)
