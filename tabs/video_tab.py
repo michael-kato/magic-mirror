@@ -442,6 +442,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        self.spin_seed.valueChanged.connect(self._on_seed_spin_changed)
 
         self.edit_neg = QLineEdit()
         self.edit_neg.setAccessibleName("Video negative prompt")
@@ -968,25 +969,41 @@ class VideoGenTab(BaseWorkspaceTab):
             "teacache": False,
             "liteca_mode": "off",
             "crisp_stages": True,
+            "allow_online": self.allow_online_download(),
         }
         self.generate_requested.emit(kw)
+
+    def _on_seed_spin_changed(self, value: int) -> None:
+        locked = int(value) >= 0
+        self.btn_lock_seed.blockSignals(True)
+        self.btn_lock_seed.setChecked(locked)
+        self.btn_lock_seed.setText("🔒 Seed" if locked else "🔓 Seed")
+        self.btn_lock_seed.blockSignals(False)
 
     def _on_lock_seed_toggled(self, checked: bool) -> None:
         if checked:
             sv = int(self.spin_seed.value())
             if sv < 0:
                 sv = self._active_seeds[0] if self._active_seeds else random.SystemRandom().randint(0, 2**31 - 1)
+                self.spin_seed.blockSignals(True)
                 self.spin_seed.setValue(sv)
+                self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔒 Seed")
             self.toast_requested.emit(f"Locked video seed {sv}")
         else:
+            self.spin_seed.blockSignals(True)
             self.spin_seed.setValue(-1)
+            self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔓 Seed")
 
     def _on_next_seed(self) -> None:
         if self._busy:
             return
-        self.btn_lock_seed.setChecked(False)
+        if self.btn_lock_seed.isChecked():
+            self.btn_lock_seed.blockSignals(True)
+            self.btn_lock_seed.setChecked(False)
+            self.btn_lock_seed.setText("🔓 Seed")
+            self.btn_lock_seed.blockSignals(False)
         self.spin_seed.setValue(-1)
         self._on_generate_clicked()
 
