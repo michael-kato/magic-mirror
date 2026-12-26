@@ -14,6 +14,10 @@ from typing import Any
 
 import torch
 
+from engine_core.diffusers_config_templates import (
+    DIFFUSERS_CONFIG_TEMPLATES,
+    DIFFUSERS_TOKENIZER_SPECS,
+)
 from native_runtime.safetensors_io import DEFAULT_MAX_HEADER_BYTES, read_safetensors_header
 
 _APP_DIR = Path(__file__).resolve().parent.parent
@@ -157,6 +161,10 @@ def _write_clip_tokenizer_dir(target_dir: Path, vocab: Path, merges: Path, *, pa
 
 def ensure_local_diffusers_config(arch: str) -> Path | None:
     """Materialize a minimal offline diffusers config folder for ``'sdxl'`` or ``'sd15'``."""
+    templates = DIFFUSERS_CONFIG_TEMPLATES.get(arch)
+    tokenizer_specs = DIFFUSERS_TOKENIZER_SPECS.get(arch)
+    if templates is None or tokenizer_specs is None:
+        return None
     tok_files = _find_local_clip_tokenizer_files()
     if tok_files is None:
         return None
@@ -165,259 +173,11 @@ def ensure_local_diffusers_config(arch: str) -> Path | None:
     cfg_dir = _CONFIG_CACHE_DIR / arch
     cfg_dir.mkdir(parents=True, exist_ok=True)
 
-    if arch == "sdxl":
-        _write_json(
-            cfg_dir / "model_index.json",
-            {
-                "_class_name": "StableDiffusionXLPipeline",
-                "_diffusers_version": "0.36.0",
-                "force_zeros_for_empty_prompt": True,
-                "scheduler": ["diffusers", "EulerDiscreteScheduler"],
-                "text_encoder": ["transformers", "CLIPTextModel"],
-                "text_encoder_2": ["transformers", "CLIPTextModelWithProjection"],
-                "tokenizer": ["transformers", "CLIPTokenizer"],
-                "tokenizer_2": ["transformers", "CLIPTokenizer"],
-                "unet": ["diffusers", "UNet2DConditionModel"],
-                "vae": ["diffusers", "AutoencoderKL"],
-            },
-        )
-        _write_json(
-            cfg_dir / "scheduler" / "scheduler_config.json",
-            {
-                "_class_name": "EulerDiscreteScheduler",
-                "beta_end": 0.012,
-                "beta_schedule": "scaled_linear",
-                "beta_start": 0.00085,
-                "interpolation_type": "linear",
-                "num_train_timesteps": 1000,
-                "prediction_type": "epsilon",
-                "steps_offset": 1,
-                "timestep_spacing": "leading",
-            },
-        )
-        _write_json(
-            cfg_dir / "text_encoder" / "config.json",
-            {
-                "architectures": ["CLIPTextModel"],
-                "attention_dropout": 0.0,
-                "bos_token_id": 0,
-                "dropout": 0.0,
-                "eos_token_id": 2,
-                "hidden_act": "quick_gelu",
-                "hidden_size": 768,
-                "initializer_factor": 1.0,
-                "initializer_range": 0.02,
-                "intermediate_size": 3072,
-                "layer_norm_eps": 1e-05,
-                "max_position_embeddings": 77,
-                "model_type": "clip_text_model",
-                "num_attention_heads": 12,
-                "num_hidden_layers": 12,
-                "pad_token_id": 1,
-                "projection_dim": 768,
-                "vocab_size": 49408,
-            },
-        )
-        _write_json(
-            cfg_dir / "text_encoder_2" / "config.json",
-            {
-                "architectures": ["CLIPTextModelWithProjection"],
-                "attention_dropout": 0.0,
-                "bos_token_id": 0,
-                "dropout": 0.0,
-                "eos_token_id": 2,
-                "hidden_act": "gelu",
-                "hidden_size": 1280,
-                "initializer_factor": 1.0,
-                "initializer_range": 0.02,
-                "intermediate_size": 5120,
-                "layer_norm_eps": 1e-05,
-                "max_position_embeddings": 77,
-                "model_type": "clip_text_model",
-                "num_attention_heads": 20,
-                "num_hidden_layers": 32,
-                "pad_token_id": 1,
-                "projection_dim": 1280,
-                "vocab_size": 49408,
-            },
-        )
-        _write_json(
-            cfg_dir / "unet" / "config.json",
-            {
-                "_class_name": "UNet2DConditionModel",
-                "act_fn": "silu",
-                "addition_embed_type": "text_time",
-                "addition_embed_type_num_heads": 64,
-                "addition_time_embed_dim": 256,
-                "attention_head_dim": [5, 10, 20],
-                "block_out_channels": [320, 640, 1280],
-                "center_input_sample": False,
-                "cross_attention_dim": 2048,
-                "down_block_types": ["DownBlock2D", "CrossAttnDownBlock2D", "CrossAttnDownBlock2D"],
-                "downsample_padding": 1,
-                "flip_sin_to_cos": True,
-                "freq_shift": 0,
-                "in_channels": 4,
-                "layers_per_block": 2,
-                "mid_block_scale_factor": 1,
-                "norm_eps": 1e-05,
-                "norm_num_groups": 32,
-                "out_channels": 4,
-                "projection_class_embeddings_input_dim": 2816,
-                "sample_size": 128,
-                "transformer_layers_per_block": [1, 2, 10],
-                "up_block_types": ["CrossAttnUpBlock2D", "CrossAttnUpBlock2D", "UpBlock2D"],
-                "use_linear_projection": True,
-            },
-        )
-        _write_json(
-            cfg_dir / "vae" / "config.json",
-            {
-                "_class_name": "AutoencoderKL",
-                "act_fn": "silu",
-                "block_out_channels": [128, 256, 512, 512],
-                "down_block_types": [
-                    "DownEncoderBlock2D",
-                    "DownEncoderBlock2D",
-                    "DownEncoderBlock2D",
-                    "DownEncoderBlock2D",
-                ],
-                "force_upcast": True,
-                "in_channels": 3,
-                "latent_channels": 4,
-                "layers_per_block": 2,
-                "norm_num_groups": 32,
-                "out_channels": 3,
-                "sample_size": 1024,
-                "scaling_factor": 0.13025,
-                "up_block_types": [
-                    "UpDecoderBlock2D",
-                    "UpDecoderBlock2D",
-                    "UpDecoderBlock2D",
-                    "UpDecoderBlock2D",
-                ],
-            },
-        )
-        _write_clip_tokenizer_dir(cfg_dir / "tokenizer", vocab, merges, pad_token="<|endoftext|>")
-        _write_clip_tokenizer_dir(cfg_dir / "tokenizer_2", vocab, merges, pad_token="!")
-        return cfg_dir
-
-    if arch == "sd15":
-        _write_json(
-            cfg_dir / "model_index.json",
-            {
-                "_class_name": "StableDiffusionPipeline",
-                "_diffusers_version": "0.36.0",
-                "requires_safety_checker": False,
-                "safety_checker": [None, None],
-                "feature_extractor": [None, None],
-                "scheduler": ["diffusers", "EulerAncestralDiscreteScheduler"],
-                "text_encoder": ["transformers", "CLIPTextModel"],
-                "tokenizer": ["transformers", "CLIPTokenizer"],
-                "unet": ["diffusers", "UNet2DConditionModel"],
-                "vae": ["diffusers", "AutoencoderKL"],
-            },
-        )
-        _write_json(
-            cfg_dir / "scheduler" / "scheduler_config.json",
-            {
-                "_class_name": "EulerAncestralDiscreteScheduler",
-                "beta_end": 0.012,
-                "beta_schedule": "scaled_linear",
-                "beta_start": 0.00085,
-                "num_train_timesteps": 1000,
-                "prediction_type": "epsilon",
-                "steps_offset": 1,
-                "timestep_spacing": "leading",
-            },
-        )
-        _write_json(
-            cfg_dir / "text_encoder" / "config.json",
-            {
-                "architectures": ["CLIPTextModel"],
-                "attention_dropout": 0.0,
-                "bos_token_id": 0,
-                "dropout": 0.0,
-                "eos_token_id": 2,
-                "hidden_act": "quick_gelu",
-                "hidden_size": 768,
-                "initializer_factor": 1.0,
-                "initializer_range": 0.02,
-                "intermediate_size": 3072,
-                "layer_norm_eps": 1e-05,
-                "max_position_embeddings": 77,
-                "model_type": "clip_text_model",
-                "num_attention_heads": 12,
-                "num_hidden_layers": 12,
-                "pad_token_id": 1,
-                "projection_dim": 768,
-                "vocab_size": 49408,
-            },
-        )
-        _write_json(
-            cfg_dir / "unet" / "config.json",
-            {
-                "_class_name": "UNet2DConditionModel",
-                "act_fn": "silu",
-                "attention_head_dim": 8,
-                "block_out_channels": [320, 640, 1280, 1280],
-                "center_input_sample": False,
-                "cross_attention_dim": 768,
-                "down_block_types": [
-                    "CrossAttnDownBlock2D",
-                    "CrossAttnDownBlock2D",
-                    "CrossAttnDownBlock2D",
-                    "DownBlock2D",
-                ],
-                "downsample_padding": 1,
-                "flip_sin_to_cos": True,
-                "freq_shift": 0,
-                "in_channels": 4,
-                "layers_per_block": 2,
-                "mid_block_scale_factor": 1,
-                "norm_eps": 1e-05,
-                "norm_num_groups": 32,
-                "out_channels": 4,
-                "sample_size": 64,
-                "up_block_types": [
-                    "UpBlock2D",
-                    "CrossAttnUpBlock2D",
-                    "CrossAttnUpBlock2D",
-                    "CrossAttnUpBlock2D",
-                ],
-            },
-        )
-        _write_json(
-            cfg_dir / "vae" / "config.json",
-            {
-                "_class_name": "AutoencoderKL",
-                "act_fn": "silu",
-                "block_out_channels": [128, 256, 512, 512],
-                "down_block_types": [
-                    "DownEncoderBlock2D",
-                    "DownEncoderBlock2D",
-                    "DownEncoderBlock2D",
-                    "DownEncoderBlock2D",
-                ],
-                "in_channels": 3,
-                "latent_channels": 4,
-                "layers_per_block": 2,
-                "norm_num_groups": 32,
-                "out_channels": 3,
-                "sample_size": 512,
-                "scaling_factor": 0.18215,
-                "up_block_types": [
-                    "UpDecoderBlock2D",
-                    "UpDecoderBlock2D",
-                    "UpDecoderBlock2D",
-                    "UpDecoderBlock2D",
-                ],
-            },
-        )
-        _write_clip_tokenizer_dir(cfg_dir / "tokenizer", vocab, merges, pad_token="<|endoftext|>")
-        return cfg_dir
-
-    return None
+    for rel_path, payload in templates.items():
+        _write_json(cfg_dir / rel_path, payload)
+    for tok_dir, pad_token in tokenizer_specs:
+        _write_clip_tokenizer_dir(cfg_dir / tok_dir, vocab, merges, pad_token=pad_token)
+    return cfg_dir
 
 
 def load_single_file_diffusers_pipeline(
