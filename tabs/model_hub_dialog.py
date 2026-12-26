@@ -34,7 +34,8 @@ from model_hub import (
     normalize_download_target,
 )
 from native_runtime.backend import register_model_root
-from tabs.common import MAGIC_MIRROR_STYLE
+from tabs.common import MAGIC_MIRROR_STYLE, shutdown_qthread
+from tabs.settings_store import AppSettingsStore, get_shared_settings_store
 
 # Keep strong Python references to detached QThreads until Qt's finished signal fires
 # so Python GC never destroys a QThread wrapper while its OS thread is still exiting.
@@ -98,12 +99,14 @@ class ModelHubDialog(QDialog):
 
     models_changed = Signal(str)        # emitted with newly downloaded path (or "" on manual rescan)
     use_hosted_requested = Signal(str)  # emitted with hosted model ID (e.g. "hosted:pollinations:flux")
+    use_builtin_requested = Signal(str)  # emitted with built-in model ID (e.g. "builtin:nanoflow")
 
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
         initial_tab: int = TAB_QUICK_DOWNLOAD,
+        settings_store: AppSettingsStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Get Free Models & Hosting Links — Magic Mirror")
@@ -111,7 +114,11 @@ class ModelHubDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.setStyleSheet(MAGIC_MIRROR_STYLE)
 
-        self._dest_root: Path = default_models_dir()
+        self._settings_store: AppSettingsStore = (
+            settings_store if settings_store is not None else get_shared_settings_store()
+        )
+        saved_dest = self._settings_store.get_model_hub_dest_dir()
+        self._dest_root: Path = Path(saved_dest) if saved_dest else default_models_dir()
         self._dl_thread: _ModelDownloadThread | None = None
         self._dl_buttons: list[QPushButton] = []
         self._catalog_filter: str = "all"
@@ -145,18 +152,28 @@ class ModelHubDialog(QDialog):
         title_col.addWidget(lbl_title)
         title_col.addWidget(lbl_sub)
 
+        self.btn_try_builtin = QPushButton("⚡ Use Built-in CPU (Offline)")
+        self.btn_try_builtin.setObjectName("PrimaryBtn")
+        self.btn_try_builtin.setToolTip(
+            "Start generating immediately on CPU with Built-in NanoFlow (64–128px, 100% offline, zero downloads)"
+        )
+        self.btn_try_builtin.clicked.connect(self._on_use_builtin_clicked)
+
         self.btn_try_hosted = QPushButton("☁ Use Free Hosted Model")
         self.btn_try_hosted.setObjectName("TealBtn")
+        self.btn_try_hosted.setAccessibleName("Use free hosted model")
         self.btn_try_hosted.setToolTip("Start generating immediately with Pollinations Flux (free, no sign-up)")
         self.btn_try_hosted.clicked.connect(self._on_use_hosted_clicked)
 
         hl.addLayout(title_col, 1)
+        hl.addWidget(self.btn_try_builtin)
         hl.addWidget(self.btn_try_hosted)
         root.addWidget(hdr)
 
         # Tabs
         self.tabs = QTabWidget()
         self.tabs.setObjectName("MainTabs")
+        self.tabs.setAccessibleName("Model Hub sections")
         self.tabs.addTab(self._build_quick_download_tab(), "📦 Quick Download (Free)")
         self.tabs.addTab(self._build_url_download_tab(), "🔗 Paste URL / Repo ID")
         self.tabs.addTab(self._build_sites_tab(), "🌐 Free Hosting Sites")
@@ -177,19 +194,23 @@ class ModelHubDialog(QDialog):
 
         self.btn_cancel_dl = QPushButton("Cancel Download")
         self.btn_cancel_dl.setObjectName("StopBtn")
+        self.btn_cancel_dl.setAccessibleName("Cancel active model download")
         self.btn_cancel_dl.setVisible(False)
         self.btn_cancel_dl.clicked.connect(self._on_cancel_download)
 
         self.btn_open_folder = QPushButton("📂 Open Models Folder")
         self.btn_open_folder.setObjectName("GhostBtn")
+        self.btn_open_folder.setAccessibleName("Open local models folder")
         self.btn_open_folder.clicked.connect(self._on_open_models_folder)
 
         self.btn_rescan = QPushButton("🔄 Rescan Local")
         self.btn_rescan.setObjectName("GhostBtn")
+        self.btn_rescan.setAccessibleName("Rescan local model folders")
         self.btn_rescan.clicked.connect(self._on_rescan_clicked)
 
         self.btn_close = QPushButton("Close")
         self.btn_close.setObjectName("GhostBtn")
+        self.btn_close.setAccessibleName("Close Model Hub")
         self.btn_close.clicked.connect(self.accept)
 
         prog_row.addWidget(self.lbl_dl_status, 1)
@@ -200,6 +221,7 @@ class ModelHubDialog(QDialog):
         fl.addLayout(prog_row)
 
         self.progress_bar = QProgressBar()
+        self.progress_bar.setAccessibleName("Model download progress")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFixedHeight(10)
@@ -224,9 +246,14 @@ class ModelHubDialog(QDialog):
         top_row.setSpacing(6)
 
         self._filter_btns: dict[str, QPushButton] = {}
-        for key, label in (("all", "All Models"), ("image", "🖼 Image"), ("video", "🎬 Video")):
+        for key, label, acc_name in (
+            ("all", "All Models", "Filter all models"),
+            ("image", "🖼 Image", "Filter image models"),
+            ("video", "🎬 Video", "Filter video models"),
+        ):
             btn = QPushButton(label)
             btn.setObjectName("ChipBtn")
+            btn.setAccessibleName(acc_name)
             btn.setCheckable(True)
             btn.setChecked(key == "all")
             btn.clicked.connect(lambda _c=False, k=key: self._set_catalog_filter(k))
@@ -237,10 +264,13 @@ class ModelHubDialog(QDialog):
         lbl_dest = QLabel("Save to:")
         lbl_dest.setObjectName("MutedText")
         self.edit_dest_dir = QLineEdit(str(self._dest_root))
+        self.edit_dest_dir.setAccessibleName("Models download destination folder")
         self.edit_dest_dir.setReadOnly(True)
         self.edit_dest_dir.setMinimumWidth(220)
+        lbl_dest.setBuddy(self.edit_dest_dir)
         btn_pick_dest = QPushButton("Change…")
         btn_pick_dest.setObjectName("GhostBtn")
+        btn_pick_dest.setAccessibleName("Change models download folder")
         btn_pick_dest.clicked.connect(self._on_pick_dest_dir)
 
         top_row.addWidget(lbl_dest)
@@ -311,6 +341,7 @@ class ModelHubDialog(QDialog):
             btn_col.setSpacing(6)
             btn_dl = QPushButton("⬇ Download")
             btn_dl.setObjectName("PrimaryBtn")
+            btn_dl.setAccessibleName(f"Download {entry['name']}")
             btn_dl.setMinimumWidth(116)
             btn_dl.setEnabled(not busy)
             btn_dl.clicked.connect(lambda _c=False, e=entry: self._start_curated_download(e))
@@ -318,6 +349,7 @@ class ModelHubDialog(QDialog):
 
             btn_open = QPushButton("Open Page ↗")
             btn_open.setObjectName("GhostBtn")
+            btn_open.setAccessibleName(f"Open model page for {entry['name']}")
             btn_open.setMinimumWidth(116)
             page_url = str(entry.get("page_url", ""))
             btn_open.clicked.connect(lambda _c=False, u=page_url: self._open_url(u))
@@ -362,16 +394,20 @@ class ModelHubDialog(QDialog):
         lbl_url = QLabel("Model URL or Hugging Face Repo ID")
         lbl_url.setObjectName("SectionTitle")
         self.edit_url_input = QLineEdit()
+        self.edit_url_input.setAccessibleName("Model URL or Hugging Face repository ID")
         self.edit_url_input.setPlaceholderText(
             "e.g. stabilityai/sd-turbo  or  https://huggingface.co/.../resolve/main/model.safetensors"
         )
         self.edit_url_input.textChanged.connect(self._update_url_preview)
+        lbl_url.setBuddy(self.edit_url_input)
 
         lbl_file = QLabel("Optional File Path inside Repo (leave blank to download full Diffusers repo or direct URL)")
         lbl_file.setObjectName("MutedText")
         self.edit_url_filename = QLineEdit()
+        self.edit_url_filename.setAccessibleName("Optional file path inside repository")
         self.edit_url_filename.setPlaceholderText("Optional: e.g. sd_xl_turbo_1.0_fp16.safetensors")
         self.edit_url_filename.textChanged.connect(self._update_url_preview)
+        lbl_file.setBuddy(self.edit_url_filename)
 
         dest_row = QHBoxLayout()
         dest_row.setSpacing(8)
@@ -385,9 +421,11 @@ class ModelHubDialog(QDialog):
             ("vae", "(VAE files)"),
         )
         self.combo_url_subdir = QComboBox()
+        self.combo_url_subdir.setAccessibleName("Destination subfolder for downloaded model")
         for subdir, _desc in self._url_subdir_specs:
             self.combo_url_subdir.addItem("", subdir)
         self._refresh_url_subdir_labels()
+        lbl_sub.setBuddy(self.combo_url_subdir)
         dest_row.addWidget(lbl_sub)
         dest_row.addWidget(self.combo_url_subdir, 1)
 
@@ -399,6 +437,7 @@ class ModelHubDialog(QDialog):
         action_row.addStretch(1)
         self.btn_url_download = QPushButton("⬇ Download to Local Models")
         self.btn_url_download.setObjectName("PrimaryBtn")
+        self.btn_url_download.setAccessibleName("Download model from URL to local models")
         self.btn_url_download.clicked.connect(self._start_url_download)
         self._dl_buttons.append(self.btn_url_download)
         action_row.addWidget(self.btn_url_download)
@@ -503,10 +542,12 @@ class ModelHubDialog(QDialog):
             btns.setSpacing(5)
             btn_open = QPushButton("Open Site ↗")
             btn_open.setObjectName("TealBtn")
+            btn_open.setAccessibleName(f"Open {site['name']} website")
             btn_open.setMinimumWidth(104)
             btn_open.clicked.connect(lambda _c=False, u=site["url"]: self._open_url(u))
             btn_copy = QPushButton("Copy Link")
             btn_copy.setObjectName("GhostBtn")
+            btn_copy.setAccessibleName(f"Copy link for {site['name']}")
             btn_copy.setMinimumWidth(104)
             btn_copy.clicked.connect(lambda _c=False, u=site["url"]: self._copy_url(u))
             btns.addWidget(btn_open)
@@ -625,7 +666,11 @@ class ModelHubDialog(QDialog):
             register_model_root(self._dest_root)
             self.edit_dest_dir.setText(str(self._dest_root))
             self._refresh_url_subdir_labels()
-            self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
+            if self._settings_store.set_model_hub_dest_dir(self._dest_root):
+                self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
+            else:
+                err = self._settings_store.last_error or "Could not write settings file"
+                self.lbl_dl_status.setText(f"⚠ Failed to save models folder: {err}")
 
     def _on_open_models_folder(self) -> None:
         self._dest_root.mkdir(parents=True, exist_ok=True)
@@ -634,6 +679,10 @@ class ModelHubDialog(QDialog):
     def _on_rescan_clicked(self) -> None:
         self.models_changed.emit("")
         self.lbl_dl_status.setText("Rescanned local model folders.")
+
+    def _on_use_builtin_clicked(self) -> None:
+        self.use_builtin_requested.emit("builtin:nanoflow")
+        self.accept()
 
     def _on_use_hosted_clicked(self) -> None:
         self.use_hosted_requested.emit("hosted:pollinations:flux")
@@ -653,26 +702,26 @@ class ModelHubDialog(QDialog):
         if th is None:
             return
         self._dl_thread = None
-        for sig, slot in (
-            (th.progress, self._on_dl_progress),
-            (th.finished_ok, self._on_dl_finished),
-            (th.failed, self._on_dl_failed),
-            (th.cancelled, self._on_dl_cancelled),
+        for attr, slot in (
+            ("progress", self._on_dl_progress),
+            ("finished_ok", self._on_dl_finished),
+            ("failed", self._on_dl_failed),
+            ("cancelled", self._on_dl_cancelled),
         ):
+            sig = getattr(th, attr, None)
+            if sig is None or not hasattr(sig, "disconnect"):
+                continue
             try:
                 sig.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
         if th.isRunning():
-            th.cancel()
-            if not th.wait(wait_ms):
-                th.setParent(None)
+            cancel_fn = getattr(th, "cancel", None)
+            if not shutdown_qthread(th, wait_ms, cancel_fn=cancel_fn):
                 _DETACHED_DOWNLOAD_THREADS.add(th)
-                th.finished.connect(th.deleteLater)
                 th.finished.connect(lambda t=th: _DETACHED_DOWNLOAD_THREADS.discard(t))
                 if not th.isRunning():
                     _DETACHED_DOWNLOAD_THREADS.discard(th)
-                    th.deleteLater()
 
     def done(self, result: int) -> None:
         self._teardown_download_thread()

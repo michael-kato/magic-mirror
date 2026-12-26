@@ -23,6 +23,14 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from resource_guard import assert_memory_safe, assert_ram_for_file
 
+from .asset_scan import find_matching_asset
+from .latent_tables import (
+    WAN22_LATENT_RGB_48CH,
+    WAN22_LATENT_RGB_BIAS,
+    WAN22_LATENTS_MEAN,
+    WAN22_LATENTS_STD,
+)
+from .torch_primitives import BaseWanLatentFormat
 from .wan_vae import (
     CACHE_T,
     AttentionBlock as WanAttentionBlock,
@@ -31,104 +39,17 @@ from .wan_vae import (
     _next_causal_cache,
 )
 
-# Official Wan 2.2 48-channel latent -> RGB projection (true-color live previews)
-WAN22_LATENT_RGB_48CH: tuple[tuple[float, float, float], ...] = (
-    (0.0119, 0.0103, 0.0046),
-    (-0.1062, -0.0504, 0.0165),
-    (0.0140, 0.0409, 0.0491),
-    (-0.0813, -0.0677, 0.0607),
-    (0.0656, 0.0851, 0.0808),
-    (0.0264, 0.0463, 0.0912),
-    (0.0295, 0.0326, 0.0590),
-    (-0.0244, -0.0270, 0.0025),
-    (0.0443, -0.0102, 0.0288),
-    (-0.0465, -0.0090, -0.0205),
-    (0.0359, 0.0236, 0.0082),
-    (-0.0776, 0.0854, 0.1048),
-    (0.0564, 0.0264, 0.0561),
-    (0.0006, 0.0594, 0.0418),
-    (-0.0319, -0.0542, -0.0637),
-    (-0.0268, 0.0024, 0.0260),
-    (0.0539, 0.0265, 0.0358),
-    (-0.0359, -0.0312, -0.0287),
-    (-0.0285, -0.1032, -0.1237),
-    (0.1041, 0.0537, 0.0622),
-    (-0.0086, -0.0374, -0.0051),
-    (0.0390, 0.0670, 0.2863),
-    (0.0069, 0.0144, 0.0082),
-    (0.0006, -0.0167, 0.0079),
-    (0.0313, -0.0574, -0.0232),
-    (-0.1454, -0.0902, -0.0481),
-    (0.0714, 0.0827, 0.0447),
-    (-0.0304, -0.0574, -0.0196),
-    (0.0401, 0.0384, 0.0204),
-    (-0.0758, -0.0297, -0.0014),
-    (0.0568, 0.1307, 0.1372),
-    (-0.0055, -0.0310, -0.0380),
-    (0.0239, -0.0305, 0.0325),
-    (-0.0663, -0.0673, -0.0140),
-    (-0.0416, -0.0047, -0.0023),
-    (0.0166, 0.0112, -0.0093),
-    (-0.0211, 0.0011, 0.0331),
-    (0.1833, 0.1466, 0.2250),
-    (-0.0368, 0.0370, 0.0295),
-    (-0.3441, -0.3543, -0.2008),
-    (-0.0479, -0.0489, -0.0420),
-    (-0.0660, -0.0153, 0.0800),
-    (-0.0101, 0.0068, 0.0156),
-    (-0.0690, -0.0452, -0.0927),
-    (-0.0145, 0.0041, 0.0015),
-    (0.0421, 0.0451, 0.0373),
-    (0.0504, -0.0483, -0.0356),
-    (-0.0837, 0.0168, 0.0055),
-)
-WAN22_LATENT_RGB_BIAS: tuple[float, float, float] = (0.0317, -0.0878, -0.1388)
-
-WAN22_LATENTS_MEAN: tuple[float, ...] = (
-    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557,
-    -0.1382, 0.0542, 0.2813, 0.0891, 0.1570, -0.0098, 0.0375, -0.1825,
-    -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
-    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230,
-    -0.0313, -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748,
-    0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
-)
-WAN22_LATENTS_STD: tuple[float, ...] = (
-    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013,
-    0.8158, 1.0344, 0.5894, 1.0901, 0.6885, 0.6165, 0.8454, 0.4978,
-    0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
-    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093,
-    0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887,
-    0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
-)
-
 _RGB48_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
-class Wan22LatentFormat:
+class Wan22LatentFormat(BaseWanLatentFormat):
     latent_channels = 48
     latent_dimensions = 3
     spacial_downscale_ratio = 16
     temporal_downscale_ratio = 4
 
     def __init__(self) -> None:
-        self.mean = torch.tensor(WAN22_LATENTS_MEAN, dtype=torch.float32).view(1, 48, 1, 1, 1)
-        self.std = torch.tensor(WAN22_LATENTS_STD, dtype=torch.float32).view(1, 48, 1, 1, 1)
-
-    def process_in(self, latent: torch.Tensor) -> torch.Tensor:
-        mean = self.mean.to(device=latent.device, dtype=latent.dtype)
-        std = self.std.to(device=latent.device, dtype=latent.dtype)
-        if latent.ndim == 4:
-            mean = mean.squeeze(2)
-            std = std.squeeze(2)
-        return (latent - mean) / std
-
-    def process_out(self, latent: torch.Tensor) -> torch.Tensor:
-        mean = self.mean.to(device=latent.device, dtype=latent.dtype)
-        std = self.std.to(device=latent.device, dtype=latent.dtype)
-        if latent.ndim == 4:
-            mean = mean.squeeze(2)
-            std = std.squeeze(2)
-        return latent * std + mean
+        super().__init__(WAN22_LATENTS_MEAN, WAN22_LATENTS_STD)
 
 
 def latent_to_rgb_48ch_pils(
@@ -668,21 +589,15 @@ class Wan22VAE(nn.Module):
 
 def find_wan22_vae_path(vae_dirs: list[Path], scanned_files: list[Path] | None = None) -> str | None:
     """Locate `wan2.2_vae.safetensors` (48-channel VAE)."""
-    files: list[Path] = []
-    if scanned_files is not None:
-        files = [f for f in scanned_files if f.suffix.lower() == ".safetensors"]
-    else:
-        for d in vae_dirs:
-            if d.is_dir():
-                for f in sorted(d.iterdir()):
-                    if f.is_file() and f.suffix.lower() == ".safetensors":
-                        files.append(f)
-    for pref in ("wan2.2_vae", "wan_2.2_vae", "wan22_vae", "wan2.2"):
-        for f in files:
-            nl = f.name.lower()
-            if pref in nl and "vae" in nl and "tae" not in nl:
-                return str(f)
-    return None
+    return find_matching_asset(
+        vae_dirs,
+        preferred_substrings=("wan2.2_vae", "wan_2.2_vae", "wan22_vae", "wan2.2"),
+        scanned_files=scanned_files,
+        extensions=(".safetensors",),
+        required_substrings=("vae",),
+        excluded_substrings=("tae",),
+        fallback_first=False,
+    )
 
 
 def load_wan22_vae(path: str | Path, dtype: torch.dtype = torch.bfloat16) -> Wan22VAE:

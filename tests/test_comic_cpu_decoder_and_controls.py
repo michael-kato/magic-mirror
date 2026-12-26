@@ -237,12 +237,16 @@ def test_worker_generate_comic_forwards_decoder_and_emits_actual_final_decoder(
 ) -> None:
     """MirrorWorker.generate_comic forwards preview_decoder and emits the real active decoder on stage='final'."""
     monkeypatch.delenv("MAGIC_MIRROR_CPU_DECODE", raising=False)
+    from engine import DiffusionEngine
+
     facade = _make_stub_facade(vae=None, tae=None, cpu_decode_default=True)
     fake_engine = SimpleNamespace(
         pipe=facade,
         model_id="/tmp/cosmos.safetensors",
+        generating=False,
         _cancel_event=threading.Event(),
     )
+    fake_engine.generate_comic = DiffusionEngine.generate_comic.__get__(fake_engine)
     worker = magic_mirror.MirrorWorker(fake_engine, SimpleNamespace())  # type: ignore[arg-type]
 
     emitted: list[dict[str, Any]] = []
@@ -282,8 +286,6 @@ def test_comic_tab_decoder_selection_panel_reset_double_click_and_empty_load(
     tab = ComicTab(
         engine=SimpleNamespace(),
         local_assets={"models": [], "text_encoders": [], "vaes": []},
-        model_settings={},
-        save_settings_cb=lambda: None,
     )
 
     # 1) Empty Load Model emits toast and updates status instead of silently returning

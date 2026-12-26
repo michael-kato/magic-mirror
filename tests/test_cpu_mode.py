@@ -387,8 +387,13 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda _i=0: "Mock GPU 16GB")
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
 
+    import app_worker
+
     vram_ceiling_mock = MagicMock(return_value=True)
-    with patch.object(magic_mirror, "apply_safe_vram_ceiling", vram_ceiling_mock):
+    with (
+        patch.object(magic_mirror, "apply_safe_vram_ceiling", vram_ceiling_mock),
+        patch.object(app_worker, "apply_safe_vram_ceiling", vram_ceiling_mock),
+    ):
         win = magic_mirror.MagicMirrorWindow(device="cpu")
         try:
             qapp.processEvents()
@@ -410,6 +415,15 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
             win._set_busy(False)
             assert win.combo_device.isEnabled() is True
 
+            def _wait_until(predicate: Any, timeout_s: float = 5.0) -> None:
+                import time
+                from PySide6.QtCore import QEventLoop
+                deadline = time.monotonic() + timeout_s
+                while not predicate():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Timed out waiting for async device switch")
+                    qapp.processEvents(QEventLoop.ProcessEventsFlag.WaitForMoreEvents, 10)
+
             # 4) Switching from CPU -> GPU while idle unloads model and applies VRAM ceiling
             unloaded = []
             win.engine.pipe = SimpleNamespace(unload=lambda: unloaded.append(True))
@@ -417,7 +431,7 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
             idx_gpu = win.combo_device.findData("auto")
             assert idx_gpu >= 0
             win.combo_device.setCurrentIndex(idx_gpu)
-            qapp.processEvents()
+            _wait_until(lambda: not win._busy and win.engine.device == "cuda")
             assert unloaded == [True]
             assert win.engine.device == "cuda"
             assert win.guard.execution_device == "cuda"
@@ -426,7 +440,7 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
             # 5) Switching back to CPU updates guard and pills
             idx_cpu = win.combo_device.findData("cpu")
             win.combo_device.setCurrentIndex(idx_cpu)
-            qapp.processEvents()
+            _wait_until(lambda: not win._busy and win.engine.device == "cpu")
             assert win.engine.device == "cpu"
             assert win.guard.execution_device == "cpu"
             assert "CPU Mode" in win.pill_health.text()
@@ -442,6 +456,258 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
                 assert any(combo.itemData(i) == "tiny_cpu" for i in range(combo.count()))
                 for lbl in labels:
                     assert "No GPU" not in lbl, f"Ambiguous label still present: {lbl!r}"
+        finally:
+            win.close()
+            qapp.processEvents()
+
+
+def test_resource_guard_cpu_mode_skips_torch_cuda_in_sample_and_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ResourceGuard.sample_now and emergency_release_memory must make zero torch.cuda calls in CPU mode."""
+    def _forbid_cuda(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("torch.cuda must not be called in CPU mode!")
+
+    monkeypatch.setattr(resource_guard, "_discover_drm_gpu_device", lambda: (None, None))
+    monkeypatch.setattr(
+        resource_guard,
+        "_read_proc_meminfo",
+        lambda: {"MemTotal": 32.0, "MemAvailable": 16.0, "SwapTotal": 4.0, "SwapFree": 4.0},
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", _forbid_cuda)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _forbid_cuda)
+
+    guard = resource_guard.ResourceGuard(resource_guard.GuardPolicy(), execution_device="cpu")
+    snap = guard.sample_now()
+    assert snap.execution_device == "cpu"
+    assert snap.vram_total_gb is None
+    assert snap.source in ("proc", "win32")
+
+    # emergency_release_memory skips CUDA when cpu_mode=True or execution_device="cpu"
+    resource_guard.emergency_release_memory(cpu_mode=True)
+    resource_guard.emergency_release_memory(execution_device="cpu")
+
+    # Even in non-CPU mode, uninitialized CUDA skips empty_cache and is_available
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    resource_guard.emergency_release_memory(cpu_mode=False)
+
+    # When CUDA is initialized and available in non-CPU mode, empty_cache is invoked
+    emptied: list[bool] = []
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+    resource_guard.emergency_release_memory(cpu_mode=False)
+    assert emptied == [True]
+
+
+def test_engine_and_ext_backend_propagate_cpu_device_and_guard_unload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DiffusionEngine.load_model forwards device=self.device to ext_backend, which respects CPU mode & guards unload."""
+    import ext_backend
+
+    ckpt = tmp_path / "custom_sdxl.safetensors"
+    ckpt.write_bytes(b"stub")
+
+    # 1) Engine forwards device="cpu" to load_external_local_model
+    seen_device: list[Any] = []
+    fake_facade = SimpleNamespace(
+        model_patcher=SimpleNamespace(model=SimpleNamespace(diffusion_model=None)),
+        denoiser=None,
+        unload=lambda: None,
+    )
+    fake_caps = {"family": "sdxl", "arch": "SDXL", "cpu_decode_default": True}
+
+    def _fake_load_ext(
+        model_path: str,
+        text_encoder_path: str | None = None,
+        vae_path: str | None = None,
+        emit: Any = None,
+        device: str | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        seen_device.append(device)
+        return fake_facade, fake_caps
+
+    eng = engine_mod.DiffusionEngine(device="cpu")
+    with (
+        patch.object(engine_mod, "is_native_supported", return_value=False),
+        patch.object(ext_backend, "load_external_local_model", side_effect=_fake_load_ext),
+    ):
+        st = eng.load_model(str(ckpt))
+    assert seen_device == ["cpu"]
+    assert eng.active_offload == "cpu"
+    assert st["device"] == "cpu"
+
+    # 2) load_external_local_model configures external runtime for CPU without probing CUDA, and unload skips CUDA
+    def _forbid_cuda(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("torch.cuda must not be called in CPU mode!")
+
+    monkeypatch.setattr(torch.cuda, "is_available", _forbid_cuda)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _forbid_cuda)
+
+    class _FakeCPUState:
+        GPU = 0
+        CPU = 1
+
+    class _FakeVRAMState:
+        NORMAL_VRAM = 0
+        DISABLED = 3
+
+    fake_mm = SimpleNamespace(
+        CPUState=_FakeCPUState,
+        VRAMState=_FakeVRAMState,
+        cpu_state=_FakeCPUState.GPU,
+        vram_state=_FakeVRAMState.NORMAL_VRAM,
+        unload_all_models=lambda: None,
+        soft_empty_cache=lambda: None,
+    )
+    fake_patcher = SimpleNamespace(model=SimpleNamespace(diffusion_model=None, latent_format=None))
+    fake_sd = SimpleNamespace(
+        load_checkpoint_guess_config=lambda *_a, **_k: (fake_patcher, object(), object()),
+    )
+    fake_meta = {"local_kind": "checkpoint", "family": "sdxl", "arch": "SDXL"}
+
+    with (
+        patch.object(ext_backend, "_ensure_external_imported", return_value=(fake_sd, None, None, fake_mm, None, tmp_path)),
+        patch.object(ext_backend, "classify_local_model", return_value=fake_meta),
+    ):
+        facade, caps = ext_backend.load_external_local_model(str(ckpt), device="cpu")
+        assert fake_mm.cpu_state == _FakeCPUState.CPU
+        assert fake_mm.vram_state == _FakeVRAMState.DISABLED
+        assert facade.device == torch.device("cpu")
+        assert caps["cpu_decode_default"] is True
+        facade.unload()
+
+    # 3) GPU-only checkpoint failure on CPU mode produces an actionable recovery message
+    failing_sd = SimpleNamespace(
+        load_checkpoint_guess_config=MagicMock(side_effect=RuntimeError("CUDA kernel required for FP8 weights")),
+    )
+    with (
+        patch.object(ext_backend, "_ensure_external_imported", return_value=(failing_sd, None, None, fake_mm, None, tmp_path)),
+        patch.object(ext_backend, "classify_local_model", return_value=fake_meta),
+        pytest.raises(RuntimeError, match="requires a GPU and cannot be loaded in CPU mode"),
+    ):
+        ext_backend.load_external_local_model(str(ckpt), device="cpu")
+
+
+def test_device_selector_bidirectional_tab_defaults_tiny_presets_and_comic_preflight(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switching GPU <-> CPU updates all 3 tabs immediately, restores GPU defaults, exposes 64/96px, and uses grid=1."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _i=0: "Mock GPU 16GB")
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+
+    def _has_res(combo: Any, target: tuple[int, int]) -> bool:
+        return any(combo.itemData(i) == target for i in range(combo.count()))
+
+    import app_worker
+
+    with (
+        patch.object(magic_mirror, "apply_safe_vram_ceiling", return_value=True),
+        patch.object(app_worker, "apply_safe_vram_ceiling", return_value=True),
+    ):
+        win = magic_mirror.MagicMirrorWindow(device="cuda")
+        try:
+            qapp.processEvents()
+
+            # 1) Video and Comic resolution dropdowns include 64x64 and 96x96
+            for res in ((64, 64), (96, 96)):
+                assert _has_res(win.video_tab.combo_res, res)
+                assert _has_res(win.comic_tab.combo_res, res)
+
+            def _wait_device(target_dev: str) -> None:
+                import time as _t
+
+                deadline = _t.monotonic() + 5.0
+                while win._busy or win.engine.device != target_dev:
+                    qapp.processEvents()
+                    if _t.monotonic() >= deadline:
+                        break
+                    _t.sleep(0.01)
+                qapp.processEvents()
+
+            # 2) Idle GPU -> CPU switch immediately updates Image, Video, and Comic tabs
+            idx_cpu = win.combo_device.findData("cpu")
+            assert idx_cpu >= 0
+            win.combo_device.setCurrentIndex(idx_cpu)
+            _wait_device("cpu")
+
+            assert win.image_tab.combo_decoder.currentData() == "tiny_cpu"
+            assert win.image_tab.combo_fast_dec.currentData() == "tiny_cpu"
+            assert win.image_tab.combo_res.currentData() == (128, 128)
+            assert win.image_tab.spin_steps.value() == 6
+
+            assert win.video_tab.combo_decoder.currentData() == "tiny_cpu"
+            assert win.video_tab.combo_res.currentData() == (128, 192)
+            assert win.video_tab.spin_frames.value() == 1
+            assert win.video_tab.spin_steps.value() == 6
+
+            assert win.comic_tab.combo_decoder.currentData() == "tiny_cpu"
+            assert win.comic_tab.combo_res.currentData() == (128, 128)
+            assert win.comic_tab.spin_steps.value() == 4
+            assert win.comic_tab.combo_count.currentData() == 1
+
+            # 3) Idle CPU -> GPU switch immediately restores GPU defaults across all three tabs
+            idx_gpu = win.combo_device.findData("auto")
+            assert idx_gpu >= 0
+            win.combo_device.setCurrentIndex(idx_gpu)
+            _wait_device("cuda")
+
+            assert win.image_tab.combo_decoder.currentData() == "latent_rgb"
+            assert win.image_tab.combo_fast_dec.currentData() == "latent_rgb"
+            assert win.image_tab.combo_res.currentData() == (768, 768)
+            assert win.image_tab.spin_steps.value() == 24
+
+            assert win.video_tab.combo_decoder.currentData() == "latent_rgb"
+            assert win.video_tab.combo_res.currentData() == (832, 480)
+            assert win.video_tab.spin_frames.value() == 25
+            assert win.video_tab.spin_steps.value() == 24
+
+            assert win.comic_tab.combo_decoder.currentData() == "latent_rgb"
+            assert win.comic_tab.combo_res.currentData() == (512, 512)
+            assert win.comic_tab.spin_steps.value() == 16
+            assert win.comic_tab.combo_count.currentData() == 4
+
+            # 4) Bidirectional on_model_loaded restores GPU defaults after CPU model load, respecting saved overrides
+            win.image_tab.on_model_loaded({"model_id": "img-cpu", "cpu_decode_default": True})
+            win.video_tab.on_model_loaded({"model_id": "vid-cpu", "cpu_decode_default": True})
+            win.comic_tab.on_model_loaded({"model_id": "comic-cpu", "cpu_decode_default": True})
+            assert win.image_tab.combo_decoder.currentData() == "tiny_cpu"
+            assert win.video_tab.combo_decoder.currentData() == "tiny_cpu"
+            assert win.comic_tab.combo_decoder.currentData() == "tiny_cpu"
+
+            win.settings_store.set_model_settings("img-gpu-saved", {"steps": 18})
+            win.image_tab.spin_steps.setValue(18)
+            win.image_tab.on_model_loaded({"model_id": "img-gpu-saved", "cpu_decode_default": False})
+            assert win.image_tab.combo_decoder.currentData() == "latent_rgb"
+            assert win.image_tab.combo_res.currentData() == (768, 768)
+            assert win.image_tab.spin_steps.value() == 18  # saved override preserved
+
+            win.video_tab.on_model_loaded({"model_id": "vid-gpu", "cpu_decode_default": False})
+            assert win.video_tab.combo_decoder.currentData() == "latent_rgb"
+            assert win.video_tab.combo_res.currentData() == (832, 480)
+            assert win.video_tab.spin_frames.value() == 25
+            assert win.video_tab.spin_steps.value() == 24
+
+            win.comic_tab.on_model_loaded({"model_id": "comic-gpu", "cpu_decode_default": False})
+            assert win.comic_tab.combo_decoder.currentData() == "latent_rgb"
+            assert win.comic_tab.combo_res.currentData() == (512, 512)
+            assert win.comic_tab.spin_steps.value() == 16
+            assert win.comic_tab.combo_count.currentData() == 4
+
+            # 5) _start_generate_comic passes grid=1 to _preflight_or_notify
+            preflight_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+            def _capture_preflight(*args: Any, **kwargs: Any) -> bool:
+                preflight_calls.append((args, kwargs))
+                return False
+
+            monkeypatch.setattr(win, "_preflight_or_notify", _capture_preflight)
+            win._start_generate_comic({"width": 96, "height": 96})
+            assert len(preflight_calls) == 1
+            assert preflight_calls[0][0] == ("image_gen",)
+            assert preflight_calls[0][1] == {"width": 96, "height": 96, "grid": 1}
         finally:
             win.close()
             qapp.processEvents()

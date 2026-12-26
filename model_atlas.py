@@ -26,11 +26,13 @@ import numpy as np
 import torch
 from PIL import Image
 
+from domain_types import PreviewDecoder, StreamEventType
+from forensics_contract import adapt_pipeline, require_capability
 from reverse_lens import (
     VISUAL_CONCEPT_ATLAS,
     categorize_concept_word,
 )
-from xray import discover_cross_attn_layers, encode_concept_vectors_batch, encode_text_embeddings
+from xray import discover_cross_attn_layers
 
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 ATLAS_CACHE_DIR = CACHE_ROOT / "atlas"
@@ -368,18 +370,10 @@ def _compute_weight_energies(
 
 @torch.inference_mode()
 def _encode_single_word_raw(pipe: Any, word: str, device: str = "cuda") -> torch.Tensor:
-    if hasattr(pipe, "encode_concept_batch"):
-        try:
-            mat, _ = pipe.encode_concept_batch([word])
-            if isinstance(mat, torch.Tensor) and mat.ndim == 2 and mat.shape[0] == 1:
-                return mat[0].detach().float().cpu()
-        except Exception:
-            pass
-    emb, _, mask = encode_text_embeddings(pipe, word, device=device)
-    valid = [i for i, ok in enumerate(mask) if ok]
-    if not valid:
-        valid = [min(1, emb.shape[1] - 1)]
-    return emb[0, valid, :].float().mean(dim=0).cpu()
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
+    _words, mat = adapter.encode_concepts([word], device=device)
+    return mat[0].detach().float().cpu()
 
 
 @torch.inference_mode()
@@ -390,11 +384,11 @@ def _encode_concept_bank_raw(
     status_cb: Callable[[str], None] | None = None,
 ) -> tuple[list[str], torch.Tensor]:
     """Encode concept list in the model's real text-encoder / cross-attention space."""
-    return encode_concept_vectors_batch(
-        pipe,
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
+    return adapter.encode_concepts(
         words,
         device=device,
-        max_batch_size=16,
         status_cb=status_cb,
     )
 
@@ -412,6 +406,8 @@ def build_or_load_embedding_atlas(
     status_cb: Callable[[str], None] | None = None,
 ) -> EmbeddingAtlas:
     """Build or load cached 3D EmbeddingAtlas for the currently loaded model."""
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding", feature="3D Embedding Atlas")
     words_full = build_extended_concept_list()
     cpath = _atlas_cache_path(model_key, len(words_full))
 
@@ -511,6 +507,9 @@ def query_embedding_atlas(
     Encodes unseen words live, injects them into the atlas, and returns:
       - query, query_idx, query_vec, heat [N], top_matches, neighborhood_indices, neighborhood_coords
     """
+    adapter = adapt_pipeline(pipe)
+    if adapter.capabilities().is_hosted:
+        require_capability(adapter, "text_encoding", feature="3D Embedding Atlas")
     q_clean = query.strip()
     if not q_clean:
         heat, top = atlas.compute_heatmap(None, mode="weights")
@@ -644,10 +643,23 @@ class SnippetResolver:
         Resolve a list of items: [{"key": str, "prompt": str, "blend": list[(word, weight)] | None}]
         into real model image snippets. Emits each snippet via `on_snippet(key, tier, pil, elapsed_ms)`.
         """
-        pipe = getattr(engine, "pipe", None)
-        model_key = str(getattr(engine, "model_id", "") or "model")
+        if engine is None:
+            return []
+        try:
+            pipe = engine.pipe
+        except AttributeError:
+            pipe = None
+        try:
+            model_key = str(engine.model_id or "model")
+        except AttributeError:
+            model_key = "model"
         if pipe is None or not items:
             return []
+
+        adapter = adapt_pipeline(pipe)
+        caps = adapter.capabilities()
+        if caps.is_hosted:
+            require_capability(adapter, "weight_inspection", feature="Snippet Resolver")
 
         results: list[tuple[str, str, Image.Image]] = []
         todo: list[dict[str, Any]] = []
@@ -666,187 +678,27 @@ class SnippetResolver:
         if not todo:
             return results
 
-        if getattr(pipe, "is_native_local", False):
-            generated = self._resolve_native(pipe, model_key, todo, tier, cancel_event, on_snippet, guard=guard)
+        if caps.supports_native_snippets:
+            def _on_native_snippet(
+                key: str, res_tier: str, img: Image.Image, elapsed_ms: int
+            ) -> None:
+                self._store(model_key, key, res_tier, img)
+                if on_snippet:
+                    on_snippet(key, res_tier, img, elapsed_ms)
+
+            generated = adapter.render_snippets(
+                todo,
+                tier=tier,
+                cancel_event=cancel_event,
+                on_snippet=_on_native_snippet,
+                guard=guard,
+            )
             results.extend(generated)
             return results
 
         generated = self._resolve_diffusers(engine, model_key, todo, tier, cancel_event, on_snippet, guard=guard)
         results.extend(generated)
         return results
-
-    @torch.inference_mode()
-    def _resolve_native(
-        self,
-        facade: Any,
-        model_key: str,
-        items: list[dict[str, Any]],
-        tier: str,
-        cancel_event: Any,
-        on_snippet: Callable[[str, str, Image.Image, int], None] | None,
-        guard: Any = None,
-    ) -> list[tuple[str, str, Image.Image]]:
-        from native_runtime.sampler import build_flow_sigmas
-        from native_runtime.wan_vae import latent_to_rgb_pils
-
-        device = facade.device
-        dtype = facade.dtype
-        is_video = bool(getattr(facade, "is_video_model", False))
-
-        # ROCm-safe micro-denoise parameters (low peak VRAM!)
-        if tier == "crisp":
-            side = 256
-            steps = 6
-            cfg = 3.6
-            batch_max = 1
-        else:
-            side = 256
-            steps = 2
-            cfg = 1.0 if is_video else 1.8
-            batch_max = 2 if not is_video else 1
-
-        sigmas = build_flow_sigmas(steps, shift=3.0, schedule="simple")
-        neg_cpu = facade.encode_prompt_cached("") if cfg > 1.05 else None
-
-        # Pre-encode all conditioning tensors while TE is hot (minimizes GPU/CPU swaps!)
-        conds: list[tuple[dict[str, Any], torch.Tensor]] = []
-        for it in items:
-            if cancel_event is not None and cancel_event.is_set():
-                return []
-            blend = it.get("blend")
-            if blend and len(blend) >= 2:
-                # True high-dimensional text-embedding interpolation for 3D space probes!
-                acc: torch.Tensor | None = None
-                w_sum = 0.0
-                for b_word, b_w in blend:
-                    c_i = facade.encode_prompt_cached(str(b_word)).float()
-                    acc = c_i * float(b_w) if acc is None else (acc + c_i * float(b_w))
-                    w_sum += float(b_w)
-                assert acc is not None
-                c_pos = (acc / max(w_sum, 1e-5)).to(dtype=dtype)
-            else:
-                c_pos = facade.encode_prompt_cached(str(it["prompt"]))
-            conds.append((it, c_pos))
-
-        # Keep DiT (+ tiny TAEW2.1) resident on GPU
-        if device.type == "cuda" and facade._module_on_gpu(facade.text_encoder):
-            facade.text_encoder.to("cpu")
-            torch.cuda.empty_cache()
-        facade._move_only("dit")
-
-        out_all: list[tuple[str, str, Image.Image]] = []
-        lh, lw = side // 8, side // 8
-        use_two_phase_vae = facade.tae is None and tier == "crisp" and facade.vae is not None
-        staged: list[tuple[list[tuple[dict[str, Any], torch.Tensor]], torch.Tensor, float]] = []
-
-        def _should_stop() -> bool:
-            return (cancel_event is not None and cancel_event.is_set()) or (
-                guard is not None and guard.is_emergency()
-            )
-
-        for start in range(0, len(conds), batch_max):
-            if _should_stop():
-                break
-            chunk = conds[start : start + batch_max]
-            t0 = time.perf_counter()
-            b = len(chunk)
-
-            # Match sequence length across batch if needed
-            max_s = max(c.shape[1] for _, c in chunk)
-            padded = []
-            for _, c in chunk:
-                if c.shape[1] < max_s:
-                    pad = torch.zeros((1, max_s - c.shape[1], c.shape[2]), dtype=c.dtype)
-                    c = torch.cat([c, pad], dim=1)
-                padded.append(c)
-            cond_pos = torch.cat(padded, dim=0).to(device=device, dtype=dtype)
-            cond_neg = None
-            if neg_cpu is not None:
-                cn = neg_cpu
-                if cn.shape[1] < max_s:
-                    cn = torch.cat([cn, torch.zeros((1, max_s - cn.shape[1], cn.shape[2]), dtype=cn.dtype)], dim=1)
-                elif cn.shape[1] > max_s:
-                    cn = cn[:, :max_s, :]
-                cond_neg = cn.repeat(b, 1, 1).to(device=device, dtype=dtype)
-
-            # Deterministic seed per concept word so revisiting produces consistent visuals
-            noises = []
-            for it, _ in chunk:
-                seed = int(hashlib.sha1(str(it["key"]).encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
-                g = torch.Generator(device="cpu").manual_seed(seed)
-                noises.append(torch.randn((1, 16, 1, lh, lw), dtype=torch.float32, generator=g))
-            x = torch.cat(noises, dim=0).to(device=device, dtype=torch.float32)
-
-            last_x0 = x
-            aborted = False
-            t_vec = v_pos = v_neg = v = None
-            for si in range(steps):
-                if _should_stop():
-                    aborted = True
-                    break
-                sigma = float(sigmas[si])
-                sigma_next = float(sigmas[si + 1])
-                if is_video:
-                    t_vec = torch.full((b, 1), sigma, device=device, dtype=torch.float32)
-                else:
-                    t_vec = torch.full((b,), sigma, device=device, dtype=torch.float32)
-
-                v_pos = facade.dit(x.to(dtype=dtype), t_vec, cond_pos).float()
-                if cond_neg is not None and cfg > 1.05:
-                    v_neg = facade.dit(x.to(dtype=dtype), t_vec, cond_neg).float()
-                    v = v_neg + cfg * (v_pos - v_neg)
-                else:
-                    v = v_pos
-                last_x0 = x - sigma * v
-                x = x + (sigma_next - sigma) * v
-
-            if aborted or _should_stop():
-                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
-                break
-
-            # Two-phase full-VAE crisp path: stage finished CPU latents while DiT stays resident
-            if use_two_phase_vae:
-                denoise_s = time.perf_counter() - t0
-                staged.append((chunk, last_x0.detach().cpu(), denoise_s))
-                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
-                continue
-
-            # Decode with fast TAEW2.1 (6-20ms!) or LatentRGB fallback
-            if facade.tae is not None:
-                u8 = facade.tae.decode_to_uint8_gpu(last_x0.to(device=device, dtype=dtype)).cpu().numpy()
-                pils = [Image.fromarray(u8[i]) for i in range(b)]
-            else:
-                pils = latent_to_rgb_pils(last_x0, side, side, max_preview_side=256)
-
-            elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            for (it, _), im in zip(chunk, pils, strict=True):
-                key = str(it["key"]).lower()
-                self._store(model_key, key, tier, im)
-                out_all.append((key, tier, im))
-                if on_snippet:
-                    on_snippet(key, tier, im, elapsed_ms)
-
-        # Phase 2: switch to VAE once and decode all staged crisp latents in input order
-        if use_two_phase_vae and staged and not _should_stop():
-            facade._move_only("vae")
-            for chunk, x0_cpu, denoise_s in staged:
-                if _should_stop():
-                    break
-                t_dec0 = time.perf_counter()
-                z_out = facade.latent_fmt.process_out(x0_cpu).to(device=device, dtype=dtype)
-                dec = facade.vae.decode_2d(z_out.squeeze(2))
-                arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-                pils = [Image.fromarray(arr[i]) for i in range(len(chunk))]
-                del z_out, dec
-                elapsed_ms = int((denoise_s + (time.perf_counter() - t_dec0)) * 1000)
-                for (it, _), im in zip(chunk, pils, strict=True):
-                    key = str(it["key"]).lower()
-                    self._store(model_key, key, tier, im)
-                    out_all.append((key, tier, im))
-                    if on_snippet:
-                        on_snippet(key, tier, im, elapsed_ms)
-
-        return out_all
 
     def _resolve_diffusers(
         self,
@@ -877,13 +729,18 @@ class SnippetResolver:
             last_img: list[Image.Image] = []
 
             def _cap(ev: dict[str, Any], *, _last_img: list[Image.Image] = last_img) -> None:
-                if ev.get("type") == "step":
+                if ev.get("type") == StreamEventType.STEP:
                     imgs = ev.get("pil_images") or []
                     if imgs:
                         _last_img[:] = [imgs[0]]
                     elif ev.get("pil_videos") and ev["pil_videos"][0]:
                         v0 = ev["pil_videos"][0]
                         _last_img[:] = [v0[0]]
+
+            try:
+                has_taesd = bool(engine.taesd)
+            except AttributeError:
+                has_taesd = False
 
             req = GenerateRequest(
                 run_id=f"snip_{seed}",
@@ -895,7 +752,7 @@ class SnippetResolver:
                 height=256,
                 num_frames=5,
                 seed=seed,
-                preview_decoder="taesd" if getattr(engine, "taesd", None) else "latent_rgb",
+                preview_decoder=PreviewDecoder.TAESD if has_taesd else PreviewDecoder.LATENT_RGB,
                 preview_stage="x0",
                 model_id=model_key,
                 capture_spatial_attn=False,

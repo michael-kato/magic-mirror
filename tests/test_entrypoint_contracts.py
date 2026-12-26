@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import dataclasses
+from datetime import datetime
 import inspect
+import subprocess
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 import torch
+from PIL import Image
 
 import ext_backend
 import native_runtime
@@ -515,3 +520,499 @@ def test_preflight_or_notify_validates_kwargs_into_preflight_params() -> None:
             "image_gen",
             widht=768,
         )
+
+
+def test_stream_contracts_reexports_and_hosted_import_isolation() -> None:
+    import stream_contracts
+    from native_runtime import sampler as sampler_mod
+
+    assert backend_mod.StreamDispatchRequest is stream_contracts.StreamDispatchRequest
+    assert backend_mod._UNSET is stream_contracts._UNSET
+    assert backend_mod._resolve_stream_dispatch_request is stream_contracts._resolve_stream_dispatch_request
+    assert sampler_mod.StreamDispatchRequest is stream_contracts.StreamDispatchRequest
+    assert sampler_mod._UNSET is stream_contracts._UNSET
+    assert sampler_mod._resolve_stream_dispatch_request is stream_contracts._resolve_stream_dispatch_request
+    assert native_runtime.StreamDispatchRequest is stream_contracts.StreamDispatchRequest
+
+    repo_root = Path(__file__).resolve().parent.parent
+    code = (
+        "import sys, hosted_backend; "
+        "assert 'torch' not in sys.modules, 'torch imported'; "
+        "assert 'numpy' not in sys.modules, 'numpy imported'; "
+        "assert hosted_backend.StreamDispatchRequest is not None"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"hosted_backend import check failed: {proc.stderr or proc.stdout}"
+
+
+def test_new_workflow_dataclasses_are_frozen_and_exported() -> None:
+    import engine
+    import hosted_backend
+    import tabs
+    from native_runtime.nano_flow import NanoGenerationConfig
+    from tabs.export_service import ExportNameSpec
+
+    assert "NanoGenerationConfig" in native_runtime.__all__
+    assert native_runtime.NanoGenerationConfig is NanoGenerationConfig
+    assert "ExportNameSpec" in tabs.__all__
+    assert tabs.ExportNameSpec is ExportNameSpec
+
+    tile_req = hosted_backend.AiHordeTileRequest(prompt="sunset")
+    assert dataclasses.is_dataclass(tile_req)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        tile_req.width = 1024  # type: ignore[misc]
+
+    run_meta = engine.StreamRunMetadata(
+        display_prompt="sunset",
+        grid=1,
+        batch_size=1,
+        total_steps=4,
+        width=512,
+        height=512,
+        is_video=False,
+        seeds=[42],
+        labels=["Seed 42"],
+    )
+    assert dataclasses.is_dataclass(run_meta)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        run_meta.grid = 2  # type: ignore[misc]
+
+    step_ev = engine.StreamStepEvent(
+        run_id="r1",
+        step=1,
+        total_steps=4,
+        stage="x0",
+        decoder="tae",
+        elapsed_ms=10,
+        step_ms=5,
+        is_video=False,
+        media=[],
+    )
+    assert dataclasses.is_dataclass(step_ev)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        step_ev.step = 2  # type: ignore[misc]
+
+    run_res = engine.StreamRunResult(
+        is_video=False,
+        media=[],
+        total_steps=4,
+        elapsed_ms=40,
+        step_ms=5,
+        seeds=[42],
+        labels=["Seed 42"],
+        stage="final",
+    )
+    assert dataclasses.is_dataclass(run_res)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        run_res.total_steps = 8  # type: ignore[misc]
+
+    nano_cfg = NanoGenerationConfig(prompt="alpine lake")
+    assert dataclasses.is_dataclass(nano_cfg)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        nano_cfg.steps = 12  # type: ignore[misc]
+
+    export_spec = ExportNameSpec(slug_source="alpine lake", ext="png")
+    assert dataclasses.is_dataclass(export_spec)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        export_spec.ext = "jpg"  # type: ignore[misc]
+
+
+def test_run_hosted_stream_and_aihorde_tile_contracts() -> None:
+    import hosted_backend
+
+    facade, caps = hosted_backend.load_hosted_model("hosted:pollinations:flux")
+    cancel = threading.Event()
+    events: list[dict[str, Any]] = []
+    req = SimpleNamespace(run_id="hosted-contract", negative_prompt="", steps=12, guidance_scale=6.0)
+    dispatch = StreamDispatchRequest(
+        facade=facade,
+        caps=caps,
+        req=req,
+        prompts=["neon cat"],
+        labels=["Seed 7"],
+        seeds=[7],
+        width=256,
+        height=256,
+        input_pil=None,
+        mask_pil=None,
+        cancel_event=cancel,
+        emit=events.append,
+    )
+    fake_img = Image.new("RGB", (256, 256), (12, 34, 56))
+
+    with patch.object(hosted_backend, "_generate_pollinations_tile", return_value=fake_img) as mock_tile:
+        imgs_pos, steps_pos = hosted_backend.run_hosted_stream(dispatch)
+        imgs_req, steps_req = hosted_backend.run_hosted_stream(request=dispatch)
+        imgs_leg_pos, steps_leg_pos = hosted_backend.run_hosted_stream(
+            facade,
+            {"is_hosted": True},
+            req,
+            ["neon cat"],
+            ["Seed 7"],
+            [7],
+            256,
+            256,
+            cancel,
+            events.append,
+        )
+        imgs_leg_kw, steps_leg_kw = hosted_backend.run_hosted_stream(
+            facade=facade,
+            _capabilities={"is_hosted": True},
+            req=req,
+            prompts=["neon cat"],
+            _labels=["Seed 7"],
+            seeds=[7],
+            width=256,
+            height=256,
+            cancel_event=cancel,
+            emit=events.append,
+        )
+        assert mock_tile.call_count == 4
+
+    assert steps_pos == steps_req == steps_leg_pos == steps_leg_kw == 1
+    assert all(len(imgs) == 1 and imgs[0].size == (256, 256) for imgs in (imgs_pos, imgs_req, imgs_leg_pos, imgs_leg_kw))
+
+    with pytest.raises(TypeError, match="Cannot specify both StreamDispatchRequest"):
+        hosted_backend.run_hosted_stream(dispatch, width=512)
+    with pytest.raises(TypeError, match="Cannot specify both StreamDispatchRequest"):
+        hosted_backend.run_hosted_stream(dispatch, _capabilities={})
+    with pytest.raises(TypeError, match="both positionally and via 'request'"):
+        hosted_backend.run_hosted_stream(dispatch, request=dispatch)
+    with pytest.raises(TypeError, match="Cannot specify both 'request'"):
+        hosted_backend.run_hosted_stream(facade=facade, request=dispatch)
+    with pytest.raises(TypeError, match="request must be a StreamDispatchRequest instance"):
+        hosted_backend.run_hosted_stream(request={"width": 256})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="missing required argument"):
+        hosted_backend.run_hosted_stream(facade)
+
+    # _generate_aihorde_tile contract (dataclass positional, request=, legacy kwargs, conflicts)
+    tile_req = hosted_backend.AiHordeTileRequest(
+        prompt="neon cat",
+        negative_prompt="blurry",
+        width=256,
+        height=256,
+        steps=12,
+        cfg=6.0,
+        seed=7,
+        cancel_event=cancel,
+    )
+    with patch.object(hosted_backend.requests, "post", side_effect=RuntimeError("stop-post")) as mock_post:
+        with pytest.raises(RuntimeError, match="stop-post"):
+            hosted_backend._generate_aihorde_tile(tile_req)
+        with pytest.raises(RuntimeError, match="stop-post"):
+            hosted_backend._generate_aihorde_tile(request=tile_req)
+        with pytest.raises(RuntimeError, match="stop-post"):
+            hosted_backend._generate_aihorde_tile(
+                "neon cat",
+                negative_prompt="blurry",
+                width=256,
+                height=256,
+                steps=12,
+                cfg=6.0,
+                seed=7,
+                cancel_event=cancel,
+            )
+        assert mock_post.call_count == 3
+
+    with pytest.raises(TypeError, match="Cannot specify both AiHordeTileRequest"):
+        hosted_backend._generate_aihorde_tile(tile_req, width=512)
+    with pytest.raises(TypeError, match="both positionally and via 'request'"):
+        hosted_backend._generate_aihorde_tile(tile_req, request=tile_req)
+    with pytest.raises(TypeError, match="Cannot specify both 'request'"):
+        hosted_backend._generate_aihorde_tile("neon cat", request=tile_req)
+    with pytest.raises(TypeError, match="missing required argument"):
+        hosted_backend._generate_aihorde_tile("neon cat")
+
+
+def test_engine_stream_lifecycle_dataclasses_and_legacy_shims() -> None:
+    import engine
+
+    eng = engine.DiffusionEngine()
+    eng.model_id = "test-model"
+    req = engine.GenerateRequest(run_id="r-life", prompt="hello", num_frames=5, fps=12)
+
+    meta = engine.StreamRunMetadata(
+        display_prompt="hello",
+        grid=1,
+        batch_size=1,
+        total_steps=4,
+        width=256,
+        height=256,
+        is_video=False,
+        seeds=[1],
+        labels=["Seed 1"],
+    )
+    ev_dc: list[dict[str, Any]] = []
+    ev_leg: list[dict[str, Any]] = []
+    eng._emit_run_start(ev_dc.append, req, meta)
+    eng._emit_run_start(
+        ev_leg.append,
+        req,
+        display_prompt="hello",
+        grid=1,
+        batch_size=1,
+        total_steps=4,
+        width=256,
+        height=256,
+        is_video=False,
+        seeds=[1],
+        labels=["Seed 1"],
+    )
+    assert ev_dc == ev_leg
+    with pytest.raises(TypeError, match="Cannot specify both 'metadata'"):
+        eng._emit_run_start(ev_dc.append, req, meta, grid=2)
+
+    step_ev = engine.StreamStepEvent(
+        run_id="r-life",
+        step=2,
+        total_steps=4,
+        stage="x0",
+        decoder="tae",
+        elapsed_ms=20,
+        step_ms=10,
+        is_video=False,
+        media=["img"],
+    )
+    p_dc = eng._build_step_payload(step_ev)
+    p_leg = eng._build_step_payload(
+        run_id="r-life",
+        step=2,
+        total_steps=4,
+        stage="x0",
+        decoder="tae",
+        elapsed_ms=20,
+        step_ms=10,
+        is_video=False,
+        media=["img"],
+    )
+    assert p_dc == p_leg
+    with pytest.raises(TypeError, match="Cannot specify both 'event'"):
+        eng._build_step_payload(step_ev, step=3)
+
+    run_res = engine.StreamRunResult(
+        is_video=False,
+        media=["img"],
+        total_steps=4,
+        elapsed_ms=40,
+        step_ms=10,
+        seeds=[1],
+        labels=["Seed 1"],
+        stage="x0",
+        token_maps=None,
+    )
+    fin_dc: list[dict[str, Any]] = []
+    fin_leg: list[dict[str, Any]] = []
+    eng._finalize_stream_run(fin_dc.append, req, run_res)
+    eng._finalize_stream_run(
+        fin_leg.append,
+        req,
+        is_video=False,
+        media=["img"],
+        total_steps=4,
+        elapsed_ms=40,
+        step_ms=10,
+        seeds=[1],
+        labels=["Seed 1"],
+        stage="x0",
+        token_maps=None,
+    )
+    assert fin_dc == fin_leg
+    with pytest.raises(TypeError, match="Cannot specify both 'result'"):
+        eng._finalize_stream_run(fin_dc.append, req, run_res, stage="final")
+
+
+def test_nano_generation_config_pipeline_and_wrapper_contracts() -> None:
+    from native_runtime.nano_flow import NanoFlowPipeline, NanoGenerationConfig, generate_nano_image
+
+    pipe = NanoFlowPipeline()
+    cfg = NanoGenerationConfig(
+        prompt="sunrise over calm lake",
+        negative_prompt="blurry",
+        width=64,
+        height=64,
+        steps=1,
+        cfg=2.0,
+        seed=11,
+        sampler="euler",
+        shift=3.0,
+        strict_latent_decode=True,
+    )
+
+    res_pos = pipe.generate(cfg)
+    res_req = pipe.generate(request=cfg)
+    res_cfg = pipe.generate(config=cfg)
+    res_leg_pos = pipe.generate("sunrise over calm lake", width=64, height=64, steps=1, cfg=2.0, seed=11, sampler="euler", negative_prompt="blurry", strict_latent_decode=True)
+    res_leg_kw = pipe.generate(
+        prompt="sunrise over calm lake",
+        negative_prompt="blurry",
+        width=64,
+        height=64,
+        steps=1,
+        cfg=2.0,
+        seed=11,
+        sampler="euler",
+        shift=3.0,
+        strict_latent_decode=True,
+    )
+    expected_bytes = res_pos.image.tobytes()
+    assert res_req.image.tobytes() == expected_bytes
+    assert res_cfg.image.tobytes() == expected_bytes
+    assert res_leg_pos.image.tobytes() == expected_bytes
+    assert res_leg_kw.image.tobytes() == expected_bytes
+
+    with pytest.raises(TypeError, match="Cannot specify both NanoGenerationConfig"):
+        pipe.generate(cfg, width=128)
+    with pytest.raises(TypeError, match="both positionally and via 'request'"):
+        pipe.generate(cfg, request=cfg)
+    with pytest.raises(TypeError, match="Cannot specify both 'request'"):
+        pipe.generate(prompt="sunrise", request=cfg)
+    with pytest.raises(TypeError, match="via both 'config' and 'request'"):
+        pipe.generate(config=cfg, request=cfg)
+    with pytest.raises(TypeError, match="missing required argument"):
+        pipe.generate()
+
+    # One-shot generate_nano_image wrapper contracts
+    wrap_pos = generate_nano_image(cfg)
+    wrap_req = generate_nano_image(request=cfg)
+    wrap_leg_pos = generate_nano_image(
+        "sunrise over calm lake",
+        negative_prompt="blurry",
+        width=64,
+        height=64,
+        steps=1,
+        cfg=2.0,
+        seed=11,
+        sampler="euler",
+        strict_latent_decode=True,
+    )
+    wrap_leg_kw = generate_nano_image(
+        prompt="sunrise over calm lake",
+        negative_prompt="blurry",
+        width=64,
+        height=64,
+        steps=1,
+        cfg=2.0,
+        seed=11,
+        sampler="euler",
+        strict_latent_decode=True,
+    )
+    assert wrap_pos.image.tobytes() == expected_bytes
+    assert wrap_req.image.tobytes() == expected_bytes
+    assert wrap_leg_pos.image.tobytes() == expected_bytes
+    assert wrap_leg_kw.image.tobytes() == expected_bytes
+
+    with pytest.raises(TypeError, match="Cannot specify both NanoGenerationConfig"):
+        generate_nano_image(cfg, steps=4)
+    with pytest.raises(TypeError, match="both positionally and via 'request'"):
+        generate_nano_image(cfg, request=cfg)
+    with pytest.raises(TypeError, match="Cannot specify both 'request'"):
+        generate_nano_image("sunrise", request=cfg)
+    with pytest.raises(TypeError, match="missing required argument"):
+        generate_nano_image()
+
+
+def test_export_name_spec_filename_and_path_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tabs import export_service
+    from tabs.export_service import (
+        CATEGORY_IMAGES,
+        ExportNameSpec,
+        build_export_filename,
+        build_export_path,
+    )
+
+    ts = datetime(2026, 5, 14, 9, 8, 7)
+    spec = ExportNameSpec(
+        slug_source="Neon Samurai Portrait",
+        ext=".PNG",
+        seed=4242,
+        prefix="batch",
+        suffix="tile2",
+        timestamp=ts,
+        fallback="magic_mirror",
+        max_slug_len=40,
+    )
+    expected_name = "batch_neon_samurai_portrait_tile2_seed4242_20260514_090807.png"
+
+    assert build_export_filename(spec) == expected_name
+    assert build_export_filename(request=spec) == expected_name
+    assert build_export_filename(spec=spec) == expected_name
+    assert (
+        build_export_filename(
+            "Neon Samurai Portrait",
+            ".PNG",
+            seed=4242,
+            prefix="batch",
+            suffix="tile2",
+            timestamp=ts,
+        )
+        == expected_name
+    )
+    assert (
+        build_export_filename(
+            slug_source="Neon Samurai Portrait",
+            ext=".PNG",
+            seed=4242,
+            prefix="batch",
+            suffix="tile2",
+            timestamp=ts,
+        )
+        == expected_name
+    )
+
+    with pytest.raises(TypeError, match="Cannot specify both ExportNameSpec"):
+        build_export_filename(spec, seed=1)
+    with pytest.raises(TypeError, match="both positionally and via 'request'"):
+        build_export_filename(spec, request=spec)
+    with pytest.raises(TypeError, match="Cannot specify both 'request'"):
+        build_export_filename("Neon Samurai Portrait", ".PNG", request=spec)
+    with pytest.raises(TypeError, match="via both 'spec' and 'request'"):
+        build_export_filename(spec=spec, request=spec)
+    with pytest.raises(TypeError, match="missing required argument"):
+        build_export_filename("only-slug")
+
+    monkeypatch.setattr(export_service, "get_export_dir", lambda _cat, settings=None: tmp_path)
+    expected_path = str(tmp_path / expected_name)
+
+    assert build_export_path(CATEGORY_IMAGES, spec) == expected_path
+    assert build_export_path(CATEGORY_IMAGES, request=spec) == expected_path
+    assert build_export_path(CATEGORY_IMAGES, spec=spec) == expected_path
+    assert (
+        build_export_path(
+            CATEGORY_IMAGES,
+            "Neon Samurai Portrait",
+            ".PNG",
+            seed=4242,
+            prefix="batch",
+            suffix="tile2",
+            timestamp=ts,
+        )
+        == expected_path
+    )
+    assert (
+        build_export_path(
+            category=CATEGORY_IMAGES,
+            slug_source="Neon Samurai Portrait",
+            ext=".PNG",
+            seed=4242,
+            prefix="batch",
+            suffix="tile2",
+            timestamp=ts,
+        )
+        == expected_path
+    )
+
+    with pytest.raises(TypeError, match="Cannot specify both ExportNameSpec"):
+        build_export_path(CATEGORY_IMAGES, spec, seed=1)
+    with pytest.raises(TypeError, match="both positionally and via 'request'"):
+        build_export_path(CATEGORY_IMAGES, spec, request=spec)
+    with pytest.raises(TypeError, match="Cannot specify both 'request'"):
+        build_export_path(CATEGORY_IMAGES, "Neon Samurai Portrait", ".PNG", request=spec)
+    with pytest.raises(TypeError, match="missing required argument"):
+        build_export_path(CATEGORY_IMAGES)
+

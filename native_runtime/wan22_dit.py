@@ -24,6 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 
+from domain_types import ModelFamily
 from resource_guard import (
     MemorySafetyError,
     MemoryWatchdogContext,
@@ -42,7 +43,13 @@ from .gguf_loader import (
     load_gguf_tensor_raw,
     read_gguf_header,
 )
+from .safetensors_io import (
+    DEFAULT_MAX_HEADER_BYTES,
+    has_wan22_ti2v_patch_embedding,
+    read_safetensors_header,
+)
 from .sampler import CancelledError, VideoSamplingConfig, _UNSET, _make_seeded_noise
+from .torch_primitives import BaseRMSNorm
 
 
 def _should_drain_gpu_ring(device: torch.device, t_lat: int) -> bool:
@@ -70,16 +77,15 @@ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
     return torch.cat([torch.cos(angles), torch.sin(angles)], dim=1)
 
 
-class WanRMSNorm(nn.Module):
+class WanRMSNorm(BaseRMSNorm):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim, dtype=torch.bfloat16), requires_grad=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (xf * inv).to(x.dtype) * self.weight.to(device=x.device, dtype=x.dtype)
+        super().__init__(
+            dim,
+            eps=eps,
+            cast_mode="fp32_norm_cast_before_weight",
+            weight_dtype=torch.bfloat16,
+            requires_grad=False,
+        )
 
 
 class WanFP32LayerNorm(nn.Module):
@@ -550,24 +556,14 @@ def detect_wan22_ti2v_arch(path: str | Path) -> bool:
             if pe is None:
                 return False
             # PyTorch shape (dim, in_channels, pt, ph, pw) -> in_channels == 48 for TI2V-5B
-            if len(pe.shape) == 5 and pe.shape[1] == 48 and (arch == "wan" or "blocks.0.self_attn.q.weight" in hdr.tensors):
+            if len(pe.shape) == 5 and pe.shape[1] == 48 and (arch == ModelFamily.WAN or "blocks.0.self_attn.q.weight" in hdr.tensors):
                 return True
         except Exception:
             return False
     elif suf == ".safetensors":
         try:
-            import json
-            import struct
-
-            with open(p, "rb") as f:
-                hdr_len = struct.unpack("<Q", f.read(8))[0]
-                if hdr_len > 64 * 1024 * 1024:
-                    return False
-                hdr = json.loads(f.read(hdr_len))
-            for k in ("patch_embedding.weight", "model.diffusion_model.patch_embedding.weight"):
-                entry = hdr.get(k)
-                if isinstance(entry, dict) and entry.get("shape") and len(entry["shape"]) == 5 and entry["shape"][1] == 48:
-                    return True
+            tensors, _meta = read_safetensors_header(p, max_header_bytes=DEFAULT_MAX_HEADER_BYTES)
+            return has_wan22_ti2v_patch_embedding(tensors)
         except Exception:
             return False
     return False

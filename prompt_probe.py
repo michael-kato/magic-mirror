@@ -16,13 +16,22 @@ from typing import Any
 import torch
 
 from device_config import resolve_device_name
+from domain_types import (
+    COSMOS_ANIMA_FAMILIES,
+    WAN_FAMILIES,
+    ModelFamily,
+    normalize_model_family,
+)
+from forensics_contract import (
+    UnsupportedForensicsCapabilityError,
+    adapt_pipeline,
+    require_capability,
+)
+from model_forensics import CheckpointForensics, inspect_checkpoint
 from xray import (
     CrossAttnLayerInfo,
     discover_cross_attn_layers,
-    encode_text_embeddings,
-    encode_text_embeddings_batch,
 )
-from model_forensics import CheckpointForensics, inspect_checkpoint
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +67,7 @@ GENERIC_DEFAULT_NEG = (
 
 
 PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
-    "wan": {
+    ModelFamily.WAN: {
         "prompt_style": "Descriptive motion sentences combining subject appearance, action verbs, and camera framing.",
         "default_negative": WAN_MOTION_NEG,
         "recommended_video_defaults": {
@@ -144,7 +153,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
             ),
         ],
     },
-    "cosmos_image": {
+    ModelFamily.COSMOS_IMAGE: {
         "prompt_style": "Hybrid Danbooru tags + concise descriptive phrases (subject count, framing, lighting, style tags).",
         "default_negative": COSMOS_IMAGE_DEFAULT_NEG,
         "negative_presets": [
@@ -166,7 +175,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "motion_presets": [],
     },
-    "sdxl": {
+    ModelFamily.SDXL: {
         "prompt_style": "Structured subject + style/medium tags + lighting & lens modifiers.",
         "default_negative": SDXL_DEFAULT_NEG,
         "negative_presets": [
@@ -183,7 +192,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "motion_presets": [],
     },
-    "krea2": {
+    ModelFamily.KREA2: {
         "prompt_style": "Rich natural-language photography & composition descriptions (avoid booru tag soup).",
         "default_negative": KREA2_DEFAULT_NEG,
         "negative_presets": [
@@ -195,7 +204,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "motion_presets": [],
     },
-    "custom": {
+    ModelFamily.CUSTOM: {
         "prompt_style": "Clear subject + action + lighting + camera framing description.",
         "default_negative": GENERIC_DEFAULT_NEG,
         "negative_presets": [
@@ -214,18 +223,14 @@ MODEL_PRESETS = PROMPT_FAMILY_PRESETS
 
 
 def get_family_presets(family: str) -> dict[str, Any]:
-    fam = (family or "custom").lower()
-    if fam in PROMPT_FAMILY_PRESETS:
-        return PROMPT_FAMILY_PRESETS[fam]
-    if "anima" in fam or "cosmos_image" in fam:
-        return PROMPT_FAMILY_PRESETS["cosmos_image"]
-    if "wan" in fam:
-        return PROMPT_FAMILY_PRESETS["wan"]
-    if "krea" in fam:
-        return PROMPT_FAMILY_PRESETS["krea2"]
-    if "sdxl" in fam:
-        return PROMPT_FAMILY_PRESETS["sdxl"]
-    return PROMPT_FAMILY_PRESETS["custom"]
+    norm = normalize_model_family(family, default=ModelFamily.CUSTOM)
+    if norm in PROMPT_FAMILY_PRESETS:
+        return PROMPT_FAMILY_PRESETS[norm]
+    if norm in COSMOS_ANIMA_FAMILIES:
+        return PROMPT_FAMILY_PRESETS[ModelFamily.COSMOS_IMAGE]
+    if norm in WAN_FAMILIES:
+        return PROMPT_FAMILY_PRESETS[ModelFamily.WAN]
+    return PROMPT_FAMILY_PRESETS[ModelFamily.CUSTOM]
 
 
 # ---------------------------------------------------------------------------
@@ -317,31 +322,10 @@ def _fast_encode_phrase(pipe: Any, text: str, device: torch.device) -> torch.Ten
     Encode a short probe phrase -> (S_valid, C) float32 tensor on CPU, stripping trailing
     zero/pad tokens so activation scores measure real token signal rather than padding dilution.
     """
-    # Fast path for NativeLocalPipelineFacade with UMT5-XXL: max_len=64 is bit-exact for
-    # <=64-token phrases and ~12x faster than max_len=512 on CPU!
-    if getattr(pipe, "is_native_local", False):
-        if getattr(pipe, "is_video_model", False):
-            te = getattr(pipe, "text_encoder", None)
-            if te is not None and hasattr(te, "encode_prompt"):
-                ctx = te.encode_prompt(text, max_len=64, device=torch.device("cpu"), dtype=pipe.dtype).float()[0]
-                norms = ctx.norm(dim=-1)
-                valid = norms > 1e-4
-                return ctx[valid] if valid.any() else ctx[:1]
-            return torch.zeros((1, 4096), dtype=torch.float32)
-        # Cosmos Image native path (Qwen3 + LLMAdapter on GPU -> very fast!)
-        (ctx_b,) = pipe.encode_prompt(text, device=torch.device("cpu"))
-        ctx = ctx_b.float()[0]
-        norms = ctx.norm(dim=-1)
-        valid = norms > 1e-4
-        return ctx[valid] if valid.any() else ctx[:1]
-
-    # Universal diffusers fallback
-    emb, _toks, valid_mask = encode_text_embeddings(pipe, text, device=device)
-    ctx = emb.float().detach().cpu()[0]
-    if valid_mask and len(valid_mask) == ctx.shape[0] and any(valid_mask):
-        idx = [i for i, ok in enumerate(valid_mask) if ok]
-        ctx = ctx[idx]
-    return ctx
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
+    encoded = adapter.encode_probe_phrases([text], device=device)
+    return encoded[text]
 
 
 @torch.inference_mode()
@@ -355,49 +339,14 @@ def _fast_encode_phrases(pipe: Any, texts: list[str], device: torch.device) -> d
     unique_texts = list(dict.fromkeys(texts))
     if not unique_texts:
         return {}
-
-    if getattr(pipe, "is_native_local", False):
-        if getattr(pipe, "is_video_model", False):
-            te = getattr(pipe, "text_encoder", None)
-            if te is not None and hasattr(te, "encode_prompt_batch"):
-                batch_ctx = te.encode_prompt_batch(
-                    unique_texts,
-                    max_len=64,
-                    device=torch.device("cpu"),
-                    dtype=pipe.dtype,
-                    max_batch_size=32,
-                )
-                out: dict[str, torch.Tensor] = {}
-                for text, ctx_raw in zip(unique_texts, batch_ctx, strict=True):
-                    ctx = ctx_raw.float().detach().cpu()
-                    if ctx.ndim == 3:
-                        ctx = ctx[0]
-                    norms = ctx.norm(dim=-1)
-                    valid = norms > 1e-4
-                    out[text] = ctx[valid] if valid.any() else ctx[:1]
-                return out
-            if te is not None and hasattr(te, "encode_prompt"):
-                return {text: _fast_encode_phrase(pipe, text, device) for text in unique_texts}
-            return {text: torch.zeros((1, 4096), dtype=torch.float32) for text in unique_texts}
-
-        # Cosmos Image native path: length-bucketed GPU batches with a single `_move_only("te")` call
-        if hasattr(pipe, "encode_concept_batch"):
-            mat, _mat_seq = pipe.encode_concept_batch(unique_texts, device=torch.device("cpu"))
-            mat = mat.float().detach().cpu()
-            return {text: mat[i : i + 1] for i, text in enumerate(unique_texts)}
+    adapter = adapt_pipeline(pipe)
+    caps = require_capability(adapter, "text_encoding")
+    try:
+        return adapter.encode_probe_phrases(unique_texts, device=device)
+    except UnsupportedForensicsCapabilityError:
+        if caps.is_hosted:
+            raise
         return {text: _fast_encode_phrase(pipe, text, device) for text in unique_texts}
-
-    # Universal diffusers batched path with automatic fallback
-    batch_results = encode_text_embeddings_batch(pipe, unique_texts, device=device, max_batch_size=16)
-    out = {}
-    for text, (emb, _toks, valid_mask) in zip(unique_texts, batch_results, strict=True):
-        ctx = emb.float().detach().cpu()[0]
-        if valid_mask and len(valid_mask) == ctx.shape[0] and any(valid_mask):
-            idx = [i for i, ok in enumerate(valid_mask) if ok]
-            ctx = ctx[idx]
-        out[text] = ctx
-    return out
-
 
 @torch.inference_mode()
 def _score_embeddings_against_layers(
@@ -559,7 +508,7 @@ def _normalize_group(
 def probe_model_text_activations(
     pipe: Any,
     model_id: str = "",
-    family: str = "custom",
+    family: str = ModelFamily.CUSTOM,
     use_cache: bool = True,
     status_cb: Callable[[str], None] | None = None,
     device: str | torch.device | None = None,
@@ -574,11 +523,16 @@ def probe_model_text_activations(
     if use_cache and cache_key in _PROBE_CACHE:
         return _PROBE_CACHE[cache_key]
 
-    is_video = bool(getattr(pipe, "is_video_model", False) or "wan" in (family or "").lower())
+    adapter = adapt_pipeline(pipe)
+    caps = adapter.capabilities()
+    if caps.is_hosted:
+        require_capability(adapter, "weight_inspection", feature="Prompt Activation Probe")
+
+    is_video = bool(caps.is_video or normalize_model_family(family) in WAN_FAMILIES)
     presets = get_family_presets(family)
 
     # Check if text encoder is even present
-    if getattr(pipe, "is_native_local", False) and getattr(pipe, "text_encoder", None) is None:
+    if not caps.supports_text_encoding:
         rep = ModelActivationReport(
             model_id=model_id,
             family=family,
@@ -597,11 +551,9 @@ def probe_model_text_activations(
         req_dev = device.type if isinstance(device, torch.device) else str(device)
         resolved_dev = torch.device(resolve_device_name(req_dev))
     else:
-        pipe_dev = getattr(pipe, "device", None)
-        if isinstance(pipe_dev, torch.device):
+        pipe_dev = adapter.get_device()
+        if pipe_dev is not None:
             resolved_dev = pipe_dev
-        elif isinstance(pipe_dev, str) and pipe_dev.strip():
-            resolved_dev = torch.device(resolve_device_name(pipe_dev))
         else:
             resolved_dev = torch.device(resolve_device_name(None))
     device = resolved_dev

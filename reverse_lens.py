@@ -10,7 +10,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from xray import discover_cross_attn_layers, encode_concept_vectors_batch
+from forensics_contract import adapt_pipeline, require_capability
+from xray import discover_cross_attn_layers
 
 # Broad, balanced visual concept atlas (objects, colors, materials, lighting, moods,
 # styles, environments, camera/composition, and common unwanted artifacts) encoded through
@@ -122,60 +123,10 @@ def _extract_raw_vocab_embeddings(pipe: Any, target_dim: int) -> tuple[list[str]
     Pull the text encoder's native input token embedding table (e.g. 49k CLIP or 151k Qwen tokens)
     when its dimensionality matches `target_dim`.
     """
-    te = getattr(pipe, "text_encoder", None)
-    tok = getattr(pipe, "tokenizer", None)
-
-    # Also check ComfyUI facade clip
-    if te is None and hasattr(pipe, "clip") and pipe.clip is not None:
-        csm = getattr(pipe.clip, "cond_stage_model", None)
-        if csm is not None:
-            for sub in csm.modules():
-                if hasattr(sub, "get_input_embeddings"):
-                    te = sub
-                    break
-
-    if te is None or tok is None or not hasattr(te, "get_input_embeddings"):
+    adapter = adapt_pipeline(pipe)
+    if not adapter.capabilities().supports_vocab_embeddings:
         return None
-
-    emb_layer = te.get_input_embeddings()
-    if emb_layer is None or not hasattr(emb_layer, "weight"):
-        return None
-
-    W_emb = emb_layer.weight.detach().float().cpu()  # [V, D]
-    if W_emb.ndim != 2 or W_emb.shape[1] != target_dim:
-        return None
-
-    try:
-        vocab = tok.get_vocab()  # token_str -> id
-    except Exception:
-        return None
-
-    seen_lower: set[str] = set()
-    words: list[str] = []
-    indices: list[int] = []
-    for raw_tok, tid in vocab.items():
-        if tid < 0 or tid >= W_emb.shape[0]:
-            continue
-        s = str(raw_tok)
-        # Prefer whole-word tokens (CLIP end-of-word </w> or SentencePiece/Qwen leading ▁/Ġ)
-        is_whole = s.endswith("</w>") or s.startswith("▁") or s.startswith("Ġ")
-        clean = s.replace("</w>", "").replace("▁", "").replace("Ġ", "").strip()
-        if not is_whole or not _CLEAN_WORD_RE.match(clean):
-            continue
-        low = clean.lower()
-        if low in seen_lower:
-            continue
-        seen_lower.add(low)
-        words.append(low)
-        indices.append(int(tid))
-
-    if len(words) < 64:
-        return None
-
-    mat = W_emb[torch.tensor(indices, dtype=torch.long)]  # [N, D]
-    mat = mat - mat.mean(dim=0, keepdim=True)
-    mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-    return words, mat
+    return adapter.extract_raw_vocab_embeddings(target_dim)
 
 
 def _index_precomputed_embeddings(
@@ -230,17 +181,17 @@ def _build_concept_atlas_embeddings(
     missing words are batch-encoded. Centering and L2 normalization are always computed
     independently over the resulting concept atlas matrix.
     """
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
     words = list(dict.fromkeys([w.strip() for w in (VISUAL_CONCEPT_ATLAS + (extra_words or [])) if w.strip()]))
     pre_map = _index_precomputed_embeddings(precomputed_embeddings, expected_dim=expected_dim)
 
     missing = [w for w in words if w not in pre_map]
     encoded_map: dict[str, torch.Tensor] = {}
     if missing:
-        enc_words, enc_mat = encode_concept_vectors_batch(
-            pipe,
+        enc_words, enc_mat = adapter.encode_concepts(
             missing,
             device=device,
-            max_batch_size=16,
         )
         enc_cpu = enc_mat.detach().float().cpu()
         for w, vec in zip(enc_words, enc_cpu, strict=True):
@@ -415,6 +366,9 @@ def decode_model_dictionary(
     Reverse-map the model's internal attention heads & weights back into vocabulary words
     (what each head knows, in the model's own language — no prompt required!).
     """
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "weight_inspection", feature="Reverse Lens")
+    require_capability(adapter, "text_encoding", feature="Reverse Lens")
     layers = discover_cross_attn_layers(pipe)
     if not layers:
         raise ValueError(f"No cross-attention layers discovered in {pipe.__class__.__name__}.")

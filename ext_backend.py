@@ -19,14 +19,31 @@ import numpy as np
 import torch
 from PIL import Image
 
+from backend_contracts import BackendCapabilities, build_backend_capabilities
+from device_config import resolve_device_name
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
+from forensics_contract import (
+    CrossAttnLayerInfo,
+    ForensicsCapabilities,
+    UnsupportedForensicsCapabilityError,
+    align_tokens_to_seq_len,
+    discover_cross_attn_layers_from_module,
+    extract_raw_vocab_from_encoder,
+    extract_tokens_batch_from_tokenizer,
+    extract_tokens_from_tokenizer,
+)
 from logging_utils import log_warning, silence_third_party_loggers, suppress_stdio
 from native_runtime.backend import (
-    StreamDispatchRequest,
     _AsyncFramePresenter,
-    _resolve_stream_dispatch_request,
     classify_local_model,
 )
-from native_runtime.sampler import _UNSET
+from native_runtime.latent_tables import LATENT_RGB_SDXL as LATENT_RGB_4CH
+from native_runtime.torch_primitives import tensor_to_pils, tensor_to_uint8_gpu
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
+)
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
     WAN21_LATENT_RGB_BIAS,
@@ -34,13 +51,6 @@ from native_runtime.wan_vae import (
 )
 
 EXT_BACKEND_ROOT = Path(os.environ.get("MAGIC_MIRROR_EXT_BACKEND", "")).expanduser() if os.environ.get("MAGIC_MIRROR_EXT_BACKEND") else None
-
-LATENT_RGB_4CH = (
-    (0.3448, 0.4168, 0.4395),
-    (-0.1953, -0.0290, 0.0250),
-    (0.1074, 0.0886, -0.0163),
-    (-0.3730, -0.2499, -0.2088),
-)
 
 
 def _resolve_ext_pkg() -> tuple[Path | None, str]:
@@ -84,17 +94,11 @@ def _ensure_external_imported() -> tuple[Any, Any, Any, Any, Any, Path]:
 
 
 def _ext_image_to_uint8_gpu(tensor: torch.Tensor) -> torch.Tensor:
-    t = tensor.detach().float().clamp(0.0, 1.0)
-    if t.ndim == 5:
-        t = t[:, 0]
-    if t.ndim == 3:
-        t = t.unsqueeze(0)
-    return t[..., :3].mul(255.0).round().to(torch.uint8).contiguous()
+    return tensor_to_uint8_gpu(tensor, layout="nhwc", value_range="zero_one", round_values=True)
 
 
 def _ext_image_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
-    arr = _ext_image_to_uint8_gpu(tensor).cpu().numpy()
-    return [Image.fromarray(frame) for frame in arr]
+    return tensor_to_pils(tensor, layout="nhwc", value_range="zero_one", round_values=True)  # type: ignore[return-value]
 
 
 _RGB_MAT_CACHE: dict[tuple[str, str, int], tuple[torch.Tensor, torch.Tensor | None]] = {}
@@ -204,6 +208,7 @@ class ExternalPipelineFacade:
         meta: dict[str, Any],
         text_encoder_path: str | None,
         vae_path: str | None,
+        device: str | torch.device | None = None,
     ) -> None:
         self.model_patcher = model_patcher
         self.clip = clip
@@ -211,15 +216,176 @@ class ExternalPipelineFacade:
         self.meta = meta
         self.text_encoder_path = text_encoder_path
         self.vae_path = vae_path
+        self.device: torch.device | None = (
+            device if isinstance(device, torch.device) else (torch.device(device) if device else None)
+        )
 
         dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
-        self.transformer = dm if meta["family"] != "sdxl" else None
-        self.unet = dm if meta["family"] == "sdxl" else None
+        self.transformer = dm if meta["family"] != ModelFamily.SDXL else None
+        self.unet = dm if meta["family"] == ModelFamily.SDXL else None
         self.tokenizer = None
+        self.is_video_model: bool = meta["family"] == "wan"
+        self.is_ext_local: bool = True
+        self.is_native_local: bool = False
 
     @property
     def denoiser(self) -> torch.nn.Module | None:
         return self.transformer if self.transformer is not None else self.unet
+
+    def capabilities(self) -> ForensicsCapabilities:
+        family = str(self.meta.get("family") or "")
+        is_video = bool(self.meta.get("modality") == "video" or family == "wan22_video")
+        if family == "wan22_video":
+            latent_channels = 48
+            latent_downsample = 16
+        elif family == "sdxl":
+            latent_channels = 4
+            latent_downsample = 8
+        else:
+            latent_channels = 16
+            latent_downsample = 8
+        has_vocab = bool(
+            self.tokenizer is not None
+            and hasattr(self.tokenizer, "get_vocab")
+            and self.clip is not None
+        )
+        return ForensicsCapabilities(
+            supports_weight_inspection=self.denoiser is not None,
+            supports_text_encoding=self.clip is not None,
+            supports_vocab_embeddings=has_vocab,
+            supports_native_snippets=False,
+            supports_concept_batch=False,
+            is_video=is_video,
+            is_hosted=False,
+            latent_channels=latent_channels,
+            latent_downsample=latent_downsample,
+            backend_name="ExternalPipelineFacade",
+        )
+
+    def get_device(self) -> torch.device | None:
+        dm = self.denoiser
+        if dm is not None:
+            p = next(dm.parameters(), None)
+            if p is not None:
+                return p.device
+        return None
+
+    def get_denoiser(self) -> torch.nn.Module | None:
+        return self.denoiser
+
+    def discover_cross_attn_layers(
+        self, text_dim: int | None = None
+    ) -> list[CrossAttnLayerInfo]:
+        return discover_cross_attn_layers_from_module(self.denoiser, text_dim=text_dim)
+
+    def extract_tokens(self, text: str) -> tuple[list[str], list[bool]]:
+        return extract_tokens_from_tokenizer(self.tokenizer, text)
+
+    def extract_tokens_batch(
+        self, texts: list[str]
+    ) -> list[tuple[list[str], list[bool]]]:
+        return extract_tokens_batch_from_tokenizer(self.tokenizer, texts)
+
+    @torch.inference_mode()
+    def encode_text(
+        self,
+        text: str,
+        device: torch.device | str | None = None,
+    ) -> tuple[torch.Tensor, list[str], list[bool]]:
+        if self.clip is None:
+            raise UnsupportedForensicsCapabilityError(
+                "text_encoding",
+                "ExternalPipelineFacade",
+                "ExternalPipelineFacade has no CLIP text encoder loaded.",
+            )
+        (embeds,) = self.encode_prompt(text, device=device)
+        if embeds.ndim == 2:
+            embeds = embeds.unsqueeze(0)
+        tokens, valid_mask = self.extract_tokens(text)
+        tokens, valid_mask = align_tokens_to_seq_len(tokens, valid_mask, embeds.shape[1])
+        return embeds.detach(), tokens, valid_mask
+
+    @torch.inference_mode()
+    def encode_text_batch(
+        self,
+        texts: list[str],
+        device: torch.device | str | None = None,
+        max_batch_size: int = 16,
+    ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
+        return [self.encode_text(t, device=device) for t in texts]
+
+    @torch.inference_mode()
+    def encode_concepts(
+        self,
+        words: list[str],
+        *,
+        device: torch.device | str | None = None,
+        max_fallback_words: int | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> tuple[list[str], torch.Tensor]:
+        selected = list(words)
+        if max_fallback_words is not None and len(selected) > max_fallback_words:
+            step = max(1, len(selected) // max_fallback_words)
+            selected = selected[::step][:max_fallback_words]
+        vecs: list[torch.Tensor] = []
+        for idx, w in enumerate(selected):
+            if status_cb and idx % 16 == 0:
+                status_cb(f"Encoding concepts ({idx + 1}/{len(selected)})…")
+            emb, _, mask = self.encode_text(w, device=device)
+            valid = [i for i, ok in enumerate(mask) if ok]
+            if not valid:
+                valid = [min(1, emb.shape[1] - 1)]
+            vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
+        return selected, torch.stack(vecs, dim=0)
+
+    @torch.inference_mode()
+    def encode_probe_phrases(
+        self,
+        texts: list[str],
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        unique_texts = list(dict.fromkeys(texts))
+        if not unique_texts:
+            return {}
+        out: dict[str, torch.Tensor] = {}
+        for text in unique_texts:
+            emb, _toks, valid_mask = self.encode_text(text, device=device)
+            ctx = emb.float().detach().cpu()[0]
+            if valid_mask and len(valid_mask) == ctx.shape[0] and any(valid_mask):
+                idx = [i for i, ok in enumerate(valid_mask) if ok]
+                ctx = ctx[idx]
+            out[text] = ctx
+        return out
+
+    def extract_raw_vocab_embeddings(
+        self, target_dim: int
+    ) -> tuple[list[str], torch.Tensor] | None:
+        if not self.capabilities().supports_vocab_embeddings:
+            return None
+        te: Any = None
+        csm = getattr(self.clip, "cond_stage_model", None)
+        if csm is not None:
+            for sub in csm.modules():
+                if hasattr(sub, "get_input_embeddings"):
+                    te = sub
+                    break
+        return extract_raw_vocab_from_encoder(te, self.tokenizer, target_dim)
+
+    def render_snippets(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        tier: str = "glimpse",
+        cancel_event: Any = None,
+        on_snippet: Callable[[str, str, Image.Image, int], None] | None = None,
+        guard: Any = None,
+    ) -> list[tuple[str, str, Image.Image]]:
+        raise UnsupportedForensicsCapabilityError(
+            "native_snippets",
+            "ExternalPipelineFacade",
+            "ExternalPipelineFacade does not support native micro-denoise snippet rendering.",
+        )
 
     @torch.inference_mode()
     def encode_prompt(self, prompt: str, device: Any = None, **_kwargs: Any) -> tuple[torch.Tensor]:
@@ -229,7 +395,7 @@ class ExternalPipelineFacade:
         if cond_tensor.ndim == 2:
             cond_tensor = cond_tensor.unsqueeze(0)
         dm = self.denoiser
-        if self.meta.get("family") == "cosmos_image" and dm is not None and hasattr(dm, "llm_adapter"):
+        if self.meta.get("family") == ModelFamily.COSMOS_IMAGE and dm is not None and hasattr(dm, "llm_adapter"):
             adapter = dm.llm_adapter
             try:
                 p_dev = next(adapter.parameters()).device
@@ -256,8 +422,33 @@ class ExternalPipelineFacade:
         self.transformer = None
         self.unet = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if getattr(self, "device", None) != torch.device("cpu"):
+            cuda_mod = getattr(torch, "cuda", None)
+            if cuda_mod is not None:
+                is_init = getattr(cuda_mod, "is_initialized", None)
+                if (not callable(is_init) or is_init()) and cuda_mod.is_available():
+                    cuda_mod.empty_cache()
+
+
+def _configure_external_runtime_device(mm: Any, target_device: str) -> None:
+    """Apply CPU or GPU execution mode to the optional external model_management module."""
+    cpu_state_enum = getattr(mm, "CPUState", None)
+    vram_state_enum = getattr(mm, "VRAMState", None)
+    if target_device == "cpu":
+        if cpu_state_enum is not None and hasattr(cpu_state_enum, "CPU"):
+            mm.cpu_state = cpu_state_enum.CPU
+        if vram_state_enum is not None and hasattr(vram_state_enum, "DISABLED"):
+            mm.vram_state = vram_state_enum.DISABLED
+        if hasattr(mm, "directml_enabled"):
+            mm.directml_enabled = False
+    else:
+        if (
+            cpu_state_enum is not None
+            and hasattr(cpu_state_enum, "CPU")
+            and hasattr(cpu_state_enum, "GPU")
+            and getattr(mm, "cpu_state", None) == cpu_state_enum.CPU
+        ):
+            mm.cpu_state = cpu_state_enum.GPU
 
 
 def load_external_local_model(
@@ -265,112 +456,126 @@ def load_external_local_model(
     text_encoder_path: str | None = None,
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[ExternalPipelineFacade, dict[str, Any]]:
+    device: str | None = None,
+) -> tuple[ExternalPipelineFacade, BackendCapabilities]:
     """Load a local .safetensors / .ckpt checkpoint through the optional external backend."""
+    target_device = resolve_device_name(device)
     sd, _sample, _cs, mm, utils, root = _ensure_external_imported()
     path = Path(model_path)
     if not path.is_file():
         raise FileNotFoundError(f"Local model not found: {model_path}")
 
     meta = classify_local_model(path)
+    _configure_external_runtime_device(mm, target_device)
     mm.unload_all_models()
     mm.soft_empty_cache()
 
-    if meta["local_kind"] == "checkpoint":
-        if emit:
-            emit({"type": "status", "message": f"Loading local checkpoint {path.name}..."})
-        with suppress_stdio():
-            out = sd.load_checkpoint_guess_config(
-                str(path),
-                output_vae=True,
-                output_clip=True,
-                embedding_directory=str(root / "models" / "embeddings"),
-            )
-        model_patcher, clip, vae = out[0], out[1], out[2]
-        # Match Illustrious / Pony checkpoint training (CLIPSetLastLayer = -2)
-        if clip is not None and meta.get("family") == "sdxl" and any(
-            tok in path.name.lower() for tok in ("illustrious", "pony", "noobai", "wai")
-        ):
-            if hasattr(clip, "clone") and hasattr(clip, "clip_layer"):
-                clip = clip.clone()
-                clip.clip_layer(-2)
-        te_used = "(built-in checkpoint CLIP)"
-        vae_used = "(built-in checkpoint VAE)"
-    else:
-        te_path = text_encoder_path or meta.get("default_text_encoder")
-        v_path = vae_path or meta.get("default_vae")
-        if not te_path or not Path(te_path).is_file():
-            raise FileNotFoundError(f"Text encoder required for {path.name} not found.")
-        if not v_path or not Path(v_path).is_file():
-            raise FileNotFoundError(f"VAE required for {path.name} not found.")
+    try:
+        if meta["local_kind"] == "checkpoint":
+            if emit:
+                emit({"type": StreamEventType.STATUS, "message": f"Loading local checkpoint {path.name}..."})
+            with suppress_stdio():
+                out = sd.load_checkpoint_guess_config(
+                    str(path),
+                    output_vae=True,
+                    output_clip=True,
+                    embedding_directory=str(root / "models" / "embeddings"),
+                )
+            model_patcher, clip, vae = out[0], out[1], out[2]
+            # Match Illustrious / Pony checkpoint training (CLIPSetLastLayer = -2)
+            if clip is not None and meta.get("family") == ModelFamily.SDXL and any(
+                tok in path.name.lower() for tok in ("illustrious", "pony", "noobai", "wai")
+            ):
+                if hasattr(clip, "clone") and hasattr(clip, "clip_layer"):
+                    clip = clip.clone()
+                    clip.clip_layer(-2)
+            te_used = "(built-in checkpoint CLIP)"
+            vae_used = "(built-in checkpoint VAE)"
+        else:
+            te_path = text_encoder_path or meta.get("default_text_encoder")
+            v_path = vae_path or meta.get("default_vae")
+            if not te_path or not Path(te_path).is_file():
+                raise FileNotFoundError(f"Text encoder required for {path.name} not found.")
+            if not v_path or not Path(v_path).is_file():
+                raise FileNotFoundError(f"VAE required for {path.name} not found.")
 
-        if emit:
-            emit({"type": "status", "message": f"Loading diffusion model {path.name}..."})
-        with suppress_stdio():
-            model_patcher = sd.load_diffusion_model(str(path))
+            if emit:
+                emit({"type": StreamEventType.STATUS, "message": f"Loading diffusion model {path.name}..."})
+            with suppress_stdio():
+                model_patcher = sd.load_diffusion_model(str(path))
 
-        if emit:
-            emit({"type": "status", "message": f"Loading text encoder {Path(te_path).name}..."})
-        clip_type_name = meta.get("clip_type", "STABLE_DIFFUSION")
-        clip_type_enum = getattr(sd.CLIPType, clip_type_name, sd.CLIPType.STABLE_DIFFUSION)
-        with suppress_stdio():
-            clip = sd.load_clip(
-                ckpt_paths=[str(te_path)],
-                embedding_directory=str(root / "models" / "embeddings"),
-                clip_type=clip_type_enum,
-            )
+            if emit:
+                emit({"type": StreamEventType.STATUS, "message": f"Loading text encoder {Path(te_path).name}..."})
+            clip_type_name = meta.get("clip_type", "STABLE_DIFFUSION")
+            clip_type_enum = getattr(sd.CLIPType, clip_type_name, sd.CLIPType.STABLE_DIFFUSION)
+            with suppress_stdio():
+                clip = sd.load_clip(
+                    ckpt_paths=[str(te_path)],
+                    embedding_directory=str(root / "models" / "embeddings"),
+                    clip_type=clip_type_enum,
+                )
 
-        if emit:
-            emit({"type": "status", "message": f"Loading VAE {Path(v_path).name}..."})
-        with suppress_stdio():
-            vae_sd = utils.load_torch_file(str(v_path))
-            vae = sd.VAE(sd=vae_sd)
-        te_used = str(te_path)
-        vae_used = str(v_path)
+            if emit:
+                emit({"type": StreamEventType.STATUS, "message": f"Loading VAE {Path(v_path).name}..."})
+            with suppress_stdio():
+                vae_sd = utils.load_torch_file(str(v_path))
+                vae = sd.VAE(sd=vae_sd)
+            te_used = str(te_path)
+            vae_used = str(v_path)
+    except (RuntimeError, AssertionError, NotImplementedError) as exc:
+        if target_device == "cpu":
+            msg_low = str(exc).lower()
+            if any(tok in msg_low for tok in ("cuda", "gpu", "rocm", "hip", "fp8", "int4", "triton", "bnb")):
+                raise RuntimeError(
+                    f"Checkpoint '{path.name}' requires a GPU and cannot be loaded in CPU mode. "
+                    f"Switch to GPU mode or choose a CPU-compatible checkpoint. ({exc})"
+                ) from exc
+        raise
 
-    facade = ExternalPipelineFacade(model_patcher, clip, vae, meta, te_used, vae_used)
+    facade = ExternalPipelineFacade(model_patcher, clip, vae, meta, te_used, vae_used, device=target_device)
 
     latent_fmt = getattr(model_patcher.model, "latent_format", None)
-    latent_ch = int(getattr(latent_fmt, "latent_channels", 16 if meta["family"] in ("cosmos_image", "krea2", "wan") else 4))
-    is_5d_latent = meta["family"] in ("cosmos_image", "wan") and hasattr(latent_fmt, "latent_dimensions") and getattr(latent_fmt, "latent_dimensions", 2) == 3
+    latent_ch = int(getattr(latent_fmt, "latent_channels", 16 if meta["family"] in (ModelFamily.COSMOS_IMAGE, ModelFamily.KREA2, ModelFamily.WAN) else 4))
+    is_5d_latent = meta["family"] in (ModelFamily.COSMOS_IMAGE, ModelFamily.WAN) and hasattr(latent_fmt, "latent_dimensions") and getattr(latent_fmt, "latent_dimensions", 2) == 3
 
-    caps = {
-        "pipeline_class": f"ExternalLocal({meta.get('arch', meta['family'])})",
-        "is_dit": meta["family"] != "sdxl",
-        "is_video": meta["family"] == "wan",
-        "is_local": True,
-        "is_5d_latent": is_5d_latent,
-        "arch": meta.get("arch", meta["family"]),
-        "family": meta["family"],
-        "latent_channels": latent_ch,
-        "scheduler_class": "ExternalSampler",
-        "is_flow_match": meta["family"] in ("cosmos_image", "krea2", "wan"),
-        "supports_prompt": True,
-        "supports_negative_prompt": True,
-        "supports_class_labels": False,
-        "supports_image": True,
-        "native_image": True,
-        "supports_mask": True,
-        "native_mask": True,
-        "supports_control_image": False,
-        "supports_strength": True,
-        "supports_guidance_scale": True,
-        "supports_size": True,
-        "default_size": meta.get("default_size", 768),
-        "default_frames": meta.get("default_frames", 17),
-        "default_fps": meta.get("default_fps", 16),
-        "text_encoder_path": te_used,
-        "vae_path": vae_used,
-        "class_count": 0,
-        "class_examples": [],
-        "call_params": ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image", "mask_image"],
-    }
+    caps: BackendCapabilities = build_backend_capabilities(
+        pipeline_class=f"ExternalLocal({meta.get('arch', meta['family'])})",
+        is_dit=meta["family"] != ModelFamily.SDXL,
+        is_video=meta["family"] == ModelFamily.WAN,
+        is_local=True,
+        cpu_decode_default=target_device == "cpu",
+        is_5d_latent=is_5d_latent,
+        arch=meta.get("arch", meta["family"]),
+        family=meta["family"],
+        latent_channels=latent_ch,
+        scheduler_class="ExternalSampler",
+        is_flow_match=meta["family"] in (ModelFamily.COSMOS_IMAGE, ModelFamily.KREA2, ModelFamily.WAN),
+        supports_prompt=True,
+        supports_negative_prompt=True,
+        supports_class_labels=False,
+        supports_image=True,
+        native_image=True,
+        supports_mask=True,
+        native_mask=True,
+        supports_control_image=False,
+        supports_strength=True,
+        supports_guidance_scale=True,
+        supports_size=True,
+        default_size=meta.get("default_size", 768),
+        default_frames=meta.get("default_frames", 17),
+        default_fps=meta.get("default_fps", 16),
+        text_encoder_path=te_used,
+        vae_path=vae_used,
+        class_count=0,
+        class_examples=[],
+        call_params=["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image", "mask_image"],
+    )
     return facade, caps
 
 
 def _map_external_sampler(scheduler_name: str, family: str) -> tuple[str, str]:
     if scheduler_name == "euler_a":
-        return "euler_ancestral", "simple" if family in ("cosmos_image", "krea2", "wan") else "karras"
+        return "euler_ancestral", "simple" if family in (ModelFamily.COSMOS_IMAGE, ModelFamily.KREA2, ModelFamily.WAN) else "karras"
     if scheduler_name == "er_sde":
         return "er_sde", "simple"
     if scheduler_name == "dpmpp_2m":
@@ -500,21 +705,21 @@ def run_external_stream(
             return
         try:
             cw, ch = state["cur_w"], state["cur_h"]
-            if dec_override == "vae" or (dec_override is None and req.preview_decoder == "vae" and stage_label in ("x0", "xt")):
+            if dec_override == PreviewDecoder.VAE or (dec_override is None and req.preview_decoder == PreviewDecoder.VAE and stage_label in ("x0", "xt")):
                 with torch.inference_mode():
                     z = x_tensor.detach()
                     if latent_fmt is not None and hasattr(latent_fmt, "process_out"):
                         z = latent_fmt.process_out(z)
                     dec = vae.decode(z)
-                    u8_gpu, dec_used = _ext_image_to_uint8_gpu(dec), "vae"
+                    u8_gpu, dec_used = _ext_image_to_uint8_gpu(dec), PreviewDecoder.VAE
             else:
                 u8_gpu = _latent_rgb_preview_uint8_gpu(x_tensor, cw, ch, latent_fmt=latent_fmt, max_preview_side=256)
-                dec_used = "latent_rgb"
+                dec_used = PreviewDecoder.LATENT_RGB
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
             ev: dict[str, Any] = {
-                "type": "step",
+                "type": StreamEventType.STEP,
                 "run_id": req.run_id,
                 "step": step_num,
                 "total_steps": steps,
@@ -564,7 +769,7 @@ def run_external_stream(
         out_pos = cs.calc_cond_batch(model, [cond_pos], x_in, sigma, m_opts)[0]
 
         if isinstance(out_pos, torch.Tensor) and state["global_step"] < steps:
-            _emit_preview_tensor(out_pos, state["global_step"] + 0.5, "cfg½", dec_override="latent_rgb")
+            _emit_preview_tensor(out_pos, state["global_step"] + 0.5, "cfg½", dec_override=PreviewDecoder.LATENT_RGB)
 
         if cancel_event.is_set():
             raise mm.InterruptProcessingException()
@@ -586,7 +791,7 @@ def run_external_stream(
 
     sampler_name, ext_sched = _map_external_sampler(req.scheduler, family)
     is_5d = bool(caps.get("is_5d_latent", False)) or (
-        getattr(vae, "latent_dim", 2) == 3 and family in ("cosmos_image", "wan")
+        getattr(vae, "latent_dim", 2) == 3 and family in (ModelFamily.COSMOS_IMAGE, ModelFamily.WAN)
     )
 
     def _make_noise(shape: tuple[int, ...], dtype: torch.dtype, offset: int = 0) -> torch.Tensor:
@@ -635,7 +840,7 @@ def run_external_stream(
 
     presenter = _AsyncFramePresenter(emit)
     try:
-        _emit_preview_tensor(init_noise, 0, "noise", dec_override="latent_rgb")
+        _emit_preview_tensor(init_noise, 0, "noise", dec_override=PreviewDecoder.LATENT_RGB)
         with suppress_stdio():
             samples = sample.sample(
                 work_patcher,

@@ -6,16 +6,15 @@ Qwen3-0.6B / UMT5-XXL, and WanVAE directly with PyTorch + safetensors.
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import queue
 import stat
-import struct
 import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +25,23 @@ from PIL import Image
 # Ensure AMD MIOpen never launches exhaustive 3D-conv autotuning that can wedge RDNA3 MES queues
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
+from backend_contracts import (
+    BackendCapabilities,
+    build_backend_capabilities,
+)
 from device_config import resolve_device_name
+from forensics_contract import (
+    CrossAttnLayerInfo,
+    ForensicsCapabilities,
+    UnsupportedForensicsCapabilityError,
+    align_tokens_to_seq_len,
+    discover_cross_attn_layers_from_module,
+    extract_raw_vocab_from_encoder,
+    extract_tokens_batch_from_tokenizer,
+    extract_tokens_from_tokenizer,
+)
 from logging_utils import log_warning
+from model_schema import ModelSpec
 from prompt_probe import get_family_presets
 from resource_guard import (
     PreflightParams,
@@ -37,19 +51,45 @@ from resource_guard import (
     get_shared_guard,
     protect_host_from_oom,
 )
+from domain_types import ModelFamily, PreflightAction, PreviewDecoder, StreamEventType
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
+)
 
+from .asset_scan import find_matching_asset, scan_asset_files
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .qwen3 import Qwen3TextEncoder, load_qwen3_encoder
-from .sampler import CancelledError, FlowSamplingConfig, VideoSamplingConfig, _UNSET, sample_flow_streaming
+from .safetensors_io import (
+    DEFAULT_MAX_HEADER_BYTES,
+    has_wan22_ti2v_patch_embedding,
+    read_safetensors_header,
+)
+from .sampler import (
+    CancelledError,
+    FlowSamplingConfig,
+    VideoSamplingConfig,
+    build_flow_sigmas,
+    sample_flow_streaming,
+)
 from .taew21 import TAEW21Decoder, find_taew21_path, load_taew21
 from .tiny_cpu_decode import (
     TieredTinyCPUDecoder,
     env_cpu_decode_enabled,
     should_use_tiny_cpu_decode,
 )
+from .torch_primitives import tensor_to_pils, tensor_to_uint8_gpu
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
 from .wan22_dit import Wan22TI2VDiT, detect_wan22_ti2v_arch, load_wan22_ti2v_dit, sample_wan22_video_streaming
-from .wan22_vae import Wan22LatentFormat, Wan22VAE, find_wan22_vae_path, latent_video_to_rgb_48ch_u8_gpu, load_wan22_vae
+from .wan22_vae import (
+    Wan22LatentFormat,
+    Wan22VAE,
+    find_wan22_vae_path,
+    latent_to_rgb_48ch_pils,
+    latent_video_to_rgb_48ch_u8_gpu,
+    load_wan22_vae,
+)
 from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_uint8_gpu, load_wan_vae
 
 # Model data folders (reads .safetensors weights directly; add extra roots via MAGIC_MIRROR_MODEL_ROOTS)
@@ -166,7 +206,7 @@ _COSMOS_X_EMB_SUFFIX = "x_embedder.proj.1.weight"
 _COSMOS_LLM_ADAPTER_SUFFIX = "llm_adapter.blocks.0.cross_attn.q_proj.weight"
 _COSMOS_X_EMB_BYTES = b'x_embedder.proj.1.weight"'
 _WAN_PATCH_EMB_BYTES = b'patch_embedding.weight"'
-_VALID_NATIVE_ARCHES = (None, "cosmos_image", "wan22_video")
+_VALID_NATIVE_ARCHES = (None, ModelFamily.COSMOS_IMAGE, ModelFamily.WAN22_VIDEO)
 
 _ARCH_CACHE_PATH: Path = _APP_DIR / ".cache" / "native_arch_cache.json"
 _ARCH_CACHE_VERSION = 2
@@ -259,15 +299,8 @@ def _read_safetensors_keys(path: Path) -> set[str]:
     if path.suffix.lower() != ".safetensors" or not path.is_file():
         return set()
     try:
-        with open(path, "rb") as f:
-            hdr_len = struct.unpack("<Q", f.read(8))[0]
-            if hdr_len > 64 * 1024 * 1024:
-                return set()
-            hdr = json.loads(f.read(hdr_len))
-        if not isinstance(hdr, dict):
-            return set()
-        hdr.pop("__metadata__", None)
-        return set(hdr.keys())
+        tensors, _meta = read_safetensors_header(path, max_header_bytes=DEFAULT_MAX_HEADER_BYTES)
+        return set(tensors.keys())
     except Exception:
         return set()
 
@@ -275,39 +308,24 @@ def _read_safetensors_keys(path: Path) -> set[str]:
 def _inspect_safetensors_arch(path: Path) -> str | None:
     """Inspect a safetensors header directly for native Cosmos Image and Wan 2.2 Video key signatures."""
     try:
-        with open(path, "rb") as f:
-            len_bytes = f.read(8)
-            if len(len_bytes) < 8:
-                return None
-            hdr_len = struct.unpack("<Q", len_bytes)[0]
-            if hdr_len == 0 or hdr_len > 64 * 1024 * 1024:
-                return None
-            raw = f.read(hdr_len)
-            if len(raw) < hdr_len:
-                return None
-        # Fast-path bytes pre-filter: without unicode escapes, any JSON key ending with
-        # x_embedder.proj.1.weight or patch_embedding.weight must contain the verbatim ASCII bytes.
-        if _COSMOS_X_EMB_BYTES not in raw and _WAN_PATCH_EMB_BYTES not in raw and b"\\u" not in raw:
+        tensors, _meta = read_safetensors_header(
+            path,
+            max_header_bytes=DEFAULT_MAX_HEADER_BYTES,
+            required_any_bytes=(_COSMOS_X_EMB_BYTES, _WAN_PATCH_EMB_BYTES),
+        )
+        if not tensors:
             return None
-        hdr = json.loads(raw)
-        if not isinstance(hdr, dict):
-            return None
+        if has_wan22_ti2v_patch_embedding(tensors):
+            return ModelFamily.WAN22_VIDEO
         has_x_emb = False
         has_llm_adapter = False
-        for k, entry in hdr.items():
-            if k == "__metadata__":
-                continue
-            if k in ("patch_embedding.weight", "model.diffusion_model.patch_embedding.weight"):
-                if isinstance(entry, dict):
-                    shape = entry.get("shape")
-                    if isinstance(shape, list) and len(shape) == 5 and shape[1] == 48:
-                        return "wan22_video"
+        for k in tensors:
             if not has_x_emb and k.endswith(_COSMOS_X_EMB_SUFFIX):
                 has_x_emb = True
             if not has_llm_adapter and k.endswith(_COSMOS_LLM_ADAPTER_SUFFIX):
                 has_llm_adapter = True
             if has_x_emb and has_llm_adapter:
-                return "cosmos_image"
+                return ModelFamily.COSMOS_IMAGE
         return None
     except Exception:
         return None
@@ -341,7 +359,7 @@ def _detect_native_arch(model_path: str, *, _defer_save: bool = False) -> str | 
             return entry["arch"]
 
     if suf == ".gguf":
-        arch: str | None = "wan22_video" if detect_wan22_ti2v_arch(p) else None
+        arch: str | None = ModelFamily.WAN22_VIDEO if detect_wan22_ti2v_arch(p) else None
     else:
         arch = _inspect_safetensors_arch(p)
 
@@ -360,13 +378,7 @@ def is_native_supported(model_path: str) -> bool:
 
 
 def _scan_asset_files(dirs: list[Path], extensions: tuple[str, ...] = _ASSET_FILE_EXTS) -> list[Path]:
-    files: list[Path] = []
-    for d in dirs:
-        if d.is_dir():
-            for f in sorted(d.iterdir()):
-                if f.is_file() and f.suffix.lower() in extensions:
-                    files.append(f)
-    return files
+    return scan_asset_files(dirs, extensions)
 
 
 def _find_matching_file(
@@ -374,13 +386,13 @@ def _find_matching_file(
     preferred_substrings: list[str],
     scanned_files: list[Path] | None = None,
 ) -> str | None:
-    files = scanned_files if scanned_files is not None else _scan_asset_files(dirs, _ASSET_FILE_EXTS)
-    for sub in preferred_substrings:
-        sub_l = sub.lower()
-        for f in files:
-            if sub_l in f.name.lower():
-                return str(f)
-    return str(files[0]) if files else None
+    return find_matching_asset(
+        dirs,
+        preferred_substrings=preferred_substrings,
+        scanned_files=scanned_files,
+        extensions=_ASSET_FILE_EXTS if scanned_files is None else None,
+        fallback_first=True,
+    )
 
 
 def list_local_text_encoders(scanned_files: list[Path] | None = None) -> list[dict[str, str]]:
@@ -428,183 +440,195 @@ def classify_local_model(
     native_arch = _detect_native_arch(str(path), _defer_save=_defer_cache_save)
     native_ok = native_arch is not None
 
-    if native_arch == "wan22_video":
+    if native_arch == ModelFamily.WAN22_VIDEO:
         te_search_dirs = [*LOCAL_TEXT_ENCODER_DIRS, path.parent] if text_encoder_files is None else LOCAL_TEXT_ENCODER_DIRS
         vae_search_dirs = [*LOCAL_VAE_DIRS, path.parent] if vae_files is None else LOCAL_VAE_DIRS
-        return {
-            "id": str(path),
-            "name": f"[Native Video] {stem}",
-            "family": "wan22_video",
-            "native_supported": True,
-            "local_kind": "diffusion_model",
-            "input_kind": "video",
-            "modality": "video",
-            "clip_type": "WAN",
-            "spatial_stride": 32,
-            "default_text_encoder": find_umt5_path(te_search_dirs, scanned_files=text_encoder_files),
-            "default_vae": find_wan22_vae_path(vae_search_dirs, scanned_files=vae_files),
-            "default_steps": 24,
-            "default_cfg": 5.0,
-            "default_size": 832,
-            "default_width": 832,
-            "default_height": 480,
-            "default_frames": 25,
-            "default_fps": 24,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("wan")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": (
+        return ModelSpec(
+            id=str(path),
+            name=f"[Native Video] {stem}",
+            family=ModelFamily.WAN22_VIDEO,
+            modality="video",
+            input_kind="video",
+            default_steps=24,
+            default_cfg=5.0,
+            default_size=832,
+            default_width=832,
+            default_height=480,
+            default_frames=25,
+            default_fps=24,
+            default_scheduler="euler",
+            notes=(
                 f"Standalone PyTorch Wan 2.2 TI2V-5B ({size_gb:.1f} GB) + UMT5-XXL (CPU RAM) + 48-ch Wan 2.2 VAE. "
                 "Supports both Image-to-Video and Text-to-Video comfortably on 16 GB VRAM."
             ),
-        }
+            extra={
+                "native_supported": True,
+                "local_kind": "diffusion_model",
+                "clip_type": "WAN",
+                "spatial_stride": 32,
+                "default_text_encoder": find_umt5_path(te_search_dirs, scanned_files=text_encoder_files),
+                "default_vae": find_wan22_vae_path(vae_search_dirs, scanned_files=vae_files),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets(ModelFamily.WAN)["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
 
-    if native_arch == "cosmos_image":
-        return {
-            "id": str(path),
-            "name": f"[Native Cosmos] {stem}",
-            "family": "cosmos_image",
-            "native_supported": native_ok,
-            "local_kind": "diffusion_model",
-            "input_kind": "text",
-            "modality": "image",
-            "clip_type": "COSMOS",
-            "default_text_encoder": _find_matching_file(
-                LOCAL_TEXT_ENCODER_DIRS,
-                ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"],
-                scanned_files=text_encoder_files,
-            ),
-            "default_vae": _find_matching_file(
-                LOCAL_VAE_DIRS,
-                ["qwen_image_vae", "qwen_image_hdr_vae", "wan"],
-                scanned_files=vae_files,
-            ),
-            "default_steps": 24,
-            "default_cfg": 4.5,
-            "default_size": 768,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("cosmos_image")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": f"Standalone PyTorch Cosmos Image DiT ({size_gb:.1f} GB) + Qwen3-0.6B + WanVAE.",
-        }
+    if native_arch == ModelFamily.COSMOS_IMAGE:
+        return ModelSpec(
+            id=str(path),
+            name=f"[Native Cosmos] {stem}",
+            family=ModelFamily.COSMOS_IMAGE,
+            modality="image",
+            input_kind="text",
+            default_steps=24,
+            default_cfg=4.5,
+            default_size=768,
+            default_scheduler="euler",
+            notes=f"Standalone PyTorch Cosmos Image DiT ({size_gb:.1f} GB) + Qwen3-0.6B + WanVAE.",
+            extra={
+                "native_supported": native_ok,
+                "local_kind": "diffusion_model",
+                "clip_type": "COSMOS",
+                "default_text_encoder": _find_matching_file(
+                    LOCAL_TEXT_ENCODER_DIRS,
+                    ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"],
+                    scanned_files=text_encoder_files,
+                ),
+                "default_vae": _find_matching_file(
+                    LOCAL_VAE_DIRS,
+                    ["qwen_image_vae", "qwen_image_hdr_vae", "wan"],
+                    scanned_files=vae_files,
+                ),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets(ModelFamily.COSMOS_IMAGE)["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
 
     if "krea" in name_l:
-        return {
-            "id": str(path),
-            "name": f"[Local Krea2] {stem}",
-            "family": "krea2",
-            "native_supported": False,
-            "local_kind": "diffusion_model",
-            "input_kind": "text",
-            "modality": "image",
-            "clip_type": "QWEN_IMAGE",
-            "default_text_encoder": _find_matching_file(
-                LOCAL_TEXT_ENCODER_DIRS,
-                ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"],
-                scanned_files=text_encoder_files,
-            ),
-            "default_vae": _find_matching_file(
-                LOCAL_VAE_DIRS,
-                ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"],
-                scanned_files=vae_files,
-            ),
-            "default_steps": 20,
-            "default_cfg": 1.0,
-            "default_size": 768,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("krea2")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": f"Local Krea 2 int4/convrot ({size_gb:.1f} GB).",
-        }
+        return ModelSpec(
+            id=str(path),
+            name=f"[Local Krea2] {stem}",
+            family=ModelFamily.KREA2,
+            modality="image",
+            input_kind="text",
+            default_steps=20,
+            default_cfg=1.0,
+            default_size=768,
+            default_scheduler="euler",
+            notes=f"Local Krea 2 int4/convrot ({size_gb:.1f} GB).",
+            extra={
+                "native_supported": False,
+                "local_kind": "diffusion_model",
+                "clip_type": "QWEN_IMAGE",
+                "default_text_encoder": _find_matching_file(
+                    LOCAL_TEXT_ENCODER_DIRS,
+                    ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"],
+                    scanned_files=text_encoder_files,
+                ),
+                "default_vae": _find_matching_file(
+                    LOCAL_VAE_DIRS,
+                    ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"],
+                    scanned_files=vae_files,
+                ),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets(ModelFamily.KREA2)["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
 
     if "wan" in name_l:
-        return {
-            "id": str(path),
-            "name": f"[Local Wan] {stem}",
-            "family": "wan",
-            "native_supported": False,
+        return ModelSpec(
+            id=str(path),
+            name=f"[Local Wan] {stem}",
+            family=ModelFamily.WAN,
+            modality="video",
+            input_kind="video",
+            default_steps=24,
+            default_cfg=5.5,
+            default_size=640,
+            default_width=640,
+            default_height=384,
+            default_frames=25,
+            default_fps=16,
+            default_scheduler="euler",
+            notes=f"Local Wan video diffusion model ({size_gb:.1f} GB).",
+            extra={
+                "native_supported": False,
+                "local_kind": "diffusion_model",
+                "clip_type": "WAN",
+                "default_text_encoder": _find_matching_file(
+                    LOCAL_TEXT_ENCODER_DIRS,
+                    ["umt5", "t5", "qwen"],
+                    scanned_files=text_encoder_files,
+                ),
+                "default_vae": _find_matching_file(
+                    LOCAL_VAE_DIRS,
+                    ["wan", "qwen_image_vae"],
+                    scanned_files=vae_files,
+                ),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets(ModelFamily.WAN)["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
+
+    if path.parent.name == "checkpoints" or any(tok in name_l for tok in ("pony", "illustrious", "nova", "sdxl", "catalyst")):
+        return ModelSpec(
+            id=str(path),
+            name=f"[Local SDXL] {stem}",
+            family=ModelFamily.SDXL,
+            modality="image",
+            input_kind="text",
+            default_steps=24,
+            default_cfg=5.5,
+            default_size=1024,
+            default_scheduler="euler",
+            notes=f"Local SDXL checkpoint ({size_gb:.1f} GB).",
+            extra={
+                "native_supported": False,
+                "local_kind": "checkpoint",
+                "clip_type": "STABLE_DIFFUSION",
+                "default_text_encoder": None,
+                "default_vae": None,
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets(ModelFamily.SDXL)["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
+
+    return ModelSpec(
+        id=str(path),
+        name=f"[Local] {stem}",
+        family=ModelFamily.CUSTOM,
+        modality="image",
+        input_kind="text",
+        default_steps=20,
+        default_cfg=4.5,
+        default_size=768,
+        default_scheduler="euler",
+        notes=f"Local diffusion model ({size_gb:.1f} GB).",
+        extra={
+            "native_supported": native_ok,
             "local_kind": "diffusion_model",
-            "input_kind": "text",
-            "modality": "video",
-            "clip_type": "WAN",
+            "clip_type": "STABLE_DIFFUSION",
             "default_text_encoder": _find_matching_file(
                 LOCAL_TEXT_ENCODER_DIRS,
-                ["umt5", "t5", "qwen"],
+                ["qwen", "t5", "clip"],
                 scanned_files=text_encoder_files,
             ),
             "default_vae": _find_matching_file(
                 LOCAL_VAE_DIRS,
-                ["wan", "qwen_image_vae"],
+                ["qwen_image_vae", "flux2-vae"],
                 scanned_files=vae_files,
             ),
-            "default_steps": 24,
-            "default_cfg": 5.5,
-            "default_size": 640,
-            "default_width": 640,
-            "default_height": 384,
-            "default_frames": 25,
-            "default_fps": 16,
+            "default_cfg_cutoff": 1.0,
             "default_teacache": False,
-            "default_negative_prompt": get_family_presets("wan")["default_negative"],
-            "default_scheduler": "euler",
+            "default_negative_prompt": get_family_presets(ModelFamily.CUSTOM)["default_negative"],
             "size_gb": size_gb,
-            "notes": f"Local Wan video diffusion model ({size_gb:.1f} GB).",
-        }
-
-    if path.parent.name == "checkpoints" or any(tok in name_l for tok in ("pony", "illustrious", "nova", "sdxl", "catalyst")):
-        return {
-            "id": str(path),
-            "name": f"[Local SDXL] {stem}",
-            "family": "sdxl",
-            "native_supported": False,
-            "local_kind": "checkpoint",
-            "input_kind": "text",
-            "modality": "image",
-            "clip_type": "STABLE_DIFFUSION",
-            "default_text_encoder": None,
-            "default_vae": None,
-            "default_steps": 24,
-            "default_cfg": 5.5,
-            "default_size": 1024,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("sdxl")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": f"Local SDXL checkpoint ({size_gb:.1f} GB).",
-        }
-
-    return {
-        "id": str(path),
-        "name": f"[Local] {stem}",
-        "family": "custom",
-        "native_supported": native_ok,
-        "local_kind": "diffusion_model",
-        "input_kind": "text",
-        "modality": "image",
-        "clip_type": "STABLE_DIFFUSION",
-        "default_text_encoder": _find_matching_file(
-            LOCAL_TEXT_ENCODER_DIRS,
-            ["qwen", "t5", "clip"],
-            scanned_files=text_encoder_files,
-        ),
-        "default_vae": _find_matching_file(
-            LOCAL_VAE_DIRS,
-            ["qwen_image_vae", "flux2-vae"],
-            scanned_files=vae_files,
-        ),
-        "default_steps": 20,
-        "default_cfg": 4.5,
-        "default_size": 768,
-        "default_cfg_cutoff": 1.0,
-        "default_teacache": False,
-        "default_negative_prompt": get_family_presets("custom")["default_negative"],
-        "default_scheduler": "euler",
-        "size_gb": size_gb,
-        "notes": f"Local diffusion model ({size_gb:.1f} GB).",
-    }
+        },
+    ).to_dict()
 
 
 def _is_flat_text_encoder(name_l: str) -> bool:
@@ -638,76 +662,78 @@ def _classify_local_diffusers_dir(path: Path) -> dict[str, Any]:
     is_video = ("wan" in cls_l) or ("video" in cls_l) or ("wan" in name_l and ("t2v" in name_l or "i2v" in name_l or "ti2v" in name_l))
     is_turbo = "turbo" in name_l or "schnell" in name_l
     if is_video:
-        family = "wan"
+        family: str = ModelFamily.WAN
         default_steps = 20
         default_cfg = 5.0
         default_size = 512
         default_width = 640
         default_height = 384
     elif "flux" in cls_l or "flux" in name_l:
-        family = "flux"
+        family = ModelFamily.FLUX
         default_steps = 4 if is_turbo else 20
         default_cfg = 0.0 if is_turbo else 3.5
         default_size = 512
         default_width = 512
         default_height = 512
     elif "xl" in cls_l or "sdxl" in name_l:
-        family = "sdxl"
+        family = ModelFamily.SDXL
         default_steps = 6 if is_turbo else 24
         default_cfg = 0.0 if is_turbo else 5.5
         default_size = 512 if is_turbo else 1024
         default_width = default_size
         default_height = default_size
     elif "pixart" in cls_l or "pixart" in name_l:
-        family = "pixart"
+        family = ModelFamily.PIXART
         default_steps = 20
         default_cfg = 4.5
         default_size = 512
         default_width = 512
         default_height = 512
     elif "sana" in cls_l or "sana" in name_l:
-        family = "sana"
+        family = ModelFamily.SANA
         default_steps = 18
         default_cfg = 4.5
         default_size = 512
         default_width = 512
         default_height = 512
     elif "sd3" in cls_l or "stablediffusion3" in cls_l or "sd3" in name_l:
-        family = "sd3"
+        family = ModelFamily.SD3
         default_steps = 24
         default_cfg = 4.5
         default_size = 512
         default_width = 512
         default_height = 512
     else:
-        family = "sd15"
+        family = ModelFamily.SD15
         default_steps = 6 if is_turbo else 20
         default_cfg = 0.0 if is_turbo else 7.5
         default_size = 512
         default_width = 512
         default_height = 512
 
-    return {
-        "id": str(path),
-        "name": f"[Local Diffusers] {name}",
-        "family": family,
-        "native_supported": False,
-        "local_kind": "diffusers_dir",
-        "input_kind": "video" if is_video else "text",
-        "modality": "video" if is_video else "image",
-        "default_text_encoder": None,
-        "default_vae": None,
-        "default_steps": default_steps,
-        "default_cfg": default_cfg,
-        "default_size": default_size,
-        "default_width": default_width,
-        "default_height": default_height,
-        "default_frames": 17 if is_video else 1,
-        "default_fps": 16,
-        "default_teacache": False,
-        "default_scheduler": "default",
-        "notes": f"Local Diffusers folder ({cls_name or family}).",
-    }
+    return ModelSpec(
+        id=str(path),
+        name=f"[Local Diffusers] {name}",
+        family=family,
+        modality="video" if is_video else "image",
+        input_kind="video" if is_video else "text",
+        default_steps=default_steps,
+        default_cfg=default_cfg,
+        default_size=default_size,
+        default_width=default_width,
+        default_height=default_height,
+        default_frames=17 if is_video else None,
+        default_fps=16 if is_video else None,
+        default_scheduler="default",
+        notes=f"Local Diffusers folder ({cls_name or family}).",
+        extra={
+            "native_supported": False,
+            "local_kind": "diffusers_dir",
+            "default_text_encoder": None,
+            "default_vae": None,
+            "default_teacache": False,
+        },
+    ).to_dict()
 
 
 def discover_local_models() -> dict[str, Any]:
@@ -799,7 +825,7 @@ class NativeLocalPipelineFacade:
         self.vae = vae
         self.tae = tae
         self.tae_path = tae_path
-        self.is_wan22_video = meta.get("family") == "wan22_video"
+        self.is_wan22_video = meta.get("family") == ModelFamily.WAN22_VIDEO
         self.latent_fmt: Wan21LatentFormat | Wan22LatentFormat = (
             Wan22LatentFormat() if self.is_wan22_video else Wan21LatentFormat()
         )
@@ -814,7 +840,7 @@ class NativeLocalPipelineFacade:
             cpu_decoder
             if cpu_decoder is not None
             else TieredTinyCPUDecoder(
-                family="wan22" if self.is_wan22_video else "wan21",
+                family=ModelFamily.WAN22 if self.is_wan22_video else ModelFamily.WAN21,
                 tae_path=None if self.is_wan22_video else tae_path,
                 lazy_tae=(device.type == "cuda"),
             )
@@ -843,7 +869,7 @@ class NativeLocalPipelineFacade:
                 "Use Tiny CPU decode for Text-to-Image without loading the full VAE."
             )
         if emit:
-            emit({"type": "status", "message": f"[Native PyTorch] Lazy-loading full VAE {Path(self.vae_path).name}…"})
+            emit({"type": StreamEventType.STATUS, "message": f"[Native PyTorch] Lazy-loading full VAE {Path(self.vae_path).name}…"})
         if self.is_wan22_video:
             self.vae = load_wan22_vae(str(self.vae_path), dtype=self.dtype)
         else:
@@ -853,6 +879,385 @@ class NativeLocalPipelineFacade:
     @property
     def denoiser(self) -> torch.nn.Module | None:
         return self.dit
+
+    def capabilities(self) -> ForensicsCapabilities:
+        is_wan22 = bool(getattr(self, "is_wan22_video", False) or getattr(self, "is_video_model", False))
+        dit = getattr(self, "dit", None) or getattr(self, "transformer", None)
+        te = getattr(self, "text_encoder", None)
+        tok = getattr(self, "tokenizer", None)
+        has_vocab = bool(
+            tok is not None
+            and te is not None
+            and hasattr(te, "get_input_embeddings")
+            and hasattr(tok, "get_vocab")
+        )
+        return ForensicsCapabilities(
+            supports_weight_inspection=dit is not None,
+            supports_text_encoding=te is not None,
+            supports_vocab_embeddings=has_vocab,
+            supports_native_snippets=dit is not None,
+            supports_concept_batch=bool(te is not None),
+            is_video=is_wan22,
+            is_hosted=False,
+            latent_channels=48 if is_wan22 else 16,
+            latent_downsample=16 if is_wan22 else 8,
+            backend_name="NativeLocalPipelineFacade",
+        )
+
+    def get_device(self) -> torch.device | None:
+        dev = getattr(self, "device", None)
+        return dev if isinstance(dev, torch.device) else None
+
+    def get_denoiser(self) -> torch.nn.Module | None:
+        return getattr(self, "dit", None) or getattr(self, "transformer", None)
+
+    def discover_cross_attn_layers(
+        self, text_dim: int | None = None
+    ) -> list[CrossAttnLayerInfo]:
+        return discover_cross_attn_layers_from_module(self.get_denoiser(), text_dim=text_dim)
+
+    def extract_tokens(self, text: str) -> tuple[list[str], list[bool]]:
+        return extract_tokens_from_tokenizer(getattr(self, "tokenizer", None), text)
+
+    def extract_tokens_batch(
+        self, texts: list[str]
+    ) -> list[tuple[list[str], list[bool]]]:
+        return extract_tokens_batch_from_tokenizer(getattr(self, "tokenizer", None), texts)
+
+    @torch.inference_mode()
+    def encode_text(
+        self,
+        text: str,
+        device: torch.device | str | None = None,
+    ) -> tuple[torch.Tensor, list[str], list[bool]]:
+        if getattr(self, "text_encoder", None) is None:
+            raise UnsupportedForensicsCapabilityError(
+                "text_encoding",
+                "NativeLocalPipelineFacade",
+                "NativeLocalPipelineFacade has no text encoder loaded.",
+            )
+        (embeds,) = self.encode_prompt(text, device=device)
+        if embeds.ndim == 2:
+            embeds = embeds.unsqueeze(0)
+        tokens, valid_mask = self.extract_tokens(text)
+        tokens, valid_mask = align_tokens_to_seq_len(tokens, valid_mask, embeds.shape[1])
+        return embeds.detach(), tokens, valid_mask
+
+    @torch.inference_mode()
+    def encode_text_batch(
+        self,
+        texts: list[str],
+        device: torch.device | str | None = None,
+        max_batch_size: int = 16,
+    ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
+        return [self.encode_text(t, device=device) for t in texts]
+
+    @torch.inference_mode()
+    def encode_concepts(
+        self,
+        words: list[str],
+        *,
+        device: torch.device | str | None = None,
+        max_fallback_words: int | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> tuple[list[str], torch.Tensor]:
+        caps = self.capabilities()
+        if caps.supports_concept_batch:
+            if status_cb:
+                status_cb(f"Encoding {len(words)} visual concepts through model text encoder…")
+            mat, _ = self.encode_concept_batch(words)
+            return list(words), mat.detach().float().cpu()
+
+        selected = list(words)
+        if max_fallback_words is not None and len(selected) > max_fallback_words:
+            step = max(1, len(selected) // max_fallback_words)
+            selected = selected[::step][:max_fallback_words]
+        vecs: list[torch.Tensor] = []
+        for idx, w in enumerate(selected):
+            if status_cb and idx % 16 == 0:
+                status_cb(f"Encoding concepts ({idx + 1}/{len(selected)})…")
+            emb, _, mask = self.encode_text(w, device=device)
+            valid = [i for i, ok in enumerate(mask) if ok]
+            if not valid:
+                valid = [min(1, emb.shape[1] - 1)]
+            vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
+        return selected, torch.stack(vecs, dim=0)
+
+    @torch.inference_mode()
+    def encode_probe_phrases(
+        self,
+        texts: list[str],
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        unique_texts = list(dict.fromkeys(texts))
+        if not unique_texts:
+            return {}
+
+        caps = self.capabilities()
+        te = getattr(self, "text_encoder", None)
+        dtype = getattr(self, "dtype", torch.float32)
+
+        if caps.is_video:
+            if te is not None and hasattr(te, "encode_prompt_batch"):
+                batch_ctx = te.encode_prompt_batch(
+                    unique_texts,
+                    max_len=64,
+                    device=torch.device("cpu"),
+                    dtype=dtype,
+                    max_batch_size=32,
+                )
+                out: dict[str, torch.Tensor] = {}
+                for text, ctx_raw in zip(unique_texts, batch_ctx, strict=True):
+                    ctx = ctx_raw.float().detach().cpu()
+                    if ctx.ndim == 3:
+                        ctx = ctx[0]
+                    norms = ctx.norm(dim=-1)
+                    valid = norms > 1e-4
+                    out[text] = ctx[valid] if valid.any() else ctx[:1]
+                return out
+            if te is not None and hasattr(te, "encode_prompt"):
+                out = {}
+                for text in unique_texts:
+                    ctx = te.encode_prompt(
+                        text, max_len=64, device=torch.device("cpu"), dtype=dtype
+                    ).float()[0]
+                    norms = ctx.norm(dim=-1)
+                    valid = norms > 1e-4
+                    out[text] = ctx[valid] if valid.any() else ctx[:1]
+                return out
+            return {text: torch.zeros((1, 4096), dtype=torch.float32) for text in unique_texts}
+
+        # Cosmos Image native path: length-bucketed GPU batches with a single _move_only("te") call
+        if len(unique_texts) == 1:
+            (ctx_b,) = self.encode_prompt(unique_texts[0], device=torch.device("cpu"))
+            ctx = ctx_b.float()[0]
+            norms = ctx.norm(dim=-1)
+            valid = norms > 1e-4
+            return {unique_texts[0]: ctx[valid] if valid.any() else ctx[:1]}
+
+        mat, _mat_seq = self.encode_concept_batch(unique_texts, device=torch.device("cpu"))
+        mat = mat.float().detach().cpu()
+        return {text: mat[i : i + 1] for i, text in enumerate(unique_texts)}
+
+    def extract_raw_vocab_embeddings(
+        self, target_dim: int
+    ) -> tuple[list[str], torch.Tensor] | None:
+        if not self.capabilities().supports_vocab_embeddings:
+            return None
+        return extract_raw_vocab_from_encoder(
+            getattr(self, "text_encoder", None),
+            getattr(self, "tokenizer", None),
+            target_dim,
+        )
+
+    @torch.inference_mode()
+    def render_snippets(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        tier: str = "glimpse",
+        cancel_event: Any = None,
+        on_snippet: Callable[[str, str, Image.Image, int], None] | None = None,
+        guard: Any = None,
+    ) -> list[tuple[str, str, Image.Image]]:
+        """
+        Render concept image snippets using native micro-denoise, two-phase DiT/VAE residency,
+        and architecture-specific latent geometry (16-ch / 8x for Cosmos Image, 48-ch / 16x for Wan 2.2 TI2V-5B).
+        """
+        if not items:
+            return []
+
+        caps = self.capabilities()
+        if not caps.supports_native_snippets:
+            raise UnsupportedForensicsCapabilityError(
+                "native_snippets",
+                caps.backend_name,
+                "NativeLocalPipelineFacade has no loaded DiT for snippet rendering.",
+            )
+
+        device = getattr(self, "device", torch.device("cpu"))
+        dtype = getattr(self, "dtype", torch.float32)
+        is_video = caps.is_video
+        latent_channels = caps.latent_channels
+        latent_downsample = caps.latent_downsample
+        tae = getattr(self, "tae", None)
+        vae = getattr(self, "vae", None)
+        latent_fmt = getattr(self, "latent_fmt", None)
+        te = getattr(self, "text_encoder", None)
+
+        # ROCm-safe micro-denoise parameters (low peak VRAM)
+        if tier == "crisp":
+            side = 256
+            steps = 6
+            cfg = 3.6
+            batch_max = 1
+        else:
+            side = 256
+            steps = 2
+            cfg = 1.0 if is_video else 1.8
+            batch_max = 2 if not is_video else 1
+
+        sigmas = build_flow_sigmas(steps, shift=3.0, schedule="simple")
+        neg_cpu = self.encode_prompt_cached("") if cfg > 1.05 else None
+
+        # Pre-encode all conditioning tensors while TE is hot (minimizes GPU/CPU swaps)
+        conds: list[tuple[dict[str, Any], torch.Tensor]] = []
+        for it in items:
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            blend = it.get("blend")
+            if blend and len(blend) >= 2:
+                acc: torch.Tensor | None = None
+                w_sum = 0.0
+                for b_word, b_w in blend:
+                    c_i = self.encode_prompt_cached(str(b_word)).float()
+                    acc = c_i * float(b_w) if acc is None else (acc + c_i * float(b_w))
+                    w_sum += float(b_w)
+                assert acc is not None
+                c_pos = (acc / max(w_sum, 1e-5)).to(dtype=dtype)
+            else:
+                c_pos = self.encode_prompt_cached(str(it["prompt"]))
+            conds.append((it, c_pos))
+
+        # Keep DiT (+ tiny TAEW2.1) resident on GPU
+        if device.type == "cuda" and te is not None and self._module_on_gpu(te):
+            te.to("cpu")
+            torch.cuda.empty_cache()
+        self._move_only("dit")
+
+        out_all: list[tuple[str, str, Image.Image]] = []
+        lh, lw = side // latent_downsample, side // latent_downsample
+        use_two_phase_vae = tae is None and tier == "crisp" and vae is not None
+        staged: list[tuple[list[tuple[dict[str, Any], torch.Tensor]], torch.Tensor, float]] = []
+
+        def _should_stop() -> bool:
+            return (cancel_event is not None and cancel_event.is_set()) or (
+                guard is not None and guard.is_emergency()
+            )
+
+        for start in range(0, len(conds), batch_max):
+            if _should_stop():
+                break
+            chunk = conds[start : start + batch_max]
+            t0 = time.perf_counter()
+            b = len(chunk)
+
+            # Match sequence length across batch if needed
+            max_s = max(c.shape[1] for _, c in chunk)
+            padded = []
+            for _, c in chunk:
+                if c.shape[1] < max_s:
+                    pad = torch.zeros((1, max_s - c.shape[1], c.shape[2]), dtype=c.dtype)
+                    c = torch.cat([c, pad], dim=1)
+                padded.append(c)
+            cond_pos = torch.cat(padded, dim=0).to(device=device, dtype=dtype)
+            cond_neg = None
+            if neg_cpu is not None:
+                cn = neg_cpu
+                if cn.shape[1] < max_s:
+                    cn = torch.cat(
+                        [cn, torch.zeros((1, max_s - cn.shape[1], cn.shape[2]), dtype=cn.dtype)],
+                        dim=1,
+                    )
+                elif cn.shape[1] > max_s:
+                    cn = cn[:, :max_s, :]
+                cond_neg = cn.repeat(b, 1, 1).to(device=device, dtype=dtype)
+
+            # Deterministic seed per concept word so revisiting produces consistent visuals
+            noises = []
+            for it, _ in chunk:
+                seed = int(hashlib.sha1(str(it["key"]).encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
+                g = torch.Generator(device="cpu").manual_seed(seed)
+                noises.append(torch.randn((1, latent_channels, 1, lh, lw), dtype=torch.float32, generator=g))
+            x = torch.cat(noises, dim=0).to(device=device, dtype=torch.float32)
+
+            last_x0 = x
+            aborted = False
+            t_vec = v_pos = v_neg = v = None
+            for si in range(steps):
+                if _should_stop():
+                    aborted = True
+                    break
+                sigma = float(sigmas[si])
+                sigma_next = float(sigmas[si + 1])
+                if is_video:
+                    t_vec = torch.full((b, 1), sigma, device=device, dtype=torch.float32)
+                else:
+                    t_vec = torch.full((b,), sigma, device=device, dtype=torch.float32)
+
+                v_pos = self.dit(x.to(dtype=dtype), t_vec, cond_pos).float()
+                if cond_neg is not None and cfg > 1.05:
+                    v_neg = self.dit(x.to(dtype=dtype), t_vec, cond_neg).float()
+                    v = v_neg + cfg * (v_pos - v_neg)
+                else:
+                    v = v_pos
+                last_x0 = x - sigma * v
+                x = x + (sigma_next - sigma) * v
+
+            if aborted or _should_stop():
+                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
+                break
+
+            # Two-phase full-VAE crisp path: stage finished CPU latents while DiT stays resident
+            if use_two_phase_vae:
+                denoise_s = time.perf_counter() - t0
+                staged.append((chunk, last_x0.detach().cpu(), denoise_s))
+                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
+                continue
+
+            # Decode with fast TAEW2.1 (6-20ms) or LatentRGB fallback (48-ch Wan 2.2 or 16-ch Cosmos)
+            if tae is not None:
+                u8 = tae.decode_to_uint8_gpu(last_x0.to(device=device, dtype=dtype)).cpu().numpy()
+                pils = [Image.fromarray(u8[i]) for i in range(b)]
+            elif latent_channels == 48:
+                pils = latent_to_rgb_48ch_pils(last_x0, side, side, max_preview_side=256)
+            else:
+                u8 = latent_to_rgb_uint8_gpu(last_x0, side, side, max_preview_side=256).cpu().numpy()
+                pils = [Image.fromarray(u8[i]) for i in range(b)]
+
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            for (it, _), im in zip(chunk, pils, strict=True):
+                key = str(it["key"]).lower()
+                out_all.append((key, tier, im))
+                if on_snippet:
+                    on_snippet(key, tier, im, elapsed_ms)
+
+        # Phase 2: switch to VAE once and decode all staged crisp latents in input order
+        if use_two_phase_vae and staged and not _should_stop():
+            self._move_only("vae")
+            for chunk, x0_cpu, denoise_s in staged:
+                if _should_stop():
+                    break
+                t_dec0 = time.perf_counter()
+                z_out = (
+                    latent_fmt.process_out(x0_cpu).to(device=device, dtype=dtype)
+                    if latent_fmt is not None
+                    else x0_cpu.to(device=device, dtype=dtype)
+                )
+                if hasattr(vae, "decode_2d"):
+                    dec = vae.decode_2d(z_out.squeeze(2))
+                else:
+                    dec = vae.decode(z_out)
+                    if dec.ndim == 5:
+                        dec = dec[:, :, 0]
+                arr = (
+                    ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5)
+                    .to(torch.uint8)
+                    .permute(0, 2, 3, 1)
+                    .cpu()
+                    .numpy()
+                )
+                pils = [Image.fromarray(arr[i]) for i in range(len(chunk))]
+                del z_out, dec
+                elapsed_ms = int((denoise_s + (time.perf_counter() - t_dec0)) * 1000)
+                for (it, _), im in zip(chunk, pils, strict=True):
+                    key = str(it["key"]).lower()
+                    out_all.append((key, tier, im))
+                    if on_snippet:
+                        on_snippet(key, tier, im, elapsed_ms)
+
+        return out_all
 
     @torch.inference_mode()
     def encode_prompt(self, prompt: str, device: Any = None, **_kwargs: Any) -> tuple[torch.Tensor]:
@@ -1137,7 +1542,7 @@ def load_native_local_model(
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
     device: str | torch.device | None = None,
-) -> tuple[NativeLocalPipelineFacade, dict[str, Any]]:
+) -> tuple[NativeLocalPipelineFacade, BackendCapabilities]:
     protect_host_from_oom()
     assert_memory_safe("load_native_local_model", min_ram_avail_gb=6.0, check_gpu=False)
     path = Path(model_path)
@@ -1145,7 +1550,7 @@ def load_native_local_model(
         raise FileNotFoundError(f"Local model not found: {model_path}")
 
     meta = classify_local_model(path)
-    is_wan22_vid = meta.get("family") == "wan22_video"
+    is_wan22_vid = meta.get("family") == ModelFamily.WAN22_VIDEO
     is_vid = is_wan22_vid
 
     req_dev = device.type if isinstance(device, torch.device) else device
@@ -1179,58 +1584,58 @@ def load_native_local_model(
 
     if is_wan22_vid:
         if emit:
-            emit({"type": "status", "message": f"[Native Wan 2.2] Loading {path.name}…"})
+            emit({"type": StreamEventType.STATUS, "message": f"[Native Wan 2.2] Loading {path.name}…"})
         dit = load_wan22_ti2v_dit(str(path), dtype=dtype)
 
         te_path = text_encoder_path or meta.get("default_text_encoder") or find_umt5_path([*LOCAL_TEXT_ENCODER_DIRS, path.parent])
         if te_path and Path(te_path).is_file() and "umt5" in Path(te_path).name.lower():
             if emit:
-                emit({"type": "status", "message": f"[Native Wan 2.2] Loading {Path(te_path).name} on CPU RAM…"})
+                emit({"type": StreamEventType.STATUS, "message": f"[Native Wan 2.2] Loading {Path(te_path).name} on CPU RAM…"})
             te = load_umt5_xxl(str(te_path), dtype=dtype)
         else:
             raise FileNotFoundError(
                 "UMT5-XXL text encoder not found. Place umt5_xxl_fp8_e4m3fn_scaled.safetensors in ~/models/ or models/text_encoders/."
             )
         if use_cpu_decode:
-            cpu_decoder = TieredTinyCPUDecoder(family="wan22", lazy_tae=False)
+            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN22, lazy_tae=False)
             if emit:
-                emit({"type": "status", "message": f"[Tiny CPU Decode] Skipping 1.4 GB Wan 2.2 VAE — ready ({cpu_decoder.summary})"})
+                emit({"type": StreamEventType.STATUS, "message": f"[Tiny CPU Decode] Skipping 1.4 GB Wan 2.2 VAE — ready ({cpu_decoder.summary})"})
         else:
             assert v_path is not None
             if emit:
-                emit({"type": "status", "message": f"[Native Wan 2.2] Loading 48-ch VAE {Path(v_path).name}…"})
+                emit({"type": StreamEventType.STATUS, "message": f"[Native Wan 2.2] Loading 48-ch VAE {Path(v_path).name}…"})
             vae = load_wan22_vae(str(v_path), dtype=dtype)
-            cpu_decoder = TieredTinyCPUDecoder(family="wan22", lazy_tae=True)
+            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN22, lazy_tae=True)
     else:
         te_path = text_encoder_path or meta.get("default_text_encoder")
         if not te_path or not Path(te_path).is_file():
             raise FileNotFoundError("Qwen3 text encoder not found. Place qwen_3_06b_base.safetensors in models/text_encoders or select it in More Settings.")
         if emit:
-            emit({"type": "status", "message": f"[Native PyTorch] Loading {path.name}…"})
+            emit({"type": StreamEventType.STATUS, "message": f"[Native PyTorch] Loading {path.name}…"})
         dit = load_cosmos_image_dit(str(path), dtype=dtype)
         if emit:
-            emit({"type": "status", "message": f"[Native PyTorch] Loading {Path(te_path).name}…"})
+            emit({"type": StreamEventType.STATUS, "message": f"[Native PyTorch] Loading {Path(te_path).name}…"})
         te = load_qwen3_encoder(str(te_path), dtype=dtype)
         tae_path = find_taew21_path([*LOCAL_VAE_DIRS, path.parent])
         if use_cpu_decode:
-            cpu_decoder = TieredTinyCPUDecoder(family="wan21", tae_path=tae_path, lazy_tae=False)
+            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN21, tae_path=tae_path, lazy_tae=False)
             if emit:
-                emit({"type": "status", "message": f"[Tiny CPU Decode] Skipping full WanVAE — ready ({cpu_decoder.summary})"})
+                emit({"type": StreamEventType.STATUS, "message": f"[Tiny CPU Decode] Skipping full WanVAE — ready ({cpu_decoder.summary})"})
         else:
             assert v_path is not None
             if emit:
-                emit({"type": "status", "message": f"[Native PyTorch] Loading {Path(v_path).name}…"})
+                emit({"type": StreamEventType.STATUS, "message": f"[Native PyTorch] Loading {Path(v_path).name}…"})
             vae = load_wan_vae(str(v_path), dtype=dtype)
             if tae_path:
                 try:
                     if emit:
-                        emit({"type": "status", "message": f"[Native PyTorch] Loading fast preview {Path(tae_path).name}…"})
+                        emit({"type": StreamEventType.STATUS, "message": f"[Native PyTorch] Loading fast preview {Path(tae_path).name}…"})
                     tae = load_taew21(tae_path, dtype=dtype).to(dev)
                 except Exception:
                     log_warning("preview decoder unavailable")
                     tae = None
                     tae_path = None
-            cpu_decoder = TieredTinyCPUDecoder(family="wan21", tae_path=tae_path, lazy_tae=True)
+            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN21, tae_path=tae_path, lazy_tae=True)
 
     facade = NativeLocalPipelineFacade(
         dit,
@@ -1259,63 +1664,68 @@ def load_native_local_model(
         else "Cosmos Image DiT (Native PyTorch)"
     )
     sched_label = "Wan22FlowMatch" if is_wan22_vid else "NativeFlowEuler"
-    caps = {
-        "model_id": str(path),
-        "family": meta["family"],
-        "arch": arch_label,
-        "input_kind": "video" if is_vid else "text",
-        "modality": "video" if is_vid else "image",
-        "backend": "native_pytorch",
-        "local_kind": "diffusion_model",
-        "scheduler_class": sched_label,
-        "latent_channels": 48 if is_wan22_vid else 16,
-        "spatial_stride": 32 if is_wan22_vid else 16,
-        "is_5d_latent": True,
-        "supports_prompt": True,
-        "supports_negative_prompt": True,
-        "supports_image": True,
-        "supports_mask": not is_wan22_vid,
-        "supports_strength": True,
-        "supports_guidance_scale": True,
-        "supports_size": True,
-        "default_size": meta.get("default_size", 768),
-        "default_width": meta.get("default_width", meta.get("default_size", 768)),
-        "default_height": meta.get("default_height", meta.get("default_size", 768)),
-        "default_frames": meta.get("default_frames", 17),
-        "default_fps": meta.get("default_fps", 16),
-        "text_encoder_path": str(te_path) if te_path else None,
-        "vae_path": str(v_path) if has_vae_file and v_path else None,
-        "tae_path": tae_path,
-        "vae_loaded": vae is not None,
-        "cpu_decode_default": use_cpu_decode,
-        "cpu_decode_tier": cpu_decoder.active_tier_name,
-        "cpu_decode_summary": cpu_decoder.summary,
-        "class_count": 0,
-        "class_examples": [],
-        "call_params": (
+    caps: BackendCapabilities = build_backend_capabilities(
+        pipeline_class=facade.__class__.__name__,
+        is_dit=True,
+        is_video=bool(is_vid),
+        is_flow_match=True,
+        model_id=str(path),
+        family=meta["family"],
+        arch=arch_label,
+        input_kind="video" if is_vid else "text",
+        modality="video" if is_vid else "image",
+        backend="native_pytorch",
+        local_kind="diffusion_model",
+        scheduler_class=sched_label,
+        latent_channels=48 if is_wan22_vid else 16,
+        spatial_stride=32 if is_wan22_vid else 16,
+        is_5d_latent=True,
+        supports_prompt=True,
+        supports_negative_prompt=True,
+        supports_class_labels=False,
+        supports_image=True,
+        native_image=True,
+        supports_mask=not is_wan22_vid,
+        native_mask=not is_wan22_vid,
+        supports_control_image=False,
+        supports_strength=True,
+        supports_guidance_scale=True,
+        supports_size=True,
+        default_size=meta.get("default_size", 768),
+        default_width=meta.get("default_width", meta.get("default_size", 768)),
+        default_height=meta.get("default_height", meta.get("default_size", 768)),
+        default_frames=meta.get("default_frames", 17),
+        default_fps=meta.get("default_fps", 16),
+        text_encoder_path=str(te_path) if te_path else None,
+        vae_path=str(v_path) if has_vae_file and v_path else None,
+        tae_path=tae_path,
+        vae_loaded=vae is not None,
+        cpu_decode_default=use_cpu_decode,
+        cpu_decode_tier=cpu_decoder.active_tier_name,
+        cpu_decode_summary=cpu_decoder.summary,
+        class_count=0,
+        class_examples=[],
+        call_params=(
             ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image"]
             if is_wan22_vid
             else ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image", "mask"]
         ),
-    }
+    )
     return facade, caps
 
 
 def _vae_video_to_pils(dec: torch.Tensor) -> list[list[Image.Image]]:
     # dec: (B, 3, T, H, W) in [-1, 1] -> list[batch][frame]
-    arr = ((dec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(0, 2, 3, 4, 1).cpu().numpy()
-    return [[Image.fromarray(arr[bi, fi]) for fi in range(arr.shape[1])] for bi in range(arr.shape[0])]
+    return tensor_to_pils(dec, layout="ncthw", value_range="neg_one_one", round_values=False)  # type: ignore[return-value]
 
 
 def _vae_tensor_to_uint8_gpu(dec: torch.Tensor) -> torch.Tensor:
     """Full-precision FP32 -> rounded uint8 HWC conversion on GPU (zero BF16 gradient banding)."""
-    img = dec[:, :, 0] if dec.ndim == 5 else dec
-    return img.float().clamp(-1.0, 1.0).add_(1.0).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+    return tensor_to_uint8_gpu(dec, layout="nchw", value_range="neg_one_one", round_values=True)
 
 
 def _vae_tensor_to_pils(dec: torch.Tensor) -> list[Image.Image]:
-    arr = _vae_tensor_to_uint8_gpu(dec).cpu().numpy()
-    return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
+    return tensor_to_pils(dec, layout="nchw", value_range="neg_one_one", round_values=True)  # type: ignore[return-value]
 
 
 class _AsyncFramePresenter:
@@ -1589,9 +1999,9 @@ class _AsyncVideoFramePresenter:
 def _resolve_native_cpu_decode(facade: Any, req: Any) -> bool:
     """Return True when native image/video streaming should use the tiered tiny CPU decoder."""
     req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
-    if req_decoder == "tiny_cpu":
+    if req_decoder == PreviewDecoder.TINY_CPU:
         return True
-    if req_decoder == "vae":
+    if req_decoder == PreviewDecoder.VAE:
         return False
     if env_cpu_decode_enabled():
         return True
@@ -1601,11 +2011,16 @@ def _resolve_native_cpu_decode(facade: Any, req: Any) -> bool:
 def _resolve_native_preview_decoder(facade: Any, req: Any, use_tiny_cpu: bool) -> str:
     """Resolve the effective native preview decoder strictly from req.preview_decoder."""
     if use_tiny_cpu:
-        return "tiny_cpu"
+        return PreviewDecoder.TINY_CPU
     req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
-    if req_decoder in ("tiny_cpu", "latent_rgb", "taesd", "vae"):
+    if req_decoder in (
+        PreviewDecoder.TINY_CPU,
+        PreviewDecoder.LATENT_RGB,
+        PreviewDecoder.TAESD,
+        PreviewDecoder.VAE,
+    ):
         return req_decoder
-    return "taesd" if getattr(facade, "tae", None) is not None else "latent_rgb"
+    return PreviewDecoder.TAESD if getattr(facade, "tae", None) is not None else PreviewDecoder.LATENT_RGB
 
 
 def _get_facade_cpu_decoder(facade: Any, *, family: str) -> TieredTinyCPUDecoder:
@@ -1614,7 +2029,7 @@ def _get_facade_cpu_decoder(facade: Any, *, family: str) -> TieredTinyCPUDecoder
         return dec
     dec = TieredTinyCPUDecoder(
         family=family,
-        tae_path=None if family == "wan22" else getattr(facade, "tae_path", None),
+        tae_path=None if family == ModelFamily.WAN22 else getattr(facade, "tae_path", None),
         lazy_tae=False,
     )
     try:
@@ -1629,107 +2044,6 @@ def _ensure_facade_vae(facade: Any, emit: Callable[[dict[str, Any]], None] | Non
     if callable(ensure_fn):
         return ensure_fn(emit=emit)
     return facade.vae
-
-
-@dataclass(frozen=True)
-class StreamDispatchRequest:
-    """Immutable bundle of the 12 shared stream dispatch arguments for native and external backends."""
-
-    facade: Any
-    caps: dict[str, Any]
-    req: Any
-    prompts: list[str]
-    labels: list[str]
-    seeds: list[int]
-    width: int
-    height: int
-    input_pil: Image.Image | None
-    mask_pil: Image.Image | None
-    cancel_event: Any
-    emit: Callable[[dict[str, Any]], None]
-    guard: ResourceGuard | None = None
-
-
-def _resolve_stream_dispatch_request(
-    fn_name: str,
-    facade: Any,
-    caps: Any,
-    req: Any,
-    prompts: Any,
-    labels: Any,
-    seeds: Any,
-    width: Any,
-    height: Any,
-    input_pil: Any,
-    mask_pil: Any,
-    cancel_event: Any,
-    emit: Any,
-    request: StreamDispatchRequest | None,
-    *,
-    include_mask: bool = True,
-    guard: ResourceGuard | None = None,
-) -> StreamDispatchRequest:
-    legacy_tail: dict[str, Any] = {
-        "caps": caps,
-        "req": req,
-        "prompts": prompts,
-        "labels": labels,
-        "seeds": seeds,
-        "width": width,
-        "height": height,
-        "input_pil": input_pil,
-        "cancel_event": cancel_event,
-        "emit": emit,
-    }
-    if include_mask:
-        legacy_tail["mask_pil"] = mask_pil
-
-    if isinstance(facade, StreamDispatchRequest):
-        if request is not None:
-            raise TypeError(
-                f"{fn_name}() received StreamDispatchRequest both positionally and via 'request'"
-            )
-        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both StreamDispatchRequest and legacy stream argument(s): {', '.join(provided)}"
-            )
-        if guard is not None and facade.guard is None:
-            return replace(facade, guard=guard)
-        return facade
-
-    if request is not None:
-        if not isinstance(request, StreamDispatchRequest):
-            raise TypeError(f"request must be a StreamDispatchRequest instance, got {type(request).__name__}")
-        all_legacy = {"facade": facade, **legacy_tail}
-        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both 'request' and legacy stream argument(s): {', '.join(provided)}"
-            )
-        if guard is not None and request.guard is None:
-            return replace(request, guard=guard)
-        return request
-
-    all_legacy = {"facade": facade, **legacy_tail}
-    missing = [k for k, v in all_legacy.items() if v is _UNSET]
-    if missing:
-        raise TypeError(f"{fn_name}() missing required argument(s): {', '.join(missing)}")
-    return StreamDispatchRequest(
-        facade=facade,
-        caps=caps,
-        req=req,
-        prompts=prompts,
-        labels=labels,
-        seeds=seeds,
-        width=width,
-        height=height,
-        input_pil=input_pil,
-        mask_pil=(mask_pil if include_mask else None),
-        cancel_event=cancel_event,
-        emit=emit,
-        guard=guard,
-    )
 
 
 def run_native_stream(
@@ -1802,7 +2116,11 @@ def run_native_stream(
     use_crisp_stages = bool(getattr(req, "crisp_stages", True)) and batch_size <= 4
     use_tiny_cpu = _resolve_native_cpu_decode(facade, req)
     preview_mode = _resolve_native_preview_decoder(facade, req, use_tiny_cpu)
-    cpu_dec = _get_facade_cpu_decoder(facade, family="wan21") if (use_tiny_cpu or preview_mode == "tiny_cpu") else None
+    cpu_dec = (
+        _get_facade_cpu_decoder(facade, family=ModelFamily.WAN21)
+        if (use_tiny_cpu or preview_mode == PreviewDecoder.TINY_CPU)
+        else None
+    )
 
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -1839,8 +2157,8 @@ def run_native_stream(
         facade.text_encoder.to("cpu")
         torch.cuda.empty_cache()
     facade._move_only("dit")
-    has_tae = (preview_mode == "taesd") and (facade.tae is not None)
-    if preview_mode == "vae" and facade.vae is not None:
+    has_tae = (preview_mode == PreviewDecoder.TAESD) and (facade.tae is not None)
+    if preview_mode == PreviewDecoder.VAE and facade.vae is not None:
         facade._move_only("vae")
     cond_pos = pos_cpu.to(device=facade.device, dtype=facade.dtype)
     cond_neg = neg_cpu.to(device=facade.device, dtype=facade.dtype)
@@ -1859,7 +2177,7 @@ def run_native_stream(
         if cancel_event.is_set():
             return
 
-        if preview_mode == "tiny_cpu" and cpu_dec is not None:
+        if preview_mode == PreviewDecoder.TINY_CPU and cpu_dec is not None:
             pils, dec_name = (
                 cpu_dec.decode_crisp(lat_tensor, cw, ch)
                 if crisp
@@ -1869,7 +2187,7 @@ def run_native_stream(
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
             ev_cpu: dict[str, Any] = {
-                "type": "step",
+                "type": StreamEventType.STEP,
                 "run_id": req.run_id,
                 "step": step_num,
                 "total_steps": steps,
@@ -1882,7 +2200,7 @@ def run_native_stream(
             presenter.submit_pils(pils, ev_cpu)
             return
 
-        if preview_mode == "taesd" and facade.tae is not None:
+        if preview_mode == PreviewDecoder.TAESD and facade.tae is not None:
             with torch.inference_mode():
                 u8_gpu = facade.tae.decode_to_uint8_gpu(
                     lat_tensor.detach().to(device=facade.device, dtype=facade.dtype)
@@ -1891,12 +2209,12 @@ def run_native_stream(
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
             ev_tae: dict[str, Any] = {
-                "type": "step",
+                "type": StreamEventType.STEP,
                 "run_id": req.run_id,
                 "step": step_num,
                 "total_steps": steps,
                 "stage": stage_label,
-                "decoder": "taew21",
+                "decoder": PreviewDecoder.TAEW21,
                 "elapsed_ms": int((now - t_start) * 1000),
                 "step_ms": step_ms,
                 "is_video": False,
@@ -1904,7 +2222,7 @@ def run_native_stream(
             presenter.submit_gpu_uint8(u8_gpu, ev_tae)
             return
 
-        if preview_mode == "vae":
+        if preview_mode == PreviewDecoder.VAE:
             vae_mod = _ensure_facade_vae(facade, emit=emit)
             if vae_mod is not None:
                 facade._move_only("vae")
@@ -1919,12 +2237,12 @@ def run_native_stream(
                 step_ms = int((now - last_emit_t) * 1000)
                 last_emit_t = now
                 ev_vae: dict[str, Any] = {
-                    "type": "step",
+                    "type": StreamEventType.STEP,
                     "run_id": req.run_id,
                     "step": step_num,
                     "total_steps": steps,
                     "stage": stage_label,
-                    "decoder": "vae",
+                    "decoder": PreviewDecoder.VAE,
                     "elapsed_ms": int((now - t_start) * 1000),
                     "step_ms": step_ms,
                     "is_video": False,
@@ -1938,12 +2256,12 @@ def run_native_stream(
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
         ev_rgb: dict[str, Any] = {
-            "type": "step",
+            "type": StreamEventType.STEP,
             "run_id": req.run_id,
             "step": step_num,
             "total_steps": steps,
             "stage": stage_label,
-            "decoder": "latent_rgb",
+            "decoder": PreviewDecoder.LATENT_RGB,
             "elapsed_ms": int((now - t_start) * 1000),
             "step_ms": step_ms,
             "is_video": False,
@@ -2084,7 +2402,7 @@ def _run_wan22_video_stream(
                 reserve_gb=active_guard.policy.min_vram_free_gb,
             )
         dec_guard = active_guard.check_preflight(
-            "video_gen",
+            PreflightAction.VIDEO_GEN,
             params=PreflightParams(
                 model_loaded=True,
                 width=width,
@@ -2102,8 +2420,8 @@ def _run_wan22_video_stream(
     use_half_step = bool(getattr(req, "half_step_cfg", True))
     req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
     use_tiny_cpu = _resolve_native_cpu_decode(facade, req)
-    use_full_vae_preview = (req_decoder == "vae") and not use_tiny_cpu
-    cpu_dec = _get_facade_cpu_decoder(facade, family="wan22") if use_tiny_cpu else None
+    use_full_vae_preview = (req_decoder == PreviewDecoder.VAE) and not use_tiny_cpu
+    cpu_dec = _get_facade_cpu_decoder(facade, family=ModelFamily.WAN22) if use_tiny_cpu else None
 
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -2163,7 +2481,7 @@ def _run_wan22_video_stream(
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
             ev_cpu: dict[str, Any] = {
-                "type": "step",
+                "type": StreamEventType.STEP,
                 "run_id": req.run_id,
                 "step": step_num,
                 "total_steps": steps,
@@ -2198,12 +2516,12 @@ def _run_wan22_video_stream(
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
             ev_vae: dict[str, Any] = {
-                "type": "step",
+                "type": StreamEventType.STEP,
                 "run_id": req.run_id,
                 "step": step_num,
                 "total_steps": steps,
                 "stage": stage_label,
-                "decoder": "vae",
+                "decoder": PreviewDecoder.VAE,
                 "elapsed_ms": int((now - t_start) * 1000),
                 "step_ms": step_ms,
                 "is_video": True,
@@ -2216,12 +2534,12 @@ def _run_wan22_video_stream(
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
         ev: dict[str, Any] = {
-            "type": "step",
+            "type": StreamEventType.STEP,
             "run_id": req.run_id,
             "step": step_num,
             "total_steps": steps,
             "stage": stage_label,
-            "decoder": "latent_rgb",
+            "decoder": PreviewDecoder.LATENT_RGB,
             "elapsed_ms": int((now - t_start) * 1000),
             "step_ms": step_ms,
             "is_video": True,

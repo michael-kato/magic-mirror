@@ -15,12 +15,22 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from domain_types import (
+    COSMOS_ANIMA_FAMILIES,
+    WAN_FAMILIES,
+    ModelFamily,
+    normalize_model_family,
+)
+from native_runtime.safetensors_io import (
+    FORENSICS_MAX_HEADER_BYTES,
+    read_safetensors_header as _read_safetensors_header,
+)
 
 
 DEFAULT_MODEL_SCAN_DIRS = [
@@ -152,13 +162,7 @@ class CheckpointForensics:
 
 def read_safetensors_header(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Read ONLY the safetensors JSON header (<20 ms, zero weight I/O, zero VRAM)."""
-    with open(path, "rb") as f:
-        hdr_len = struct.unpack("<Q", f.read(8))[0]
-        if hdr_len > 128 * 1024 * 1024:
-            raise ValueError(f"Suspicious safetensors header length: {hdr_len}")
-        raw = json.loads(f.read(hdr_len))
-    meta = raw.pop("__metadata__", {}) or {}
-    return raw, meta
+    return _read_safetensors_header(path, max_header_bytes=FORENSICS_MAX_HEADER_BYTES)
 
 
 def _parse_tag_frequencies(meta: dict[str, Any], top_k: int = 25) -> list[tuple[str, int]]:
@@ -257,7 +261,7 @@ def _detect_architecture(
             sub += " (Gem 2.9B)"
         elif "cake" in name_l or "pie" in name_l or "fudge" in name_l:
             sub += " (Stylized/Detailed)"
-        return ("Anima DiT (Cosmos-Predict2 + Qwen3 LLMAdapter)", "anima", sub, "FLOW (Rectified Flow, shift=3.0)", n_blk, dim, quant)
+        return ("Anima DiT (Cosmos-Predict2 + Qwen3 LLMAdapter)", ModelFamily.ANIMA, sub, "FLOW (Rectified Flow, shift=3.0)", n_blk, dim, quant)
 
     # 2) Krea 2 (single-stream MMDiT with wk/wv/wq or krea in filename)
     has_wk_wv = any(k.endswith(".wk.weight") for k in keys) and any(k.endswith(".wv.weight") for k in keys)
@@ -280,7 +284,7 @@ def _detect_architecture(
                     h_dim = int(shp[1])
                     break
         sub = "Turbo / Distilled (CFG=1.0)" if ("turbo" in name_l or "realism" in name_l or "yogi" in name_l) else "Krea 2 Base"
-        return ("Krea 2 Single-Stream MMDiT", "krea2", sub, "FLOW (Distilled CFG=1.0)", n_blk, h_dim, quant)
+        return ("Krea 2 Single-Stream MMDiT", ModelFamily.KREA2, sub, "FLOW (Distilled CFG=1.0)", n_blk, h_dim, quant)
 
     # 4) SDXL (Full checkpoint or UNet)
     if any("conditioner.embedders.1." in k or "label_emb.0.0.weight" in k or "input_blocks.4.1.transformer_blocks.0.attn2.to_k.weight" in k for k in keys):
@@ -298,35 +302,35 @@ def _detect_architecture(
         else:
             sub = "SDXL 1.0 Fine-Tune"
         attn2_layers = {k.rsplit(".attn2.to_k.weight", 1)[0] for k in keys if k.endswith(".attn2.to_k.weight")}
-        return ("SDXL UNet + Dual CLIP (CLIP-L + OpenCLIP-G)", "sdxl", sub, pred, len(attn2_layers) or 70, 2048, quant)
+        return ("SDXL UNet + Dual CLIP (CLIP-L + OpenCLIP-G)", ModelFamily.SDXL, sub, pred, len(attn2_layers) or 70, 2048, quant)
 
     # 5) FLUX
     if any("double_blocks.0.img_attn.qkv.weight" in k for k in keys):
         n_dbl = len({k.split("double_blocks.")[1].split(".")[0] for k in keys if "double_blocks." in k})
         n_sgl = len({k.split("single_blocks.")[1].split(".")[0] for k in keys if "single_blocks." in k})
         sub = "FLUX.1 Schnell (4-step)" if "schnell" in name_l else "FLUX.1 Dev / Fine-Tune"
-        return ("FLUX.1 MMDiT", "flux", sub, "FLOW (Guidance-Embedded)", n_dbl + n_sgl, 3072, quant)
+        return ("FLUX.1 MMDiT", ModelFamily.FLUX, sub, "FLOW (Guidance-Embedded)", n_dbl + n_sgl, 3072, quant)
 
     # 6) Wan 2.x
-    if "wan" in name_l or any("blocks.0.cross_attn.k.weight" in k for k in keys):
+    if ModelFamily.WAN in name_l or any("blocks.0.cross_attn.k.weight" in k for k in keys):
         block_ids = {int(k.split("blocks.")[1].split(".")[0]) for k in keys if "blocks." in k and k.split("blocks.")[1].split(".")[0].isdigit()}
-        return ("Wan 2.x Video DiT", "wan", "Wan 2.1/2.2", "FLOW", (max(block_ids) + 1) if block_ids else 30, 1536, quant)
+        return ("Wan 2.x Video DiT", ModelFamily.WAN, "Wan 2.1/2.2", "FLOW", (max(block_ids) + 1) if block_ids else 30, 1536, quant)
 
     # 7) Fallback to caller's family_hint (e.g., live Diffusers repo ID with no local safetensors header)
     if family_hint:
-        fh = family_hint.lower()
-        if "anima" in fh or "cosmos_image" in fh:
-            return ("Anima DiT (Loaded Pipeline)", "anima", "Anima Fine-Tune", "FLOW (Rectified Flow, shift=3.0)", 28, 2048, quant)
-        if "krea" in fh:
-            return ("Krea 2 Single-Stream MMDiT (Loaded Pipeline)", "krea2", "Turbo / Distilled (CFG=1.0)", "FLOW (Distilled CFG=1.0)", 32, 3072, quant)
-        if "sdxl" in fh:
-            return ("SDXL UNet + Dual CLIP (Loaded Pipeline)", "sdxl", "SDXL 1.0 Fine-Tune", "Epsilon (eps)", 70, 2048, quant)
-        if "wan" in fh:
-            return ("Wan 2.x Video DiT (Loaded Pipeline)", "wan", "Wan 2.1/2.2", "FLOW", 30, 1536, quant)
-        if "flux" in fh:
-            return ("FLUX.1 MMDiT (Loaded Pipeline)", "flux", "FLUX.1", "FLOW (Guidance-Embedded)", 57, 3072, quant)
+        norm = normalize_model_family(family_hint)
+        if norm in COSMOS_ANIMA_FAMILIES:
+            return ("Anima DiT (Loaded Pipeline)", ModelFamily.ANIMA, "Anima Fine-Tune", "FLOW (Rectified Flow, shift=3.0)", 28, 2048, quant)
+        if norm == ModelFamily.KREA2:
+            return ("Krea 2 Single-Stream MMDiT (Loaded Pipeline)", ModelFamily.KREA2, "Turbo / Distilled (CFG=1.0)", "FLOW (Distilled CFG=1.0)", 32, 3072, quant)
+        if norm == ModelFamily.SDXL:
+            return ("SDXL UNet + Dual CLIP (Loaded Pipeline)", ModelFamily.SDXL, "SDXL 1.0 Fine-Tune", "Epsilon (eps)", 70, 2048, quant)
+        if norm in WAN_FAMILIES:
+            return ("Wan 2.x Video DiT (Loaded Pipeline)", ModelFamily.WAN, "Wan 2.1/2.2", "FLOW", 30, 1536, quant)
+        if norm == ModelFamily.FLUX:
+            return ("FLUX.1 MMDiT (Loaded Pipeline)", ModelFamily.FLUX, "FLUX.1", "FLOW (Guidance-Embedded)", 57, 3072, quant)
 
-    return ("Unknown / Custom Diffusion Model", "custom", "Custom", "Unknown", 0, 0, quant)
+    return ("Unknown / Custom Diffusion Model", ModelFamily.CUSTOM, "Custom", "Unknown", 0, 0, quant)
 
 
 def _compute_effective_rank(w_np: np.ndarray) -> float:
@@ -359,7 +363,7 @@ def profile_cross_attn_blocks_from_file(path: Path, family: str, max_blocks: int
         keys = list(sf.keys())
         pairs: list[tuple[int, str, str, str]] = []
 
-        if family == "anima":
+        if family == ModelFamily.ANIMA:
             for k in keys:
                 if "llm_adapter" in k:
                     continue
@@ -371,14 +375,14 @@ def profile_cross_attn_blocks_from_file(path: Path, family: str, max_blocks: int
                         except Exception:
                             bidx = len(pairs)
                         pairs.append((bidx, f"blocks.{bidx}", k, v_k))
-        elif family == "sdxl":
+        elif family == ModelFamily.SDXL:
             for k in keys:
                 if k.endswith(".attn2.to_k.weight"):
                     v_k = k.replace(".attn2.to_k.weight", ".attn2.to_v.weight")
                     if v_k in keys:
                         short = k.replace("model.diffusion_model.", "").replace(".attn2.to_k.weight", "")
                         pairs.append((len(pairs), short, k, v_k))
-        elif family == "krea2":
+        elif family == ModelFamily.KREA2:
             for k in keys:
                 if k.endswith(".wk.weight"):
                     v_k = k[:-len(".wk.weight")] + ".wv.weight"
@@ -425,9 +429,11 @@ def profile_cross_attn_blocks_from_file(path: Path, family: str, max_blocks: int
 
 def profile_cross_attn_blocks_from_pipe(pipe: Any, max_blocks: int = 32) -> list[BlockWeightStat]:
     """Fast per-block W_k / W_v energy & effective-rank profiling from an already-loaded pipeline."""
-    from xray import discover_cross_attn_layers
+    from forensics_contract import adapt_pipeline, require_capability
 
-    layers = discover_cross_attn_layers(pipe)
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "weight_inspection", feature="Model Forensics")
+    layers = adapter.discover_cross_attn_layers()
     if not layers:
         return []
     if len(layers) > max_blocks:
@@ -457,7 +463,7 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
     meta = rep.embedded_metadata
     sub_l = rep.sub_variant.lower()
 
-    if fam == "anima":
+    if fam == ModelFamily.ANIMA:
         rep.resolution_multiple = 16
         rep.recommended_resolutions = [
             ("Portrait (Sweet)", "896×1152 (1.03 MP) or 832×1216 (1.01 MP) — sharpest anatomy & fastest O(S²) attention"),
@@ -483,7 +489,7 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
         )
         rep.warnings.append("Keep TorchCompileModel ON without EasyCache for 100% lossless speedup (~10% on top of hipBLASLt).")
 
-    elif fam == "krea2":
+    elif fam == ModelFamily.KREA2:
         rep.resolution_multiple = 16
         rep.recommended_resolutions = [
             ("Portrait (Sweet)", "736×1120 (0.82 MP) or 832×1216 (1.01 MP) or 896×1152 (1.03 MP)"),
@@ -508,7 +514,7 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
         )
         rep.warnings.append("Avoid booru tags like 'score_9, 1girl' on Krea 2 — Qwen3-VL responds much stronger to descriptive sentences.")
 
-    elif fam == "sdxl":
+    elif fam == ModelFamily.SDXL:
         rep.resolution_multiple = 64
         rep.recommended_resolutions = [
             ("Portrait (Gold)", "832×1216 (1.01 MP) or 896×1152 (1.03 MP) or 768×1344 (1.03 MP)"),
@@ -571,7 +577,7 @@ def _populate_family_guidance(rep: CheckpointForensics) -> None:
         rep.negative_template = "blurry, lowres, bad anatomy, deformed, artifacts, watermark, text"
 
     # Compute SLG candidate blocks from per-block stats if available (DiTs only)
-    if rep.block_stats and fam in ("anima", "wan", "flux"):
+    if rep.block_stats and fam in (ModelFamily.ANIMA, ModelFamily.WAN, ModelFamily.FLUX):
         n = len(rep.block_stats)
         # Candidate SLG blocks live in the middle semantic region [25%..65%], choosing lowest cross-attn energy
         mid = [b for b in rep.block_stats if int(n * 0.22) <= b.block_idx <= int(n * 0.65)]
