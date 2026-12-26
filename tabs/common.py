@@ -59,6 +59,7 @@ class WorkspaceTabId(StrEnum):
 
     IMAGE_GEN = "image_gen"
     VIDEO_GEN = "video_gen"
+    VIDEO_REDRAW = "video_redraw"
     COMIC_SHEET = "comic_sheet"
     MODEL_VIEWER = "model_viewer"
     SCULPT = "sculpt"

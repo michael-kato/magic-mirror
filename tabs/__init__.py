@@ -51,6 +51,7 @@ from .settings_store import (
     get_shared_settings_store,
     set_shared_settings_store,
 )
+from .video_redraw_tab import VideoRedrawTab
 from .video_tab import VideoGenTab
 from .widgets import EmptyStateOverlay, InfernoLegendBar, MaskCanvasWidget, XRayHeatmapWidget
 
@@ -84,6 +85,7 @@ __all__ = [
     "TabSpec",
     "ImageGenTab",
     "VideoGenTab",
+    "VideoRedrawTab",
     "ComicTab",
     "ModelViewerTab",
     "PromptGeneratorTab",

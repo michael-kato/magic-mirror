@@ -11,7 +11,7 @@ from typing import Any
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from domain_types import ModelFamily, StreamEventType
-from engine import DiffusionEngine, GenerateRequest
+from engine import DiffusionEngine, GenerateRequest, VideoRedrawRequest
 from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_model_id
 from logging_utils import record_diagnostic
@@ -54,6 +54,7 @@ class MirrorWorker(QObject):
     lora_saved = Signal(str)
     lora_loaded = Signal(object)
     video_exported = Signal(str)
+    redraw_ev = Signal(object)
     comic_ev = Signal(object)
     probe_done = Signal(object)
     prompt_bank_done = Signal(object)
@@ -450,6 +451,36 @@ class MirrorWorker(QObject):
     def export_video(self, run_id: str, tile_idx: int, path: str, fps: int) -> None:
         try:
             out = self.engine.export_video(run_id, tile_idx, path, fps=fps)
+            self.video_exported.emit(out)
+        except Exception as exc:
+            self._emit_error(RecoveryOperation.EXPORT_VIDEO, exc)
+        finally:
+            self.busy_done.emit()
+
+    @Slot(object)
+    def redraw_video(self, kw: dict[str, Any]) -> None:
+        try:
+            self.snippet_cancel.set()
+            req = VideoRedrawRequest(**kw)
+            self.engine.redraw_video(req, emit=self._emit_redraw_event)
+        except (CancelledError, InterruptedError):
+            self.status_msg.emit("Video redraw cancelled")
+        except Exception as exc:
+            self._emit_error(RecoveryOperation.REDRAW_VIDEO, exc)
+        finally:
+            self.busy_done.emit()
+
+    def _emit_redraw_event(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "status":
+            msg = str(ev.get("message") or "")
+            if msg:
+                self.status_msg.emit(msg)
+        self.redraw_ev.emit(ev)
+
+    @Slot(str, str, bool)
+    def export_redrawn_video(self, run_id: str, path: str, keep_audio: bool) -> None:
+        try:
+            out = self.engine.export_redrawn_video(run_id, path, keep_audio=keep_audio)
             self.video_exported.emit(out)
         except Exception as exc:
             self._emit_error(RecoveryOperation.EXPORT_VIDEO, exc)

@@ -29,6 +29,7 @@ class RecoveryOperation(StrEnum):
     SAVE_LORA = "save_lora"
     LOAD_LORA = "load_lora"
     EXPORT_VIDEO = "export_video"
+    REDRAW_VIDEO = "redraw_video"
     GENERATE_COMIC = "generate_comic"
     SCAN_XRAY_2D = "scan_xray_2d"
     DECODE_DICTIONARY = "decode_dictionary"
@@ -94,6 +95,7 @@ _OP_TITLES: dict[str, str] = {
     RecoveryOperation.SAVE_LORA: "Couldn't save Negative LoRA",
     RecoveryOperation.LOAD_LORA: "Couldn't load Negative LoRA",
     RecoveryOperation.EXPORT_VIDEO: "Video export failed",
+    RecoveryOperation.REDRAW_VIDEO: "Video redraw paused",
     RecoveryOperation.GENERATE_COMIC: "Comic panel run paused",
     RecoveryOperation.SCAN_XRAY_2D: "2D Brain X-Ray failed",
     RecoveryOperation.DECODE_DICTIONARY: "Model Dictionary decode failed",

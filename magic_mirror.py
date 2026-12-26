@@ -87,6 +87,7 @@ from tabs import (
     SystemGuardDialog,
     TabSpec,
     VideoGenTab,
+    VideoRedrawTab,
     WorkspaceTabId,
     get_shared_ui_task_runner,
     set_shared_settings_store,
@@ -142,6 +143,8 @@ class MagicMirrorWindow(QMainWindow):
     sig_save_lora = Signal(str, str)
     sig_load_lora = Signal(str)
     sig_export_video = Signal(str, int, str, int)
+    sig_redraw_video = Signal(object)
+    sig_export_redrawn_video = Signal(str, str, bool)
     sig_generate_comic = Signal(object)
     sig_probe_activations = Signal()
     sig_probe_activations_cached = Signal(bool)
@@ -214,6 +217,8 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_save_lora.connect(self._worker.save_lora)
         self.sig_load_lora.connect(self._worker.load_lora)
         self.sig_export_video.connect(self._worker.export_video)
+        self.sig_redraw_video.connect(self._worker.redraw_video)
+        self.sig_export_redrawn_video.connect(self._worker.export_redrawn_video)
         self.sig_generate_comic.connect(self._worker.generate_comic)
         self.sig_probe_activations.connect(self._worker.probe_activations)
         self.sig_probe_activations_cached.connect(self._worker.probe_activations)
@@ -237,6 +242,7 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.lora_saved.connect(lambda p: QMessageBox.information(self, "Magic Mirror", f"Saved Negative LoRA:\n{p}"))
         self._worker.lora_loaded.connect(self._on_lora_loaded)
         self._worker.video_exported.connect(lambda p: self._show_toast(f"Saved video: {Path(p).name}"))
+        self._worker.redraw_ev.connect(self._on_redraw_ev)
         self._worker.comic_ev.connect(self._on_comic_ev)
         self._worker.probe_done.connect(self._on_probe_done)
         self._worker.prompt_bank_done.connect(self._on_prompt_bank_done)
@@ -392,6 +398,7 @@ class MagicMirrorWindow(QMainWindow):
 
         self.image_tab = ImageGenTab(self.engine, self._local_assets, self.settings_store)
         self.video_tab = VideoGenTab(self.engine, self._local_assets, self.settings_store)
+        self.video_redraw_tab = VideoRedrawTab(self.engine, self._local_assets, self.settings_store)
         self.comic_tab = ComicTab(self.engine, self._local_assets, self.settings_store)
         self.viewer_tab = ModelViewerTab(self.engine)
         self.sculpt_tab = SculptTab(self.engine)
@@ -399,6 +406,7 @@ class MagicMirrorWindow(QMainWindow):
 
         self.register_tab(TabSpec(WorkspaceTabId.IMAGE_GEN, "🖼 Image Generation", self.image_tab))
         self.register_tab(TabSpec(WorkspaceTabId.VIDEO_GEN, "🎬 Video Generation", self.video_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.VIDEO_REDRAW, "🎞 Video Redraw", self.video_redraw_tab))
         self.register_tab(TabSpec(WorkspaceTabId.COMIC_SHEET, "📖 Comic && Sheet", self.comic_tab))
         self.register_tab(TabSpec(WorkspaceTabId.MODEL_VIEWER, "🧠 Model Viewer 3D", self.viewer_tab))
         self.register_tab(TabSpec(WorkspaceTabId.SCULPT, "✂ Negative Sculpt", self.sculpt_tab))
@@ -444,6 +452,13 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.probe_model_requested.connect(self._start_probe_activations)
         self.video_tab.auto_probe_model_requested.connect(self._run_background_auto_probe)
         self.video_tab.toast_requested.connect(self._show_toast)
+
+        # Video Redraw tab
+        self.video_redraw_tab.load_model_requested.connect(self._start_load_model)
+        self.video_redraw_tab.redraw_requested.connect(self._start_redraw_video)
+        self.video_redraw_tab.cancel_requested.connect(self._cancel_active)
+        self.video_redraw_tab.export_redrawn_requested.connect(self._start_export_redrawn_video)
+        self.video_redraw_tab.toast_requested.connect(self._show_toast)
 
         # Comic & Character Sheet tab
         self.comic_tab.load_model_requested.connect(
@@ -872,6 +887,7 @@ class MagicMirrorWindow(QMainWindow):
         self._assets_ready = True
         self.image_tab.set_local_assets(assets)
         self.video_tab.set_local_assets(assets)
+        self.video_redraw_tab.set_local_assets(assets)
         self.comic_tab.set_local_assets(assets)
         if self._pending_select_model_path:
             target_path = self._pending_select_model_path
@@ -1352,6 +1368,38 @@ class MagicMirrorWindow(QMainWindow):
         self._dismiss_recovery_banner()
         self._set_busy(True)
         self.sig_export_video.emit(run_id, tile_idx, path, fps)
+
+    def _start_redraw_video(self, kw: dict[str, Any]) -> None:
+        if self._busy:
+            self._cancel_active()
+            return
+        self._last_operation = RecoveryOperation.REDRAW_VIDEO
+        self._last_retry_cb = self.video_redraw_tab.trigger_primary_action
+        self._dismiss_recovery_banner()
+        req_w = int(kw.get("width") or 512)
+        req_h = int(kw.get("height") or 512)
+        if not self._preflight_or_notify(
+            PreflightAction.IMAGE_GEN,
+            width=max(64, req_w),
+            height=max(64, req_h),
+            grid=1,
+        ):
+            return
+        self._set_busy(True)
+        self.sig_redraw_video.emit(kw)
+
+    def _start_export_redrawn_video(self, run_id: str, path: str, keep_audio: bool) -> None:
+        if self._busy:
+            return
+        self._last_operation = RecoveryOperation.EXPORT_VIDEO
+        self._last_retry_cb = lambda r=run_id, p=path, ka=keep_audio: self._start_export_redrawn_video(r, p, ka)
+        self._dismiss_recovery_banner()
+        self._set_busy(True)
+        self.sig_export_redrawn_video.emit(run_id, path, bool(keep_audio))
+
+    @Slot(object)
+    def _on_redraw_ev(self, ev: dict[str, Any]) -> None:
+        self.video_redraw_tab.handle_redraw_event(ev)
 
     def _start_generate_comic(self, kw: dict[str, Any]) -> None:
         if self._busy:

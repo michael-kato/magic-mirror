@@ -103,6 +103,12 @@ from engine_core.streaming import (
     finalize_stream_run as _finalize_stream_run_impl,
     generate_stream_for_engine as _generate_stream_for_engine,
 )
+from engine_core.video_redraw import (
+    VideoMetadata as VideoMetadata,
+    VideoRedrawRequest as VideoRedrawRequest,
+    assemble_video_with_audio as _assemble_video_with_audio,
+    redraw_video_for_engine as _redraw_video_for_engine,
+)
 from hosted_backend import (
     HostedPipelineFacade,
     is_hosted_model_id,
@@ -192,6 +198,7 @@ class DiffusionEngine:
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._last_run_videos: dict[str, list[list[Image.Image]]] = {}
+        self._last_run_redraw_meta: dict[str, dict[str, Any]] = {}
         self._fallback_rgb_cache: dict[int, torch.Tensor] = {}
         self._cached_vram_gb: tuple[float | None, float | None] = (None, None)
 
@@ -237,6 +244,30 @@ class DiffusionEngine:
 
     def export_video(self, run_id: str, tile_index: int, out_path: str, fps: int = 16) -> str:
         return _export_video_frames(self.get_saved_video(run_id, tile_index), run_id, tile_index, out_path, fps=fps)
+
+    def export_redrawn_video(
+        self,
+        run_id: str,
+        out_path: str,
+        *,
+        keep_audio: bool | None = None,
+    ) -> str:
+        frames = self.get_saved_video(run_id, 0)
+        if not frames:
+            raise ValueError(f"Redrawn video frames not found in cache for run '{run_id}'")
+        meta = self._last_run_redraw_meta.get(run_id) or {}
+        source_video_path = meta.get("source_video_path")
+        source_fps = float(meta.get("source_fps") or 24.0)
+        frame_stride = int(meta.get("frame_stride") or 1)
+        resolved_keep_audio = bool(meta.get("keep_audio", True)) if keep_audio is None else bool(keep_audio)
+        return _assemble_video_with_audio(
+            frames,
+            out_path,
+            source_video_path=source_video_path,
+            source_fps=source_fps,
+            frame_stride=frame_stride,
+            keep_audio=resolved_keep_audio,
+        )
 
     def search_class_labels(self, query: str, limit: int = 24) -> list[dict[str, Any]]:
         return _search_class_labels_impl(self.pipe, query, limit=limit)
@@ -609,3 +640,10 @@ class DiffusionEngine:
         emit: Callable[[dict[str, Any]], None],
     ) -> None:
         _generate_stream_for_engine(self, req, emit, _build_stream_deps())
+
+    def redraw_video(
+        self,
+        req: VideoRedrawRequest,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        return _redraw_video_for_engine(self, req, emit)
