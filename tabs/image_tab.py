@@ -1501,6 +1501,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "teacache": bool(self.chk_teacache.isChecked()),
             "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
+            "allow_online": self.allow_online_download(),
         }
 
     def _on_load_clicked(self) -> None:
