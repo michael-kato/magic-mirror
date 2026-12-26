@@ -33,3 +33,6 @@ jobs:
 
       - name: Lint with ruff
         run: uv run --no-sync ruff check .
+
+      - name: Verify doc inventory
+        run: uv run --no-sync python scripts/check_doc_inventory.py

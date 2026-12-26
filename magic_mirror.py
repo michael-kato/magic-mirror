@@ -1652,14 +1652,14 @@ class MagicMirrorWindow(QMainWindow):
         if negative.strip():
             self.image_tab.set_negative_prompt(negative.strip())
         self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
-        self._show_toast(f"Sent prompt + negative → Image Generation")
+        self._show_toast("Sent prompt + negative → Image Generation")
 
     def _handoff_generated_prompt_to_video(self, positive: str, negative: str) -> None:
         self.video_tab.set_prompt(positive)
         if negative.strip():
             self.video_tab.set_negative_prompt(negative.strip())
         self.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
-        self._show_toast(f"Sent prompt + negative → Video Generation")
+        self._show_toast("Sent prompt + negative → Video Generation")
 
     def _handoff_image_to_video(self, pil_img: Any, label: str) -> None:
         self.video_tab.set_start_frame(pil_img, label)
