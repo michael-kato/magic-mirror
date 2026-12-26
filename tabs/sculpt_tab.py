@@ -1,6 +1,7 @@
 """Dedicated Negative Sculpt / LoRA workspace tab."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ from hosted_backend import HostedPipelineFacade, is_hosted_status
 from xray import SuppressionRule
 
 from .common import BaseWorkspaceTab
-from .export_service import CATEGORY_LORAS, build_export_path, set_export_dir
+from .export_service import CATEGORY_LORAS, build_export_path, get_export_dir, set_export_dir
 
 
 class SculptTab(BaseWorkspaceTab):
@@ -372,6 +373,8 @@ class SculptTab(BaseWorkspaceTab):
         self.rebuild_requested.emit()
 
     def _on_remove_selected(self) -> None:
+        if not self.engine.sculptor.rules:
+            return
         item = self.list_rules.currentItem()
         if item is None:
             return
@@ -381,7 +384,8 @@ class SculptTab(BaseWorkspaceTab):
         self.engine.sculptor.rules.pop(idx)
         self.refresh_view()
         self.sculpt_changed.emit()
-        self.rebuild_requested.emit()
+        if self._has_loaded_model():
+            self.rebuild_requested.emit()
 
     def _on_clear_rules(self) -> None:
         if not self.engine.sculptor.rules:
@@ -389,7 +393,8 @@ class SculptTab(BaseWorkspaceTab):
         self.engine.sculptor.rules.clear()
         self.refresh_view()
         self.sculpt_changed.emit()
-        self.rebuild_requested.emit()
+        if self._has_loaded_model():
+            self.rebuild_requested.emit()
 
     def _on_reset_heads(self) -> None:
         if self._busy or not self.engine.sculptor.head_scales:
@@ -402,10 +407,46 @@ class SculptTab(BaseWorkspaceTab):
         self.engine.sculptor.global_lora_scale = val / 100.0
         self.lbl_scale.setText(f"Global Erase Strength: {val}%")
 
+    def _has_exportable_sculpt(self) -> bool:
+        sc = getattr(self.engine, "sculptor", None)
+        if sc is None:
+            return False
+        rules = getattr(sc, "rules", None) or []
+        has_active_rules = any(
+            getattr(r, "enabled", True)
+            and (str(getattr(r, "erase", "") or "").strip() or getattr(r, "axis_vector", None) is not None)
+            for r in rules
+        )
+        if has_active_rules:
+            return True
+        lora_weights = getattr(sc, "lora_weights", None)
+        if isinstance(lora_weights, Mapping) and bool(lora_weights):
+            return True
+        head_scales = getattr(sc, "head_scales", None)
+        if isinstance(head_scales, Mapping) and any(float(s) < 0.999 for s in head_scales.values()):
+            return True
+        return False
+
     def _on_save_clicked(self) -> None:
+        if not self._has_loaded_model():
+            self._emit_model_required("save_lora")
+            return
+        if not self._has_exportable_sculpt():
+            info = map_exception_to_recovery(
+                "No active Negative LoRA rules or shrunk attention heads to export.",
+                operation="save_lora",
+            )
+            self.recovery_requested.emit(info, None)
+            return
         model_stem = Path(str(getattr(self.engine, "model_id", "") or "")).stem
         rules = getattr(getattr(self.engine, "sculptor", None), "rules", None) or []
-        rule_slug = str(getattr(rules[0], "erase_text", "") or "").strip() if rules else ""
+        rule_slug = ""
+        if rules:
+            first_rule = rules[0]
+            rule_slug = (
+                str(getattr(first_rule, "erase", "") or "").strip()
+                or str(getattr(first_rule, "label", "") or "").strip()
+            )
         slug_src = rule_slug or model_stem or "magic_mirror_negative"
         default_path = build_export_path(
             CATEGORY_LORAS,
@@ -424,8 +465,10 @@ class SculptTab(BaseWorkspaceTab):
         if not self._has_loaded_model():
             self._emit_model_required("load_lora")
             return
+        start_dir = str(get_export_dir(CATEGORY_LORAS))
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Negative LoRA", "", "SafeTensors (*.safetensors)"
+            self, "Load Negative LoRA", start_dir, "SafeTensors (*.safetensors)"
         )
         if path:
+            set_export_dir(CATEGORY_LORAS, path)
             self.load_lora_requested.emit(path)

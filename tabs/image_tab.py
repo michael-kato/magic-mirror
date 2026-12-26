@@ -540,6 +540,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        self.spin_seed.valueChanged.connect(self._on_seed_spin_changed)
 
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Exact image resolution")
@@ -980,13 +981,27 @@ class ImageGenTab(BaseWorkspaceTab):
             self._rebuild_word_strip()
 
     def handle_ab_event(self, side: str, ev: dict[str, Any]) -> None:
-        if ev.get("type") != "step":
-            return
+        ev_type = ev.get("type")
         idx = 0 if side == "base" else 1
         cap = "Original" if side == "base" else "Sculpted"
-        imgs = ev.get("pil_images") or []
-        if imgs and idx < len(self.tiles):
-            self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
+        if ev_type == "step":
+            imgs = ev.get("pil_images") or []
+            if imgs and idx < len(self.tiles):
+                self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
+        elif ev_type == "error":
+            if idx < len(self.tiles):
+                self.tiles[idx].set_content(None)
+                self.tiles[idx].set_placeholder(f"{cap} — failed")
+            if side == "base" and len(self.tiles) > 1:
+                self.tiles[1].set_content(None)
+                self.tiles[1].set_placeholder("Sculpted — skipped (Original failed)")
+        elif ev_type == "cancelled":
+            if idx < len(self.tiles):
+                self.tiles[idx].set_content(None)
+                self.tiles[idx].set_placeholder(f"{cap} — cancelled")
+            if side == "base" and len(self.tiles) > 1:
+                self.tiles[1].set_content(None)
+                self.tiles[1].set_placeholder("Sculpted — cancelled")
 
     def trigger_generate(self) -> None:
         self._on_generate_clicked()
@@ -1000,7 +1015,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def apply_preset_index(self, idx: int) -> None:
         if 0 <= idx < len(self._WORKFLOW_PRESETS):
             label, cfg = self._WORKFLOW_PRESETS[idx]
-            self._apply_preset(label.split()[0], cfg)
+            self._apply_preset(label.split("  ")[0], cfg)
 
     def step_delta(self, delta: int) -> None:
         if not self._history:
@@ -1028,7 +1043,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def _show_presets_menu(self) -> None:
         menu = QMenu(self)
         for i, (label, cfg) in enumerate(self._WORKFLOW_PRESETS):
-            shortcut_hint = f"   Alt+{i + 1}" if i < 4 else ""
+            shortcut_hint = f"   Alt+{i + 1}"
             act = menu.addAction(f"{label}{shortcut_hint}")
             act.triggered.connect(lambda _c=False, name=label.split("  ")[0], d=cfg: self._apply_preset(name, d))
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
@@ -1084,6 +1099,22 @@ class ImageGenTab(BaseWorkspaceTab):
             if self.combo_stage.itemData(i) == stage:
                 self.combo_stage.setCurrentIndex(i)
                 break
+        if "text_encoder_path" in cfg_dict:
+            saved_te = cfg_dict["text_encoder_path"]
+            matched_te = 0
+            for i in range(self.combo_te.count()):
+                if self.combo_te.itemData(i) == saved_te:
+                    matched_te = i
+                    break
+            self.combo_te.setCurrentIndex(matched_te)
+        if "vae_path" in cfg_dict:
+            saved_vae = cfg_dict["vae_path"]
+            matched_vae = 0
+            for i in range(self.combo_vae.count()):
+                if self.combo_vae.itemData(i) == saved_vae:
+                    matched_vae = i
+                    break
+            self.combo_vae.setCurrentIndex(matched_vae)
         if "negative_prompt" in cfg_dict:
             self.edit_neg.setText(str(cfg_dict["negative_prompt"]))
         if "half_step_cfg" in cfg_dict:
@@ -1544,6 +1575,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "teacache": bool(self.chk_teacache.isChecked()),
             "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
+            "allow_online": self.allow_online_download(),
         }
 
     def _on_load_clicked(self) -> None:
@@ -1595,6 +1627,13 @@ class ImageGenTab(BaseWorkspaceTab):
             return
         self._on_generate_clicked()
 
+    def _on_seed_spin_changed(self, value: int) -> None:
+        locked = int(value) >= 0
+        self.btn_lock_seed.blockSignals(True)
+        self.btn_lock_seed.setChecked(locked)
+        self.btn_lock_seed.setText("🔒 Seed" if locked else "🔓 Seed")
+        self.btn_lock_seed.blockSignals(False)
+
     def _on_lock_seed_toggled(self, checked: bool) -> None:
         if checked:
             sv = int(self.spin_seed.value())
@@ -1605,11 +1644,15 @@ class ImageGenTab(BaseWorkspaceTab):
                     sv = int(self._active_seeds[0])
                 else:
                     sv = random.SystemRandom().randint(0, 2**31 - 1)
+                self.spin_seed.blockSignals(True)
                 self.spin_seed.setValue(sv)
+                self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔒 Seed")
             self.toast_requested.emit(f"Locked seed {sv}")
         else:
+            self.spin_seed.blockSignals(True)
             self.spin_seed.setValue(-1)
+            self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔓 Seed")
 
     def _on_next_seeds(self) -> None:
