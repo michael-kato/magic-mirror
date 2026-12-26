@@ -34,7 +34,7 @@ from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
-from native_runtime.nano_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
+from native_runtime.cpu_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -520,7 +520,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.combo_decoder = QComboBox()
         self.combo_decoder.setAccessibleName("Video preview decoder selector")
         self.combo_decoder.addItem("Auto (Full VAE on GPU / CPU Decode)", PreviewDecoder.LATENT_RGB)
-        self.combo_decoder.addItem("CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("CPU Decode (No VAE)", PreviewDecoder.CPU)
         self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         self.combo_decoder.setToolTip("Selects the latent decoder only (use the top-bar device toggle for full CPU execution).")
 
@@ -601,7 +601,7 @@ class VideoGenTab(BaseWorkspaceTab):
     _I2V_TOOLTIP_DISABLED = "Start-frame image conditioning (I2V) is unavailable for the active model — load a local I2V video model to enable it."
     _VIDEO_EXPORT_TOOLTIP_DISABLED = (
         "Multi-frame MP4/GIF export requires a local video model (such as Wan 2.1 or Wan 2.2) — "
-        "Built-in NanoFlow CPU renders a single 1-frame preview."
+        "Built-in CPU renders a single 1-frame preview."
     )
 
     def _sync_video_export_buttons(self) -> None:
@@ -640,7 +640,7 @@ class VideoGenTab(BaseWorkspaceTab):
             lo = self._min_size if self._min_size is not None else min(min(w, h) for w, h in allowed)
             hi = self._max_size if self._max_size is not None else max(max(w, h) for w, h in allowed)
             self.combo_res.setToolTip(
-                f"Resolution is limited to {lo}–{hi}px for Built-in NanoFlow CPU — load a local video model for higher resolutions."
+                f"Resolution is limited to {lo}–{hi}px for Built-in CPU — load a local video model for higher resolutions."
             )
         else:
             self.combo_res.setToolTip(self._RES_TOOLTIP_DEFAULT)
@@ -683,7 +683,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_next.setToolTip(tip)
 
     def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
-        """Apply tiny CPU video defaults when entering CPU mode or restore GPU defaults on GPU mode."""
+        """Apply CPU video defaults when entering CPU mode or restore GPU defaults on GPU mode."""
         is_cpu_default = bool(
             status.get(
                 "cpu_decode_default",
@@ -693,7 +693,7 @@ class VideoGenTab(BaseWorkspaceTab):
         was_cpu_default = self._cpu_decode_default
         self._cpu_decode_default = is_cpu_default
 
-        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.TINY_CPU:
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.CPU:
             return
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
@@ -701,7 +701,7 @@ class VideoGenTab(BaseWorkspaceTab):
         caps = status.get("capabilities") or {}
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(mid)
 
-        target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
+        target_dec = PreviewDecoder.CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
         target_res = ((512, 320) if is_builtin else (384, 256)) if is_cpu_default else (832, 480)
         target_frames = (16 if is_builtin else 5) if is_cpu_default else 25
         target_steps = 8 if is_cpu_default else 24
@@ -758,7 +758,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._sync_hosted_capability_state()
 
     def on_device_changed(self, status: dict[str, Any]) -> None:
-        """Sync Tiny CPU or GPU video defaults immediately when switching execution device."""
+        """Sync CPU or GPU video defaults immediately when switching execution device."""
         self._apply_device_defaults(status, force_gpu_restore=True)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
@@ -1512,7 +1512,7 @@ class VideoGenTab(BaseWorkspaceTab):
     def _export_video(self, fmt: str) -> None:
         if not (self._is_video and self._supports_video_export):
             self.toast_requested.emit(
-                "Multi-frame video export requires a local video model — Built-in NanoFlow CPU renders single-frame previews only."
+                "Multi-frame video export requires a local video model — Built-in CPU renders single-frame previews only."
             )
             return
         if not self._active_run_id:

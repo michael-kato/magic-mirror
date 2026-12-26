@@ -1,4 +1,4 @@
-"""Flow-matching sigma schedule and Micro-DiT AdaLN-Zero velocity network."""
+"""Flow-matching sigma schedule and CPU AdaLN-Zero velocity network."""
 from __future__ import annotations
 
 import array
@@ -7,9 +7,9 @@ import random
 
 from PIL import Image
 
-from .prompt import NanoPromptConditioning
+from .prompt import CPUPromptConditioning
 from .tensor import (
-    NanoTensor,
+    CPUTensor,
     _eval_image_math,
     _f_strip_to_tensor_data,
     _tensor_to_f_strip,
@@ -61,7 +61,7 @@ def build_flow_sigmas_pure(
     return sigs
 
 
-class NanoFlowModel:
+class CPUFlowModel:
     """
     Ultra-compact pure-Python AdaLN-Zero Flow-Matching velocity model.
 
@@ -107,8 +107,8 @@ class NanoFlowModel:
     def _fused_cfg_coefficients(
         self,
         sigma: float,
-        cond_pos: NanoPromptConditioning,
-        cond_neg: NanoPromptConditioning | None = None,
+        cond_pos: CPUPromptConditioning,
+        cond_neg: CPUPromptConditioning | None = None,
         eff_cfg: float = 1.0,
     ) -> tuple[list[float], list[float], list[float], list[float] | None]:
         """
@@ -248,10 +248,10 @@ class NanoFlowModel:
         x_planes: Image.Image | list[Image.Image],
         sigma: float,
         prior_pos_planes: Image.Image | list[Image.Image],
-        cond_pos: NanoPromptConditioning,
+        cond_pos: CPUPromptConditioning,
         *,
         prior_neg_planes: Image.Image | list[Image.Image] | None = None,
-        cond_neg: NanoPromptConditioning | None = None,
+        cond_neg: CPUPromptConditioning | None = None,
         eff_cfg: float = 1.0,
         padded_scratch: Image.Image | tuple[Image.Image, Image.Image, Image.Image] | None = None,
         channels: int | None = None,
@@ -355,11 +355,11 @@ class NanoFlowModel:
 
     def predict_velocity(
         self,
-        latent_x: NanoTensor,
+        latent_x: CPUTensor,
         sigma: float,
-        prior_x0: NanoTensor,
-        cond: NanoPromptConditioning,
-    ) -> NanoTensor:
+        prior_x0: CPUTensor,
+        cond: CPUPromptConditioning,
+    ) -> CPUTensor:
         """
         Predict rectified-flow velocity v = dx/dsigma at noise level `sigma`.
         Combines exact flow direction (x_t - x0) / sigma with an AdaLN-gated
@@ -375,7 +375,7 @@ class NanoFlowModel:
             channels=latent_x.shape[1],
         )
         assert isinstance(vel_strip, Image.Image)
-        return NanoTensor(latent_x.shape, _f_strip_to_tensor_data(vel_strip))
+        return CPUTensor(latent_x.shape, _f_strip_to_tensor_data(vel_strip))
 
 
 # ---------------------------------------------------------------------------

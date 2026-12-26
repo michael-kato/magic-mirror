@@ -1,4 +1,4 @@
-"""Sandbox benchmark runner and CLI entry point for nano_flow."""
+"""Sandbox benchmark runner and CLI entry point for cpu_flow."""
 from __future__ import annotations
 
 import argparse
@@ -8,8 +8,8 @@ import sys
 import time
 from typing import Any
 
-from .pipeline import NanoFlowPipeline, NanoGenerationConfig, generate_nano_image
-from .tensor import NanoTensor
+from .pipeline import CPUFlowPipeline, CPUGenerationConfig, generate_cpu_image
+from .tensor import CPUTensor
 
 
 def run_sandbox_benchmark() -> dict[str, Any]:
@@ -30,17 +30,17 @@ def run_sandbox_benchmark() -> dict[str, Any]:
         except ImportError:
             has_torch = False
 
-    pipe = NanoFlowPipeline()
+    pipe = CPUFlowPipeline()
 
-    # 1) Tiny CPU decode latency benchmark (1x16x64x64 -> 512x512)
-    z16 = NanoTensor.randn((1, 16, 64, 64), seed=0)
+    # 1) CPU decode latency benchmark (1x16x64x64 -> 512x512)
+    z16 = CPUTensor.randn((1, 16, 64, 64), seed=0)
     t0 = time.perf_counter()
     pils, tag = pipe.decoder.decode_final(z16, width=512, height=512)
-    tiny_cpu_decode_ms = (time.perf_counter() - t0) * 1000.0
+    cpu_decode_ms = (time.perf_counter() - t0) * 1000.0
 
     # 2) End-to-end 256x256 (6 steps)
     res_256 = pipe.generate(
-        NanoGenerationConfig(
+        CPUGenerationConfig(
             prompt="golden sunset over alpine mountains and calm lake",
             width=256,
             height=256,
@@ -53,7 +53,7 @@ def run_sandbox_benchmark() -> dict[str, Any]:
 
     # 3) End-to-end 512x512 (8 steps, Heun 2nd-order)
     res_512 = pipe.generate(
-        NanoGenerationConfig(
+        CPUGenerationConfig(
             prompt="cyberpunk neon city skyline at night with glowing reflections",
             width=512,
             height=512,
@@ -71,11 +71,11 @@ def run_sandbox_benchmark() -> dict[str, Any]:
             "has_torch": has_torch,
             "has_pillow": True,
         },
-        "tiny_cpu_decode_512": {
-            "method": "TieredTinyCPUDecoder(tier='micro').decode_final",
+        "cpu_decode_512": {
+            "method": "TieredCPUDecoder(tier='color').decode_final",
             "decoder_tag": tag,
             "output_size": list(pils[0].size),
-            "latency_ms": round(tiny_cpu_decode_ms, 2),
+            "latency_ms": round(cpu_decode_ms, 2),
             "resident_bytes": pipe.decoder.resident_bytes,
         },
         "end_to_end_256": {
@@ -91,12 +91,12 @@ def run_sandbox_benchmark() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="nano_flow",
-        description="Zero-dependency (Python 3.12 + Pillow) end-to-end flow-matching image generator.",
+        prog="cpu_flow",
+        description="Zero-dependency (Python 3.12 + Pillow) end-to-end CPU flow-matching image generator.",
     )
     parser.add_argument("prompt", nargs="?", default=None, help="Text prompt to generate")
     parser.add_argument("-n", "--negative", default="", help="Negative prompt for CFG")
-    parser.add_argument("-o", "--output", default="nano_out.png", help="Output PNG path")
+    parser.add_argument("-o", "--output", default="cpu_out.png", help="Output PNG path")
     parser.add_argument("--width", type=int, default=512, help="Output width in pixels")
     parser.add_argument("--height", type=int, default=512, help="Output height in pixels")
     parser.add_argument("--steps", type=int, default=8, help="Flow-matching denoising steps")
@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.prompt:
         parser.error("Provide a text prompt, or pass --benchmark.")
 
-    res = generate_nano_image(
+    res = generate_cpu_image(
         args.prompt,
         negative_prompt=args.negative,
         width=args.width,

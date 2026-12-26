@@ -20,7 +20,7 @@ DEFAULT_HOSTED_WEIGHT_INSPECTION_REASON = (
 )
 DEFAULT_BUILTIN_WEIGHT_INSPECTION_REASON = (
     "Weight inspection requires a local PyTorch checkpoint and is not available for the "
-    "Built-in NanoFlow CPU preset — download a local model via '⬇ Get Models'."
+    "Built-in CPU preset — download a local model via '⬇ Get Models'."
 )
 DEFAULT_UNSUPPORTED_WEIGHT_INSPECTION_REASON = (
     "Weight inspection requires a local PyTorch checkpoint and is not supported by the active backend — "
@@ -33,7 +33,7 @@ DEFAULT_HOSTED_SCULPT_REASON = (
 )
 DEFAULT_BUILTIN_SCULPT_REASON = (
     "Negative Sculpt and LoRA editing require a local PyTorch checkpoint and are not available for the "
-    "Built-in NanoFlow CPU preset — download a local model via '⬇ Get Models'."
+    "Built-in CPU preset — download a local model via '⬇ Get Models'."
 )
 DEFAULT_UNSUPPORTED_SCULPT_REASON = (
     "Negative Sculpt and LoRA editing require a local PyTorch checkpoint and are not supported by the active backend — "

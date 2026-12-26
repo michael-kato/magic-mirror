@@ -4,8 +4,8 @@ Authoritative stdlib-only domain vocabularies for Magic Mirror.
 Centralizes the four core string vocabularies as Python 3.12 ``enum.StrEnum``
 types so LLM agents, human engineers, and runtime modules share a single source
 of truth with zero third-party dependencies (safe for CPU-only / PyTorch-less /
-NumPy-less sandboxes such as ``native_runtime/tiny_cpu_decode.py`` and
-``native_runtime/nano_flow.py``).
+NumPy-less sandboxes such as ``native_runtime/cpu_decode/`` and
+``native_runtime/cpu_flow/``).
 
 Because ``StrEnum`` subclasses ``str``, every member is wire-compatible with
 raw strings in JSON payloads, saved presets, Qt signal arguments, dict lookups,
@@ -71,21 +71,21 @@ class PreviewDecoder(StrEnum):
       - ``TAESD`` (``"taesd"``): Fast learned tiny autoencoder preview.
       - ``LATENT_RGB`` (``"latent_rgb"``): Zero-overhead linear RGB projection of latents.
       - ``VAE`` (``"vae"``): Full exact VAE decode.
-      - ``TINY_CPU`` (``"tiny_cpu"``): Tiered CPU-only latent decoder (no GPU / no full VAE).
+      - ``CPU`` (``"cpu"``): Tiered CPU-only latent decoder (no GPU / no full VAE).
 
     Emitted decoder tags (reported in ``step`` stream events and crisp-stage labels):
       - ``TAEW21`` (``"taew21"``): Emitted by native Cosmos / Wan 2.1 backends
         (``native_runtime/backend.py``, ``native_runtime/consistent_char.py``) when
         the caller requested ``PreviewDecoder.TAESD`` and a Wan 2.1 TAE weight is loaded.
       - ``TAE`` (``"tae"``): Emitted by ``native_runtime/sampler.py`` crisp-stage labels
-        and used as the Tier 2 name in ``native_runtime/tiny_cpu_decode.py``.
+        and used as the Tier 2 name in ``native_runtime/cpu_decode/``.
     """
 
     # Request modes
     TAESD = "taesd"
     LATENT_RGB = "latent_rgb"
     VAE = "vae"
-    TINY_CPU = "tiny_cpu"
+    CPU = "cpu"
 
     # Emitted decoder tags
     TAE = "tae"
@@ -124,7 +124,7 @@ COSMOS_ANIMA_FAMILIES: Final[frozenset[ModelFamily]] = frozenset(
 )
 
 #: Maps the 13 ad-hoc native latent family aliases (previously in
-#: ``native_runtime/tiny_cpu_decode.py``) to canonical Wan 2.1 (16-ch) or
+#: ``native_runtime/cpu_decode/``) to canonical Wan 2.1 (16-ch) or
 #: Wan 2.2 (48-ch) ``ModelFamily`` members.
 NATIVE_LATENT_FAMILY_ALIASES: Final[dict[str, ModelFamily]] = {
     "wan21": ModelFamily.WAN21,
@@ -200,7 +200,7 @@ PREVIEW_DECODER_REQUEST_MODES: Final[frozenset[PreviewDecoder]] = frozenset(
         PreviewDecoder.TAESD,
         PreviewDecoder.LATENT_RGB,
         PreviewDecoder.VAE,
-        PreviewDecoder.TINY_CPU,
+        PreviewDecoder.CPU,
     }
 )
 
@@ -209,7 +209,7 @@ PREVIEW_DECODER_REQUEST_TO_EMITTED: Final[dict[PreviewDecoder, tuple[PreviewDeco
     PreviewDecoder.TAESD: (PreviewDecoder.TAESD, PreviewDecoder.TAEW21, PreviewDecoder.TAE),
     PreviewDecoder.LATENT_RGB: (PreviewDecoder.LATENT_RGB,),
     PreviewDecoder.VAE: (PreviewDecoder.VAE,),
-    PreviewDecoder.TINY_CPU: (PreviewDecoder.TINY_CPU, PreviewDecoder.TAE),
+    PreviewDecoder.CPU: (PreviewDecoder.CPU, PreviewDecoder.TAE),
 }
 
 

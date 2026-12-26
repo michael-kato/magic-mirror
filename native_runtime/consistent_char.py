@@ -173,7 +173,7 @@ def run_consistent_cosmos_panels(
     """
     Generate N consistent comic panels / character sheet views on a loaded CosmosImageDiT facade.
     Streams live step previews via `emit` if provided and returns final PIL images using either
-    Tiny CPU Decode or full 2D WanVAE depending on device and `preview_decoder`.
+    CPU Decode or full 2D WanVAE depending on device and `preview_decoder`.
     """
     resolved = resolve_config_shim(
         "run_consistent_cosmos_panels",
@@ -215,8 +215,8 @@ def run_consistent_cosmos_panels(
 
     device = facade.device
     dtype = facade.dtype
-    use_tiny_cpu = _resolve_native_cpu_decode(facade, SimpleNamespace(preview_decoder=preview_decoder))
-    cpu_decoder = _get_facade_cpu_decoder(facade, family=ModelFamily.WAN21) if use_tiny_cpu else None
+    use_cpu_decode = _resolve_native_cpu_decode(facade, SimpleNamespace(preview_decoder=preview_decoder))
+    cpu_decoder = _get_facade_cpu_decoder(facade, family=ModelFamily.WAN21) if use_cpu_decode else None
     sigmas = build_flow_sigmas(steps, shift=3.0, schedule="simple")
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -268,7 +268,7 @@ def run_consistent_cosmos_panels(
         position_free = (style == "blend")
     start_blk, end_blk, ref_bias, blend_alpha = _consistency_to_params(consistency, num_blocks, style=style)
     polish_cutoff = steps - 2 if (style == "blend" and steps >= 10) else steps
-    has_tae = (not use_tiny_cpu) and (facade.tae is not None)
+    has_tae = (not use_cpu_decode) and (facade.tae is not None)
     presenter: _AsyncFramePresenter | None = _AsyncFramePresenter(emit) if emit is not None else None
 
     def _emit_step(lat_list: list[torch.Tensor], step_num: float, stage: str) -> None:
@@ -278,7 +278,7 @@ def run_consistent_cosmos_panels(
         cat_lat = torch.cat(lat_list, dim=0)
         u8_gpu: torch.Tensor | None = None
         pils: list[Image.Image] | None = None
-        if use_tiny_cpu and cpu_decoder is not None:
+        if use_cpu_decode and cpu_decoder is not None:
             pils, dec_name = cpu_decoder.decode_preview(cat_lat, width, height, max_preview_side=256)
         elif has_tae and step_num > 0:
             dec_name = PreviewDecoder.TAEW21
@@ -450,9 +450,9 @@ def run_consistent_cosmos_panels(
                 if step_done < steps:
                     _emit_step(denoised_step, step_done, "consistent" if use_share else "layout")
 
-        # 4) Final panel decode: Tiny CPU Decoder on GPU-less/tiny_cpu mode, else full 2D WanVAE (1 panel at a time!)
+        # 4) Final panel decode: CPU Decoder on GPU-less/cpu mode, else full 2D WanVAE (1 panel at a time!)
         final_pils: list[Image.Image] = []
-        if use_tiny_cpu and cpu_decoder is not None:
+        if use_cpu_decode and cpu_decoder is not None:
             final_lats_in = [x_i.detach().cpu() for x_i in xs]
             del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
             final_decoder = cpu_decoder.active_tier_name

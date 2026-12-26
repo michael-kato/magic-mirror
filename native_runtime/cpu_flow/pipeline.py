@@ -1,4 +1,4 @@
-"""End-to-end NanoFlowPipeline, built-in offline CPU preset, and generation helpers."""
+"""End-to-end CPUFlowPipeline, built-in offline CPU preset, and generation helpers."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -22,12 +22,12 @@ except ImportError:  # pragma: no cover - direct script execution fallback
 from backend_contracts import BackendCapabilities, build_backend_capabilities
 from stream_contracts import _UNSET
 
-from ..tiny_cpu_decode import TieredTinyCPUDecoder
-from .model import NanoFlowModel, build_flow_sigmas_pure
+from ..cpu_decode import TieredCPUDecoder
+from .model import CPUFlowModel, build_flow_sigmas_pure
 from .noise import _synthesize_prior_latent
-from .prompt import NanoPromptConditioning, NanoPromptEncoder
+from .prompt import CPUPromptConditioning, CPUPromptEncoder
 from .tensor import (
-    NanoTensor,
+    CPUTensor,
     _eval_image_math,
     _f_strip_to_tensor_data,
     _tensor_to_f_strip,
@@ -35,11 +35,11 @@ from .tensor import (
 
 
 @dataclass
-class NanoGenerationResult:
-    """Output bundle from `NanoFlowPipeline.generate()`."""
+class CPUGenerationResult:
+    """Output bundle from `CPUFlowPipeline.generate()`."""
 
     image: Image.Image
-    latent: NanoTensor
+    latent: CPUTensor
     decoder_tag: str
     prompt: str
     negative_prompt: str
@@ -107,7 +107,7 @@ def _compute_image_fidelity_metrics(image: Image.Image) -> dict[str, Any]:
 
 def _refine_pil_fidelity(
     image: Image.Image,
-    cond: NanoPromptConditioning,
+    cond: CPUPromptConditioning,
 ) -> Image.Image:
     """Apply C-speed Pillow local contrast and color fidelity refinement."""
     refined = image
@@ -123,8 +123,8 @@ def _refine_pil_fidelity(
 
 
 @dataclass(frozen=True)
-class NanoGenerationConfig:
-    """Immutable generation configuration for `NanoFlowPipeline.generate` and `generate_nano_image`."""
+class CPUGenerationConfig:
+    """Immutable generation configuration for `CPUFlowPipeline.generate` and `generate_cpu_image`."""
 
     prompt: str
     negative_prompt: str = ""
@@ -142,12 +142,12 @@ class NanoGenerationConfig:
     detail_strength: float | None = None
 
 
-def _resolve_nano_generation_config(
+def _resolve_cpu_generation_config(
     fn_name: str,
-    prompt: str | NanoGenerationConfig,
+    prompt: str | CPUGenerationConfig,
     *,
-    config: NanoGenerationConfig | None,
-    request: NanoGenerationConfig | None,
+    config: CPUGenerationConfig | None,
+    request: CPUGenerationConfig | None,
     negative_prompt: Any,
     width: Any,
     height: Any,
@@ -161,7 +161,7 @@ def _resolve_nano_generation_config(
     mood: Any = _UNSET,
     prompt_strength: Any = _UNSET,
     detail_strength: Any = _UNSET,
-) -> NanoGenerationConfig:
+) -> CPUGenerationConfig:
     legacy_tail: dict[str, Any] = {
         "negative_prompt": negative_prompt,
         "width": width,
@@ -178,27 +178,27 @@ def _resolve_nano_generation_config(
         "detail_strength": detail_strength,
     }
     if config is not None and request is not None:
-        raise TypeError(f"{fn_name}() received NanoGenerationConfig via both 'config' and 'request'")
+        raise TypeError(f"{fn_name}() received CPUGenerationConfig via both 'config' and 'request'")
 
     kw_name = "request" if request is not None else ("config" if config is not None else None)
     kw_obj = request if request is not None else config
 
-    if isinstance(prompt, NanoGenerationConfig):
+    if isinstance(prompt, CPUGenerationConfig):
         if kw_obj is not None:
             raise TypeError(
-                f"{fn_name}() received NanoGenerationConfig both positionally and via '{kw_name}'"
+                f"{fn_name}() received CPUGenerationConfig both positionally and via '{kw_name}'"
             )
         provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
         if provided:
             raise TypeError(
-                f"Cannot specify both NanoGenerationConfig and legacy generation argument(s): {', '.join(provided)}"
+                f"Cannot specify both CPUGenerationConfig and legacy generation argument(s): {', '.join(provided)}"
             )
         return prompt
 
     if kw_obj is not None:
-        if not isinstance(kw_obj, NanoGenerationConfig):
+        if not isinstance(kw_obj, CPUGenerationConfig):
             raise TypeError(
-                f"{kw_name} must be a NanoGenerationConfig instance, got {type(kw_obj).__name__}"
+                f"{kw_name} must be a CPUGenerationConfig instance, got {type(kw_obj).__name__}"
             )
         all_legacy = {"prompt": prompt, **legacy_tail}
         provided = [k for k, v in all_legacy.items() if v is not _UNSET]
@@ -211,7 +211,7 @@ def _resolve_nano_generation_config(
     if prompt is _UNSET:
         raise TypeError(f"{fn_name}() missing required argument: 'prompt'")
 
-    return NanoGenerationConfig(
+    return CPUGenerationConfig(
         prompt=prompt,
         negative_prompt=("" if negative_prompt is _UNSET else negative_prompt),
         width=(512 if width is _UNSET else width),
@@ -229,16 +229,16 @@ def _resolve_nano_generation_config(
     )
 
 
-class NanoFlowPipeline:
+class CPUFlowPipeline:
     """
-    Complete pure-Python + Pillow end-to-end flow-matching image generation pipeline.
+    Complete pure-Python + Pillow end-to-end CPU flow-matching image generation pipeline.
     Requires ZERO GPU, ZERO PyTorch, and ZERO NumPy.
     """
 
     def __init__(self, *, enhance_decode: bool = True) -> None:
-        self.encoder = NanoPromptEncoder()
-        self.model = NanoFlowModel(latent_channels=16, embed_dim=64)
-        self.decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN21, tier="micro", enhance=enhance_decode)
+        self.encoder = CPUPromptEncoder()
+        self.model = CPUFlowModel(latent_channels=16, embed_dim=64)
+        self.decoder = TieredCPUDecoder(family=ModelFamily.WAN21, tier="color", enhance=enhance_decode)
 
     @property
     def resident_bytes(self) -> int:
@@ -246,10 +246,10 @@ class NanoFlowPipeline:
 
     def generate(
         self,
-        prompt: str | NanoGenerationConfig = _UNSET,
+        prompt: str | CPUGenerationConfig = _UNSET,
         *,
-        config: NanoGenerationConfig | None = None,
-        request: NanoGenerationConfig | None = None,
+        config: CPUGenerationConfig | None = None,
+        request: CPUGenerationConfig | None = None,
         negative_prompt: str = _UNSET,
         width: int = _UNSET,
         height: int = _UNSET,
@@ -263,16 +263,16 @@ class NanoFlowPipeline:
         mood: str = _UNSET,
         prompt_strength: float = _UNSET,
         detail_strength: float | None = _UNSET,
-        on_step: Callable[[int, int, float, NanoTensor, Image.Image | None], None] | None = None,
+        on_step: Callable[[int, int, float, CPUTensor, Image.Image | None], None] | None = None,
         cancel_event: Any = None,
-    ) -> NanoGenerationResult:
+    ) -> CPUGenerationResult:
         """
         Run end-to-end flow-matching image generation on CPU using Python 3.12 + Pillow.
 
         Args:
-            prompt: Positive text prompt describing the scene, or a `NanoGenerationConfig` instance.
-            config: Optional `NanoGenerationConfig` instance (keyword alias).
-            request: Optional `NanoGenerationConfig` instance (keyword alias).
+            prompt: Positive text prompt describing the scene, or a `CPUGenerationConfig` instance.
+            config: Optional `CPUGenerationConfig` instance (keyword alias).
+            request: Optional `CPUGenerationConfig` instance (keyword alias).
             negative_prompt: Negative prompt for Classifier-Free Guidance.
             width: Output image width in pixels (snapped to multiple of 8).
             height: Output image height in pixels (snapped to multiple of 8).
@@ -284,8 +284,8 @@ class NanoFlowPipeline:
             strict_latent_decode: If True, skip post-decode Pillow contrast/color polish.
             on_step: Optional streaming callback invoked after each denoising step.
         """
-        resolved = _resolve_nano_generation_config(
-            "NanoFlowPipeline.generate",
+        resolved = _resolve_cpu_generation_config(
+            "CPUFlowPipeline.generate",
             prompt,
             config=config,
             request=request,
@@ -334,7 +334,7 @@ class NanoFlowPipeline:
 
         # 1) Prompt encoding + latent prior conditioning
         t_enc_start = time.perf_counter()
-        _pkg = sys.modules.get("native_runtime.nano_flow")
+        _pkg = sys.modules.get("native_runtime.cpu_flow")
         _synth_prior = (
             getattr(_pkg, "_synthesize_prior_latent", _synthesize_prior_latent)
             if _pkg is not None
@@ -349,8 +349,8 @@ class NanoFlowPipeline:
             detail_strength=detail_strength_val,
         )
         prior_pos = _synth_prior(cond_pos, lat_h, lat_w, seed=seed)
-        cond_neg: NanoPromptConditioning | None = None
-        prior_neg: NanoTensor | None = None
+        cond_neg: CPUPromptConditioning | None = None
+        prior_neg: CPUTensor | None = None
         if use_cfg:
             cond_neg = self.encoder.encode(negative_prompt, is_negative=True)
             prior_neg = _synth_prior(cond_neg, lat_h, lat_w, seed=seed + 1337)
@@ -360,7 +360,7 @@ class NanoFlowPipeline:
         t_samp_start = time.perf_counter()
         schedule = "karras" if sampler_key == "dpmpp_2m" else "simple"
         sigmas = build_flow_sigmas_pure(num_steps, shift=shift, schedule=schedule)
-        x_lat = NanoTensor.randn((1, 16, lat_h, lat_w), seed=seed)
+        x_lat = CPUTensor.randn((1, 16, lat_h, lat_w), seed=seed)
 
         channels = x_lat.shape[1]
         strip_h = channels * lat_h
@@ -388,7 +388,7 @@ class NanoFlowPipeline:
 
         for step_idx in range(num_steps):
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("NanoFlow generation cancelled.")
+                raise InterruptedError("CPU generation cancelled.")
             sig = sigmas[step_idx]
             sig_next = sigmas[step_idx + 1]
             dt = sig_next - sig
@@ -405,11 +405,11 @@ class NanoFlowPipeline:
                 channels=channels,
             )
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("NanoFlow generation cancelled.")
+                raise InterruptedError("CPU generation cancelled.")
 
             if sampler_key == "heun" and sig_next > 1e-4:
                 if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("NanoFlow generation cancelled.")
+                    raise InterruptedError("CPU generation cancelled.")
                 # 2nd-order Heun predictor-corrector step
                 x_pred = _eval_image_math(
                     lambda a: a["x"] + a["dt"] * a["v"],
@@ -448,20 +448,20 @@ class NanoFlowPipeline:
                 )
 
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("NanoFlow generation cancelled.")
+                raise InterruptedError("CPU generation cancelled.")
             if on_step is not None:
                 x_lat.data = _f_strip_to_tensor_data(x_strip)
                 prev_pils, _ = self.decoder.decode_preview(x_lat, width=out_w, height=out_h)
                 on_step(step_idx + 1, num_steps, sig_next, x_lat, prev_pils[0] if prev_pils else None)
                 if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("NanoFlow generation cancelled.")
+                    raise InterruptedError("CPU generation cancelled.")
 
         if on_step is None:
             x_lat.data = _f_strip_to_tensor_data(x_strip)
 
         sample_ms = (time.perf_counter() - t_samp_start) * 1000.0
 
-        # 3) Final latent decode via TieredTinyCPUDecoder(tier="micro").decode_final()
+        # 3) Final latent decode via TieredCPUDecoder(tier="color").decode_final()
         t_dec_start = time.perf_counter()
         pils, decoder_tag = self.decoder.decode_final(x_lat, width=out_w, height=out_h, normalized=True)
         final_img = pils[0]
@@ -473,7 +473,7 @@ class NanoFlowPipeline:
         metrics = _compute_image_fidelity_metrics(final_img)
         metrics["resident_bytes"] = self.resident_bytes
 
-        return NanoGenerationResult(
+        return CPUGenerationResult(
             image=final_img,
             latent=x_lat,
             decoder_tag=decoder_tag,
@@ -494,15 +494,14 @@ class NanoFlowPipeline:
 
 
 BUILTIN_MODEL_PREFIX = "builtin:"
-NANOFLOW_MODEL_ID = "builtin:nanoflow"
-CPU_MODEL_ID = NANOFLOW_MODEL_ID
+CPU_MODEL_ID = "builtin:cpu"
 
 BUILTIN_MODEL_PRESETS: list[dict[str, Any]] = [
     {
-        "id": NANOFLOW_MODEL_ID,
+        "id": CPU_MODEL_ID,
         "name": "⚡ Built-in · CPU (Offline)",
         "short_name": "CPU",
-        "family": "nanoflow",
+        "family": "cpu",
         "arch": "Built-in · CPU",
         "input_kind": "text",
         "modality": "image",
@@ -534,14 +533,14 @@ def get_builtin_preset(model_id: str | None) -> dict[str, Any] | None:
     return _BUILTIN_PRESET_MAP.get(str(model_id or "").strip())
 
 
-class NanoFlowPipelineFacade:
-    """Lightweight pipeline facade wrapping NanoFlowPipeline for instant offline CPU generation."""
+class CPUFlowPipelineFacade:
+    """Lightweight pipeline facade wrapping CPUFlowPipeline for instant offline CPU generation."""
 
-    def __init__(self, preset: dict[str, Any], pipeline: NanoFlowPipeline | None = None) -> None:
+    def __init__(self, preset: dict[str, Any], pipeline: CPUFlowPipeline | None = None) -> None:
         self.preset = dict(preset)
         self.model_id: str = str(preset["id"])
         self.short_name: str = str(preset.get("short_name") or preset["name"])
-        self.pipeline: NanoFlowPipeline = pipeline if pipeline is not None else NanoFlowPipeline()
+        self.pipeline: CPUFlowPipeline = pipeline if pipeline is not None else CPUFlowPipeline()
         self.is_builtin: bool = True
         self.is_hosted: bool = False
         self.is_video_model: bool = False
@@ -552,7 +551,7 @@ class NanoFlowPipelineFacade:
         self._interrupt: bool = False
 
     def unload(self) -> None:
-        """No GPU resources to release for built-in CPU NanoFlow."""
+        """No GPU resources to release for built-in CPU pipeline."""
         self._interrupt = True
         return None
 
@@ -560,23 +559,23 @@ class NanoFlowPipelineFacade:
 def load_builtin_model(
     model_id: str,
     emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[NanoFlowPipelineFacade, BackendCapabilities]:
-    """Instantiate a built-in NanoFlowPipelineFacade on CPU with zero filesystem or network I/O."""
+) -> tuple[CPUFlowPipelineFacade, BackendCapabilities]:
+    """Instantiate a built-in CPUFlowPipelineFacade on CPU with zero filesystem or network I/O."""
     preset = get_builtin_preset(model_id)
     if preset is None:
         known = ", ".join(p["id"] for p in BUILTIN_MODEL_PRESETS)
         raise ValueError(f"Unknown built-in model '{model_id}'. Available: {known}")
 
-    facade = NanoFlowPipelineFacade(preset)
+    facade = CPUFlowPipelineFacade(preset)
     caps: BackendCapabilities = build_backend_capabilities(
-        pipeline_class="NanoFlowPipelineFacade",
+        pipeline_class="CPUFlowPipelineFacade",
         is_dit=False,
         is_video=True,
         is_hosted=False,
         is_builtin=True,
         short_name=facade.short_name,
         arch=preset.get("arch", "Built-in · CPU"),
-        family="nanoflow",
+        family="cpu",
         latent_channels=16,
         scheduler_class="FlowMatchHeun",
         is_flow_match=True,
@@ -659,7 +658,7 @@ def _synthesize_cpu_motion_frames(
 
 
 def run_builtin_stream(
-    facade: NanoFlowPipelineFacade,
+    facade: CPUFlowPipelineFacade,
     _capabilities: dict[str, Any],
     req: Any,
     prompts: list[str],
@@ -686,12 +685,12 @@ def run_builtin_stream(
     cfg = float(getattr(req, "guidance_scale", 4.0) or 4.0)
     neg_prompt = str(getattr(req, "negative_prompt", "") or "")
     extra = getattr(req, "extra_kwargs", None) or {}
-    shift = float(extra.get("nano_shift", 3.0) or 3.0)
-    strict_latent_decode = bool(extra.get("nano_strict_decode", False))
-    archetype = str(extra.get("nano_archetype", "auto") or "auto")
-    mood = str(extra.get("nano_mood", "auto") or "auto")
-    prompt_strength = float(extra.get("nano_prompt_strength", 1.0))
-    raw_detail = extra.get("nano_detail_strength", None)
+    shift = float(extra.get("cpu_shift", 3.0) or 3.0)
+    strict_latent_decode = bool(extra.get("cpu_strict_decode", False))
+    archetype = str(extra.get("cpu_archetype", "auto") or "auto")
+    mood = str(extra.get("cpu_mood", "auto") or "auto")
+    prompt_strength = float(extra.get("cpu_prompt_strength", 1.0))
+    raw_detail = extra.get("cpu_detail_strength", None)
     detail_strength = float(raw_detail) if raw_detail is not None else None
     sched_raw = str(getattr(req, "scheduler", "") or "").strip().lower()
     if "euler" in sched_raw:
@@ -729,7 +728,7 @@ def run_builtin_stream(
             step_i: int,
             _tile_steps: int,
             _sigma: float,
-            _latent: NanoTensor,
+            _latent: CPUTensor,
             preview_img: Image.Image | None,
             *,
             _tile_idx: int = tile_idx,
@@ -759,7 +758,7 @@ def run_builtin_stream(
                         "step": global_step,
                         "total_steps": total_steps,
                         "stage": "preview",
-                        "decoder": "tiny_cpu",
+                        "decoder": "cpu",
                         "elapsed_ms": int((now - t_start) * 1000),
                         "step_ms": step_ms,
                         "is_video": True,
@@ -775,7 +774,7 @@ def run_builtin_stream(
                         "step": global_step,
                         "total_steps": total_steps,
                         "stage": "preview",
-                        "decoder": "tiny_cpu",
+                        "decoder": "cpu",
                         "elapsed_ms": int((now - t_start) * 1000),
                         "step_ms": step_ms,
                         "is_video": False,
@@ -784,7 +783,7 @@ def run_builtin_stream(
                 )
 
         res = facade.pipeline.generate(
-            NanoGenerationConfig(
+            CPUGenerationConfig(
                 prompt=tile_prompt or "ambient atmospheric motion",
                 negative_prompt=neg_prompt,
                 width=out_w,
@@ -815,11 +814,11 @@ def run_builtin_stream(
     return (videos if is_video else images), total_steps
 
 
-def generate_nano_image(
-    prompt: str | NanoGenerationConfig = _UNSET,
+def generate_cpu_image(
+    prompt: str | CPUGenerationConfig = _UNSET,
     *,
-    config: NanoGenerationConfig | None = None,
-    request: NanoGenerationConfig | None = None,
+    config: CPUGenerationConfig | None = None,
+    request: CPUGenerationConfig | None = None,
     negative_prompt: str = _UNSET,
     width: int = _UNSET,
     height: int = _UNSET,
@@ -829,10 +828,10 @@ def generate_nano_image(
     sampler: str = _UNSET,
     shift: float = _UNSET,
     strict_latent_decode: bool = _UNSET,
-) -> NanoGenerationResult:
-    """Convenience one-shot entry point for pure-Python + Pillow image generation."""
-    resolved = _resolve_nano_generation_config(
-        "generate_nano_image",
+) -> CPUGenerationResult:
+    """Convenience one-shot entry point for pure-Python + Pillow CPU image generation."""
+    resolved = _resolve_cpu_generation_config(
+        "generate_cpu_image",
         prompt,
         config=config,
         request=request,
@@ -846,7 +845,7 @@ def generate_nano_image(
         shift=shift,
         strict_latent_decode=strict_latent_decode,
     )
-    pipe = NanoFlowPipeline()
+    pipe = CPUFlowPipeline()
     return pipe.generate(resolved)
 
 

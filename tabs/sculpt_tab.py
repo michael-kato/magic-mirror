@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from backend_contracts import resolve_sculpt_capability
 from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_status
-from native_runtime.nano_flow import is_builtin_model_id
+from native_runtime.cpu_flow import is_builtin_model_id
 from xray import NegativeLoRASculptor, SuppressionRule
 
 from .common import BaseWorkspaceTab, WorkspaceTabId

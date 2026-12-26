@@ -4,8 +4,8 @@ from __future__ import annotations
 import math
 import sys
 
-from .prompt import NanoPromptConditioning, _lerp_rgb
-from .tensor import NanoTensor, encode_rgb_field_to_wan21_latent
+from .prompt import CPUPromptConditioning, _lerp_rgb
+from .tensor import CPUTensor, encode_rgb_field_to_wan21_latent
 
 
 def _hash_grid_2d(ix: int, iy: int, seed: int) -> float:
@@ -154,16 +154,16 @@ def _fbm_grid_2d(
 
 
 def _synthesize_prior_latent(
-    cond: NanoPromptConditioning,
+    cond: CPUPromptConditioning,
     lat_h: int,
     lat_w: int,
     seed: int,
-) -> NanoTensor:
+) -> CPUTensor:
     """
     Synthesize a rich, smooth, prompt-guided HDR RGB field at latent resolution
     and project it into the exact 16-channel Cosmos / Wan 2.1 latent manifold.
     """
-    _pkg = sys.modules.get("native_runtime.nano_flow")
+    _pkg = sys.modules.get("native_runtime.cpu_flow")
     _fbm_grid = getattr(_pkg, "_fbm_grid_2d", _fbm_grid_2d) if _pkg is not None else _fbm_grid_2d
     plane_size = lat_h * lat_w
     rgb_r = [0.0] * plane_size

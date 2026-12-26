@@ -76,10 +76,10 @@ from .sampler import (
     sample_flow_streaming,
 )
 from .taew21 import TAEW21Decoder, find_taew21_path, load_taew21
-from .tiny_cpu_decode import (
-    TieredTinyCPUDecoder,
+from .cpu_decode import (
+    TieredCPUDecoder,
     env_cpu_decode_enabled,
-    should_use_tiny_cpu_decode,
+    should_use_cpu_decode,
 )
 from .torch_primitives import tensor_to_pils, tensor_to_uint8_gpu
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
@@ -816,7 +816,7 @@ class NativeLocalPipelineFacade:
         dtype: torch.dtype,
         tae: TAEW21Decoder | None = None,
         tae_path: str | None = None,
-        cpu_decoder: TieredTinyCPUDecoder | None = None,
+        cpu_decoder: TieredCPUDecoder | None = None,
         cpu_decode_default: bool = False,
     ) -> None:
         self.dit = dit
@@ -843,10 +843,10 @@ class NativeLocalPipelineFacade:
         self.device = device
         self.dtype = dtype
         self.cpu_decode_default = bool(cpu_decode_default)
-        self.cpu_decoder: TieredTinyCPUDecoder = (
+        self.cpu_decoder: TieredCPUDecoder = (
             cpu_decoder
             if cpu_decoder is not None
-            else TieredTinyCPUDecoder(
+            else TieredCPUDecoder(
                 family=ModelFamily.WAN22 if self.is_wan22_video else ModelFamily.WAN21,
                 tae_path=None if self.is_wan22_video else tae_path,
                 lazy_tae=(device.type == "cuda"),
@@ -870,11 +870,11 @@ class NativeLocalPipelineFacade:
             if self.is_wan22_video:
                 raise FileNotFoundError(
                     "Full Wan 2.2 48-channel VAE (wan2.2_vae.safetensors) is required for I2V encoding or Full VAE decode. "
-                    "Use Tiny CPU decode for pure Text-to-Video without the 1.4 GB VAE."
+                    "Use CPU decode for pure Text-to-Video without the 1.4 GB VAE."
                 )
             raise FileNotFoundError(
                 "Full Wan/Qwen VAE (qwen_image_vae.safetensors) is required for img2img encoding or Full VAE decode. "
-                "Use Tiny CPU decode for Text-to-Image without loading the full VAE."
+                "Use CPU decode for Text-to-Image without loading the full VAE."
             )
         if emit:
             emit({"type": StreamEventType.STATUS, "message": f"[Native PyTorch] Lazy-loading full VAE {Path(self.vae_path).name}…"})
@@ -1700,7 +1700,7 @@ def load_native_local_model(
         dtype = torch.float16
     else:
         dtype = torch.float32
-    use_cpu_decode = should_use_tiny_cpu_decode(dev.type)
+    use_cpu_decode = should_use_cpu_decode(dev.type)
 
     v_path = vae_path or meta.get("default_vae")
     if is_wan22_vid and (not v_path or not Path(v_path).is_file()):
@@ -1718,7 +1718,7 @@ def load_native_local_model(
     vae: WanVAE | Wan22VAE | None = None
     tae: TAEW21Decoder | None = None
     tae_path: str | None = None
-    cpu_decoder: TieredTinyCPUDecoder
+    cpu_decoder: TieredCPUDecoder
 
     if is_wan22_vid:
         if emit:
@@ -1737,15 +1737,15 @@ def load_native_local_model(
                 "UMT5-XXL text encoder not found. Place umt5_xxl_fp8_e4m3fn_scaled.safetensors in ~/models/ or models/text_encoders/."
             )
         if use_cpu_decode:
-            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN22, lazy_tae=False)
+            cpu_decoder = TieredCPUDecoder(family=ModelFamily.WAN22, lazy_tae=False)
             if emit:
-                emit({"type": StreamEventType.STATUS, "message": f"[Tiny CPU Decode] Skipping 1.4 GB Wan 2.2 VAE — ready ({cpu_decoder.summary})"})
+                emit({"type": StreamEventType.STATUS, "message": f"[CPU Decode] Skipping 1.4 GB Wan 2.2 VAE — ready ({cpu_decoder.summary})"})
         else:
             assert v_path is not None
             if emit:
                 emit({"type": StreamEventType.STATUS, "message": f"[Native Wan 2.2] Loading 48-ch VAE {Path(v_path).name}…"})
             vae = load_wan22_vae(str(v_path), dtype=dtype)
-            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN22, lazy_tae=True)
+            cpu_decoder = TieredCPUDecoder(family=ModelFamily.WAN22, lazy_tae=True)
     else:
         te_path = text_encoder_path or meta.get("default_text_encoder")
         if not te_path or not Path(te_path).is_file():
@@ -1758,9 +1758,9 @@ def load_native_local_model(
         te = load_qwen3_encoder(str(te_path), dtype=dtype)
         tae_path = find_taew21_path([*LOCAL_VAE_DIRS, path.parent])
         if use_cpu_decode:
-            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN21, tae_path=tae_path, lazy_tae=False)
+            cpu_decoder = TieredCPUDecoder(family=ModelFamily.WAN21, tae_path=tae_path, lazy_tae=False)
             if emit:
-                emit({"type": StreamEventType.STATUS, "message": f"[Tiny CPU Decode] Skipping full WanVAE — ready ({cpu_decoder.summary})"})
+                emit({"type": StreamEventType.STATUS, "message": f"[CPU Decode] Skipping full WanVAE — ready ({cpu_decoder.summary})"})
         else:
             assert v_path is not None
             if emit:
@@ -1775,7 +1775,7 @@ def load_native_local_model(
                     log_warning("preview decoder unavailable")
                     tae = None
                     tae_path = None
-            cpu_decoder = TieredTinyCPUDecoder(family=ModelFamily.WAN21, tae_path=tae_path, lazy_tae=True)
+            cpu_decoder = TieredCPUDecoder(family=ModelFamily.WAN21, tae_path=tae_path, lazy_tae=True)
 
     facade = NativeLocalPipelineFacade(
         dit,
@@ -2139,9 +2139,9 @@ class _AsyncVideoFramePresenter:
 
 
 def _resolve_native_cpu_decode(facade: Any, req: Any) -> bool:
-    """Return True when native image/video streaming should use the tiered tiny CPU decoder."""
+    """Return True when native image/video streaming should use the tiered CPU decoder."""
     req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
-    if req_decoder == PreviewDecoder.TINY_CPU:
+    if req_decoder == PreviewDecoder.CPU:
         return True
     if req_decoder == PreviewDecoder.VAE:
         return False
@@ -2150,13 +2150,13 @@ def _resolve_native_cpu_decode(facade: Any, req: Any) -> bool:
     return bool(getattr(facade, "cpu_decode_default", False)) or getattr(facade, "vae", None) is None
 
 
-def _resolve_native_preview_decoder(facade: Any, req: Any, use_tiny_cpu: bool) -> str:
+def _resolve_native_preview_decoder(facade: Any, req: Any, use_cpu_decode: bool) -> str:
     """Resolve the effective native preview decoder strictly from req.preview_decoder."""
-    if use_tiny_cpu:
-        return PreviewDecoder.TINY_CPU
+    if use_cpu_decode:
+        return PreviewDecoder.CPU
     req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
     if req_decoder in (
-        PreviewDecoder.TINY_CPU,
+        PreviewDecoder.CPU,
         PreviewDecoder.LATENT_RGB,
         PreviewDecoder.TAESD,
         PreviewDecoder.VAE,
@@ -2165,11 +2165,11 @@ def _resolve_native_preview_decoder(facade: Any, req: Any, use_tiny_cpu: bool) -
     return PreviewDecoder.TAESD if getattr(facade, "tae", None) is not None else PreviewDecoder.LATENT_RGB
 
 
-def _get_facade_cpu_decoder(facade: Any, *, family: str) -> TieredTinyCPUDecoder:
+def _get_facade_cpu_decoder(facade: Any, *, family: str) -> TieredCPUDecoder:
     dec = getattr(facade, "cpu_decoder", None)
     if dec is not None:
         return dec
-    dec = TieredTinyCPUDecoder(
+    dec = TieredCPUDecoder(
         family=family,
         tae_path=None if family == ModelFamily.WAN22 else getattr(facade, "tae_path", None),
         lazy_tae=False,
@@ -2256,11 +2256,11 @@ def run_native_stream(
     if liteca_mode == "off":
         use_teacache = False
     use_crisp_stages = bool(getattr(req, "crisp_stages", True)) and batch_size <= 4
-    use_tiny_cpu = _resolve_native_cpu_decode(facade, req)
-    preview_mode = _resolve_native_preview_decoder(facade, req, use_tiny_cpu)
+    use_cpu_decode = _resolve_native_cpu_decode(facade, req)
+    preview_mode = _resolve_native_preview_decoder(facade, req, use_cpu_decode)
     cpu_dec = (
         _get_facade_cpu_decoder(facade, family=ModelFamily.WAN21)
-        if (use_tiny_cpu or preview_mode == PreviewDecoder.TINY_CPU)
+        if (use_cpu_decode or preview_mode == PreviewDecoder.CPU)
         else None
     )
 
@@ -2319,7 +2319,7 @@ def run_native_stream(
         if cancel_event.is_set():
             return
 
-        if preview_mode == PreviewDecoder.TINY_CPU and cpu_dec is not None:
+        if preview_mode == PreviewDecoder.CPU and cpu_dec is not None:
             pils, dec_name = (
                 cpu_dec.decode_crisp(lat_tensor, cw, ch)
                 if crisp
@@ -2456,8 +2456,8 @@ def run_native_stream(
         presenter.flush()
         return [], 0
 
-    # 4) Final decode: tiered tiny CPU decoder on GPU-less/tiny_cpu mode, else full 2D WanVAE
-    if use_tiny_cpu and cpu_dec is not None:
+    # 4) Final decode: tiered CPU decoder on GPU-less/cpu mode, else full 2D WanVAE
+    if use_cpu_decode and cpu_dec is not None:
         final_pils, _ = cpu_dec.decode_final(final_lat_in.detach(), width=width, height=height, normalized=True)
         del cond_pos, cond_neg, final_lat_in
         presenter.flush()
@@ -2561,9 +2561,9 @@ def _run_wan22_video_stream(
     batch_size = len(seeds)
     use_half_step = bool(getattr(req, "half_step_cfg", False))
     req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
-    use_tiny_cpu = _resolve_native_cpu_decode(facade, req)
-    use_full_vae_preview = (req_decoder == PreviewDecoder.VAE) and not use_tiny_cpu
-    cpu_dec = _get_facade_cpu_decoder(facade, family=ModelFamily.WAN22) if use_tiny_cpu else None
+    use_cpu_decode = _resolve_native_cpu_decode(facade, req)
+    use_full_vae_preview = (req_decoder == PreviewDecoder.VAE) and not use_cpu_decode
+    cpu_dec = _get_facade_cpu_decoder(facade, family=ModelFamily.WAN22) if use_cpu_decode else None
 
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -2617,7 +2617,7 @@ def _run_wan22_video_stream(
         nonlocal last_emit_t
         if cancel_event.is_set():
             return
-        if use_tiny_cpu and cpu_dec is not None:
+        if use_cpu_decode and cpu_dec is not None:
             vids, dec_name = cpu_dec.decode_video_preview(lat_5d, cw, ch, max_preview_side=320)
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
@@ -2723,9 +2723,9 @@ def _run_wan22_video_stream(
         presenter.flush(drop_pending=True)
         return [], 0
 
-    # 4) Final decode: Tiny CPU video decoder (with temporal expansion, 0 VAE!) OR full 48-ch Wan22VAE
+    # 4) Final decode: CPU video decoder (with temporal expansion, 0 VAE!) OR full 48-ch Wan22VAE
     try:
-        if use_tiny_cpu and cpu_dec is not None:
+        if use_cpu_decode and cpu_dec is not None:
             final_videos, _ = cpu_dec.decode_video_final(
                 final_lat_in.detach(),
                 width=width,
