@@ -63,10 +63,12 @@ class HelpAboutDialog(QDialog):
         if 0 <= initial_tab < self.tabs.count():
             self.tabs.setCurrentIndex(initial_tab)
 
-    def _make_browser(self, html: str) -> QTextBrowser:
+    def _make_browser(self, html: str, accessible_name: str = "") -> QTextBrowser:
         tb = QTextBrowser()
         tb.setOpenExternalLinks(False)
         tb.setHtml(html)
+        if accessible_name:
+            tb.setAccessibleName(accessible_name)
         tb.setStyleSheet(
             "QTextBrowser { background-color: #0b0e18; border: 1px solid #1e2538; border-radius: 10px; padding: 10px 14px; }"
         )
@@ -84,22 +86,25 @@ class HelpAboutDialog(QDialog):
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("MainTabs")
+        self.tabs.setAccessibleName("Help and documentation tabs")
+        hdr.setBuddy(self.tabs)
 
         # Tab 0: Model Cheat Sheet
-        self.tabs.addTab(self._make_browser(MODEL_CHEAT_SHEET_HTML), "📘 Model Cheat Sheet")
+        self.tabs.addTab(self._make_browser(MODEL_CHEAT_SHEET_HTML, "Model cheat sheet guide"), "📘 Model Cheat Sheet")
 
         # Tab 1: Prompt Blueprints
-        self.tabs.addTab(self._make_browser(PROMPT_BLUEPRINTS_HTML), "✍️ Prompt Blueprints")
+        self.tabs.addTab(self._make_browser(PROMPT_BLUEPRINTS_HTML, "Prompt blueprints guide"), "✍️ Prompt Blueprints")
 
         # Tab 2: Weight Inspection Tools + Copy CLI button
         tools_page = QWidget()
         tl = QVBoxLayout(tools_page)
         tl.setContentsMargins(0, 6, 0, 0)
         tl.setSpacing(8)
-        tl.addWidget(self._make_browser(INSPECTION_TOOLS_HTML), 1)
+        tl.addWidget(self._make_browser(INSPECTION_TOOLS_HTML, "Weight inspection tools guide"), 1)
         cli_row = QHBoxLayout()
         self.btn_copy_cli = QPushButton("Copy model_forensics.py CLI Command")
         self.btn_copy_cli.setObjectName("GhostBtn")
+        self.btn_copy_cli.setAccessibleName("Copy model_forensics.py CLI command")
         self.btn_copy_cli.clicked.connect(self._copy_cli_command)
         cli_row.addWidget(self.btn_copy_cli)
         cli_row.addStretch(1)
@@ -129,7 +134,7 @@ class HelpAboutDialog(QDialog):
         grid.setColumnStretch(1, 1)
         al.addLayout(grid)
 
-        about_browser = self._make_browser(_HTML_CSS + load_text_asset("help/about.html"))
+        about_browser = self._make_browser(_HTML_CSS + load_text_asset("help/about.html"), "About Magic Mirror")
         al.addWidget(about_browser, 1)
         self.tabs.addTab(about_page, "⌨️ Shortcuts & About")
 
@@ -140,6 +145,7 @@ class HelpAboutDialog(QDialog):
         tip.setObjectName("CardSub")
         btn_close = QPushButton("Close")
         btn_close.setObjectName("PrimaryBtn")
+        btn_close.setAccessibleName("Close Help and About dialog")
         btn_close.clicked.connect(self.accept)
         footer.addWidget(tip, 1)
         footer.addWidget(btn_close)

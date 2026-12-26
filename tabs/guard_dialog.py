@@ -147,10 +147,12 @@ class SystemGuardDialog(QDialog):
 
         self.btn_refresh_vram = QPushButton("Refresh")
         self.btn_refresh_vram.setObjectName("GhostBtn")
+        self.btn_refresh_vram.setAccessibleName("Refresh GPU VRAM processes")
         self.btn_refresh_vram.clicked.connect(self.refresh_vram_processes)
 
         self.btn_unload_mirror = QPushButton("Unload Mirror Model")
         self.btn_unload_mirror.setObjectName("TealBtn")
+        self.btn_unload_mirror.setAccessibleName("Unload Magic Mirror model from VRAM")
         self.btn_unload_mirror.setToolTip(
             "Unload Magic Mirror's currently loaded diffusion model and empty the PyTorch GPU cache"
         )
@@ -164,6 +166,8 @@ class SystemGuardDialog(QDialog):
         vl.addLayout(vhdr)
 
         self.tbl_vram_procs = QTableWidget(0, 6)
+        self.tbl_vram_procs.setAccessibleName("Programs using GPU VRAM table")
+        v_title.setBuddy(self.tbl_vram_procs)
         self.tbl_vram_procs.setHorizontalHeaderLabels(["", "PID", "Program", "VRAM", "Role", "Action"])
         self.tbl_vram_procs.verticalHeader().setVisible(False)
         self.tbl_vram_procs.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -185,6 +189,7 @@ class SystemGuardDialog(QDialog):
         vact.setSpacing(8)
         force_label = "Force Kill if stuck" if sys.platform == "win32" else "Force Kill (SIGKILL) if stuck"
         self.chk_force_kill = QCheckBox(force_label)
+        self.chk_force_kill.setAccessibleName("Force kill stuck GPU processes")
         self.chk_force_kill.setChecked(False)
         self.chk_force_kill.setToolTip(
             "When unchecked, sends graceful SIGTERM. Check to escalate to a forced termination if a GPU program refuses to exit."
@@ -192,10 +197,12 @@ class SystemGuardDialog(QDialog):
 
         self.btn_evict_selected = QPushButton("Evict Selected")
         self.btn_evict_selected.setObjectName("DangerBtn")
+        self.btn_evict_selected.setAccessibleName("Evict selected GPU processes")
         self.btn_evict_selected.clicked.connect(self._on_evict_selected)
 
         self.btn_evict_all = QPushButton("Evict All User GPU Apps")
         self.btn_evict_all.setObjectName("DangerBtn")
+        self.btn_evict_all.setAccessibleName("Evict all user GPU apps")
         self.btn_evict_all.setToolTip(
             "Terminate all non-system user programs holding VRAM (never kills Magic Mirror or your desktop compositor)"
         )
@@ -226,10 +233,12 @@ class SystemGuardDialog(QDialog):
         g_title.setObjectName("SectionTitle")
 
         self.chk_guard_enabled = QCheckBox("Guard Enabled (Blocks unsafe runs && auto-aborts on critical pressure)")
+        self.chk_guard_enabled.setAccessibleName("Enable System Guard pre-flight and watchdog")
         self.chk_guard_enabled.setChecked(self.guard.policy.enabled)
         self.chk_guard_enabled.toggled.connect(self._on_policy_changed)
 
         self.spin_min_vram = QDoubleSpinBox()
+        self.spin_min_vram.setAccessibleName("Minimum free VRAM reserve in gigabytes")
         self.spin_min_vram.setRange(0.5, 8.0)
         self.spin_min_vram.setSingleStep(0.5)
         self.spin_min_vram.setSuffix(" GB")
@@ -237,6 +246,7 @@ class SystemGuardDialog(QDialog):
         self.spin_min_vram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_min_ram = QDoubleSpinBox()
+        self.spin_min_ram.setAccessibleName("Minimum free system RAM reserve in gigabytes")
         self.spin_min_ram.setRange(1.0, 24.0)
         self.spin_min_ram.setSingleStep(1.0)
         self.spin_min_ram.setSuffix(" GB")
@@ -244,6 +254,7 @@ class SystemGuardDialog(QDialog):
         self.spin_min_ram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_emerg_vram = QDoubleSpinBox()
+        self.spin_emerg_vram.setAccessibleName("Emergency abort VRAM threshold in gigabytes")
         self.spin_emerg_vram.setRange(0.3, 4.0)
         self.spin_emerg_vram.setSingleStep(0.15)
         self.spin_emerg_vram.setSuffix(" GB")
@@ -251,20 +262,30 @@ class SystemGuardDialog(QDialog):
         self.spin_emerg_vram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_max_other_gpu = QSpinBox()
+        self.spin_max_other_gpu.setAccessibleName("Maximum other GPU utilization percent before blocking")
         self.spin_max_other_gpu.setRange(40, 100)
         self.spin_max_other_gpu.setSuffix(" %")
         self.spin_max_other_gpu.setValue(self.guard.policy.max_other_gpu_busy_pct)
         self.spin_max_other_gpu.valueChanged.connect(self._on_policy_changed)
 
+        lbl_min_vram = QLabel("Min Free VRAM Reserve")
+        lbl_min_vram.setBuddy(self.spin_min_vram)
+        lbl_min_ram = QLabel("Min Free RAM Reserve")
+        lbl_min_ram.setBuddy(self.spin_min_ram)
+        lbl_emerg_vram = QLabel("Emergency Abort VRAM")
+        lbl_emerg_vram.setBuddy(self.spin_emerg_vram)
+        lbl_max_other_gpu = QLabel("Block if Other GPU >=")
+        lbl_max_other_gpu.setBuddy(self.spin_max_other_gpu)
+
         gl.addWidget(g_title, 0, 0, 1, 4)
         gl.addWidget(self.chk_guard_enabled, 1, 0, 1, 4)
-        gl.addWidget(QLabel("Min Free VRAM Reserve"), 2, 0)
+        gl.addWidget(lbl_min_vram, 2, 0)
         gl.addWidget(self.spin_min_vram, 2, 1)
-        gl.addWidget(QLabel("Min Free RAM Reserve"), 2, 2)
+        gl.addWidget(lbl_min_ram, 2, 2)
         gl.addWidget(self.spin_min_ram, 2, 3)
-        gl.addWidget(QLabel("Emergency Abort VRAM"), 3, 0)
+        gl.addWidget(lbl_emerg_vram, 3, 0)
         gl.addWidget(self.spin_emerg_vram, 3, 1)
-        gl.addWidget(QLabel("Block if Other GPU >="), 3, 2)
+        gl.addWidget(lbl_max_other_gpu, 3, 2)
         gl.addWidget(self.spin_max_other_gpu, 3, 3)
         root.addWidget(guard_card)
 
@@ -287,6 +308,7 @@ class SystemGuardDialog(QDialog):
 
         self.btn_refresh_stats = QPushButton("Refresh Stats")
         self.btn_refresh_stats.setObjectName("GhostBtn")
+        self.btn_refresh_stats.setAccessibleName("Refresh System Guard and cache statistics")
         self.btn_refresh_stats.clicked.connect(self.refresh_diagnostics)
 
         cl.addLayout(cache_info, 1)
@@ -303,11 +325,13 @@ class SystemGuardDialog(QDialog):
         d_hdr = QHBoxLayout()
         self.btn_toggle_json = QPushButton("▸ Raw Engine Status JSON")
         self.btn_toggle_json.setObjectName("GhostBtn")
+        self.btn_toggle_json.setAccessibleName("Toggle raw engine status JSON")
         self.btn_toggle_json.setCheckable(True)
         self.btn_toggle_json.toggled.connect(self._on_toggle_json)
 
         self.btn_copy_json = QPushButton("Copy JSON")
         self.btn_copy_json.setObjectName("GhostBtn")
+        self.btn_copy_json.setAccessibleName("Copy raw engine status JSON to clipboard")
         self.btn_copy_json.clicked.connect(self._on_copy_json)
 
         self._copy_reset_timer = QTimer(self)
@@ -320,6 +344,7 @@ class SystemGuardDialog(QDialog):
         dl.addLayout(d_hdr)
 
         self.txt_diag = QPlainTextEdit()
+        self.txt_diag.setAccessibleName("Raw engine status JSON")
         self.txt_diag.setReadOnly(True)
         self.txt_diag.setVisible(False)
         self.txt_diag.setMinimumHeight(150)
@@ -331,6 +356,7 @@ class SystemGuardDialog(QDialog):
         footer.addStretch(1)
         btn_close = QPushButton("Close")
         btn_close.setObjectName("PrimaryBtn")
+        btn_close.setAccessibleName("Close VRAM Manager and System Guard")
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
         outer.addLayout(footer)
@@ -449,6 +475,7 @@ class SystemGuardDialog(QDialog):
             if proc.is_self:
                 btn = QPushButton("Unload")
                 btn.setObjectName("TealBtn")
+                btn.setAccessibleName(f"Unload Magic Mirror model (PID {proc.pid})")
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setToolTip("Unload Magic Mirror's loaded model from VRAM")
                 btn.clicked.connect(self._on_unload_mirror_model)
@@ -456,6 +483,7 @@ class SystemGuardDialog(QDialog):
             elif proc.can_signal:
                 btn = QPushButton("Evict")
                 btn.setObjectName("DangerBtn")
+                btn.setAccessibleName(f"Evict {proc.name} (PID {proc.pid})")
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setToolTip(f"Terminate {proc.name} (PID {proc.pid}) to free {_fmt_vram_bytes(proc.vram_bytes)}")
                 btn.clicked.connect(lambda _chk=False, p=proc: self._evict_targets([p]))

@@ -734,6 +734,7 @@ class MagicMirrorWindow(QMainWindow):
 
         self.pill_health = QPushButton("🛡 Guard Active ▾")
         self.pill_health.setObjectName("GuardPillBtn")
+        self.pill_health.setProperty("severity", "")
         self.pill_health.setToolTip(
             "Click to open VRAM Manager & System Guard (evict GPU programs, VRAM/RAM reserves, diagnostics)"
         )
@@ -741,6 +742,7 @@ class MagicMirrorWindow(QMainWindow):
 
         self.btn_evict_vram = QPushButton("🧹 Free VRAM")
         self.btn_evict_vram.setObjectName("GhostBtn")
+        self.btn_evict_vram.setProperty("severity", "")
         self.btn_evict_vram.setToolTip(
             "Inspect programs holding GPU VRAM, unload Magic Mirror's model, or evict other GPU apps"
         )
@@ -1124,34 +1126,25 @@ class MagicMirrorWindow(QMainWindow):
         for spec in self._tab_specs:
             spec.widget.on_busy_changed(busy)
 
+    @staticmethod
+    def _set_widget_severity(widget: QWidget, severity: str) -> None:
+        if widget.property("severity") == severity:
+            return
+        widget.setProperty("severity", severity)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+        widget.update()
+
     @Slot(object)
     def _on_telemetry_snapshot(self, snap: ResourceSnapshot) -> None:
         icon = "🟢" if snap.health == "ok" else ("🟠" if snap.health == "warn" else "🔴")
         is_cpu = getattr(self.engine, "device", "cpu") == "cpu" or getattr(snap, "execution_device", "auto") == "cpu"
         self.pill_health.setText(f"{icon} {snap.compact_label()} ▾")
-        if snap.health == "critical":
-            self.pill_health.setStyleSheet(
-                "background-color:#381620; border:1px solid #ef5369; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffd0d7; font-weight:700;"
-            )
-            if not is_cpu:
-                self.btn_evict_vram.setStyleSheet(
-                    "background-color:#381620; border:1px solid #ef5369; color:#ffd0d7; font-weight:700;"
-                )
-            else:
-                self.btn_evict_vram.setStyleSheet("")
-        elif snap.health == "warn":
-            self.pill_health.setStyleSheet(
-                "background-color:#2f2414; border:1px solid #e6a84c; border-radius:12px; padding:4px 12px; font-size:11px; color:#ffe2a8; font-weight:600;"
-            )
-            if not is_cpu:
-                self.btn_evict_vram.setStyleSheet(
-                    "background-color:#2f2414; border:1px solid #e6a84c; color:#ffe2a8; font-weight:600;"
-                )
-            else:
-                self.btn_evict_vram.setStyleSheet("")
-        else:
-            self.pill_health.setStyleSheet("")
-            self.btn_evict_vram.setStyleSheet("")
+        severity = snap.health if snap.health in ("warn", "critical") else ""
+        self._set_widget_severity(self.pill_health, severity)
+        self._set_widget_severity(self.btn_evict_vram, "" if is_cpu else severity)
         if self._guard_dialog is not None:
             self._guard_dialog.update_telemetry(snap)
 
