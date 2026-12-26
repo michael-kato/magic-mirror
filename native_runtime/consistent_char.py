@@ -23,10 +23,15 @@ import torch
 from PIL import Image, ImageDraw
 
 from domain_types import ModelFamily, PreviewDecoder, StreamEventType
-from .backend import _ensure_facade_vae, _get_facade_cpu_decoder, _resolve_native_cpu_decode
+from .backend import (
+    _AsyncFramePresenter,
+    _ensure_facade_vae,
+    _get_facade_cpu_decoder,
+    _resolve_native_cpu_decode,
+)
 from .cosmos_dit import CosmosImageDiT
 from .sampler import CancelledError, _UNSET, _make_seeded_noise, build_flow_sigmas
-from .wan_vae import latent_to_rgb_pils
+from .wan_vae import latent_to_rgb_uint8_gpu
 
 
 @dataclass(frozen=True)
@@ -311,24 +316,33 @@ def run_consistent_cosmos_panels(
     start_blk, end_blk, ref_bias, blend_alpha = _consistency_to_params(consistency, num_blocks, style=style)
     polish_cutoff = steps - 2 if (style == "blend" and steps >= 10) else steps
     has_tae = (not use_tiny_cpu) and (facade.tae is not None)
+    presenter: _AsyncFramePresenter | None = _AsyncFramePresenter(emit) if emit is not None else None
 
     def _emit_step(lat_list: list[torch.Tensor], step_num: float, stage: str) -> None:
         nonlocal last_emit_t
-        if emit is None or (cancel_event is not None and cancel_event.is_set()):
+        if presenter is None or (cancel_event is not None and cancel_event.is_set()):
             return
         cat_lat = torch.cat(lat_list, dim=0)
+        u8_gpu: torch.Tensor | None = None
+        pils: list[Image.Image] | None = None
         if use_tiny_cpu and cpu_decoder is not None:
             pils, dec_name = cpu_decoder.decode_preview(cat_lat, width, height, max_preview_side=256)
         elif has_tae and step_num > 0:
-            pils = facade.tae.decode_to_pils(cat_lat.detach().to(device=device, dtype=dtype))
             dec_name = PreviewDecoder.TAEW21
+            if hasattr(facade.tae, "decode_to_uint8_gpu"):
+                with torch.inference_mode():
+                    u8_gpu = facade.tae.decode_to_uint8_gpu(
+                        cat_lat.detach().to(device=device, dtype=dtype)
+                    )
+            else:
+                pils = facade.tae.decode_to_pils(cat_lat.detach().to(device=device, dtype=dtype))
         else:
-            pils = latent_to_rgb_pils(cat_lat, width, height, max_preview_side=256)
+            u8_gpu = latent_to_rgb_uint8_gpu(cat_lat, width, height, max_preview_side=256)
             dec_name = PreviewDecoder.LATENT_RGB
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
-        emit({
+        ev: dict[str, Any] = {
             "type": StreamEventType.STEP,
             "run_id": run_id,
             "step": step_num,
@@ -338,105 +352,123 @@ def run_consistent_cosmos_panels(
             "elapsed_ms": int((now - t_start) * 1000),
             "step_ms": step_ms,
             "is_video": False,
-            "pil_images": pils,
-        })
+        }
+        if u8_gpu is not None:
+            presenter.submit_gpu_uint8(u8_gpu, ev)
+        elif pils is not None:
+            presenter.submit_pils(pils, ev)
 
-    _emit_step(xs, 0, "noise")
+    try:
+        _emit_step(xs, 0, "noise")
 
-    with torch.inference_mode():
-        for g_step in range(steps):
-            if cancel_event is not None and cancel_event.is_set():
-                raise CancelledError("Cancelled")
+        with torch.inference_mode():
+            for g_step in range(steps):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("Cancelled")
 
-            sigma = float(sigmas[g_step])
-            sigma_next = float(sigmas[g_step + 1])
-            t_one = torch.full((1,), sigma, device=device, dtype=torch.float32)
+                sigma = float(sigmas[g_step])
+                sigma_next = float(sigmas[g_step + 1])
+                t_one = torch.full((1,), sigma, device=device, dtype=torch.float32)
 
-            use_share = (consistency > 0.01) and (g_step >= layout_steps) and (g_step < polish_cutoff)
-            kv_bank: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-            denoised_step: list[torch.Tensor] = [xs[i] for i in range(n_panels)]
+                use_share = (consistency > 0.01) and (g_step >= layout_steps) and (g_step < polish_cutoff)
+                kv_bank: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                denoised_step: list[torch.Tensor] = [xs[i] for i in range(n_panels)]
 
-            # Step A: Record anchor KV bank (either external ref image or Panel 0)
-            start_panel_idx = 0
-            if use_share and ref_lat_gpu is not None and ref_noise is not None and ref_pos_gpu is not None:
-                # Forward noised clean reference image at exact current flow sigma
-                x_ref = sigma * ref_noise + (1.0 - sigma) * ref_lat_gpu
-                with _shared_kv_context(
-                    facade.dit, "record", kv_bank, start_blk, end_blk,
-                    style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
-                ):
-                    _ = facade.dit(x_ref.to(dtype=dtype), t_one, ref_pos_gpu)
+                # Step A: Record anchor KV bank (either external ref image or Panel 0)
                 start_panel_idx = 0
-            elif use_share:
-                # Self-anchored: Panel 0 runs pure & records its K,V for Panels 1..N-1
-                x0_dt = xs[0].to(dtype=dtype)
-                if cfg > 1.01:
-                    t_two = torch.full((2,), sigma, device=device, dtype=torch.float32)
-                    try:
-                        with _shared_kv_context(
-                            facade.dit, "record", kv_bank, start_blk, end_blk,
-                            style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
-                        ):
-                            v_both0 = facade.dit(
-                                torch.cat([x0_dt, x0_dt], dim=0),
-                                t_two,
-                                torch.cat([pos_gpu[0], neg_gpu], dim=0),
-                            ).float()
-                        v_pos0, v_neg0 = v_both0.chunk(2, dim=0)
-                    except torch.cuda.OutOfMemoryError:
-                        kv_bank.clear()
-                        torch.cuda.empty_cache()
+                if use_share and ref_lat_gpu is not None and ref_noise is not None and ref_pos_gpu is not None:
+                    # Forward noised clean reference image at exact current flow sigma
+                    x_ref = sigma * ref_noise + (1.0 - sigma) * ref_lat_gpu
+                    with _shared_kv_context(
+                        facade.dit, "record", kv_bank, start_blk, end_blk,
+                        style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                    ):
+                        _ = facade.dit(x_ref.to(dtype=dtype), t_one, ref_pos_gpu)
+                    start_panel_idx = 0
+                elif use_share:
+                    # Self-anchored: Panel 0 runs pure & records its K,V for Panels 1..N-1
+                    x0_dt = xs[0].to(dtype=dtype)
+                    if cfg > 1.01:
+                        t_two = torch.full((2,), sigma, device=device, dtype=torch.float32)
+                        try:
+                            with _shared_kv_context(
+                                facade.dit, "record", kv_bank, start_blk, end_blk,
+                                style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                            ):
+                                v_both0 = facade.dit(
+                                    torch.cat([x0_dt, x0_dt], dim=0),
+                                    t_two,
+                                    torch.cat([pos_gpu[0], neg_gpu], dim=0),
+                                ).float()
+                            v_pos0, v_neg0 = v_both0.chunk(2, dim=0)
+                        except torch.cuda.OutOfMemoryError:
+                            kv_bank.clear()
+                            torch.cuda.empty_cache()
+                            with _shared_kv_context(
+                                facade.dit, "record", kv_bank, start_blk, end_blk,
+                                style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                            ):
+                                v_pos0 = facade.dit(x0_dt, t_one, pos_gpu[0]).float()
+                            v_neg0 = facade.dit(x0_dt, t_one, neg_gpu).float()
+                        x0_pos0 = xs[0] - sigma * v_pos0
+                        x0_neg0 = xs[0] - sigma * v_neg0
+                        d0 = x0_neg0 + cfg * (x0_pos0 - x0_neg0)
+                    else:
                         with _shared_kv_context(
                             facade.dit, "record", kv_bank, start_blk, end_blk,
                             style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
                         ):
                             v_pos0 = facade.dit(x0_dt, t_one, pos_gpu[0]).float()
-                        v_neg0 = facade.dit(x0_dt, t_one, neg_gpu).float()
-                    x0_pos0 = xs[0] - sigma * v_pos0
-                    x0_neg0 = xs[0] - sigma * v_neg0
-                    d0 = x0_neg0 + cfg * (x0_pos0 - x0_neg0)
-                else:
-                    with _shared_kv_context(
-                        facade.dit, "record", kv_bank, start_blk, end_blk,
-                        style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
-                    ):
-                        v_pos0 = facade.dit(x0_dt, t_one, pos_gpu[0]).float()
-                    d0 = xs[0] - sigma * v_pos0
-                denoised_step[0] = d0
-                start_panel_idx = 1
+                        d0 = xs[0] - sigma * v_pos0
+                    denoised_step[0] = d0
+                    start_panel_idx = 1
 
-            # Step B: Denoise remaining panels in VRAM-safe chunks (with KV injection on positive pass!)
-            rem = list(range(start_panel_idx, n_panels))
-            cs = max(1, int(chunk_size))
-            for ci in range(0, len(rem), cs):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("Cancelled")
-                idxs = rem[ci : ci + cs]
-                bs = len(idxs)
-                x_b = torch.cat([xs[k] for k in idxs], dim=0)
-                x_b_dt = x_b.to(dtype=dtype)
-                pos_b = torch.cat([pos_gpu[k] for k in idxs], dim=0)
-                t_b = torch.full((bs,), sigma, device=device, dtype=torch.float32)
-                inject_active = bool(use_share and kv_bank)
+                # Step B: Denoise remaining panels in VRAM-safe chunks (with KV injection on positive pass!)
+                rem = list(range(start_panel_idx, n_panels))
+                cs = max(1, int(chunk_size))
+                for ci in range(0, len(rem), cs):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError("Cancelled")
+                    idxs = rem[ci : ci + cs]
+                    bs = len(idxs)
+                    x_b = torch.cat([xs[k] for k in idxs], dim=0)
+                    x_b_dt = x_b.to(dtype=dtype)
+                    pos_b = torch.cat([pos_gpu[k] for k in idxs], dim=0)
+                    t_b = torch.full((bs,), sigma, device=device, dtype=torch.float32)
+                    inject_active = bool(use_share and kv_bank)
 
-                if cfg > 1.01:
-                    neg_b = neg_gpu.expand(bs, -1, -1)
-                    try:
-                        x_both = torch.cat([x_b_dt, x_b_dt], dim=0)
-                        t_both = torch.cat([t_b, t_b], dim=0)
-                        cond_both = torch.cat([pos_b, neg_b], dim=0)
-                        if inject_active:
-                            with _shared_kv_context(
-                                facade.dit, "inject", kv_bank, start_blk, end_blk,
-                                style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
-                                inject_count=bs,
-                            ):
+                    if cfg > 1.01:
+                        neg_b = neg_gpu.expand(bs, -1, -1)
+                        try:
+                            x_both = torch.cat([x_b_dt, x_b_dt], dim=0)
+                            t_both = torch.cat([t_b, t_b], dim=0)
+                            cond_both = torch.cat([pos_b, neg_b], dim=0)
+                            if inject_active:
+                                with _shared_kv_context(
+                                    facade.dit, "inject", kv_bank, start_blk, end_blk,
+                                    style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                                    inject_count=bs,
+                                ):
+                                    v_both = facade.dit(x_both, t_both, cond_both).float()
+                            else:
                                 v_both = facade.dit(x_both, t_both, cond_both).float()
-                        else:
-                            v_both = facade.dit(x_both, t_both, cond_both).float()
-                        v_pos, v_neg = v_both.chunk(2, dim=0)
-                    except torch.cuda.OutOfMemoryError:
-                        torch.cuda.empty_cache()
+                            v_pos, v_neg = v_both.chunk(2, dim=0)
+                        except torch.cuda.OutOfMemoryError:
+                            torch.cuda.empty_cache()
+                            if inject_active:
+                                with _shared_kv_context(
+                                    facade.dit, "inject", kv_bank, start_blk, end_blk,
+                                    style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
+                                ):
+                                    v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
+                            else:
+                                v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
+                            v_neg = facade.dit(x_b_dt, t_b, neg_b).float()
+
+                        x0_pos = x_b - sigma * v_pos
+                        x0_neg = x_b - sigma * v_neg
+                        d_b = x0_neg + cfg * (x0_pos - x0_neg)
+                    else:
                         if inject_active:
                             with _shared_kv_context(
                                 facade.dit, "inject", kv_bank, start_blk, end_blk,
@@ -445,64 +477,53 @@ def run_consistent_cosmos_panels(
                                 v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
                         else:
                             v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
-                        v_neg = facade.dit(x_b_dt, t_b, neg_b).float()
+                        d_b = x_b - sigma * v_pos
 
-                    x0_pos = x_b - sigma * v_pos
-                    x0_neg = x_b - sigma * v_neg
-                    d_b = x0_neg + cfg * (x0_pos - x0_neg)
-                else:
-                    if inject_active:
-                        with _shared_kv_context(
-                            facade.dit, "inject", kv_bank, start_blk, end_blk,
-                            style=style, position_free=position_free, alpha=blend_alpha, ref_bias=ref_bias,
-                        ):
-                            v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
+                    for loc_i, pan_i in enumerate(idxs):
+                        denoised_step[pan_i] = d_b[loc_i : loc_i + 1]
+
+                # Free per-step KV bank immediately
+                kv_bank.clear()
+
+                # Step C: Deterministic Euler update
+                for i in range(n_panels):
+                    if sigma_next <= 1e-6:
+                        xs[i] = denoised_step[i]
                     else:
-                        v_pos = facade.dit(x_b_dt, t_b, pos_b).float()
-                    d_b = x_b - sigma * v_pos
+                        d = (xs[i] - denoised_step[i]) / max(sigma, 1e-6)
+                        xs[i] = xs[i] + d * (sigma_next - sigma)
 
-                for loc_i, pan_i in enumerate(idxs):
-                    denoised_step[pan_i] = d_b[loc_i : loc_i + 1]
+                step_done = g_step + 1
+                if step_done < steps:
+                    _emit_step(denoised_step, step_done, "consistent" if use_share else "layout")
 
-            # Free per-step KV bank immediately
-            kv_bank.clear()
-
-            # Step C: Deterministic Euler update
-            for i in range(n_panels):
-                if sigma_next <= 1e-6:
-                    xs[i] = denoised_step[i]
-                else:
-                    d = (xs[i] - denoised_step[i]) / max(sigma, 1e-6)
-                    xs[i] = xs[i] + d * (sigma_next - sigma)
-
-            step_done = g_step + 1
-            if step_done < steps:
-                _emit_step(denoised_step, step_done, "consistent" if use_share else "layout")
-
-    # 4) Final panel decode: Tiny CPU Decoder on GPU-less/tiny_cpu mode, else full 2D WanVAE (1 panel at a time!)
-    final_pils: list[Image.Image] = []
-    if use_tiny_cpu and cpu_decoder is not None:
-        final_lats_in = [x_i.detach().cpu() for x_i in xs]
-        del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
-        final_decoder = cpu_decoder.active_tier_name
-        for z_in in final_lats_in:
-            panel_pils, final_decoder = cpu_decoder.decode_final(z_in, width=width, height=height, normalized=True)
-            final_pils.extend(panel_pils)
-    else:
-        final_lats_out = [facade.latent_fmt.process_out(x_i).detach().cpu() for x_i in xs]
-        del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
-        vae_mod = _ensure_facade_vae(facade, emit=emit)
-        if vae_mod is None:
-            raise FileNotFoundError(
-                "Full Wan/Qwen VAE (qwen_image_vae.safetensors) is required for Full VAE decode."
-            )
-        facade._move_only("vae")
-        final_decoder = PreviewDecoder.VAE
-        with torch.inference_mode():
-            for z_out in final_lats_out:
-                dec = vae_mod.decode_2d(z_out.squeeze(2).to(device=device, dtype=dtype))
-                arr = ((dec[0].float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
-                final_pils.append(Image.fromarray(arr))
-    if result_meta is not None:
-        result_meta["decoder"] = final_decoder
-    return final_pils
+        # 4) Final panel decode: Tiny CPU Decoder on GPU-less/tiny_cpu mode, else full 2D WanVAE (1 panel at a time!)
+        final_pils: list[Image.Image] = []
+        if use_tiny_cpu and cpu_decoder is not None:
+            final_lats_in = [x_i.detach().cpu() for x_i in xs]
+            del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
+            final_decoder = cpu_decoder.active_tier_name
+            for z_in in final_lats_in:
+                panel_pils, final_decoder = cpu_decoder.decode_final(z_in, width=width, height=height, normalized=True)
+                final_pils.extend(panel_pils)
+        else:
+            final_lats_out = [facade.latent_fmt.process_out(x_i).detach().cpu() for x_i in xs]
+            del pos_gpu, neg_gpu, ref_pos_gpu, ref_lat_gpu, ref_noise, xs
+            vae_mod = _ensure_facade_vae(facade, emit=emit)
+            if vae_mod is None:
+                raise FileNotFoundError(
+                    "Full Wan/Qwen VAE (qwen_image_vae.safetensors) is required for Full VAE decode."
+                )
+            facade._move_only("vae")
+            final_decoder = PreviewDecoder.VAE
+            with torch.inference_mode():
+                for z_out in final_lats_out:
+                    dec = vae_mod.decode_2d(z_out.squeeze(2).to(device=device, dtype=dtype))
+                    arr = ((dec[0].float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
+                    final_pils.append(Image.fromarray(arr))
+        if result_meta is not None:
+            result_meta["decoder"] = final_decoder
+        return final_pils
+    finally:
+        if presenter is not None:
+            presenter.flush()

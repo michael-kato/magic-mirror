@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import gc
 import math
+import os
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +26,7 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from domain_types import ModelFamily
 from resource_guard import (
+    MemorySafetyError,
     MemoryWatchdogContext,
     ResourceGuard,
     apply_safe_vram_ceiling,
@@ -41,6 +44,22 @@ from .gguf_loader import (
     read_gguf_header,
 )
 from .sampler import CancelledError, VideoSamplingConfig, _UNSET, _make_seeded_noise
+
+
+def _should_drain_gpu_ring(device: torch.device, t_lat: int) -> bool:
+    """Return True only when Wan 2.2 DiT blocks should drain the GPU ring for desktop responsiveness."""
+    if device.type != "cuda" or t_lat <= 1:
+        return False
+    override = os.environ.get("MAGIC_MIRROR_WAN22_RING_DRAIN", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    if not sys.platform.startswith("linux"):
+        return False
+    if not getattr(torch.version, "hip", None):
+        return False
+    return bool(os.environ.get("DISPLAY", "").strip() or os.environ.get("WAYLAND_DISPLAY", "").strip())
 
 
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
@@ -400,14 +419,13 @@ class Wan22TI2VDiT(nn.Module):
         # 4. 3D RoPE
         freqs_cos, freqs_sin = self._get_rope_3d(ppf, pph, ppw, x.device)
 
-        # 5. Transformer blocks (frequent AMD RDNA3 ring drain keeps Xorg/Cinnamon responsive)
-        is_gpu_video = (x.device.type == "cuda") and (t_lat > 1)
+        # 5. Transformer blocks (Linux ROCm desktop ring drain keeps Xorg/Cinnamon responsive)
+        should_drain = _should_drain_gpu_ring(x.device, t_lat)
         for bi, blk in enumerate(self.blocks):
             x = blk(x, e_proj, freqs_cos, freqs_sin, ctx)
-            if is_gpu_video and ((bi + 1) % 3 == 0):
+            if should_drain and ((bi + 1) % 3 == 0):
                 torch.cuda.synchronize()
                 time.sleep(0.003)
-                assert_memory_safe(f"wan22_block_{bi}")
 
         # 6. Head & unpatchify
         out = self.head(x, t_emb)  # (B, ppf*pph*ppw, 48*pt*ph*pw)
@@ -630,6 +648,55 @@ def build_wan22_sigmas(steps: int, shift: float = 5.0) -> torch.Tensor:
     return shifted
 
 
+def _conds_compatible_for_batch_cfg(
+    cond_pos: torch.Tensor,
+    cond_neg: torch.Tensor,
+    batch_size: int,
+) -> bool:
+    """Return True when positive and negative conditioning tensors can be concatenated along dim=0."""
+    return (
+        isinstance(cond_pos, torch.Tensor)
+        and isinstance(cond_neg, torch.Tensor)
+        and cond_pos.ndim >= 1
+        and cond_pos.shape == cond_neg.shape
+        and cond_pos.shape[0] == batch_size
+        and cond_pos.device == cond_neg.device
+        and cond_pos.dtype == cond_neg.dtype
+    )
+
+
+def _batched_cfg_within_memory_budget(
+    *,
+    device: torch.device,
+    active_guard: ResourceGuard,
+    n_tokens: int,
+    max_tokens: int | None,
+) -> bool:
+    """Check 3D token ceiling and live VRAM headroom before doubling batch size for CFG."""
+    if device.type != "cuda" or not active_guard.policy.enabled:
+        return True
+    limit = (
+        max_tokens
+        if max_tokens is not None
+        else get_safe_video_token_limit(default_16g=active_guard.policy.max_safe_video_tokens_16g)
+    )
+    if 2 * n_tokens > limit:
+        return False
+    snap = active_guard.sample_now()
+    policy = active_guard.policy
+    if snap.gtt_used_gb is not None and snap.gtt_used_gb >= policy.emergency_gtt_spill_gb * 0.75:
+        return False
+    if snap.vram_free_gb is not None:
+        est_extra_vram_gb = max(0.5, 1.5 * ((2 * n_tokens) / max(1.0, float(limit))))
+        min_required_free_gb = max(
+            float(policy.min_vram_free_gb),
+            float(policy.emergency_vram_free_gb) + est_extra_vram_gb,
+        )
+        if snap.vram_free_gb < min_required_free_gb:
+            return False
+    return True
+
+
 def sample_wan22_video_streaming(
     dit: Wan22TI2VDiT,
     cond_pos: torch.Tensor,
@@ -728,12 +795,13 @@ def sample_wan22_video_streaming(
     lh, lw = height // 16, width // 16
 
     active_guard = guard if guard is not None else get_shared_guard()
+    n_tokens = compute_video_token_count(width, height, num_frames, spatial_stride=32) * max(1, batch_size)
+    max_tokens: int | None = None
     if device.type == "cuda" and active_guard.policy.enabled:
         apply_safe_vram_ceiling(
             active_guard.policy.process_vram_fraction,
             reserve_gb=active_guard.policy.min_vram_free_gb,
         )
-        n_tokens = compute_video_token_count(width, height, num_frames, spatial_stride=32) * max(1, batch_size)
         max_tokens = get_safe_video_token_limit(default_16g=active_guard.policy.max_safe_video_tokens_16g)
         if n_tokens > max_tokens:
             raise RuntimeError(
@@ -762,6 +830,13 @@ def sample_wan22_video_streaming(
     emit_video_preview(x.detach(), 0, "noise", width, height)
 
     do_cfg = float(cfg) > 1.01
+    conds_batchable = _conds_compatible_for_batch_cfg(cond_pos, cond_neg, batch_size)
+    batched_cfg_disabled = (
+        device.type == "cuda"
+        and active_guard.policy.enabled
+        and max_tokens is not None
+        and (2 * n_tokens > max_tokens)
+    )
     prev_v: torch.Tensor | None = None
     prev_sigma: float | None = None
     use_heun_like = sampler_name in ("res_multistep", "dpmpp_2m", "unipc")
@@ -793,26 +868,68 @@ def sample_wan22_video_streaming(
                 x_in = x.to(dtype=dtype)
                 t_vec = torch.full((batch_size,), sig * 1000.0, device=device, dtype=torch.float32)
 
-            with torch.inference_mode():
-                v_pos = dit(x_in, t_vec, cond_pos).float()
+            want_half_step = do_cfg and half_step_cfg and i < steps - 1
+            use_batched_cfg = (
+                do_cfg
+                and (not want_half_step)
+                and (not batched_cfg_disabled)
+                and conds_batchable
+                and _batched_cfg_within_memory_budget(
+                    device=device,
+                    active_guard=active_guard,
+                    n_tokens=n_tokens,
+                    max_tokens=max_tokens,
+                )
+            )
 
-            if do_cfg:
-                if half_step_cfg and i < steps - 1:
-                    x0_half = x - sig * v_pos
-                    if has_i2v and first_frame_mask is not None and cond_f0 is not None:
-                        x0_half = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x0_half
-                    emit_video_preview(x0_half.detach(), i + 0.5, "cfg½", width, height)
+            did_batched = False
+            if use_batched_cfg:
+                x_cat: torch.Tensor | None = None
+                t_cat: torch.Tensor | None = None
+                cond_cat: torch.Tensor | None = None
+                v_both: torch.Tensor | None = None
+                v_pos_b: torch.Tensor | None = None
+                v_neg_b: torch.Tensor | None = None
+                try:
+                    x_cat = torch.cat([x_in, x_in], dim=0)
+                    t_cat = torch.cat([t_vec, t_vec], dim=0)
+                    cond_cat = torch.cat([cond_pos, cond_neg], dim=0)
+                    with torch.inference_mode():
+                        v_both = dit(x_cat, t_cat, cond_cat).float()
+                    v_pos_b, v_neg_b = v_both.chunk(2, dim=0)
+                    v_pred = v_neg_b + float(cfg) * (v_pos_b - v_neg_b)
+                    did_batched = True
+                except (torch.cuda.OutOfMemoryError, MemorySafetyError):
+                    del x_cat, t_cat, cond_cat, v_both, v_pos_b, v_neg_b
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    batched_cfg_disabled = True
+                    if cancel_event.is_set():
+                        if watchdog.abort_reason:
+                            raise RuntimeError(watchdog.abort_reason)
+                        raise CancelledError("Cancelled by user")
 
-                if cancel_event.is_set():
-                    if watchdog.abort_reason:
-                        raise RuntimeError(watchdog.abort_reason)
-                    raise CancelledError("Cancelled by user")
-
+            if not did_batched:
                 with torch.inference_mode():
-                    v_neg = dit(x_in, t_vec, cond_neg).float()
-                v_pred = v_neg + float(cfg) * (v_pos - v_neg)
-            else:
-                v_pred = v_pos
+                    v_pos = dit(x_in, t_vec, cond_pos).float()
+
+                if do_cfg:
+                    if want_half_step:
+                        x0_half = x - sig * v_pos
+                        if has_i2v and first_frame_mask is not None and cond_f0 is not None:
+                            x0_half = (1.0 - first_frame_mask) * cond_f0 + first_frame_mask * x0_half
+                        emit_video_preview(x0_half.detach(), i + 0.5, "cfg½", width, height)
+
+                    if cancel_event.is_set():
+                        if watchdog.abort_reason:
+                            raise RuntimeError(watchdog.abort_reason)
+                        raise CancelledError("Cancelled by user")
+
+                    with torch.inference_mode():
+                        v_neg = dit(x_in, t_vec, cond_neg).float()
+                    v_pred = v_neg + float(cfg) * (v_pos - v_neg)
+                else:
+                    v_pred = v_pos
 
             # Predicted clean x0 = x_t - sigma * v
             x0_pred = x - sig * v_pred
