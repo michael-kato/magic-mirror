@@ -146,14 +146,14 @@ def test_wan22_48ch_glimpse_and_crisp_snippet_rendering(
     assert res_g[0][2].size == (256, 256)
     assert shapes_g and all(s == (1, 48, 1, 16, 16) for s in shapes_g)
 
-    # 2) Crisp tier: 48-channel (1, 48, 1, 16, 16) latents -> Wan22VAE.decode (5D)
+    # 2) Crisp tier: 48-channel batched CFG (2, 48, 1, 16, 16) DiT latents -> Wan22VAE.decode (5D)
     facade_c, shapes_c, vae_c = _make_wan22_native_facade(with_vae=True)
     eng_c = SimpleNamespace(pipe=facade_c, model_id="wan22-crisp-48ch")
     res_c = resolver.resolve_items(eng_c, items=items, tier="crisp")
     assert len(res_c) == 1
     assert res_c[0][1] == "crisp"
     assert res_c[0][2].size == (256, 256)
-    assert shapes_c and all(s == (1, 48, 1, 16, 16) for s in shapes_c)
+    assert shapes_c and all(s == (2, 48, 1, 16, 16) for s in shapes_c)
     assert vae_c is not None and vae_c.decode_shapes == [(1, 48, 1, 16, 16)]
 
 

@@ -1,6 +1,7 @@
 """Regression tests for two-phase DiT/VAE residency in NativeLocalPipelineFacade.render_snippets and SnippetResolver."""
 from __future__ import annotations
 
+import gc
 import hashlib
 import threading
 from pathlib import Path
@@ -16,6 +17,7 @@ import model_atlas
 from forensics_contract import ForensicsBackendAdapter, ForensicsCapabilities
 from model_atlas import SnippetResolver
 from native_runtime.backend import NativeLocalPipelineFacade
+from resource_guard import MemorySafetyError
 
 
 class _FakeLatentFmt:
@@ -166,11 +168,11 @@ def test_crisp_batch_four_uses_two_residency_phases_and_preserves_order(
     # Exactly 2 _move_only calls ("dit", then "vae") instead of 2*N + 1 = 9
     assert facade.move_calls == ["dit", "vae"]
 
-    # All DiT calls (4 items * 6 steps * 2 CFG passes = 48) happen before _move_only("vae") and any VAE decode
+    # All DiT calls (4 items * 6 steps * 1 batched CFG pass = 24) happen before _move_only("vae") and any VAE decode
     vae_move_idx = facade.event_log.index("move:vae")
     dit_indices = [i for i, ev in enumerate(facade.event_log) if ev.startswith("dit:")]
     vae_decode_indices = [i for i, ev in enumerate(facade.event_log) if ev.startswith("vae_decode:")]
-    assert len(dit_indices) == 4 * 6 * 2
+    assert len(dit_indices) == 4 * 6
     assert len(vae_decode_indices) == 4
     assert max(dit_indices) < vae_move_idx < min(vae_decode_indices)
 
@@ -192,8 +194,8 @@ def test_crisp_batch_four_uses_two_residency_phases_and_preserves_order(
         assert cached is not None and cached[0] == "crisp"
         assert (cdir / f"{model_atlas._slug(k)}_crisp.png").is_file()
 
-    # Verify architecture-specific latent shapes: (1, 48, 1, 16, 16) for Wan 2.2 vs (1, 16, 1, 32, 32) for Cosmos
-    expected_shape = (1, 48, 1, 16, 16) if is_video_model else (1, 16, 1, 32, 32)
+    # Verify architecture-specific batched CFG latent shapes: (2, 48, 1, 16, 16) for Wan 2.2 vs (2, 16, 1, 32, 32) for Cosmos
+    expected_shape = (2, 48, 1, 16, 16) if is_video_model else (2, 16, 1, 32, 32)
     assert all(shape == expected_shape for shape in facade.dit_shapes)  # type: ignore[attr-defined]
 
     # Deterministic bit-for-bit parity with single-item resolution
@@ -249,8 +251,8 @@ def test_cancel_mid_denoise_first_item_skips_incomplete_latent_and_vae_move(
     assert emitted == []
     assert facade.move_calls == ["dit"]
     assert facade.vae is not None and facade.vae.decode_calls == 0
-    # Step 0 ran 2 CFG calls, step 1 ran 2 CFG calls (call 3 set cancel_ev), step 2 stopped before running
-    assert facade.dit_calls == 4
+    # Step 0 ran 1 batched CFG call, step 1 ran 1, step 2 ran 1 (call 3 set cancel_ev), step 3 stopped before running
+    assert facade.dit_calls == 3
 
 
 def test_guard_emergency_mid_denoise_skips_incomplete_latent_and_vae_move(
@@ -363,3 +365,116 @@ def test_fast_tae_and_glimpse_fallback_paths_unchanged(
     assert [k for k, _, _ in res_glimpse] == ["gamma", "delta"]
     assert facade_glimpse.move_calls == ["dit"]
     assert facade_glimpse.vae is not None and facade_glimpse.vae.decode_calls == 0
+
+
+@pytest.mark.parametrize("is_video_model", [False, True])
+def test_batched_cfg_matches_sequential_cfg_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_video_model: bool
+) -> None:
+    monkeypatch.setattr(model_atlas, "SNIPPET_CACHE_DIR", tmp_path / "snippets")
+
+    items = _make_items(["Aurora", "Volcano"])
+
+    batched_facade = _make_test_native_facade(tae=None, has_vae=True, is_video_model=is_video_model)
+    batched_res = batched_facade.render_snippets(items, tier="crisp")
+
+    seq_facade = _make_test_native_facade(tae=None, has_vae=True, is_video_model=is_video_model)
+    orig_dit = seq_facade.dit
+
+    def _force_sequential_dit(x: torch.Tensor, t_vec: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] > 1:
+            raise torch.cuda.OutOfMemoryError("force sequential reference")
+        return orig_dit(x, t_vec, cond)
+
+    seq_facade.dit = _force_sequential_dit  # type: ignore[assignment]
+    seq_res = seq_facade.render_snippets(items, tier="crisp")
+
+    assert len(batched_res) == len(seq_res) == 2
+    for (bk, bt, bim), (sk, st, sim) in zip(batched_res, seq_res, strict=True):
+        assert bk == sk
+        assert bt == st == "crisp"
+        assert np.array_equal(np.asarray(bim), np.asarray(sim))
+
+    # Wan 2.2 glimpse mode uses cfg=1.0 (single unguided pass, no CFG batch doubling)
+    if is_video_model:
+        wan_glimpse = _make_test_native_facade(tae=None, has_vae=True, is_video_model=True)
+        glimpse_res = wan_glimpse.render_snippets(items, tier="glimpse")
+        assert [k for k, _, _ in glimpse_res] == ["aurora", "volcano"]
+        assert wan_glimpse.dit_calls == 2 * 2  # type: ignore[attr-defined]
+        assert wan_glimpse.dit_shapes == [(1, 48, 1, 16, 16)] * 4  # type: ignore[attr-defined]
+
+
+def test_cosmos_glimpse_batches_cfg_to_batch_size_four(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(model_atlas, "SNIPPET_CACHE_DIR", tmp_path / "snippets")
+
+    # 4 items -> 2 chunks of batch_max=2 -> each step doubles to batch=4 (2 steps * 2 chunks = 4 calls)
+    facade_four = _make_test_native_facade(tae=None, has_vae=True, is_video_model=False)
+    res_four = facade_four.render_snippets(_make_items(["a", "b", "c", "d"]), tier="glimpse")
+    assert [k for k, _, _ in res_four] == ["a", "b", "c", "d"]
+    assert facade_four.dit_calls == 4  # type: ignore[attr-defined]
+    assert facade_four.dit_shapes == [(4, 16, 1, 32, 32)] * 4  # type: ignore[attr-defined]
+
+    # 3 items -> chunk 1 has b=2 (batch=4), chunk 2 has b=1 (batch=2)
+    facade_three = _make_test_native_facade(tae=None, has_vae=True, is_video_model=False)
+    res_three = facade_three.render_snippets(_make_items(["a", "b", "c"]), tier="glimpse")
+    assert [k for k, _, _ in res_three] == ["a", "b", "c"]
+    assert facade_three.dit_calls == 4  # type: ignore[attr-defined]
+    assert facade_three.dit_shapes == [  # type: ignore[attr-defined]
+        (4, 16, 1, 32, 32),
+        (4, 16, 1, 32, 32),
+        (2, 16, 1, 32, 32),
+        (2, 16, 1, 32, 32),
+    ]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        torch.cuda.OutOfMemoryError("simulated CUDA OOM"),
+        MemorySafetyError("simulated VRAM low"),
+    ],
+)
+def test_batched_cfg_oom_fallback_disables_batching_and_matches_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    monkeypatch.setattr(model_atlas, "SNIPPET_CACHE_DIR", tmp_path / "snippets")
+    items = _make_items(["Aurora", "Volcano"])
+
+    ref_facade = _make_test_native_facade(tae=None, has_vae=True, is_video_model=False)
+    ref_res = ref_facade.render_snippets(items, tier="crisp")
+
+    oom_facade = _make_test_native_facade(tae=None, has_vae=True, is_video_model=False)
+    orig_dit = oom_facade.dit
+    attempted_batches: list[int] = []
+
+    def _oom_on_batched_dit(x: torch.Tensor, t_vec: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        attempted_batches.append(int(x.shape[0]))
+        if x.shape[0] > 1:
+            raise exc
+        return orig_dit(x, t_vec, cond)
+
+    oom_facade.dit = _oom_on_batched_dit  # type: ignore[assignment]
+
+    gc_calls = 0
+    orig_gc_collect = gc.collect
+
+    def _counting_gc_collect(*args: Any, **kwargs: Any) -> int:
+        nonlocal gc_calls
+        gc_calls += 1
+        return orig_gc_collect(*args, **kwargs)
+
+    monkeypatch.setattr(gc, "collect", _counting_gc_collect)
+
+    oom_res = oom_facade.render_snippets(items, tier="crisp")
+
+    # Step 0 of item 0 tries batch=2 (fails), retries sequentially [1, 1];
+    # remaining 5 steps of item 0 and all 6 steps of item 1 stay sequential [1, 1]
+    assert attempted_batches == [2] + [1] * (2 * 6 * 2)
+    assert gc_calls == 1
+    assert len(oom_res) == len(ref_res) == 2
+    for (rk, rt, rim), (ok, ot, oim) in zip(ref_res, oom_res, strict=True):
+        assert rk == ok
+        assert rt == ot == "crisp"
+        assert np.array_equal(np.asarray(rim), np.asarray(oim))

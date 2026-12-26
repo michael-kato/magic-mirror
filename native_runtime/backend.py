@@ -44,6 +44,7 @@ from logging_utils import log_warning
 from model_schema import ModelSpec
 from prompt_probe import get_family_presets
 from resource_guard import (
+    MemorySafetyError,
     PreflightParams,
     ResourceGuard,
     apply_safe_vram_ceiling,
@@ -1136,6 +1137,7 @@ class NativeLocalPipelineFacade:
                 guard is not None and guard.is_emergency()
             )
 
+        batched_cfg_disabled = False
         for start in range(0, len(conds), batch_max):
             if _should_stop():
                 break
@@ -1153,6 +1155,7 @@ class NativeLocalPipelineFacade:
                 padded.append(c)
             cond_pos = torch.cat(padded, dim=0).to(device=device, dtype=dtype)
             cond_neg = None
+            cond_cat = None
             if neg_cpu is not None:
                 cn = neg_cpu
                 if cn.shape[1] < max_s:
@@ -1163,6 +1166,8 @@ class NativeLocalPipelineFacade:
                 elif cn.shape[1] > max_s:
                     cn = cn[:, :max_s, :]
                 cond_neg = cn.repeat(b, 1, 1).to(device=device, dtype=dtype)
+            if cond_neg is not None and cfg > 1.05 and not batched_cfg_disabled:
+                cond_cat = torch.cat([cond_pos, cond_neg], dim=0)
 
             # Deterministic seed per concept word so revisiting produces consistent visuals
             noises = []
@@ -1174,7 +1179,7 @@ class NativeLocalPipelineFacade:
 
             last_x0 = x
             aborted = False
-            t_vec = v_pos = v_neg = v = None
+            t_vec = x_in = v_pos = v_neg = v = None
             for si in range(steps):
                 if _should_stop():
                     aborted = True
@@ -1186,24 +1191,51 @@ class NativeLocalPipelineFacade:
                 else:
                     t_vec = torch.full((b,), sigma, device=device, dtype=torch.float32)
 
-                v_pos = self.dit(x.to(dtype=dtype), t_vec, cond_pos).float()
-                if cond_neg is not None and cfg > 1.05:
-                    v_neg = self.dit(x.to(dtype=dtype), t_vec, cond_neg).float()
-                    v = v_neg + cfg * (v_pos - v_neg)
-                else:
-                    v = v_pos
+                x_in = x.to(dtype=dtype)
+                did_batched = False
+                if cond_cat is not None and cond_neg is not None and cfg > 1.05 and not batched_cfg_disabled:
+                    x_cat: torch.Tensor | None = None
+                    t_cat: torch.Tensor | None = None
+                    v_both: torch.Tensor | None = None
+                    try:
+                        x_cat = torch.cat([x_in, x_in], dim=0)
+                        t_cat = torch.cat([t_vec, t_vec], dim=0)
+                        v_both = self.dit(x_cat, t_cat, cond_cat).float()
+                        v_pos, v_neg = v_both.chunk(2, dim=0)
+                        v = v_neg + cfg * (v_pos - v_neg)
+                        did_batched = True
+                    except (torch.cuda.OutOfMemoryError, MemorySafetyError):
+                        del x_cat, t_cat, v_both
+                        cond_cat = None
+                        gc.collect()
+                        if device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        batched_cfg_disabled = True
+                        if _should_stop():
+                            aborted = True
+                            break
+                    else:
+                        del x_cat, t_cat, v_both
+
+                if not did_batched:
+                    v_pos = self.dit(x_in, t_vec, cond_pos).float()
+                    if cond_neg is not None and cfg > 1.05:
+                        v_neg = self.dit(x_in, t_vec, cond_neg).float()
+                        v = v_neg + cfg * (v_pos - v_neg)
+                    else:
+                        v = v_pos
                 last_x0 = x - sigma * v
                 x = x + (sigma_next - sigma) * v
 
             if aborted or _should_stop():
-                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
+                del cond_pos, cond_neg, cond_cat, x, x_in, last_x0, t_vec, v_pos, v_neg, v
                 break
 
             # Two-phase full-VAE crisp path: stage finished CPU latents while DiT stays resident
             if use_two_phase_vae:
                 denoise_s = time.perf_counter() - t0
                 staged.append((chunk, last_x0.detach().cpu(), denoise_s))
-                del cond_pos, cond_neg, x, last_x0, t_vec, v_pos, v_neg, v
+                del cond_pos, cond_neg, cond_cat, x, x_in, last_x0, t_vec, v_pos, v_neg, v
                 continue
 
             # Decode with fast TAEW2.1 (6-20ms) or LatentRGB fallback (48-ch Wan 2.2 or 16-ch Cosmos)
