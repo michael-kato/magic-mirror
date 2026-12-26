@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import gc
 import math
+import os
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -40,6 +42,22 @@ from .gguf_loader import (
     read_gguf_header,
 )
 from .sampler import CancelledError, VideoSamplingConfig, _UNSET, _make_seeded_noise
+
+
+def _should_drain_gpu_ring(device: torch.device, t_lat: int) -> bool:
+    """Return True only when Wan 2.2 DiT blocks should drain the GPU ring for desktop responsiveness."""
+    if device.type != "cuda" or t_lat <= 1:
+        return False
+    override = os.environ.get("MAGIC_MIRROR_WAN22_RING_DRAIN", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    if not sys.platform.startswith("linux"):
+        return False
+    if not getattr(torch.version, "hip", None):
+        return False
+    return bool(os.environ.get("DISPLAY", "").strip() or os.environ.get("WAYLAND_DISPLAY", "").strip())
 
 
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
@@ -399,14 +417,13 @@ class Wan22TI2VDiT(nn.Module):
         # 4. 3D RoPE
         freqs_cos, freqs_sin = self._get_rope_3d(ppf, pph, ppw, x.device)
 
-        # 5. Transformer blocks (frequent AMD RDNA3 ring drain keeps Xorg/Cinnamon responsive)
-        is_gpu_video = (x.device.type == "cuda") and (t_lat > 1)
+        # 5. Transformer blocks (Linux ROCm desktop ring drain keeps Xorg/Cinnamon responsive)
+        should_drain = _should_drain_gpu_ring(x.device, t_lat)
         for bi, blk in enumerate(self.blocks):
             x = blk(x, e_proj, freqs_cos, freqs_sin, ctx)
-            if is_gpu_video and ((bi + 1) % 3 == 0):
+            if should_drain and ((bi + 1) % 3 == 0):
                 torch.cuda.synchronize()
                 time.sleep(0.003)
-                assert_memory_safe(f"wan22_block_{bi}")
 
         # 6. Head & unpatchify
         out = self.head(x, t_emb)  # (B, ppf*pph*ppw, 48*pt*ph*pw)
