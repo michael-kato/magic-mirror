@@ -701,3 +701,208 @@ def test_cosmos_sized_2048_benchmark_subsecond_and_roundtrip(tmp_path: Path) -> 
         assert torch.equal(a, saved_tensors[f"{path}.lora_A.weight"])
         assert torch.equal(b, saved_tensors[f"{path}.lora_B.weight"])
     reloaded.clear_hooks()
+
+
+class _FakeBatchedDiffusersPipe:
+    """Minimal Diffusers-compatible pipeline supporting batched encode_prompt and tokenizer."""
+
+    def __init__(self, transformer: torch.nn.Module, text_dim: int, seq_len: int = 8) -> None:
+        self.transformer = transformer
+        self.unet = None
+        self.text_dim = text_dim
+        self.seq_len = seq_len
+        self.batch_calls: list[list[str]] = []
+        self.single_calls: list[str] = []
+        self.tokenizer = self._Tokenizer(seq_len)
+
+    class _Tokenizer:
+        def __init__(self, seq_len: int) -> None:
+            self.seq_len = seq_len
+            self.all_special_tokens = ["<bos>", "<eos>", "<pad>"]
+
+        def __call__(self, text, **kwargs):
+            def _one(s: str) -> list[int]:
+                if not s.strip():
+                    return [0, 1]
+                words = s.strip().split()[: self.seq_len - 2]
+                return [0] + [10 + (abs(hash(w)) % 900) for w in words] + [1]
+
+            if isinstance(text, list):
+                return {"input_ids": [_one(t) for t in text]}
+            return {"input_ids": _one(text)}
+
+        def convert_ids_to_tokens(self, ids: list[int]) -> list[str]:
+            out: list[str] = []
+            for tid in ids:
+                if tid == 0:
+                    out.append("<bos>")
+                elif tid == 1:
+                    out.append("<eos>")
+                else:
+                    out.append(f"tok_{tid}")
+            return out
+
+    def _embed_one(self, text: str) -> torch.Tensor:
+        digest = hashlib.sha256(f"{self.text_dim}:{text}".encode()).digest()
+        seed = int.from_bytes(digest[:8], "little") % (2**31 - 1)
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        return torch.randn((1, self.seq_len, self.text_dim), generator=gen, dtype=torch.float32)
+
+    def encode_prompt(self, prompt, device=None, do_classifier_free_guidance=False, num_images_per_prompt=1):
+        if isinstance(prompt, list):
+            self.batch_calls.append(list(prompt))
+            out = torch.cat([self._embed_one(t) for t in prompt], dim=0)
+        else:
+            self.single_calls.append(str(prompt))
+            out = self._embed_one(str(prompt))
+        if device is not None:
+            out = out.to(device)
+        return (out,)
+
+
+def test_sculptor_caches_neutral_prompts_rule_terms_and_base_anchor_svd() -> None:
+    torch.manual_seed(2026)
+    transformer = _SyntheticTransformer(num_blocks=3, d_out=64, d_in=48, num_heads=4)
+    pipe = _FakeBatchedDiffusersPipe(transformer=transformer, text_dim=48, seq_len=8)
+
+    base_anchor_svd_calls = 0
+    orig_svd = torch.linalg.svd
+
+    def _counting_svd(mat: torch.Tensor, *args, **kwargs):
+        nonlocal base_anchor_svd_calls
+        # base_anchors has shape [M_anchor, 48] with M_anchor > 10 (10 neutral prompts)
+        if mat.ndim == 2 and mat.shape[1] == 48 and sculptor._base_anchors is not None:
+            if mat.shape == sculptor._base_anchors.shape and torch.equal(mat, sculptor._base_anchors):
+                base_anchor_svd_calls += 1
+        elif mat.ndim == 2 and mat.shape[1] == 48 and sculptor._base_anchors is None and mat.shape[0] >= 18:
+            base_anchor_svd_calls += 1
+        return orig_svd(mat, *args, **kwargs)
+
+    sculptor = NegativeLoRASculptor()
+    rules_seq = [
+        SuppressionRule(erase="watermark", preserve="", strength=0.8, rank=4),
+        SuppressionRule(erase="blur", preserve="", strength=0.7, rank=4),
+        SuppressionRule(erase="neon glare", target="soft daylight", preserve="", strength=0.9, rank=4),
+        SuppressionRule(erase="logo, text", preserve="portrait", strength=0.85, rank=4),
+        SuppressionRule(erase="", preserve="", axis_vector=torch.randn(48).tolist(), strength=0.6, rank=4),
+    ]
+
+    with patch("torch.linalg.svd", side_effect=_counting_svd):
+        # 5 sequential interactive edits
+        for r in rules_seq:
+            sculptor.add_rule(r)
+            sculptor.rebuild_negative_lora(pipe, device="cpu")
+        # Undo last rule and rebuild
+        sculptor.pop_last_rule()
+        sculptor.rebuild_negative_lora(pipe, device="cpu")
+        # Repeat identical rebuild
+        sculptor.rebuild_negative_lora(pipe, device="cpu")
+
+    # Batched path was used (zero single-item fallback calls)
+    assert pipe.single_calls == []
+    # Only 4 batch calls total: edit 1 (10 neutrals + watermark), edit 2 (blur), edit 3 (soft daylight + neon glare), edit 4 (portrait + logo + text); edit 5 (axis), undo, and repeat rebuild issue 0 encoder calls!
+    assert len(pipe.batch_calls) == 4
+    all_encoded = [p for batch in pipe.batch_calls for p in batch]
+    assert len(all_encoded) == len(set(all_encoded))  # Every prompt encoded at most once
+    for nprompt in NegativeLoRASculptor._NEUTRAL_PROMPTS:
+        assert all_encoded.count(nprompt) == 1
+    for term in ("watermark", "blur", "neon glare", "soft daylight", "logo", "text", "portrait"):
+        assert all_encoded.count(term) == 1
+    # base_anchors SVD was computed exactly once across all 7 rebuilds and all empty-preserve rules
+    assert base_anchor_svd_calls == 1
+    sculptor.clear_hooks()
+
+
+def test_sculptor_cache_invalidation_on_clear_hooks_and_pipeline_swap() -> None:
+    torch.manual_seed(77)
+    pipe_a = _FakeBatchedDiffusersPipe(_SyntheticTransformer(num_blocks=2, d_out=64, d_in=48, num_heads=4), text_dim=48)
+    pipe_b = _FakeBatchedDiffusersPipe(_SyntheticTransformer(num_blocks=2, d_out=64, d_in=48, num_heads=4), text_dim=48)
+    pipe_c = _FakeBatchedDiffusersPipe(_SyntheticTransformer(num_blocks=2, d_out=64, d_in=64, num_heads=4), text_dim=64)
+
+    sculptor = NegativeLoRASculptor()
+    sculptor.add_rule(SuppressionRule(erase="watermark", preserve="", strength=0.8, rank=4))
+
+    # Cold build on pipe_a
+    sculptor.rebuild_negative_lora(pipe_a, device="cpu")
+    assert len(pipe_a.batch_calls) == 1
+    assert sculptor._base_q_pres is not None
+    assert sculptor._base_text_dim == 48
+
+    # Warm rebuild on same pipe_a hits cache
+    sculptor.rebuild_negative_lora(pipe_a, device="cpu")
+    assert len(pipe_a.batch_calls) == 1
+
+    # clear_hooks() clears embedding and anchor caches and forces fresh encoding
+    sculptor.clear_hooks()
+    assert len(sculptor._embed_cache) == 0
+    assert sculptor._base_q_pres is None
+    assert sculptor._base_anchors is None
+    sculptor.rebuild_negative_lora(pipe_a, device="cpu")
+    assert len(pipe_a.batch_calls) == 2
+
+    # Swapping to a new pipeline instance with same text_dim invalidates cache automatically
+    sculptor.rebuild_negative_lora(pipe_b, device="cpu")
+    assert len(pipe_b.batch_calls) == 1
+    assert sculptor._cache_pipe is pipe_b
+
+    # Swapping to a pipeline with different text_dim (64) clears 48-dim cache and produces 64-dim LoRA
+    sculptor.rebuild_negative_lora(pipe_c, device="cpu")
+    assert len(pipe_c.batch_calls) == 1
+    assert sculptor._base_text_dim == 64
+    assert sculptor._base_q_pres is not None and sculptor._base_q_pres.shape[0] == 64
+    for _path, (lora_a, _lora_b) in sculptor.lora_weights.items():
+        assert lora_a.shape[1] == 64
+    sculptor.clear_hooks()
+
+
+def test_cached_and_batched_rebuild_matches_reference_dense_svd() -> None:
+    torch.manual_seed(31415)
+    transformer = _SyntheticTransformer(num_blocks=3, d_out=64, d_in=48, num_heads=4)
+    pipe = _FakeBatchedDiffusersPipe(transformer=transformer, text_dim=48, seq_len=8)
+
+    import xray as xray_mod
+
+    def _ref_encode(p, text: str, device: str = "cpu"):
+        return xray_mod.encode_text_embeddings(p, text, device=device)
+
+    rules = [
+        SuppressionRule(erase="watermark, logo", preserve="", strength=0.85, rank=6),
+        SuppressionRule(erase="blur", preserve="portrait, eyes", strength=0.75, rank=4),
+        SuppressionRule(erase="neon glare", target="soft daylight", preserve="", strength=1.0, rank=4),
+        SuppressionRule(
+            erase="",
+            preserve="",
+            strength=0.65,
+            rank=4,
+            target_layers=[0, 2],
+            axis_vector=torch.randn(48).tolist(),
+        ),
+    ]
+
+    sculptor = NegativeLoRASculptor()
+    sculptor.rules = list(rules)
+
+    # Cold batched rebuild
+    sculptor.rebuild_negative_lora(pipe, device="cpu")
+    ref_deltas = _reference_dense_rebuild(pipe, rules, _ref_encode, device="cpu")
+    assert set(sculptor.lora_weights.keys()) == set(ref_deltas.keys())
+    for path, (lora_a, lora_b) in sculptor.lora_weights.items():
+        assert torch.allclose(lora_b @ lora_a, ref_deltas[path], atol=1e-4, rtol=1e-4)
+
+    # Warm cached rebuild (zero new batch calls) must still match reference identically
+    calls_before = len(pipe.batch_calls)
+    sculptor.rebuild_negative_lora(pipe, device="cpu")
+    assert len(pipe.batch_calls) == calls_before
+    for path, (lora_a, lora_b) in sculptor.lora_weights.items():
+        assert torch.allclose(lora_b @ lora_a, ref_deltas[path], atol=1e-4, rtol=1e-4)
+
+    # Interactive undo (pop axis rule) -> zero new batch calls, still matches reference
+    sculptor.pop_last_rule()
+    sculptor.rebuild_negative_lora(pipe, device="cpu")
+    assert len(pipe.batch_calls) == calls_before
+    ref_after_undo = _reference_dense_rebuild(pipe, sculptor.rules, _ref_encode, device="cpu")
+    assert set(sculptor.lora_weights.keys()) == set(ref_after_undo.keys())
+    for path, (lora_a, lora_b) in sculptor.lora_weights.items():
+        assert torch.allclose(lora_b @ lora_a, ref_after_undo[path], atol=1e-4, rtol=1e-4)
+    sculptor.clear_hooks()
+

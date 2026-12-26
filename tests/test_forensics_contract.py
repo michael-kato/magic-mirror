@@ -302,3 +302,231 @@ def test_adapt_pipeline_wraps_diffusers_object() -> None:
     assert adapter.capabilities().supports_weight_inspection is True
     assert adapter.capabilities().supports_native_snippets is False
     assert len(adapter.discover_cross_attn_layers(text_dim=8)) == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. NativeLocalPipelineFacade Batched Text Encoding & Caching (Wan 2.2 & Cosmos)
+# ---------------------------------------------------------------------------
+
+
+class _TinySPieceTokenizer:
+    """Minimal SentencePiece-like tokenizer adapter for UMT5XXLEncoder unit tests."""
+
+    pad_token_id = 0
+    all_special_tokens = ["<pad>", "</s>"]
+
+    def _ids_for(self, text: str, max_len: int = 512) -> list[int]:
+        words = [w for w in text.strip().split() if w]
+        ids = [2 + (int(hashlib.sha1(w.encode("utf-8")).hexdigest()[:4], 16) % 50) for w in words]
+        ids = ids[: max(0, max_len - 1)] + [1]
+        return ids
+
+    def encode_ids(self, text: str, max_len: int = 512) -> list[int]:
+        return self._ids_for(text, max_len=max_len)
+
+    def __call__(self, text: str | list[str], **_kwargs: Any) -> dict[str, Any]:
+        if isinstance(text, list):
+            return {"input_ids": [self._ids_for(t) for t in text]}
+        return {"input_ids": self._ids_for(text)}
+
+    def convert_ids_to_tokens(self, ids: list[int]) -> list[str]:
+        return ["<pad>" if i == 0 else ("</s>" if i == 1 else f"w{i}") for i in ids]
+
+
+def test_native_wan22_encode_text_batch_uses_umt5_batch_caches_and_cleans_up() -> None:
+    from forensics_contract import align_tokens_to_seq_len
+    from native_runtime.umt5 import UMT5XXLEncoder
+
+    torch.manual_seed(11)
+    umt5 = UMT5XXLEncoder(d_model=16, inner_dim=16, d_ff=32, num_heads=2, num_layers=1, vocab_size=64)
+    with torch.no_grad():
+        for name, param in umt5.named_parameters():
+            if "norm" in name or param.ndim == 1:
+                param.fill_(1.0)
+            else:
+                nn.init.normal_(param, mean=0.0, std=0.05)
+    umt5.eval()
+    tok = _TinySPieceTokenizer()
+    umt5.tokenizer = tok  # type: ignore[assignment]
+
+    batch_calls: list[list[str]] = []
+    orig_batch = umt5.encode_prompt_batch
+
+    def _tracked_batch(texts: list[str], **kwargs: Any) -> list[torch.Tensor]:
+        batch_calls.append(list(texts))
+        return orig_batch(texts, **kwargs)
+
+    umt5.encode_prompt_batch = _tracked_batch  # type: ignore[method-assign]
+
+    facade = NativeLocalPipelineFacade.__new__(NativeLocalPipelineFacade)
+    facade.dit = None  # type: ignore[assignment]
+    facade.transformer = None  # type: ignore[assignment]
+    facade.unet = None
+    facade.text_encoder = umt5
+    facade.tokenizer = tok  # type: ignore[assignment]
+    facade.vae = None
+    facade.tae = None
+    facade.cpu_decoder = None  # type: ignore[assignment]
+    facade.is_wan22_video = True
+    facade.is_video_model = True
+    facade.is_native_local = True
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.float32
+    facade._cond_cache = {}
+    facade._text_embed_cache = {}  # type: ignore[assignment]
+
+    prompts = ["", "red fox", "blue ocean waves", "red fox"]
+    batched = facade.encode_text_batch(prompts, device="cpu", max_batch_size=8)
+
+    # Deduplicated single call to UMT5XXLEncoder.encode_prompt_batch
+    assert batch_calls == [["", "red fox", "blue ocean waves"]]
+    assert len(batched) == len(prompts)
+
+    # Compare numerically and token-wise against single-item uncached encode_prompt
+    for text, (emb_b, toks_b, mask_b) in zip(prompts, batched, strict=True):
+        (emb_ref,) = facade.encode_prompt(text, device="cpu")
+        toks_ref, mask_ref = facade.extract_tokens(text)
+        toks_ref, mask_ref = align_tokens_to_seq_len(toks_ref, mask_ref, emb_ref.shape[1])
+        assert emb_b.shape == emb_ref.shape == (1, 512, 16)
+        assert torch.allclose(emb_b, emb_ref, atol=1e-4, rtol=1e-4)
+        assert toks_b == toks_ref
+        assert mask_b == mask_ref
+
+    # Cache hit across both encode_text_batch and single-item encode_text
+    batched_hit = facade.encode_text_batch(["blue ocean waves", "red fox"], device="cpu")
+    single_hit = facade.encode_text("red fox", device="cpu")
+    assert len(batch_calls) == 1
+    assert torch.equal(batched_hit[1][0], batched[1][0])
+    assert torch.equal(single_hit[0], batched[1][0])
+    assert single_hit[1] == batched[1][1]
+    assert single_hit[2] == batched[1][2]
+
+    # cleanup() clears cached tensors
+    facade.cleanup()
+    assert facade._cond_cache == {}
+    assert len(facade._text_embed_cache) == 0
+
+
+class _TinyCosmosAdapter(nn.Module):
+    """Minimal length-preserving llm_adapter matching CosmosImageDiT.llm_adapter(hidden, t5_ids)."""
+
+    def __init__(self, in_dim: int = 12, out_dim: int = 16, vocab_size: int = 64) -> None:
+        super().__init__()
+        self.proj = nn.Linear(in_dim, out_dim, bias=False)
+        self.t5_emb = nn.Embedding(vocab_size, out_dim)
+        self.call_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def forward(self, hidden: torch.Tensor, t5_ids: torch.Tensor) -> torch.Tensor:
+        self.call_shapes.append((tuple(hidden.shape), tuple(t5_ids.shape)))
+        # Pool hidden and combine with per-token t5 embedding -> unpadded (B, t5_len, out_dim)
+        h_mean = self.proj(hidden.mean(dim=1, keepdim=True))
+        return self.t5_emb(t5_ids) + h_mean
+
+
+class _FakeQwen3TextEncoder(nn.Module):
+    """Lightweight Qwen3TextEncoder stand-in implementing encode_cosmos_dual and encode_cosmos_dual_batch."""
+
+    def __init__(self, hidden_dim: int = 12, vocab_size: int = 64) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, hidden_dim)
+        self.t5_tokenizer = _TinySPieceTokenizer()
+        self.dual_batch_calls: list[list[str]] = []
+
+    def _q_ids(self, text: str) -> list[int]:
+        words = [w for w in text.strip().split() if w]
+        if not words:
+            return [3]
+        return [4 + (int(hashlib.sha1(w.encode("utf-8")).hexdigest()[:4], 16) % 50) for w in words]
+
+    def encode_cosmos_dual(
+        self, text: str, device: torch.device, dtype: torch.dtype = torch.float32
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q_ids = self._q_ids(text)
+        t5_ids = self.t5_tokenizer.encode_ids(text)
+        q_t = torch.tensor([q_ids], dtype=torch.long, device=device)
+        t5_t = torch.tensor([t5_ids], dtype=torch.long, device=device)
+        t5_w = torch.ones((1, len(t5_ids), 1), dtype=dtype, device=device)
+        return self.embed(q_t).to(dtype=dtype), t5_t, t5_w
+
+    def encode_cosmos_dual_batch(
+        self,
+        texts: list[str],
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+        max_batch_size: int = 64,
+    ) -> tuple[list[torch.Tensor], list[list[int]]]:
+        self.dual_batch_calls.append(list(texts))
+        hiddens: list[torch.Tensor] = []
+        t5_list: list[list[int]] = []
+        for t in texts:
+            h, t5_t, _ = self.encode_cosmos_dual(t, device=device, dtype=dtype)
+            hiddens.append(h[0])
+            t5_list.append(t5_t[0].tolist())
+        return hiddens, t5_list
+
+
+def test_native_cosmos_encode_text_batch_uses_qwen3_batch_unpadded_adapter_caches_and_cleans_up() -> None:
+    from collections import OrderedDict
+
+    from forensics_contract import align_tokens_to_seq_len
+
+    torch.manual_seed(23)
+    te = _FakeQwen3TextEncoder(hidden_dim=12, vocab_size=64)
+    adapter = _TinyCosmosAdapter(in_dim=12, out_dim=16, vocab_size=64)
+    dit = SimpleNamespace(llm_adapter=adapter)
+
+    facade = NativeLocalPipelineFacade.__new__(NativeLocalPipelineFacade)
+    facade.dit = dit  # type: ignore[assignment]
+    facade.transformer = dit  # type: ignore[assignment]
+    facade.unet = None
+    facade.text_encoder = te  # type: ignore[assignment]
+    facade.tokenizer = te.t5_tokenizer  # type: ignore[assignment]
+    facade.vae = None
+    facade.tae = None
+    facade.cpu_decoder = None  # type: ignore[assignment]
+    facade.is_wan22_video = False
+    facade.is_video_model = False
+    facade.is_native_local = True
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.float32
+    # Seed 512-padded _cond_cache to prove encode_text_batch never reads padded _cond_cache
+    facade._cond_cache = {"cat": torch.full((1, 512, 16), 999.0, dtype=torch.float32)}
+    facade._text_embed_cache = OrderedDict()
+
+    prompts = ["", "cat", "dog", "golden sunset over mountains", "cat"]
+    batched = facade.encode_text_batch(prompts, device="cpu", max_batch_size=8)
+
+    # Deduplicated single call to Qwen3TextEncoder.encode_cosmos_dual_batch
+    assert te.dual_batch_calls == [["", "cat", "dog", "golden sunset over mountains"]]
+    # "cat" and "dog" share (q_len=1, t5_len=2) and are length-bucketed together in llm_adapter
+    assert any(h_shape[0] == 2 for h_shape, _ in adapter.call_shapes)
+    assert len(batched) == len(prompts)
+
+    # Compare numerically and unpadded sequence length against single-item uncached encode_prompt math
+    for text, (emb_b, toks_b, mask_b) in zip(prompts, batched, strict=True):
+        h_ref, t5_ref, _ = te.encode_cosmos_dual(text, device=torch.device("cpu"), dtype=torch.float32)
+        emb_ref = adapter(h_ref, t5_ref).detach()
+        toks_ref, mask_ref = facade.extract_tokens(text)
+        toks_ref, mask_ref = align_tokens_to_seq_len(toks_ref, mask_ref, emb_ref.shape[1])
+        assert emb_b.shape == emb_ref.shape
+        assert emb_b.shape[1] < 512  # Unpadded (must not reuse 512-padded _cond_cache!)
+        assert torch.allclose(emb_b, emb_ref, atol=1e-4, rtol=1e-4)
+        assert toks_b == toks_ref
+        assert mask_b == mask_ref
+
+    # Cache hit across repeated encode_text_batch and single-item encode_text
+    adapter_calls_before = len(adapter.call_shapes)
+    batched_hit = facade.encode_text_batch(["dog", "cat"], device="cpu")
+    single_hit = facade.encode_text("cat", device="cpu")
+    assert len(te.dual_batch_calls) == 1
+    assert len(adapter.call_shapes) == adapter_calls_before
+    assert torch.equal(batched_hit[1][0], batched[1][0])
+    assert torch.equal(single_hit[0], batched[1][0])
+    assert single_hit[1] == batched[1][1]
+    assert single_hit[2] == batched[1][2]
+
+    # cleanup() clears both _cond_cache and _text_embed_cache
+    facade.cleanup()
+    assert facade._cond_cache == {}
+    assert len(facade._text_embed_cache) == 0
+

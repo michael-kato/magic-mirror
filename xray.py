@@ -178,6 +178,9 @@ def encode_text_embeddings(
     return adapter.encode_text(text, device=device)
 
 
+_ORIGINAL_ENCODE_TEXT_EMBEDDINGS = encode_text_embeddings
+
+
 @torch.inference_mode()
 def encode_text_embeddings_batch(
     pipe: Any,
@@ -206,6 +209,9 @@ def encode_text_embeddings_batch(
         except TypeError:
             pass
     return adapter.encode_text_batch(texts, device=device, max_batch_size=max_batch_size)
+
+
+_ORIGINAL_ENCODE_TEXT_EMBEDDINGS_BATCH = encode_text_embeddings_batch
 
 
 @torch.inference_mode()
