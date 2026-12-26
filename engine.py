@@ -8,10 +8,9 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 
 configure_gpu_env()
 
-from logging_utils import configure_logging, configure_logging_env, log_warning
+from logging_utils import configure_logging_env, log_warning
 
 configure_logging_env()
-configure_logging()
 
 import copy
 import gc
@@ -82,9 +81,6 @@ from native_runtime import (
     run_native_stream,
 )
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
-
-# Re-apply quiet logging after importing diffusers/transformers so their loggers & progress bars stay silent
-configure_logging()
 
 
 class _GenerationCancelled(Exception):
@@ -350,6 +346,7 @@ class GenerateRequest:
     teacache: bool = False
     liteca_mode: str = "balanced"  # "off" | "balanced" | "fast" (only active when teacache=True)
     crisp_stages: bool = True
+    allow_online: bool = False
 
 
 def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtype, bool, str]:
@@ -1630,7 +1627,7 @@ class DiffusionEngine:
                 offload_mode=req.offload_mode,
                 text_encoder_path=req.text_encoder_path,
                 vae_path=req.vae_path,
-                allow_online=is_hosted_model_id(req.model_id),
+                allow_online=bool(req.allow_online or is_hosted_model_id(req.model_id)),
             )
         elif self.pipe is None:
             raise ValueError(

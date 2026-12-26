@@ -27,7 +27,7 @@ from backend_contracts import (
     _resolve_stream_dispatch_request,
     build_backend_capabilities,
 )
-from logging_utils import configure_logging, log_warning, suppress_stdio
+from logging_utils import log_warning, silence_third_party_loggers, suppress_stdio
 from native_runtime.backend import (
     _AsyncFramePresenter,
     classify_local_model,
@@ -79,7 +79,7 @@ def _ensure_external_imported() -> tuple[Any, Any, Any, Any, Any, Path]:
         samplers = importlib.import_module(f"{pkg}.samplers")
         sd = importlib.import_module(f"{pkg}.sd")
         utils = importlib.import_module(f"{pkg}.utils")
-    configure_logging()
+    silence_third_party_loggers()
 
     headroom_gb = float(os.environ.get("MAGIC_MIRROR_VRAM_HEADROOM_GB", "2.0"))
     if hasattr(mm, "EXTRA_RESERVED_VRAM"):

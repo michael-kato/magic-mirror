@@ -529,3 +529,310 @@ def test_closing_or_deleting_widgets_mid_flight_does_not_crash(
     inspect_release.set()
     _wait_until(qapp, lambda: get_shared_ui_task_runner().active_count() == 0)
     qapp.processEvents()
+
+
+@pytest.mark.parametrize("dismiss_mode", ["accept", "reject", "done", "close"])
+def test_guard_dialog_dismissal_invalidates_inflight_callbacks(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    dismiss_mode: str,
+) -> None:
+    scan_started = threading.Event()
+    scan_release = threading.Event()
+    cache_started = threading.Event()
+    cache_release = threading.Event()
+    evict_started = threading.Event()
+    evict_release = threading.Event()
+
+    block_workers = {"active": False}
+
+    def _scanner() -> list[VramProcess]:
+        if block_workers["active"]:
+            scan_started.set()
+            assert scan_release.wait(timeout=5.0)
+            return [_sample_vram_proc(8001, "stale_scan", 4)]
+        return [_sample_vram_proc(7001, "initial_app", 6)]
+
+    def _cache_stats() -> dict[str, Any]:
+        if block_workers["active"]:
+            cache_started.set()
+            assert cache_release.wait(timeout=5.0)
+            return {"atlas_count": 99, "snippet_count": 999, "total_mb": 99.9}
+        return {"atlas_count": 1, "snippet_count": 2, "total_mb": 1.0}
+
+    def _evictor(pids: list[int], *, force: bool = False, wait_s: float = 2.0) -> list[EvictResult]:
+        evict_started.set()
+        assert evict_release.wait(timeout=5.0)
+        return [EvictResult(pid, "initial_app", 6 * 1024**3, "exited", "Terminated") for pid in pids]
+
+    monkeypatch.setattr(guard_dialog_mod, "get_cache_stats", _cache_stats)
+
+    fake_engine = SimpleNamespace(
+        pipe=None,
+        model_id=None,
+        get_status=lambda: {"device": "cpu", "model_id": None},
+    )
+    guard = ResourceGuard(GuardPolicy())
+    dlg = SystemGuardDialog(
+        fake_engine,
+        guard,
+        vram_scanner=_scanner,
+        vram_evictor=_evictor,
+        confirm_evict=False,
+    )
+
+    vram_signals: list[str] = []
+    dlg.vram_changed.connect(vram_signals.append)
+
+    try:
+        _wait_until(qapp, lambda: dlg.btn_refresh_vram.isEnabled() and dlg.btn_refresh_stats.isEnabled())
+        assert dlg.tbl_vram_procs.rowCount() == 1
+
+        # Spy on invalidate_owner calls
+        invalidated_owners: list[Any] = []
+        orig_invalidate_owner = dlg._task_runner.invalidate_owner
+
+        def _spy_invalidate(owner: Any) -> None:
+            invalidated_owners.append(owner)
+            orig_invalidate_owner(owner)
+
+        monkeypatch.setattr(dlg._task_runner, "invalidate_owner", _spy_invalidate)
+
+        # Launch all three async jobs in parallel and block them mid-flight
+        block_workers["active"] = True
+        dlg.refresh_vram_processes()
+        dlg.refresh_cache_stats()
+        dlg.btn_evict_all.click()
+
+        assert scan_started.wait(timeout=2.0)
+        assert cache_started.wait(timeout=2.0)
+        assert evict_started.wait(timeout=2.0)
+
+        # Dismiss the dialog via the parametrized path
+        if dismiss_mode == "accept":
+            dlg.accept()
+        elif dismiss_mode == "reject":
+            dlg.reject()
+        elif dismiss_mode == "done":
+            dlg.done(0)
+        else:
+            dlg.close()
+
+        assert dlg in invalidated_owners
+
+        # Let all background workers finish and drain the Qt event loop
+        scan_release.set()
+        cache_release.set()
+        evict_release.set()
+        _wait_until(qapp, lambda: get_shared_ui_task_runner().active_count() == 0)
+        qapp.processEvents()
+
+        # Stale callbacks must NOT have executed after dismissal
+        assert dlg.lbl_vram_summary.text() == "Scanning GPU processes…"
+        assert dlg.lbl_cache_stats.text() == "Checking cache…"
+        assert dlg.lbl_evict_result.text() == "Evicting 1 program(s)…"
+        assert vram_signals == []
+    finally:
+        scan_release.set()
+        cache_release.set()
+        evict_release.set()
+        dlg.close()
+
+
+def test_guard_dialog_unload_button_gated_solely_on_loaded_model(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scan_started = threading.Event()
+    scan_release = threading.Event()
+
+    def _blocked_scanner() -> list[VramProcess]:
+        scan_started.set()
+        assert scan_release.wait(timeout=5.0)
+        return []
+
+    monkeypatch.setattr(
+        guard_dialog_mod,
+        "get_cache_stats",
+        lambda: {"atlas_count": 0, "snippet_count": 0, "total_mb": 0.0},
+    )
+
+    fake_engine = SimpleNamespace(
+        pipe=None,
+        model_id=None,
+        get_status=lambda: {"device": "cpu", "model_id": None},
+    )
+
+    def _unload_cb() -> dict[str, Any]:
+        fake_engine.pipe = None
+        fake_engine.model_id = None
+        return {"model_id": None}
+
+    guard = ResourceGuard(GuardPolicy())
+    dlg = SystemGuardDialog(
+        fake_engine,
+        guard,
+        unload_model_cb=_unload_cb,
+        vram_scanner=_blocked_scanner,
+        confirm_evict=False,
+    )
+    try:
+        # Disabled immediately in _build_ui before first VRAM scan finishes, even with unload_model_cb set
+        assert not dlg.btn_unload_mirror.isEnabled()
+        assert scan_started.wait(timeout=2.0)
+
+        # Still disabled after VRAM scan completes when no model is loaded
+        scan_release.set()
+        _wait_until(qapp, lambda: dlg.btn_refresh_vram.isEnabled() and dlg.btn_refresh_stats.isEnabled())
+        assert not dlg.btn_unload_mirror.isEnabled()
+
+        # Loading a model enables btn_unload_mirror on refresh
+        fake_engine.pipe = object()
+        fake_engine.model_id = "demo.safetensors"
+        dlg.refresh_vram_processes()
+        _wait_until(qapp, lambda: dlg.btn_refresh_vram.isEnabled())
+        assert dlg.btn_unload_mirror.isEnabled()
+
+        # Clicking Unload Mirror Model clears model and disables the button again
+        dlg.btn_unload_mirror.click()
+        assert not dlg.btn_unload_mirror.isEnabled()
+        _wait_until(qapp, lambda: dlg.btn_refresh_vram.isEnabled() and dlg.btn_refresh_stats.isEnabled())
+        assert not dlg.btn_unload_mirror.isEnabled()
+
+        # Also enables when only model_id is truthy
+        fake_engine.pipe = None
+        fake_engine.model_id = "hosted:pollinations:flux"
+        dlg.refresh_vram_processes()
+        _wait_until(qapp, lambda: dlg.btn_refresh_vram.isEnabled())
+        assert dlg.btn_unload_mirror.isEnabled()
+    finally:
+        scan_release.set()
+        dlg.close()
+
+
+def test_model_insights_report_actions_gated_on_valid_report(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    expected = _sample_forensics("valid_ckpt.safetensors", cfg="6.0")
+
+    def _slow_inspect(path: str, *, profile_weights: bool = False) -> CheckpointForensics:
+        started.set()
+        assert release.wait(timeout=5.0)
+        return expected
+
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *_a, **_kw: ("/models/valid_ckpt.safetensors", "Safetensors Models (*.safetensors)")),
+    )
+    monkeypatch.setattr(model_insights_mod, "inspect_checkpoint", _slow_inspect)
+
+    drawer = ModelInsightsDrawer()
+    try:
+        # Initially disabled
+        assert not drawer._has_valid_report
+        assert not drawer.btn_copy_report.isEnabled()
+        assert not drawer.btn_export_report.isEnabled()
+
+        # Starting inspection shows loading text but keeps Copy & Export disabled
+        drawer._on_inspect_safetensors()
+        assert started.wait(timeout=2.0)
+        assert "Inspecting valid_ckpt.safetensors" in drawer.txt_report.toPlainText()
+        assert not drawer._has_valid_report
+        assert not drawer.btn_copy_report.isEnabled()
+        assert not drawer.btn_export_report.isEnabled()
+
+        # Valid forensics report unlocks Copy & Export
+        release.set()
+        _wait_until(qapp, lambda: drawer.btn_inspect_file.isEnabled())
+        assert drawer._has_valid_report
+        assert drawer.btn_copy_report.isEnabled()
+        assert drawer.btn_export_report.isEnabled()
+
+        # Subsequent failing inspection disables Copy & Export both while loading and on error
+        def _failing_inspect(path: str, *, profile_weights: bool = False) -> CheckpointForensics:
+            raise RuntimeError("corrupt checkpoint")
+
+        monkeypatch.setattr(model_insights_mod, "inspect_checkpoint", _failing_inspect)
+        drawer._on_inspect_safetensors()
+        assert not drawer.btn_copy_report.isEnabled()
+        assert not drawer.btn_export_report.isEnabled()
+        _wait_until(qapp, lambda: drawer.btn_inspect_file.isEnabled())
+        assert "Failed to inspect" in drawer.txt_report.toPlainText()
+        assert not drawer._has_valid_report
+        assert not drawer.btn_copy_report.isEnabled()
+        assert not drawer.btn_export_report.isEnabled()
+
+        # Empty probe report keeps Copy & Export disabled; non-empty enables them
+        empty_probe = SimpleNamespace(
+            model_id="empty.safetensors",
+            forensics=None,
+            top_positive=[],
+            summary_text="   ",
+            recommended_negative="",
+            recommended_combo=[],
+        )
+        drawer.set_probe_report(empty_probe)
+        assert not drawer._has_valid_report
+        assert not drawer.btn_copy_report.isEnabled()
+        assert not drawer.btn_export_report.isEnabled()
+
+        valid_probe = SimpleNamespace(
+            model_id="good.safetensors",
+            forensics=None,
+            top_positive=[],
+            summary_text="Probe Summary: healthy alignment.",
+            recommended_negative="",
+            recommended_combo=[],
+        )
+        drawer.set_probe_report(valid_probe)
+        assert drawer._has_valid_report
+        assert drawer.btn_copy_report.isEnabled()
+        assert drawer.btn_export_report.isEnabled()
+    finally:
+        release.set()
+        drawer.close()
+
+
+def test_model_insights_inspect_picker_directory_fallback_order(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    models_dir = fake_home / "models"
+    comfy_dir = fake_home / ".comfy" / "ComfyUI" / "models"
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(model_insights_mod.model_hub, "default_models_dir", lambda: models_dir)
+
+    captured_dirs: list[str] = []
+
+    def _capture_picker(_parent: Any, _caption: str, start_dir: str, _filt: str) -> tuple[str, str]:
+        captured_dirs.append(start_dir)
+        return ("", "")
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(_capture_picker))
+
+    drawer = ModelInsightsDrawer()
+    try:
+        # 1) Neither ~/models nor ComfyUI models exists -> Path.home()
+        drawer._on_inspect_safetensors()
+        assert captured_dirs[-1] == str(fake_home)
+
+        # 2) Only ~/.comfy/ComfyUI/models exists -> ComfyUI models folder
+        comfy_dir.mkdir(parents=True)
+        drawer._on_inspect_safetensors()
+        assert captured_dirs[-1] == str(comfy_dir)
+
+        # 3) ~/models also exists -> model_hub.default_models_dir() takes priority
+        models_dir.mkdir(parents=True)
+        drawer._on_inspect_safetensors()
+        assert captured_dirs[-1] == str(models_dir)
+    finally:
+        drawer.close()
+
