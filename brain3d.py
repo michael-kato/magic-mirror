@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QPolygonF,
     QRadialGradient,
 )
 from PySide6.QtWidgets import QWidget
@@ -182,6 +183,7 @@ class Embedding3DCanvas(QWidget):
         self._bg_cache_size: tuple[int, int] = (0, 0)
         self._halo_cache: dict[tuple[int, int, int], QPixmap] = {}
         self._orb_cache: dict[tuple[int, int, int], QPixmap] = {}
+        self._billboard_cache: dict[tuple[str, str, int], QPixmap] = {}
         self._label_width_cache: dict[str, int] = {}
         self._label_font = QFont()
         self._label_font.setPointSize(8)
@@ -191,6 +193,9 @@ class Embedding3DCanvas(QWidget):
         self._layers_geom_key: tuple[int, ...] | None = None
         self._layers_all_coords: np.ndarray | None = None
         self._layers_geom_meta: dict[str, Any] = {}
+        self._layers_head_infos: list[dict[str, Any]] = []
+        self._layers_head_infos_key: tuple[int, int, tuple[int, ...]] | None = None
+        self._layers_head_infos_refs: tuple[ModelDictionaryResult | None, ConceptXRayResult | None] = (None, None)
 
         # Cached dictionary metadata and per-head query heat
         self._dict_meta_source: ModelDictionaryResult | None = None
@@ -226,6 +231,7 @@ class Embedding3DCanvas(QWidget):
 
         # Hit targets & viewport visibility cache rebuilt on paint
         self._hit_targets: list[dict[str, Any]] = []
+        self._hit_targets_dirty: bool = False
         self._visible_word_nodes: list[dict[str, Any]] = []
         self.selected_key: tuple[Any, ...] | None = None
         self.hover_key: tuple[Any, ...] | None = None
@@ -409,12 +415,17 @@ class Embedding3DCanvas(QWidget):
     def set_snippet(self, key: str, tier: str, pil_img: Image.Image) -> None:
         kl = key.strip().lower()
         self.snippets[kl] = (tier, _pil_to_qpixmap(pil_img), pil_img)
+        if self._billboard_cache:
+            stale_keys = [ck for ck in self._billboard_cache if ck[0] == kl]
+            for ck in stale_keys:
+                del self._billboard_cache[ck]
         self.resolving_keys.discard(kl)
         self._sync_anim_timer()
         self.update()
 
     def clear_snippets(self) -> None:
         self.snippets.clear()
+        self._billboard_cache.clear()
         self.resolving_keys.clear()
         self._sync_anim_timer()
         self.update()
@@ -426,7 +437,45 @@ class Embedding3DCanvas(QWidget):
         for t in self._hit_targets:
             if t["info"].get("key") == self.selected_key:
                 self.selection_changed.emit(t["info"])
-                break
+                self.update()
+                return
+
+        # Fall back to cached base info dicts when the focused word is off-screen
+        if self.atlas is not None and self._atlas_cache_source is not self.atlas:
+            self._rebuild_atlas_cache()
+        if self.galaxy is not None and self._galaxy_cache_source is not self.galaxy:
+            self._rebuild_galaxy_cache()
+
+        candidate_lists: list[list[dict[str, Any]]] = []
+        if self.view_mode == "neighborhood" and self._nbr_infos:
+            candidate_lists.append(self._nbr_infos)
+        if self._atlas_base_infos:
+            candidate_lists.append(self._atlas_base_infos)
+        elif self._galaxy_base_infos:
+            candidate_lists.append(self._galaxy_base_infos)
+
+        for info_list in candidate_lists:
+            for info in info_list:
+                if info.get("key") == self.selected_key:
+                    atlas_idx = info.get("atlas_idx")
+                    if (
+                        self.atlas is not None
+                        and self.heatmap_values is not None
+                        and isinstance(atlas_idx, int)
+                        and 0 <= atlas_idx < len(self.heatmap_values)
+                    ):
+                        info["heat"] = float(self.heatmap_values[atlas_idx])
+                    info["erased"] = self._is_word_erased(str(info.get("word", word)))
+                    snip = self.snippets.get(wl)
+                    if snip is not None:
+                        info["snippet_tier"] = snip[0]
+                        info["snippet_pil"] = snip[2]
+                    else:
+                        info["snippet_tier"] = None
+                        info["snippet_pil"] = None
+                    self.selection_changed.emit(info)
+                    self.update()
+                    return
         self.update()
 
     def get_visible_unresolved_nodes(self, limit: int = 6, tier: str = "glimpse") -> list[dict[str, Any]]:
@@ -556,6 +605,9 @@ class Embedding3DCanvas(QWidget):
 
     def _refresh_dict_metadata(self) -> None:
         self._dict_meta_source = self.dict_res
+        self._layers_head_infos = []
+        self._layers_head_infos_key = None
+        self._layers_head_infos_refs = (None, None)
         if self.dict_res is not None and self.dict_res.entries:
             self._dict_max_energy = max(e.total_energy for e in self.dict_res.entries) or 1.0
         else:
@@ -828,11 +880,13 @@ class Embedding3DCanvas(QWidget):
                 else:
                     prev_head_indices.append(-1)
 
+        ring_polys = [QPolygonF([QPointF(0.0, 0.0) for _ in range(pts_per_ring)]) for _ in range(n_layers)]
         self._layers_all_coords = np.ascontiguousarray(coords_rows, dtype=np.float64)
         self._layers_geom_meta = {
             "n_layers": n_layers,
             "pts_per_ring": pts_per_ring,
             "ring_start": ring_start,
+            "ring_polys": ring_polys,
             "label_start": label_start,
             "label_texts": label_texts,
             "head_start": head_start,
@@ -843,6 +897,47 @@ class Embedding3DCanvas(QWidget):
             "layer_base_colors": layer_base_colors,
         }
         self._layers_geom_key = geom_key
+
+    def _ensure_layers_head_infos(
+        self,
+        layer_names: list[str],
+        head_offsets: list[tuple[int, int]],
+        entry_map: dict[tuple[int, int], HeadDictionaryEntry],
+        is_demo: bool,
+    ) -> list[dict[str, Any]]:
+        assert self._layers_geom_key is not None
+        cache_key = (id(self.dict_res), id(self.xray_res), self._layers_geom_key)
+        if self._layers_head_infos_key == cache_key and self._layers_head_infos:
+            return self._layers_head_infos
+        n_layers = len(layer_names)
+        short_words_map = self._head_short_words
+        head_infos: list[dict[str, Any]] = []
+        for li in range(n_layers):
+            layer_name = layer_names[li]
+            _h_offset, n_h = head_offsets[li]
+            for hi in range(n_h):
+                entry = entry_map.get((li, hi))
+                short_words = short_words_map.get((li, hi), "")
+                head_infos.append(
+                    {
+                        "kind": "head",
+                        "key": ("head", li, hi),
+                        "layer_idx": li,
+                        "layer_name": layer_name,
+                        "total_layers": n_layers,
+                        "head_idx": hi,
+                        "entry": entry,
+                        "heat": 0.0,
+                        "scale": 1.0,
+                        "short_words": short_words,
+                        "prompt": short_words,
+                        "is_demo": is_demo,
+                    }
+                )
+        self._layers_head_infos = head_infos
+        self._layers_head_infos_key = cache_key
+        self._layers_head_infos_refs = (self.dict_res, self.xray_res)
+        return head_infos
 
     def _head_heat(self, li: int, hi: int, entry: HeadDictionaryEntry | None) -> float:
         q = (self.active_query or self.search_text).strip().lower()
@@ -927,7 +1022,6 @@ class Embedding3DCanvas(QWidget):
         if self._dict_meta_source is not self.dict_res:
             self._refresh_dict_metadata()
         max_energy = self._dict_max_energy
-        short_words_map = self._head_short_words
 
         # Batch-project spine, all ring vertices, all layer labels, and all heads in one NumPy pass
         sx_arr, sy_arr, sz_arr, sc_arr = self._project_batch(self._layers_all_coords, w, h, trig)
@@ -936,19 +1030,21 @@ class Embedding3DCanvas(QWidget):
         sz_list = sz_arr.tolist()
         sc_list = sc_arr.tolist()
 
-        draw_items.append(
-            {
-                "kind": "line",
-                "z": (sz_list[0] + sz_list[1]) * 0.5 + 0.5,
-                "p1": QPointF(sx_list[0], sy_list[0]),
-                "p2": QPointF(sx_list[1], sy_list[1]),
-                "color": QColor(120, 140, 220, 38),
-                "width": 1.6,
-            }
-        )
+        if max(sx_list[0], sx_list[1]) >= -2.0 and min(sx_list[0], sx_list[1]) <= w + 2.0 and max(sy_list[0], sy_list[1]) >= -2.0 and min(sy_list[0], sy_list[1]) <= h + 2.0:
+            draw_items.append(
+                {
+                    "kind": "line",
+                    "z": (sz_list[0] + sz_list[1]) * 0.5 + 0.5,
+                    "p1": QPointF(sx_list[0], sy_list[0]),
+                    "p2": QPointF(sx_list[1], sy_list[1]),
+                    "color": QColor(120, 140, 220, 38),
+                    "width": 1.6,
+                }
+            )
 
         pts_per_ring: int = meta["pts_per_ring"]
         ring_start: int = meta["ring_start"]
+        ring_polys: list[QPolygonF] = meta["ring_polys"]
         label_start: int = meta["label_start"]
         label_texts: list[str] = meta["label_texts"]
         head_start: int = meta["head_start"]
@@ -958,22 +1054,34 @@ class Embedding3DCanvas(QWidget):
         layer_ring_colors: list[QColor] = meta["layer_ring_colors"]
         layer_base_colors: list[QColor] = meta["layer_base_colors"]
 
+        head_infos = self._ensure_layers_head_infos(layer_names, head_offsets, entry_map, is_demo)
+
         for li in range(n_layers):
             r0 = ring_start + li * pts_per_ring
             r1 = r0 + pts_per_ring
-            pts_2d = [QPointF(sx_list[k], sy_list[k]) for k in range(r0, r1)]
+            xs = sx_list[r0:r1]
+            ys = sy_list[r0:r1]
+            if max(xs) < -2.0 or min(xs) > w + 2.0 or max(ys) < -2.0 or min(ys) > h + 2.0:
+                continue
+            poly = ring_polys[li]
+            for si in range(pts_per_ring):
+                poly[si] = QPointF(xs[si], ys[si])
             z_avg = sum(sz_list[r0:r1]) / pts_per_ring
             draw_items.append(
-                {"kind": "ring", "z": z_avg + 0.08, "pts": pts_2d, "color": layer_ring_colors[li], "width": 1.25}
+                {"kind": "ring", "z": z_avg + 0.08, "pts": poly, "color": layer_ring_colors[li], "width": 1.25}
             )
 
         for idx_l, label_txt in enumerate(label_texts):
             lk = label_start + idx_l
+            lx = sx_list[lk]
+            ly = sy_list[lk]
+            if lx < -80.0 or lx > w + 20.0 or ly < -20.0 or ly > h + 24.0:
+                continue
             draw_items.append(
                 {
                     "kind": "layer_label",
                     "z": sz_list[lk] + 0.2,
-                    "pos": QPointF(sx_list[lk], sy_list[lk]),
+                    "pos": QPointF(lx, ly),
                     "text": label_txt,
                 }
             )
@@ -988,7 +1096,6 @@ class Embedding3DCanvas(QWidget):
         for li in range(n_layers):
             frac = layer_fracs[li]
             base_col = layer_base_colors[li]
-            layer_name = layer_names[li]
             h_offset, n_h = head_offsets[li]
             for hi in range(n_h):
                 h_local = h_offset + hi
@@ -998,11 +1105,52 @@ class Embedding3DCanvas(QWidget):
                 sz = sz_list[hk]
                 sc = sc_list[hk]
 
+                # Conservative orb visibility (max halo_r = 26.0 * 3.2 = 83.2) and cross-layer edge AABB
+                orb_maybe_visible = -84.0 <= sx <= w + 84.0 and -84.0 <= sy <= h + 84.0
+                prev_local = prev_head_indices[h_local]
+                edge_visible = False
+                pk = -1
+                if prev_local >= 0:
+                    pk = head_start + prev_local
+                    px = sx_list[pk]
+                    py = sy_list[pk]
+                    edge_visible = (
+                        max(px, sx) >= -3.0
+                        and min(px, sx) <= w + 3.0
+                        and max(py, sy) >= -3.0
+                        and min(py, sy) <= h + 3.0
+                    )
+                if not orb_maybe_visible and not edge_visible:
+                    continue
+
                 entry = entry_map.get((li, hi))
                 scale_val = float(head_scales.get((li, hi), 1.0))
                 heat = self._head_heat(li, hi, entry)
                 if is_demo:
                     heat = max(0.0, 0.5 + 0.5 * math.sin(li * 0.7 + hi * 1.1 + pulse_phase * 0.4) - 0.4)
+
+                pos_pt: QPointF | None = None
+
+                if edge_visible:
+                    pulse = 0.5 + 0.5 * math.sin(pulse_phase * 1.3 - frac * 6.0 + hi)
+                    alpha = int(18 + (58 * heat) + (42 * pulse if is_generating else 0))
+                    if scale_val < 0.5:
+                        alpha = int(alpha * 0.25)
+                    tcol = QColor(255, 200, 110, min(190, alpha)) if heat > 0.45 else QColor(110, 160, 255, min(140, alpha))
+                    pos_pt = QPointF(sx, sy)
+                    draw_items.append(
+                        {
+                            "kind": "line",
+                            "z": (sz + sz_list[pk]) * 0.5 + 0.14,
+                            "p1": QPointF(sx_list[pk], sy_list[pk]),
+                            "p2": pos_pt,
+                            "color": tcol,
+                            "width": 1.0 + 1.4 * heat,
+                        }
+                    )
+
+                if not orb_maybe_visible:
+                    continue
 
                 e_frac = (entry.total_energy / max_energy) if entry is not None else 0.7
                 base_r = (0.048 + 0.036 * e_frac) * sc
@@ -1012,6 +1160,15 @@ class Embedding3DCanvas(QWidget):
                     base_r *= 0.62 + 0.38 * scale_val
                 base_r = max(4.5, min(26.0, base_r))
 
+                info = head_infos[h_local]
+                key = info["key"]
+                is_sel = key == selected_key
+                is_hov = key == hover_key
+                halo_r = base_r * (3.2 if (is_sel or is_hov or heat > 0.55) else 2.2)
+                margin = max(halo_r, base_r + 7.0, 11.0)
+                if sx + margin < 0.0 or sx - margin > w or sy + margin < 0.0 or sy - margin > h:
+                    continue
+
                 if heat > 0.15:
                     orb_col = _lerp_color(base_col, _inferno_color(heat), min(1.0, heat * 1.15))
                 else:
@@ -1019,45 +1176,12 @@ class Embedding3DCanvas(QWidget):
                 if scale_val < 0.99:
                     orb_col = _lerp_color(erased_tint, orb_col, scale_val * 0.5)
 
-                key = ("head", li, hi)
-                short_words = short_words_map.get((li, hi), "")
-                info = {
-                    "kind": "head",
-                    "key": key,
-                    "layer_idx": li,
-                    "layer_name": layer_name,
-                    "total_layers": n_layers,
-                    "head_idx": hi,
-                    "entry": entry,
-                    "heat": heat,
-                    "scale": scale_val,
-                    "short_words": short_words,
-                    "prompt": short_words,
-                    "is_demo": is_demo,
-                }
+                info["heat"] = heat
+                info["scale"] = scale_val
 
-                prev_local = prev_head_indices[h_local]
-                if prev_local >= 0:
-                    pk = head_start + prev_local
-                    pulse = 0.5 + 0.5 * math.sin(pulse_phase * 1.3 - frac * 6.0 + hi)
-                    alpha = int(18 + (58 * heat) + (42 * pulse if is_generating else 0))
-                    if scale_val < 0.5:
-                        alpha = int(alpha * 0.25)
-                    tcol = QColor(255, 200, 110, min(190, alpha)) if heat > 0.45 else QColor(110, 160, 255, min(140, alpha))
-                    draw_items.append(
-                        {
-                            "kind": "line",
-                            "z": (sz + sz_list[pk]) * 0.5 + 0.14,
-                            "p1": QPointF(sx_list[pk], sy_list[pk]),
-                            "p2": QPointF(sx, sy),
-                            "color": tcol,
-                            "width": 1.0 + 1.4 * heat,
-                        }
-                    )
-
-                is_sel = key == selected_key
-                is_hov = key == hover_key
-                pos_pt = QPointF(sx, sy)
+                if pos_pt is None:
+                    pos_pt = QPointF(sx, sy)
+                short_words = info["short_words"]
                 draw_items.append(
                     {
                         "kind": "orb",
@@ -1230,6 +1354,7 @@ class Embedding3DCanvas(QWidget):
             center_proj = (sx_list[0], sy_list[0], sz_list[0])
 
         word_proj_map: dict[str, tuple[float, float, float]] = {}
+        has_probe = self.probe_info is not None
         has_erased = bool(self.erased_words)
         has_snippets = bool(self.snippets)
         has_resolving = bool(self.resolving_keys)
@@ -1254,35 +1379,12 @@ class Embedding3DCanvas(QWidget):
             sy = sy_list[rank_i]
             sz = sz_list[rank_i]
             sc = sc_list[rank_i]
-            word_proj_map[wl] = (sx, sy, sz)
+            if has_probe:
+                word_proj_map[wl] = (sx, sy, sz)
 
-            is_exact = bool(q_active and wl == q_active) or bool(q_typed and q_typed in wl)
-            erased = self._is_word_erased(word) if has_erased else False
             is_sel = key == selected_key
-            is_hov = key == hover_key
-            is_resolving = (wl in resolving_keys) if has_resolving else False
-            snip = snippets.get(wl) if has_snippets else None  # (tier, QPixmap, PIL) or None
 
-            # Color: Inferno heatmap when searching, precomputed category color when browsing
-            if erased:
-                col = erased_col
-            elif is_exact:
-                col = exact_col
-            elif has_heatmap:
-                col = _inferno_color(heat)
-            else:
-                col = browse_col
-
-            info = base_infos[rank_i]
-            info["heat"] = heat
-            info["erased"] = erased
-            if snip is not None:
-                info["snippet_tier"] = snip[0]
-                info["snippet_pil"] = snip[2]
-            elif info["snippet_tier"] is not None:
-                info["snippet_tier"] = None
-                info["snippet_pil"] = None
-
+            # Keep _visible_word_nodes coordinates updated for get_visible_unresolved_nodes
             vnode = vis_nodes[rank_i]
             vnode["sx"] = sx
             vnode["sy"] = sy
@@ -1290,21 +1392,28 @@ class Embedding3DCanvas(QWidget):
             vnode["heat"] = heat
             vnode["selected"] = is_sel
 
-            pos_pt = QPointF(sx, sy)
+            pos_pt: QPointF | None = None
 
-            # Soft radial filaments in neighborhood mode for the hottest 14 neighbors
+            # Soft radial filaments in neighborhood mode for the hottest 14 neighbors (segment AABB culled)
             if center_proj is not None and 0 < rank_i <= 14:
-                a_f = int(28 + 85 * heat)
-                draw_items.append(
-                    {
-                        "kind": "line",
-                        "z": (sz + center_proj[2]) * 0.5 + 0.12,
-                        "p1": QPointF(center_proj[0], center_proj[1]),
-                        "p2": pos_pt,
-                        "color": QColor(255, 198, 108, min(145, a_f)),
-                        "width": 0.9 + 1.1 * heat,
-                    }
-                )
+                cx_p, cy_p, cz_p = center_proj
+                if max(cx_p, sx) >= -2.0 and min(cx_p, sx) <= w + 2.0 and max(cy_p, sy) >= -2.0 and min(cy_p, sy) <= h + 2.0:
+                    a_f = int(28 + 85 * heat)
+                    pos_pt = QPointF(sx, sy)
+                    draw_items.append(
+                        {
+                            "kind": "line",
+                            "z": (sz + cz_p) * 0.5 + 0.12,
+                            "p1": QPointF(cx_p, cy_p),
+                            "p2": pos_pt,
+                            "color": QColor(255, 198, 108, min(145, a_f)),
+                            "width": 0.9 + 1.1 * heat,
+                        }
+                    )
+
+            snip = snippets.get(wl) if has_snippets else None  # (tier, QPixmap, PIL) or None
+            is_hov = key == hover_key
+            is_exact = bool(q_active and wl == q_active) or bool(q_typed and q_typed in wl)
 
             # Should this node render as a resolved 3D image-snippet billboard?
             if show_billboards and (snip is not None):
@@ -1316,6 +1425,29 @@ class Embedding3DCanvas(QWidget):
                 elif is_exact:
                     base_card *= 1.22
                 card_sz = max(24.0, min(132.0, base_card))
+                glow_r = (card_sz * 0.5) * (1.85 if (is_sel or is_hov) else 1.45)
+                margin = glow_r + 2.0
+                if sx + margin < 0.0 or sx - margin > w or sy + margin < 0.0 or sy - margin > h:
+                    continue
+
+                erased = self._is_word_erased(word) if has_erased else False
+                if erased:
+                    col = erased_col
+                elif is_exact:
+                    col = exact_col
+                elif has_heatmap:
+                    col = _inferno_color(heat)
+                else:
+                    col = browse_col
+
+                info = base_infos[rank_i]
+                info["heat"] = heat
+                info["erased"] = erased
+                info["snippet_tier"] = snip[0]
+                info["snippet_pil"] = snip[2]
+
+                if pos_pt is None:
+                    pos_pt = QPointF(sx, sy)
                 show_lbl = is_sel or is_hov or is_exact or card_sz >= 42.0
                 draw_items.append(
                     {
@@ -1324,6 +1456,7 @@ class Embedding3DCanvas(QWidget):
                         "pos": pos_pt,
                         "size": card_sz,
                         "pixmap": pix,
+                        "snippet_key": wl,
                         "tier": tier,
                         "border_color": col,
                         "heat": heat,
@@ -1337,12 +1470,41 @@ class Embedding3DCanvas(QWidget):
                 hit_targets.append({"pos": pos_pt, "r": max(16.0, card_sz * 0.56), "z": sz, "info": info})
             else:
                 # Glowing heatmap star / orb
+                is_resolving = (wl in resolving_keys) if has_resolving else False
                 base_r = (0.019 + 0.022 * heat) * sc
                 if is_exact:
                     base_r *= 1.5
                 elif is_resolving:
                     base_r *= 1.25 + 0.2 * math.sin(pulse_phase * 2.2)
                 r = max(3.2, min(16.0, base_r))
+                highlight = is_exact or (has_heatmap and heat > 0.72)
+                halo_r = r * (3.2 if (is_sel or is_hov or highlight or heat > 0.55) else 2.2)
+                margin = max(halo_r, r + 7.0, 10.0)
+                if sx + margin < 0.0 or sx - margin > w or sy + margin < 0.0 or sy - margin > h:
+                    continue
+
+                erased = self._is_word_erased(word) if has_erased else False
+                if erased:
+                    col = erased_col
+                elif is_exact:
+                    col = exact_col
+                elif has_heatmap:
+                    col = _inferno_color(heat)
+                else:
+                    col = browse_col
+
+                info = base_infos[rank_i]
+                info["heat"] = heat
+                info["erased"] = erased
+                if snip is not None:
+                    info["snippet_tier"] = snip[0]
+                    info["snippet_pil"] = snip[2]
+                elif info["snippet_tier"] is not None:
+                    info["snippet_tier"] = None
+                    info["snippet_pil"] = None
+
+                if pos_pt is None:
+                    pos_pt = QPointF(sx, sy)
                 show_lbl = (
                     is_exact
                     or erased
@@ -1359,7 +1521,7 @@ class Embedding3DCanvas(QWidget):
                         "pos": pos_pt,
                         "r": r,
                         "color": col,
-                        "highlight": is_exact or (has_heatmap and heat > 0.72),
+                        "highlight": highlight,
                         "heat": heat,
                         "resolving": is_resolving,
                         "erased": erased,
@@ -1379,20 +1541,24 @@ class Embedding3DCanvas(QWidget):
             snip = self.snippets.get(pkey)
             recipe = self.probe_info.get("recipe") or []
 
-            # Connect probe to its blended donor words with glowing cyan threads
+            # Connect probe to its blended donor words with glowing cyan threads (segment AABB culled)
+            probe_pt: QPointF | None = None
             for bw, bw_val in recipe:
                 lp = word_proj_map.get(bw.lower())
                 if lp is not None:
-                    draw_items.append(
-                        {
-                            "kind": "line",
-                            "z": (sz + lp[2]) * 0.5 + 0.02,
-                            "p1": QPointF(sx, sy),
-                            "p2": QPointF(lp[0], lp[1]),
-                            "color": QColor(70, 224, 205, int(80 + 150 * bw_val)),
-                            "width": 1.2 + 1.5 * bw_val,
-                        }
-                    )
+                    if max(sx, lp[0]) >= -3.0 and min(sx, lp[0]) <= w + 3.0 and max(sy, lp[1]) >= -3.0 and min(sy, lp[1]) <= h + 3.0:
+                        if probe_pt is None:
+                            probe_pt = QPointF(sx, sy)
+                        draw_items.append(
+                            {
+                                "kind": "line",
+                                "z": (sz + lp[2]) * 0.5 + 0.02,
+                                "p1": probe_pt,
+                                "p2": QPointF(lp[0], lp[1]),
+                                "color": QColor(70, 224, 205, int(80 + 150 * bw_val)),
+                                "width": 1.2 + 1.5 * bw_val,
+                            }
+                        )
 
             probe_lbl = " + ".join(f"{bw} {int(bw_val * 100)}%" for bw, bw_val in recipe[:2])
             p_info = {
@@ -1407,43 +1573,53 @@ class Embedding3DCanvas(QWidget):
             }
             if snip is not None:
                 card_sz = max(56.0, min(140.0, 0.24 * sc * self.billboard_scale))
-                draw_items.append(
-                    {
-                        "kind": "billboard",
-                        "z": sz - 0.02,
-                        "pos": QPointF(sx, sy),
-                        "size": card_sz,
-                        "pixmap": snip[1],
-                        "tier": snip[0],
-                        "border_color": QColor(70, 224, 205),
-                        "heat": 1.0,
-                        "erased": False,
-                        "selected": True,
-                        "hovered": False,
-                        "label": f"◎ {probe_lbl}",
-                        "info": p_info,
-                    }
-                )
-                hit_targets.append({"pos": QPointF(sx, sy), "r": card_sz * 0.58, "z": sz - 0.02, "info": p_info})
+                probe_margin = (card_sz * 0.5) * 1.85 + 2.0
+                if sx + probe_margin >= 0.0 and sx - probe_margin <= w and sy + probe_margin >= 0.0 and sy - probe_margin <= h:
+                    if probe_pt is None:
+                        probe_pt = QPointF(sx, sy)
+                    draw_items.append(
+                        {
+                            "kind": "billboard",
+                            "z": sz - 0.02,
+                            "pos": probe_pt,
+                            "size": card_sz,
+                            "pixmap": snip[1],
+                            "snippet_key": pkey,
+                            "tier": snip[0],
+                            "border_color": QColor(70, 224, 205),
+                            "heat": 1.0,
+                            "erased": False,
+                            "selected": True,
+                            "hovered": False,
+                            "label": f"◎ {probe_lbl}",
+                            "info": p_info,
+                        }
+                    )
+                    hit_targets.append({"pos": probe_pt, "r": card_sz * 0.58, "z": sz - 0.02, "info": p_info})
             else:
-                draw_items.append(
-                    {
-                        "kind": "star",
-                        "z": sz - 0.02,
-                        "pos": QPointF(sx, sy),
-                        "r": 10.0 + 2.0 * math.sin(self.pulse_phase * 2.0),
-                        "color": QColor(70, 224, 205),
-                        "highlight": True,
-                        "heat": 1.0,
-                        "resolving": True,
-                        "erased": False,
-                        "selected": True,
-                        "hovered": False,
-                        "label": f"◎ {probe_lbl}",
-                        "info": p_info,
-                    }
-                )
-                hit_targets.append({"pos": QPointF(sx, sy), "r": 16.0, "z": sz - 0.02, "info": p_info})
+                probe_r = 10.0 + 2.0 * math.sin(self.pulse_phase * 2.0)
+                probe_margin = max(probe_r * 3.2, probe_r + 7.0, 16.0)
+                if sx + probe_margin >= 0.0 and sx - probe_margin <= w and sy + probe_margin >= 0.0 and sy - probe_margin <= h:
+                    if probe_pt is None:
+                        probe_pt = QPointF(sx, sy)
+                    draw_items.append(
+                        {
+                            "kind": "star",
+                            "z": sz - 0.02,
+                            "pos": probe_pt,
+                            "r": probe_r,
+                            "color": QColor(70, 224, 205),
+                            "highlight": True,
+                            "heat": 1.0,
+                            "resolving": True,
+                            "erased": False,
+                            "selected": True,
+                            "hovered": False,
+                            "label": f"◎ {probe_lbl}",
+                            "info": p_info,
+                        }
+                    )
+                    hit_targets.append({"pos": probe_pt, "r": 16.0, "z": sz - 0.02, "info": p_info})
 
         return draw_items, hit_targets
 
@@ -1523,6 +1699,27 @@ class Embedding3DCanvas(QWidget):
             self._orb_cache[key] = pix
         return pix
 
+    def _get_billboard_pixmap(self, snippet_key: str, tier: str, pix: QPixmap, sz_px: float) -> QPixmap:
+        bucket_px = max(24, min(140, (int(sz_px + 4.0) // 8) * 8))
+        cache_key = (snippet_key, tier, bucket_px)
+        cached = self._billboard_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        rounded = QPixmap(bucket_px, bucket_px)
+        rounded.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(rounded)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0.0, 0.0, float(bucket_px), float(bucket_px)), 7.0, 7.0)
+        bp.setClipPath(clip)
+        bp.drawPixmap(0, 0, bucket_px, bucket_px, pix)
+        bp.end()
+        if len(self._billboard_cache) >= 256:
+            self._billboard_cache.pop(next(iter(self._billboard_cache)))
+        self._billboard_cache[cache_key] = rounded
+        return rounded
+
     def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1552,7 +1749,8 @@ class Embedding3DCanvas(QWidget):
         else:
             items, hits = self._build_embedding_scene(w, h, trig)
 
-        self._hit_targets = sorted(hits, key=lambda t: t["z"])
+        self._hit_targets = hits
+        self._hit_targets_dirty = True
         items.sort(key=lambda d: d["z"], reverse=True)
 
         p.setFont(self._label_font)
@@ -1566,15 +1764,11 @@ class Embedding3DCanvas(QWidget):
             depth_fade = max(0.28, min(1.0, 1.25 - (it["z"] - (self.distance - 1.5)) * 0.24))
 
             if kind == "ring":
-                p.setPen(QPen(it["color"], it["width"]))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                path = QPainterPath()
                 pts = it["pts"]
                 if pts:
-                    path.moveTo(pts[0])
-                    for pt in pts[1:]:
-                        path.lineTo(pt)
-                    p.drawPath(path)
+                    p.setPen(QPen(it["color"], it["width"]))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawPolyline(pts)
 
             elif kind == "line":
                 c = QColor(it["color"])
@@ -1607,16 +1801,17 @@ class Embedding3DCanvas(QWidget):
                     halo_pix,
                     halo_src,
                 )
-                p.setOpacity(1.0)
 
-                # Rounded-corner 3D image snippet billboard
-                p.save()
+                # Pre-clipped rounded-corner 3D image snippet billboard (cached)
+                snippet_key = it.get("snippet_key") or f"pix:{pix.cacheKey()}"
+                rounded_pix = self._get_billboard_pixmap(str(snippet_key), str(it.get("tier", "")), pix, sz_px)
                 p.setOpacity(max(0.42, min(1.0, depth_fade + 0.12)))
-                clip = QPainterPath()
-                clip.addRoundedRect(card_rect, 7.0, 7.0)
-                p.setClipPath(clip)
-                p.drawPixmap(card_rect.toRect(), pix)
-                p.restore()
+                p.drawPixmap(
+                    card_rect,
+                    rounded_pix,
+                    QRectF(0.0, 0.0, float(rounded_pix.width()), float(rounded_pix.height())),
+                )
+                p.setOpacity(1.0)
 
                 # Crisp frame colored by heatmap / selection
                 border_w = 2.4 if selected else (1.9 if hovered else 1.35)
@@ -1714,6 +1909,8 @@ class Embedding3DCanvas(QWidget):
             ry = ty - fm_ascent - 2.0
             rw = tw + 12.0
             rh = fm_height + 4.0
+            if rx + rw < 0.0 or rx > w or ry + rh < 0.0 or ry > h:
+                continue
             rect = QRectF(rx, ry, rw, rh)
             gx0 = int(math.floor(rx / cell_w))
             gx1 = int(math.floor((rx + rw) / cell_w))
@@ -1777,6 +1974,9 @@ class Embedding3DCanvas(QWidget):
     # ------------------------------------------------------------------
 
     def _find_hit(self, pos: QPointF) -> dict[str, Any] | None:
+        if self._hit_targets_dirty:
+            self._hit_targets.sort(key=lambda t: t["z"])
+            self._hit_targets_dirty = False
         for t in self._hit_targets:
             dx = pos.x() - t["pos"].x()
             dy = pos.y() - t["pos"].y()
