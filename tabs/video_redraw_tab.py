@@ -338,10 +338,7 @@ class VideoRedrawTab(BaseWorkspaceTab):
         self.preview_splitter.setHandleWidth(6)
 
         self.tile_source = PictureTile(0, placeholder="Original video frame preview")
-        self.tile_source.set_header("Original Frame", "")
-
         self.tile_redrawn = PictureTile(1, placeholder="Redrawn frame will stream live here")
-        self.tile_redrawn.set_header("Redrawn Frame", "")
 
         self.preview_splitter.addWidget(self.tile_source)
         self.preview_splitter.addWidget(self.tile_redrawn)
@@ -553,11 +550,11 @@ class VideoRedrawTab(BaseWorkspaceTab):
 
         runner = get_shared_ui_task_runner()
         runner.submit(
-            "video_redraw_probe",
             lambda p=clean_path: probe_video_metadata(p),
+            owner=self,
+            key="video_redraw_probe",
             on_success=self._on_video_probed,
             on_error=self._on_video_probe_error,
-            owner=self,
         )
 
     def _on_video_probed(self, meta: VideoMetadata) -> None:
@@ -708,9 +705,9 @@ class VideoRedrawTab(BaseWorkspaceTab):
             total = int(ev.get("total_frames") or 1)
             src_img = ev.get("source_image")
             if isinstance(src_img, Image.Image):
-                self.tile_source.set_pixmap(pil_to_qpixmap(src_img))
-            self.tile_source.set_header(f"Original Frame #{src_idx}", f"{idx + 1} / {total}")
-            self.tile_redrawn.set_header(f"Redrawing Frame {idx + 1} / {total}", f"seed {ev.get('seed', '')}")
+                src_caption = f"Original #{src_idx}  ·  {idx + 1}/{total}"
+                self.tile_source.set_pixmap(pil_to_qpixmap(src_img), caption=src_caption)
+            self.tile_redrawn.set_placeholder(f"Redrawing frame {idx + 1} / {total} (seed {ev.get('seed', '')})…")
             self.lbl_status.setText(f"Redrawing frame {idx + 1} / {total} (source #{src_idx})…")
             return
 
@@ -721,8 +718,8 @@ class VideoRedrawTab(BaseWorkspaceTab):
             total_steps = int(ev.get("total_steps") or 1)
             preview = ev.get("image")
             if isinstance(preview, Image.Image):
-                self.tile_redrawn.set_pixmap(pil_to_qpixmap(preview))
-            self.tile_redrawn.set_header(f"Redrawing Frame {idx + 1} / {total}", f"step {step}/{total_steps}")
+                step_caption = f"Redrawing {idx + 1}/{total}  ·  step {step}/{total_steps}"
+                self.tile_redrawn.set_pixmap(pil_to_qpixmap(preview), caption=step_caption, fast_scale=True)
             return
 
         if ev_type == "redraw_frame_done":
@@ -735,7 +732,8 @@ class VideoRedrawTab(BaseWorkspaceTab):
                 self._source_frames.append(src_img)
             if isinstance(redrawn_img, Image.Image):
                 self._redrawn_frames.append(redrawn_img)
-                self.tile_redrawn.set_pixmap(pil_to_qpixmap(redrawn_img))
+                done_caption = f"Redrawn {idx + 1}/{total}  ·  {ev.get('elapsed_ms', 0)} ms"
+                self.tile_redrawn.set_pixmap(pil_to_qpixmap(redrawn_img), caption=done_caption)
             self._source_indices.append(src_idx)
 
             done_count = len(self._redrawn_frames)
@@ -745,7 +743,6 @@ class VideoRedrawTab(BaseWorkspaceTab):
             self.slider_frame.setValue(max(0, done_count - 1))
             self.slider_frame.blockSignals(False)
             self.lbl_frame_counter.setText(f"Frame {done_count} / {total} (src #{src_idx})")
-            self.tile_redrawn.set_header(f"Redrawn Frame {idx + 1} / {total}", f"{ev.get('elapsed_ms', 0)} ms")
             return
 
         if ev_type == "redraw_done":
@@ -783,13 +780,13 @@ class VideoRedrawTab(BaseWorkspaceTab):
             return
         clamped = max(0, min(len(self._redrawn_frames) - 1, int(idx)))
         self._play_index = clamped
-        if clamped < len(self._source_frames):
-            self.tile_source.set_pixmap(pil_to_qpixmap(self._source_frames[clamped]))
-        self.tile_redrawn.set_pixmap(pil_to_qpixmap(self._redrawn_frames[clamped]))
         src_num = self._source_indices[clamped] if clamped < len(self._source_indices) else clamped
         total = len(self._redrawn_frames)
-        self.tile_source.set_header(f"Original Frame #{src_num}", f"{clamped + 1} / {total}")
-        self.tile_redrawn.set_header(f"Redrawn Frame {clamped + 1} / {total}", f"{self._effective_fps:.2f} eff. fps")
+        if clamped < len(self._source_frames):
+            src_caption = f"Original #{src_num}  ·  {clamped + 1}/{total}"
+            self.tile_source.set_pixmap(pil_to_qpixmap(self._source_frames[clamped]), caption=src_caption)
+        redrawn_caption = f"Redrawn {clamped + 1}/{total}  ·  {self._effective_fps:.2f} eff. fps"
+        self.tile_redrawn.set_pixmap(pil_to_qpixmap(self._redrawn_frames[clamped]), caption=redrawn_caption)
         self.lbl_frame_counter.setText(f"Frame {clamped + 1} / {total} (src #{src_num})")
 
     def _on_slider_changed(self, value: int) -> None:
