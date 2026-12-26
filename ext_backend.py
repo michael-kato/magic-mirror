@@ -224,7 +224,7 @@ class ExternalPipelineFacade:
         self.transformer = dm if meta["family"] != ModelFamily.SDXL else None
         self.unet = dm if meta["family"] == ModelFamily.SDXL else None
         self.tokenizer = None
-        self.is_video_model: bool = meta["family"] == "wan"
+        self.is_video_model: bool = bool(meta.get("modality") == "video" or meta["family"] == "wan")
         self.is_ext_local: bool = True
         self.is_native_local: bool = False
 
@@ -541,7 +541,7 @@ def load_external_local_model(
     caps: BackendCapabilities = build_backend_capabilities(
         pipeline_class=f"ExternalLocal({meta.get('arch', meta['family'])})",
         is_dit=meta["family"] != ModelFamily.SDXL,
-        is_video=meta["family"] == ModelFamily.WAN,
+        is_video=bool(meta.get("modality") == "video" or meta["family"] == ModelFamily.WAN),
         is_local=True,
         cpu_decode_default=target_device == "cpu",
         is_5d_latent=is_5d_latent,

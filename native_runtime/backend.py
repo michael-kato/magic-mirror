@@ -539,10 +539,15 @@ def classify_local_model(
             },
         ).to_dict()
 
-    if "wan" in name_l:
+    if "wan" in name_l or any(
+        tok in name_l
+        for tok in ("video2world", "video", "ti2v", "i2v", "t2v", "16fps", "24fps", "hunyuan_video", "ltx", "mochi")
+    ):
+        is_cosmos_vid = "cosmos" in name_l
+        label_prefix = "[Local Video]" if is_cosmos_vid else "[Local Wan]"
         return ModelSpec(
             id=str(path),
-            name=f"[Local Wan] {stem}",
+            name=f"{label_prefix} {stem}",
             family=ModelFamily.WAN,
             modality="video",
             input_kind="video",
@@ -554,14 +559,14 @@ def classify_local_model(
             default_frames=25,
             default_fps=16,
             default_scheduler="euler",
-            notes=f"Local Wan video diffusion model ({size_gb:.1f} GB).",
+            notes=f"Local video diffusion model ({size_gb:.1f} GB).",
             extra={
                 "native_supported": False,
                 "local_kind": "diffusion_model",
                 "clip_type": "WAN",
                 "default_text_encoder": _find_matching_file(
                     LOCAL_TEXT_ENCODER_DIRS,
-                    ["umt5", "t5", "qwen"],
+                    ["umt5", "oldt5", "t5", "qwen"],
                     scanned_files=text_encoder_files,
                 ),
                 "default_vae": _find_matching_file(
@@ -1689,7 +1694,9 @@ def load_native_local_model(
         dit = load_wan22_ti2v_dit(str(path), dtype=dtype)
 
         te_path = text_encoder_path or meta.get("default_text_encoder") or find_umt5_path([*LOCAL_TEXT_ENCODER_DIRS, path.parent])
-        if te_path and Path(te_path).is_file() and "umt5" in Path(te_path).name.lower():
+        if te_path and Path(te_path).is_file() and (
+            text_encoder_path is not None or "umt5" in Path(te_path).name.lower() or "t5" in Path(te_path).name.lower()
+        ):
             if emit:
                 emit({"type": StreamEventType.STATUS, "message": f"[Native Wan 2.2] Loading {Path(te_path).name} on CPU RAM…"})
             te = load_umt5_xxl(str(te_path), dtype=dtype)

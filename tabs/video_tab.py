@@ -252,21 +252,17 @@ class VideoGenTab(BaseWorkspaceTab):
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Video resolution")
         for w, h in (
-            (64, 64),
-            (96, 96),
-            (128, 128),
-            (128, 192),
-            (192, 128),
-            (256, 160),
             (256, 256),
-            (1280, 704),
+            (384, 256),
+            (512, 320),
+            (512, 512),
+            (640, 384),
+            (704, 416),
+            (704, 480),
             (832, 480),
             (960, 544),
             (1024, 576),
-            (704, 480),
-            (704, 416),
-            (640, 384),
-            (512, 512),
+            (1280, 704),
             (480, 640),
             (384, 640),
         ):
@@ -476,8 +472,8 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.combo_decoder = QComboBox()
         self.combo_decoder.setAccessibleName("Video preview decoder selector")
-        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU Decode)", PreviewDecoder.LATENT_RGB)
-        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / CPU Decode)", PreviewDecoder.LATENT_RGB)
+        self.combo_decoder.addItem("CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
         self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         self.combo_decoder.setToolTip("Selects the latent decoder only (use the top-bar device toggle for full CPU execution).")
 
@@ -552,9 +548,9 @@ class VideoGenTab(BaseWorkspaceTab):
         "select one above or download one via '⬇ Get Models'."
     )
     _FRAMES_TOOLTIP_ENABLED = "Number of video frames to synthesize"
-    _FRAMES_TOOLTIP_DISABLED = "Built-in NanoFlow CPU renders a single 1-frame preview (multi-frame video is not supported)"
+    _FRAMES_TOOLTIP_DISABLED = "The active model does not support multi-frame video synthesis"
     _FPS_TOOLTIP_ENABLED = "Playback frame rate (FPS)"
-    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame CPU presets"
+    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame presets"
     _I2V_TOOLTIP_DISABLED = "The active model does not support start-frame image conditioning (I2V)"
 
     def _set_video_capabilities(self, *, is_video: bool, supports_image: bool) -> None:
@@ -606,9 +602,9 @@ class VideoGenTab(BaseWorkspaceTab):
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(mid)
 
         target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
-        target_res = ((128, 128) if is_builtin else (128, 192)) if is_cpu_default else (832, 480)
-        target_frames = 1 if is_cpu_default else 25
-        target_steps = 6 if is_cpu_default else 24
+        target_res = ((512, 320) if is_builtin else (384, 256)) if is_cpu_default else (832, 480)
+        target_frames = (16 if is_builtin else 5) if is_cpu_default else 25
+        target_steps = 8 if is_cpu_default else 24
 
         if "decoder" not in saved:
             idx = self.combo_decoder.findData(target_dec)
@@ -636,11 +632,11 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps.blockSignals(False)
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Gate unsupported video controls, hosted capability state, and Tiny CPU or GPU defaults."""
+        """Gate unsupported video controls, hosted capability state, and CPU or GPU defaults."""
         caps = status.get("capabilities") or {}
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
-        is_video = bool(caps.get("is_video", True)) and not is_builtin
-        supports_image = bool(caps.get("supports_image", True)) and not is_builtin
+        is_video = bool(caps.get("is_video", True)) or is_builtin
+        supports_image = bool(caps.get("supports_image", True)) or is_builtin
         self._set_video_capabilities(is_video=is_video, supports_image=supports_image)
         self._is_hosted = is_hosted_status(status)
         self._sync_hosted_capability_state()
@@ -693,10 +689,13 @@ class VideoGenTab(BaseWorkspaceTab):
         discovered_ids = {m["id"] for m in all_m}
         manual_extra = [m for mid, m in self._manual_models.items() if mid not in discovered_ids]
         vid_models = [m for m in all_m if is_video_model_meta(m)]
+        native_vid = [m for m in vid_models if m.get("native_supported")]
+        other_vid = [m for m in vid_models if not m.get("native_supported")]
         other_models = [m for m in all_m if not is_video_model_meta(m)]
-        for m in manual_extra + vid_models + other_models:
-            prefix = "" if (is_video_model_meta(m) or m["id"] in self._manual_models) else "[Other] "
-            self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
+
+        # Order: manually browsed + native video models -> Built-in CPU (offline video) -> other local video -> other image models
+        for m in manual_extra + native_vid:
+            self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
         if self._assets_loaded or self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
@@ -704,6 +703,18 @@ class VideoGenTab(BaseWorkspaceTab):
             for bpreset in BUILTIN_MODEL_PRESETS:
                 self._preset_by_id[bpreset["id"]] = bpreset
                 self.combo_model.addItem(bpreset["name"], bpreset["id"])
+        if other_vid:
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for m in other_vid:
+                self.combo_model.addItem(m["name"], m["id"])
+                self._preset_by_id[m["id"]] = m
+        if other_models:
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for m in other_models:
+                self.combo_model.addItem(f"[Other] {m['name']}", m["id"])
+                self._preset_by_id[m["id"]] = m
         if self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
