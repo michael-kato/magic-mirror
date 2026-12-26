@@ -314,7 +314,7 @@ class NanoPromptEncoder:
         elif token_set & {"mountain", "mountains", "alpine", "peak", "valley", "hill", "hills", "lake"}:
             archetype = "landscape"
         elif not tokens:
-            archetype = "orb" if not is_negative else "landscape"
+            archetype = "orb" if not is_negative else "neutral"
 
         is_night = bool(token_set & {"night", "midnight", "moon", "moonlit", "dark", "stars", "space", "cyberpunk", "neon"})
         is_sunset = bool(token_set & {"sunset", "dusk", "golden", "twilight", "dawn", "sunrise"})
@@ -396,7 +396,7 @@ class NanoPromptEncoder:
             or (token_set & {"lake", "water", "river", "ocean", "sea", "reflection", "pond", "calm"})
         )
         has_stars = bool(is_night or archetype == "space" or ("stars" in token_set))
-        has_clouds = not bool(token_set & {"clear", "cloudless"}) and archetype != "space"
+        has_clouds = not bool(token_set & {"clear", "cloudless"}) and archetype not in ("space", "neutral")
 
         light_x = 0.28 + ((prompt_hash & 0xFF) / 255.0) * 0.44
         light_y = 0.24 + (((prompt_hash >> 8) & 0xFF) / 255.0) * 0.18
@@ -471,6 +471,106 @@ def _fbm_2d(x: float, y: float, seed: int, octaves: int = 4) -> float:
     return total / norm
 
 
+def _fbm_grid_2d(
+    lat_h: int,
+    lat_w: int,
+    sx: float,
+    sy: float,
+    seed: int,
+    octaves: int = 4,
+    ox: float = 0.0,
+    oy: float = 0.0,
+    y_start: int = 0,
+    y_end: int | None = None,
+) -> list[float]:
+    """
+    Evaluate multi-octave 2D fBm over a regular `(u, v)` latent grid, caching
+    1D smoothstep curves and per-octave `_hash_grid_2d` lattice vertices.
+
+    Only rows in `[y_start, y_end)` are computed so banded scene layers avoid
+    evaluating inactive rows. Returned flat list is indexed by `y * lat_w + x`.
+    """
+    out = [0.0] * (lat_h * lat_w)
+    y0 = max(0, y_start)
+    y1 = min(lat_h, lat_h if y_end is None else y_end)
+    if lat_w <= 0 or lat_h <= 0 or y0 >= y1 or octaves <= 0:
+        return out
+
+    inv_w = 1.0 / max(1, lat_w - 1)
+    inv_h = 1.0 / max(1, lat_h - 1)
+    n_rows = y1 - y0
+    base_xs = [(x_idx * inv_w) * sx + ox for x_idx in range(lat_w)]
+    base_ys = [(y_idx * inv_h) * sy + oy for y_idx in range(y0, y1)]
+
+    floor = math.floor
+    hash_fn = _hash_grid_2d
+
+    amp = 0.5
+    freq = 1.0
+    norm = 0.0
+    for oct_idx in range(octaves):
+        oct_seed = seed + oct_idx * 97
+
+        ixs = [0] * lat_w
+        uxs = [0.0] * lat_w
+        for x_idx in range(lat_w):
+            xf = base_xs[x_idx] * freq
+            ix = floor(xf)
+            fx = xf - ix
+            ixs[x_idx] = ix
+            uxs[x_idx] = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+
+        iys = [0] * n_rows
+        uys = [0.0] * n_rows
+        for row_i in range(n_rows):
+            yf = base_ys[row_i] * freq
+            iy = floor(yf)
+            fy = yf - iy
+            iys[row_i] = iy
+            uys[row_i] = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+
+        min_ix = min(ixs)
+        max_ix = max(ixs)
+        min_iy = min(iys)
+        max_iy = max(iys)
+
+        grid_w = max_ix - min_ix + 2
+        grid_h = max_iy - min_iy + 2
+        lattice = [
+            [hash_fn(min_ix + gx, min_iy + gy, oct_seed) for gx in range(grid_w)]
+            for gy in range(grid_h)
+        ]
+        lxs = [ix - min_ix for ix in ixs]
+
+        for row_i in range(n_rows):
+            ly = iys[row_i] - min_iy
+            uy = uys[row_i]
+            row0 = lattice[ly]
+            row1 = lattice[ly + 1]
+            row_off = (y0 + row_i) * lat_w
+            for x_idx in range(lat_w):
+                lx = lxs[x_idx]
+                ux = uxs[x_idx]
+                v00 = row0[lx]
+                v10 = row0[lx + 1]
+                v01 = row1[lx]
+                v11 = row1[lx + 1]
+                top = v00 + (v10 - v00) * ux
+                bot = v01 + (v11 - v01) * ux
+                out[row_off + x_idx] += amp * (top + (bot - top) * uy)
+
+        norm += amp
+        amp *= 0.5
+        freq *= 2.03
+
+    inv_norm = 1.0 / norm
+    start_px = y0 * lat_w
+    end_px = y1 * lat_w
+    for px in range(start_px, end_px):
+        out[px] *= inv_norm
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Calibrated Latent Scene Prior Synthesizer (in 16-ch Wan 2.1 Manifold)
 # ---------------------------------------------------------------------------
@@ -494,33 +594,119 @@ def _synthesize_prior_latent(
     combined_seed = (seed ^ (cond.prompt_hash & 0x7FFFFFFF)) & 0x7FFFFFFF
     horizon_y = 0.62 if cond.has_water else 0.66
     lx, ly = cond.light_pos
+    inv_w = 1.0 / max(1, lat_w - 1)
+    inv_h = 1.0 / max(1, lat_h - 1)
+
+    if cond.archetype == "neutral":
+        for y_idx in range(lat_h):
+            v = y_idx * inv_h
+            row_offset = y_idx * lat_w
+            vy = (v - 0.5) * 2.0
+            vy2 = vy * vy
+            if v < horizon_y:
+                sky_t = min(1.0, max(0.0, v / max(0.05, horizon_y)))
+                nr, ng, nb = _lerp_rgb(cond.sky_top, cond.sky_horizon, sky_t ** 1.35)
+            else:
+                ground_t = (v - horizon_y) / max(0.05, 1.0 - horizon_y)
+                nr, ng, nb = _lerp_rgb(
+                    cond.ground_color, cond.sky_horizon, (1.0 - ground_t) * 0.18
+                )
+            for x_idx in range(lat_w):
+                u = x_idx * inv_w
+                vx = (u - 0.5) * 2.0
+                vig = max(0.76, 1.0 - 0.18 * (vx * vx + vy2))
+                px = row_offset + x_idx
+                rgb_r[px] = min(1.0, max(0.0, nr * vig)) * 2.0 - 1.0
+                rgb_g[px] = min(1.0, max(0.0, ng * vig)) * 2.0 - 1.0
+                rgb_b[px] = min(1.0, max(0.0, nb * vig)) * 2.0 - 1.0
+        return encode_rgb_field_to_wan21_latent(rgb_r, rgb_g, rgb_b, lat_h, lat_w)
 
     # Precompute 1D terrain / skyline ridge profiles for fast per-pixel shading
     far_ridge = [0.0] * lat_w
     near_ridge = [0.0] * lat_w
     skyline_h = [0.0] * lat_w
-    for x_idx in range(lat_w):
-        u = x_idx / max(1, lat_w - 1)
-        if cond.archetype == "city":
-            col_bucket = int(u * 14.0)
-            b_rand = _hash_grid_2d(col_bucket, 11, combined_seed)
-            skyline_h[x_idx] = horizon_y - (0.08 + 0.30 * b_rand)
-        elif cond.archetype == "desert":
-            far_ridge[x_idx] = horizon_y - 0.12 * (0.5 + 0.5 * math.sin(u * 6.2 + 0.8)) * _fbm_2d(u * 2.5, 1.0, combined_seed, 2)
-            near_ridge[x_idx] = horizon_y + 0.04 - 0.09 * (0.5 + 0.5 * math.sin(u * 9.5 + 2.1))
-        elif cond.archetype == "forest":
-            far_ridge[x_idx] = horizon_y - 0.18 * _fbm_2d(u * 4.0, 2.0, combined_seed, 3)
-            tree_spike = _value_noise_2d(u * 28.0, 5.0, combined_seed + 31)
-            near_ridge[x_idx] = horizon_y - 0.04 - 0.14 * tree_spike
-        else:
-            # Mountain silhouette (landscape / seascape)
-            m1 = _fbm_2d(u * 3.4, 0.7, combined_seed, 4)
-            m2 = _fbm_2d(u * 5.8, 3.1, combined_seed + 17, 3)
-            far_ridge[x_idx] = horizon_y - 0.30 * (m1 * m1)
-            near_ridge[x_idx] = horizon_y - 0.16 * (m2 * m2)
+    if cond.archetype not in ("orb", "space"):
+        for x_idx in range(lat_w):
+            u = x_idx * inv_w
+            if cond.archetype == "city":
+                col_bucket = int(u * 14.0)
+                b_rand = _hash_grid_2d(col_bucket, 11, combined_seed)
+                skyline_h[x_idx] = horizon_y - (0.08 + 0.30 * b_rand)
+            elif cond.archetype == "desert":
+                far_ridge[x_idx] = horizon_y - 0.12 * (0.5 + 0.5 * math.sin(u * 6.2 + 0.8)) * _fbm_2d(u * 2.5, 1.0, combined_seed, 2)
+                near_ridge[x_idx] = horizon_y + 0.04 - 0.09 * (0.5 + 0.5 * math.sin(u * 9.5 + 2.1))
+            elif cond.archetype == "forest":
+                far_ridge[x_idx] = horizon_y - 0.18 * _fbm_2d(u * 4.0, 2.0, combined_seed, 3)
+                tree_spike = _value_noise_2d(u * 28.0, 5.0, combined_seed + 31)
+                near_ridge[x_idx] = horizon_y - 0.04 - 0.14 * tree_spike
+            else:
+                # Mountain silhouette (landscape / seascape)
+                m1 = _fbm_2d(u * 3.4, 0.7, combined_seed, 4)
+                m2 = _fbm_2d(u * 5.8, 3.1, combined_seed + 17, 3)
+                far_ridge[x_idx] = horizon_y - 0.30 * (m1 * m1)
+                near_ridge[x_idx] = horizon_y - 0.16 * (m2 * m2)
 
-    inv_w = 1.0 / max(1, lat_w - 1)
-    inv_h = 1.0 / max(1, lat_h - 1)
+    # Precompute grid-cached 2D fBm layers for regular (u, v) queries
+    orb_neb_grid: list[float] | None = None
+    space_neb1_grid: list[float] | None = None
+    space_neb2_grid: list[float] | None = None
+    cloud_grid: list[float] | None = None
+    ridge_grid: list[float] | None = None
+    near_grid: list[float] | None = None
+    ripple_grid: list[float] | None = None
+    ground_grid: list[float] | None = None
+
+    if cond.archetype == "orb":
+        orb_neb_grid = _fbm_grid_2d(lat_h, lat_w, 3.5, 3.5, combined_seed, 3)
+    elif cond.archetype == "space":
+        space_neb1_grid = _fbm_grid_2d(lat_h, lat_w, 3.2, 3.2, combined_seed, 4)
+        space_neb2_grid = _fbm_grid_2d(
+            lat_h, lat_w, 6.0, 6.0, combined_seed + 23, 3, ox=4.1, oy=-1.3
+        )
+    else:
+        horizon_row = lat_h
+        for y_idx in range(lat_h):
+            if y_idx * inv_h >= horizon_y:
+                horizon_row = y_idx
+                break
+
+        if cond.has_clouds and horizon_row > 0:
+            cloud_grid = _fbm_grid_2d(
+                lat_h, lat_w, 4.5, 7.5, combined_seed + 13, 4, y_start=0, y_end=horizon_row
+            )
+
+        if cond.archetype != "city" and horizon_row > 0 and lat_w > 0:
+            far_min_v = min(far_ridge)
+            far_y0 = horizon_row
+            for y_idx in range(horizon_row):
+                if y_idx * inv_h >= far_min_v:
+                    far_y0 = y_idx
+                    break
+            if far_y0 < horizon_row:
+                ridge_grid = _fbm_grid_2d(
+                    lat_h, lat_w, 10.0, 10.0, combined_seed + 29, 2, y_start=far_y0, y_end=horizon_row
+                )
+
+            near_min_v = min(near_ridge)
+            near_y0 = horizon_row
+            for y_idx in range(horizon_row):
+                if y_idx * inv_h >= near_min_v:
+                    near_y0 = y_idx
+                    break
+            if near_y0 < horizon_row:
+                near_grid = _fbm_grid_2d(
+                    lat_h, lat_w, 14.0, 14.0, combined_seed + 53, 3, y_start=near_y0, y_end=horizon_row
+                )
+
+        if horizon_row < lat_h:
+            if cond.has_water:
+                ripple_grid = _fbm_grid_2d(
+                    lat_h, lat_w, 8.0, 16.0, combined_seed, 2, y_start=horizon_row, y_end=lat_h
+                )
+            else:
+                ground_grid = _fbm_grid_2d(
+                    lat_h, lat_w, 12.0, 18.0, combined_seed + 61, 3, y_start=horizon_row, y_end=lat_h
+                )
 
     for y_idx in range(lat_h):
         v = y_idx * inv_h
@@ -537,7 +723,7 @@ def _synthesize_prior_latent(
                 dist = math.sqrt(dx * dx + dy * dy)
                 bg_t = min(1.0, max(0.0, v))
                 r_c, g_c, b_c = _lerp_rgb(cond.sky_top, cond.sky_horizon, bg_t)
-                neb = _fbm_2d(u * 3.5, v * 3.5, combined_seed, 3)
+                neb = orb_neb_grid[px] if orb_neb_grid is not None else 0.0
                 r_c, g_c, b_c = _lerp_rgb((r_c, g_c, b_c), cond.accent_color, neb * 0.32)
 
                 # Radial atmospheric bloom
@@ -563,8 +749,8 @@ def _synthesize_prior_latent(
 
             elif cond.archetype == "space":
                 # Deep-space nebula + shaded planet with atmospheric rim
-                neb1 = _fbm_2d(u * 3.2, v * 3.2, combined_seed, 4)
-                neb2 = _fbm_2d(u * 6.0 + 4.1, v * 6.0 - 1.3, combined_seed + 23, 3)
+                neb1 = space_neb1_grid[px] if space_neb1_grid is not None else 0.0
+                neb2 = space_neb2_grid[px] if space_neb2_grid is not None else 0.0
                 r_c, g_c, b_c = _lerp_rgb(cond.sky_top, cond.sky_horizon, neb1 * 0.85)
                 r_c, g_c, b_c = _lerp_rgb((r_c, g_c, b_c), cond.accent_color, max(0.0, neb2 - 0.42) * 1.1)
 
@@ -614,8 +800,8 @@ def _synthesize_prior_latent(
                     b_c += cond.light_color[2] * glow
 
                 # Volumetric clouds in upper sky
-                if cond.has_clouds and v < horizon_y:
-                    cloud_n = _fbm_2d(u * 4.5, v * 7.5, combined_seed + 13, 4)
+                if cond.has_clouds and v < horizon_y and cloud_grid is not None:
+                    cloud_n = cloud_grid[px]
                     cloud_mask = max(0.0, (cloud_n - 0.50) * 2.2) * (1.0 - sky_t * 0.55)
                     cloud_col = _lerp_rgb(cond.sky_horizon, cond.light_color, 0.55)
                     r_c, g_c, b_c = _lerp_rgb((r_c, g_c, b_c), cloud_col, min(0.85, cloud_mask))
@@ -639,19 +825,20 @@ def _synthesize_prior_latent(
                             win_col = cond.accent_color if (x_idx % 2 == 0) else cond.light_color
                             r_c, g_c, b_c = _lerp_rgb((r_c, g_c, b_c), win_col, 0.92)
                 else:
-                    if v >= far_ridge[x_idx] and v < horizon_y:
+                    if v >= far_ridge[x_idx] and v < horizon_y and ridge_grid is not None:
                         depth_haze = _lerp_rgb(cond.ground_color, cond.sky_horizon, 0.42)
-                        ridge_tex = _fbm_2d(u * 10.0, v * 10.0, combined_seed + 29, 2)
+                        ridge_tex = ridge_grid[px]
                         r_c, g_c, b_c = _lerp_rgb(depth_haze, cond.accent_color, ridge_tex * 0.35)
-                    if v >= near_ridge[x_idx] and v < horizon_y:
-                        near_tex = _fbm_2d(u * 14.0, v * 14.0, combined_seed + 53, 3)
+                    if v >= near_ridge[x_idx] and v < horizon_y and near_grid is not None:
+                        near_tex = near_grid[px]
                         r_c, g_c, b_c = _lerp_rgb(cond.ground_color, cond.accent_color, near_tex * 0.28)
 
                 # Lower plane: reflective water or textured ground
                 if v >= horizon_y:
                     water_t = (v - horizon_y) / max(0.05, 1.0 - horizon_y)
                     if cond.has_water:
-                        ripple = math.sin(v * 70.0 + _fbm_2d(u * 8.0, v * 16.0, combined_seed, 2) * 4.0) * 0.03
+                        ripple_n = ripple_grid[px] if ripple_grid is not None else 0.0
+                        ripple = math.sin(v * 70.0 + ripple_n * 4.0) * 0.03
                         ref_sky = _lerp_rgb(cond.sky_horizon, cond.sky_top, min(1.0, water_t * 0.85))
                         water_base = _lerp_rgb(ref_sky, cond.ground_color, 0.30 + 0.25 * water_t)
                         glint = math.exp(-((u - lx + ripple) ** 2) * (45.0 / (0.15 + water_t))) * (1.0 - 0.4 * water_t)
@@ -659,7 +846,7 @@ def _synthesize_prior_latent(
                         g_c = water_base[1] + cond.light_color[1] * glint * 0.72
                         b_c = water_base[2] + cond.light_color[2] * glint * 0.72
                     else:
-                        g_tex = _fbm_2d(u * 12.0, v * 18.0, combined_seed + 61, 3)
+                        g_tex = ground_grid[px] if ground_grid is not None else 0.0
                         base_g = _lerp_rgb(cond.ground_color, cond.accent_color, g_tex * 0.45)
                         r_c, g_c, b_c = _lerp_rgb(base_g, cond.sky_horizon, (1.0 - water_t) * 0.18)
 
@@ -1076,12 +1263,19 @@ class NanoFlowPipeline:
         cfg_scale = max(1.0, float(cfg))
         sampler_key = str(sampler or "heun").strip().lower()
 
+        # Effective guidance blend capped for numerical stability on pure-Python solver
+        eff_cfg = 1.0 + min(2.5, (cfg_scale - 1.0) * 0.25)
+        use_cfg = eff_cfg > 1.001
+
         # 1) Prompt encoding + latent prior conditioning
         t_enc_start = time.perf_counter()
         cond_pos = self.encoder.encode(prompt, is_negative=False)
-        cond_neg = self.encoder.encode(negative_prompt, is_negative=True)
         prior_pos = _synthesize_prior_latent(cond_pos, lat_h, lat_w, seed=seed)
-        prior_neg = _synthesize_prior_latent(cond_neg, lat_h, lat_w, seed=seed + 1337)
+        cond_neg: NanoPromptConditioning | None = None
+        prior_neg: NanoTensor | None = None
+        if use_cfg:
+            cond_neg = self.encoder.encode(negative_prompt, is_negative=True)
+            prior_neg = _synthesize_prior_latent(cond_neg, lat_h, lat_w, seed=seed + 1337)
         encode_ms = (time.perf_counter() - t_enc_start) * 1000.0
 
         # 2) Flow-matching denoising loop (fused CFG + Heun on Pillow 'F' planes)
@@ -1090,14 +1284,12 @@ class NanoFlowPipeline:
         sigmas = build_flow_sigmas_pure(num_steps, shift=shift, schedule=schedule)
         x_lat = NanoTensor.randn((1, 16, lat_h, lat_w), seed=seed)
 
-        # Effective guidance blend capped for numerical stability on pure-Python solver
-        eff_cfg = 1.0 + min(2.5, (cfg_scale - 1.0) * 0.25)
-        use_cfg = eff_cfg > 1.001
-
         x_planes = _tensor_to_f_planes(x_lat)
         prior_pos_planes = _tensor_to_f_planes(prior_pos)
-        prior_neg_planes = _tensor_to_f_planes(prior_neg) if use_cfg else None
-        cond_neg_arg = cond_neg if use_cfg else None
+        prior_neg_planes = (
+            _tensor_to_f_planes(prior_neg) if (use_cfg and prior_neg is not None) else None
+        )
+        cond_neg_arg = cond_neg if (use_cfg and cond_neg is not None) else None
         channels = len(x_planes)
         padded_scratch = Image.new("F", (lat_w + 2, lat_h + 2))
 
