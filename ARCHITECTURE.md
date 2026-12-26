@@ -106,7 +106,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `tabs/guard_dialog.py` | System Guard & Diagnostics dialog opened from the global top-bar Guard pill. |
 | `tabs/model_hub_dialog.py` | Model Hub & Downloader dialog providing curated free no-sign-up downloads, hosting site links, and background download progress. |
 
-### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (15 Modules)
+### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (13 Modules, 2 Subpackages)
 
 | Module | Responsibility |
 | --- | --- |
@@ -116,11 +116,11 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `native_runtime/cosmos_dit.py` | Standalone pure-PyTorch Cosmos Image DiT (`MiniTrainDIT` + `LLMAdapter`) auto-detecting 2B and 2.9B `.safetensors` checkpoints. |
 | `native_runtime/gguf_loader.py` | Pure-PyTorch GGUF v3 reader and compact quantized Linear layers (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`) with in-place on-the-fly dequantization. |
 | `native_runtime/liteca.py` | LiteCa low-rank AdaLN gate feature caching + online Test-Time Correction (TTC) for Cosmos DiT. |
-| `native_runtime/nano_flow.py` | Zero-dependency pure-Python + Pillow flow-matching image generator (`NanoFlowPipeline`, `NanoTensor`) and sandbox benchmark. |
+| `native_runtime/nano_flow/` | Zero-dependency pure-Python + Pillow flow-matching image generator subpackage: `__init__.py` (thin facade with lazy CLI exports), `__main__.py`, `tensor.py` (`NanoTensor` & Wan 2.1 pseudoinverse), `prompt.py` (`NanoPromptConditioning`, `NanoPromptEncoder`), `noise.py` (2D value noise, fBm & prior synthesis), `model.py` (`build_flow_sigmas_pure`, `NanoFlowModel`), `pipeline.py` (`NanoGenerationResult`, `NanoFlowPipeline`, `generate_nano_image`), `cli.py` (`run_sandbox_benchmark`, `main`). |
 | `native_runtime/qwen3.py` | Offline pure-PyTorch Qwen3-0.6B text encoder and bundled Qwen2.5/T5 tokenizers for Cosmos DiT. |
 | `native_runtime/sampler.py` | Pure-PyTorch Flow-Matching (`CONST`) sampler (`euler`, `euler_a`, `dpmpp_2m`, `er_sde`, `ddim`) with lossless CFG half-step live previews. |
 | `native_runtime/taew21.py` | Pure-PyTorch Tiny AutoEncoder for Wan 2.1 (`taew2_1.safetensors` / TAEHV) with `T=1` single-image fast path and GPU uint8 video decoding. |
-| `native_runtime/tiny_cpu_decode.py` | Self-contained two-tier CPU latent decoder (`MicroCPUColorDecoder` pure-NumPy/Pillow projection + `TinyCPUTAEDecoder` INT8 tiled neural decoder) for GPU-less devices. |
+| `native_runtime/tiny_cpu_decode/` | Self-contained two-tier CPU latent decoder subpackage for GPU-less devices: `__init__.py` (thin facade with lazy Tier 2/CLI exports), `__main__.py`, `specs.py` (calibrated Wan 2.1/2.2 projection tables & `_FAMILY_SPECS`), `buffers.py` (device policy & pure-Python/NumPy tensor helpers), `micro_decoder.py` (Tier 1 `MicroCPUColorDecoder`), `tae_decoder.py` (Tier 2 lazy-torch INT8 `TinyCPUTAEDecoder` & `load_tiny_cpu_tae`), `tiered_decoder.py` (`TieredTinyCPUDecoder` orchestration), `cli.py` (latent file I/O, GIF export & `main`). |
 | `native_runtime/umt5.py` | Offline pure-PyTorch UMT5-XXL text encoder for Wan 2.x with embedded SentencePiece extraction and compact CPU FP8 weights. |
 | `native_runtime/wan22_dit.py` | Pure-PyTorch Wan 2.2 TI2V-5B Diffusion Transformer + flow-matching T2V/I2V video sampler (GGUF and `.safetensors`). |
 | `native_runtime/wan22_vae.py` | Pure-PyTorch Wan 2.2 48-channel 3D Causal VAE (`wan2.2_vae.safetensors`) with 2×2 spatial patchify/unpatchify. |
