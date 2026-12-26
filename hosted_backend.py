@@ -36,9 +36,9 @@ from forensics_contract import (
 from logging_utils import log_warning
 from model_schema import ModelSpec
 from stream_contracts import (
-    _UNSET,
+    UNSET,
     StreamDispatchRequest,
-    _resolve_stream_dispatch_request,
+    resolve_stream_dispatch_request,
 )
 
 if TYPE_CHECKING:
@@ -492,7 +492,7 @@ def _resolve_aihorde_tile_request(
             raise TypeError(
                 "_generate_aihorde_tile() received AiHordeTileRequest both positionally and via 'request'"
             )
-        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
+        provided = [k for k, v in legacy_tail.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both AiHordeTileRequest and legacy tile argument(s): {', '.join(provided)}"
@@ -503,7 +503,7 @@ def _resolve_aihorde_tile_request(
         if not isinstance(request, AiHordeTileRequest):
             raise TypeError(f"request must be an AiHordeTileRequest instance, got {type(request).__name__}")
         all_legacy = {"prompt": prompt, **legacy_tail}
-        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
+        provided = [k for k, v in all_legacy.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both 'request' and legacy tile argument(s): {', '.join(provided)}"
@@ -520,7 +520,7 @@ def _resolve_aihorde_tile_request(
         "seed": seed,
         "cancel_event": cancel_event,
     }
-    missing = [k for k, v in required.items() if v is _UNSET]
+    missing = [k for k, v in required.items() if v is UNSET]
     if missing:
         raise TypeError(f"_generate_aihorde_tile() missing required argument(s): {', '.join(missing)}")
 
@@ -533,31 +533,31 @@ def _resolve_aihorde_tile_request(
         cfg=cfg,
         seed=seed,
         cancel_event=cancel_event,
-        emit=(None if emit is _UNSET else emit),
-        tile_index=(0 if tile_index is _UNSET else tile_index),
-        batch_size=(1 if batch_size is _UNSET else batch_size),
-        poll_interval_s=(2.0 if poll_interval_s is _UNSET else poll_interval_s),
-        max_wait_s=(240.0 if max_wait_s is _UNSET else max_wait_s),
+        emit=(None if emit is UNSET else emit),
+        tile_index=(0 if tile_index is UNSET else tile_index),
+        batch_size=(1 if batch_size is UNSET else batch_size),
+        poll_interval_s=(2.0 if poll_interval_s is UNSET else poll_interval_s),
+        max_wait_s=(240.0 if max_wait_s is UNSET else max_wait_s),
     )
 
 
 def _generate_aihorde_tile(
-    prompt: str | AiHordeTileRequest = _UNSET,
+    prompt: str | AiHordeTileRequest = UNSET,
     *,
     request: AiHordeTileRequest | None = None,
     session: requests.Session | None = None,
-    negative_prompt: str = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    steps: int = _UNSET,
-    cfg: float = _UNSET,
-    seed: int = _UNSET,
-    cancel_event: Any = _UNSET,
-    emit: Callable[[dict[str, Any]], None] | None = _UNSET,
-    tile_index: int = _UNSET,
-    batch_size: int = _UNSET,
-    poll_interval_s: float = _UNSET,
-    max_wait_s: float = _UNSET,
+    negative_prompt: str = UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    steps: int = UNSET,
+    cfg: float = UNSET,
+    seed: int = UNSET,
+    cancel_event: Any = UNSET,
+    emit: Callable[[dict[str, Any]], None] | None = UNSET,
+    tile_index: int = UNSET,
+    batch_size: int = UNSET,
+    poll_interval_s: float = UNSET,
+    max_wait_s: float = UNSET,
 ) -> Image.Image:
     tile_req = _resolve_aihorde_tile_request(
         prompt,
@@ -748,21 +748,21 @@ def _generate_aihorde_tile(
 
 
 def run_hosted_stream(
-    facade: HostedPipelineFacade | StreamDispatchRequest = _UNSET,
-    _capabilities: dict[str, Any] = _UNSET,
-    req: Any = _UNSET,
-    prompts: list[str] = _UNSET,
-    _labels: list[str] = _UNSET,
-    seeds: list[int] = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    cancel_event: Any = _UNSET,
-    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    facade: HostedPipelineFacade | StreamDispatchRequest = UNSET,
+    _capabilities: dict[str, Any] = UNSET,
+    req: Any = UNSET,
+    prompts: list[str] = UNSET,
+    _labels: list[str] = UNSET,
+    seeds: list[int] = UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    cancel_event: Any = UNSET,
+    emit: Callable[[dict[str, Any]], None] = UNSET,
     *,
     request: StreamDispatchRequest | None = None,
 ) -> tuple[list[Image.Image], int]:
     """Generate 1..N grid images via a free no-signup hosted provider and stream tile progress."""
-    dispatch = _resolve_stream_dispatch_request(
+    dispatch = resolve_stream_dispatch_request(
         "run_hosted_stream",
         facade,
         _capabilities,
@@ -772,8 +772,8 @@ def run_hosted_stream(
         seeds,
         width,
         height,
-        _UNSET,
-        _UNSET,
+        UNSET,
+        UNSET,
         cancel_event,
         emit,
         request,

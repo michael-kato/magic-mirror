@@ -29,16 +29,19 @@ from .eviction import (
     list_vram_processes,
 )
 from .models import (
-    _UNSET as _UNSET,
+    UNSET as UNSET,
     EvictResult,
     GuardPolicy,
     MemorySafetyError,
     PreflightDecision,
     PreflightParams,
     ResourceSnapshot,
+    UnsetType as UnsetType,
     VramProcess,
-    _UnsetType as _UnsetType,
 )
+
+_UNSET = UNSET
+_UnsetType = UnsetType
 from .policy import (
     ResourceGuard,
     apply_safe_vram_ceiling,

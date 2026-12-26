@@ -70,7 +70,10 @@ class ResourceSnapshot:
         return "  ·  ".join(parts)
 
 
-from stream_contracts import _UNSET as _UNSET, _UnsetType as _UnsetType
+from stream_contracts import UNSET as UNSET, UnsetType as UnsetType
+
+_UNSET = UNSET
+_UnsetType = UnsetType
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,7 @@ from typing import Any
 from domain_types import PreflightAction
 
 from .models import (
-    _UNSET,
+    UNSET,
     GuardPolicy,
     PreflightDecision,
     PreflightParams,
@@ -33,7 +33,7 @@ def _resolve_preflight_params(
     legacy_args: dict[str, Any],
 ) -> PreflightParams:
     """Validate and resolve `PreflightParams` vs. legacy keyword arguments."""
-    provided = {k: v for k, v in legacy_args.items() if v is not _UNSET}
+    provided = {k: v for k, v in legacy_args.items() if v is not UNSET}
     if params is not None:
         if not isinstance(params, PreflightParams):
             raise TypeError(f"params must be a PreflightParams instance, got {type(params).__name__}")
@@ -413,18 +413,18 @@ class ResourceGuard:
         action: str,
         *,
         params: PreflightParams | None = None,
-        model_path: str | None = _UNSET,
-        model_loaded: bool = _UNSET,
-        width: int = _UNSET,
-        height: int = _UNSET,
-        grid: int = _UNSET,
-        num_frames: int = _UNSET,
-        is_video: bool = _UNSET,
-        is_background: bool = _UNSET,
-        snippet_count: int = _UNSET,
-        use_liteca: bool = _UNSET,
-        spatial_stride: int = _UNSET,
-        execution_device: str | None = _UNSET,
+        model_path: str | None = UNSET,
+        model_loaded: bool = UNSET,
+        width: int = UNSET,
+        height: int = UNSET,
+        grid: int = UNSET,
+        num_frames: int = UNSET,
+        is_video: bool = UNSET,
+        is_background: bool = UNSET,
+        snippet_count: int = UNSET,
+        use_liteca: bool = UNSET,
+        spatial_stride: int = UNSET,
+        execution_device: str | None = UNSET,
     ) -> PreflightDecision:
         """
         Estimate VRAM & System RAM needed for `action` and compare against live system headroom.

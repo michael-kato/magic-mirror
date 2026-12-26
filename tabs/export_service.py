@@ -12,7 +12,7 @@ from typing import Any
 from PIL.PngImagePlugin import PngInfo
 from PySide6.QtCore import QSettings
 
-from stream_contracts import _UNSET
+from stream_contracts import UNSET
 
 from .settings_store import get_shared_settings_store
 
@@ -142,7 +142,7 @@ def _resolve_export_name_spec(
             raise TypeError(
                 f"{fn_name}() received ExportNameSpec both positionally and via '{kw_name}'"
             )
-        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
+        provided = [k for k, v in legacy_tail.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both ExportNameSpec and legacy export argument(s): {', '.join(provided)}"
@@ -155,41 +155,41 @@ def _resolve_export_name_spec(
                 f"{kw_name} must be an ExportNameSpec instance, got {type(kw_obj).__name__}"
             )
         all_legacy = {"slug_source": slug_source, **legacy_tail}
-        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
+        provided = [k for k, v in all_legacy.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both '{kw_name}' and legacy export argument(s): {', '.join(provided)}"
             )
         return kw_obj
 
-    missing = [k for k, v in (("slug_source", slug_source), ("ext", ext)) if v is _UNSET]
+    missing = [k for k, v in (("slug_source", slug_source), ("ext", ext)) if v is UNSET]
     if missing:
         raise TypeError(f"{fn_name}() missing required argument(s): {', '.join(missing)}")
 
     return ExportNameSpec(
         slug_source=slug_source,
         ext=ext,
-        seed=(None if seed is _UNSET else seed),
-        prefix=(None if prefix is _UNSET else prefix),
-        suffix=(None if suffix is _UNSET else suffix),
-        timestamp=(None if timestamp is _UNSET else timestamp),
-        fallback=("magic_mirror" if fallback is _UNSET else fallback),
-        max_slug_len=(40 if max_slug_len is _UNSET else max_slug_len),
+        seed=(None if seed is UNSET else seed),
+        prefix=(None if prefix is UNSET else prefix),
+        suffix=(None if suffix is UNSET else suffix),
+        timestamp=(None if timestamp is UNSET else timestamp),
+        fallback=("magic_mirror" if fallback is UNSET else fallback),
+        max_slug_len=(40 if max_slug_len is UNSET else max_slug_len),
     )
 
 
 def build_export_filename(
-    slug_source: str | ExportNameSpec = _UNSET,
-    ext: str = _UNSET,
+    slug_source: str | ExportNameSpec = UNSET,
+    ext: str = UNSET,
     *,
     spec: ExportNameSpec | None = None,
     request: ExportNameSpec | None = None,
-    seed: int | None = _UNSET,
-    prefix: str | None = _UNSET,
-    suffix: str | None = _UNSET,
-    timestamp: datetime | None = _UNSET,
-    fallback: str = _UNSET,
-    max_slug_len: int = _UNSET,
+    seed: int | None = UNSET,
+    prefix: str | None = UNSET,
+    suffix: str | None = UNSET,
+    timestamp: datetime | None = UNSET,
+    fallback: str = UNSET,
+    max_slug_len: int = UNSET,
 ) -> str:
     """Build a collision-resistant filename with sanitized slug, optional seed, and YYYYMMDD_HHMMSS timestamp."""
     resolved = _resolve_export_name_spec(
@@ -227,17 +227,17 @@ def build_export_filename(
 
 def build_export_path(
     category: str,
-    slug_source: str | ExportNameSpec = _UNSET,
-    ext: str = _UNSET,
+    slug_source: str | ExportNameSpec = UNSET,
+    ext: str = UNSET,
     *,
     spec: ExportNameSpec | None = None,
     request: ExportNameSpec | None = None,
-    seed: int | None = _UNSET,
-    prefix: str | None = _UNSET,
-    suffix: str | None = _UNSET,
-    timestamp: datetime | None = _UNSET,
-    fallback: str = _UNSET,
-    max_slug_len: int = _UNSET,
+    seed: int | None = UNSET,
+    prefix: str | None = UNSET,
+    suffix: str | None = UNSET,
+    timestamp: datetime | None = UNSET,
+    fallback: str = UNSET,
+    max_slug_len: int = UNSET,
     settings: QSettings | None = None,
 ) -> str:
     """Return a full default export path inside the remembered directory for *category*."""

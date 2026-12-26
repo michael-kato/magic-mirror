@@ -26,6 +26,8 @@ from forensics_contract import (
     CrossAttnLayerInfo,
     ForensicsCapabilities,
     UnsupportedForensicsCapabilityError,
+)
+from forensics_diffusers_adapter import (
     align_tokens_to_seq_len,
     discover_cross_attn_layers_from_module,
     extract_raw_vocab_from_encoder,
@@ -40,9 +42,9 @@ from native_runtime.backend import (
 from native_runtime.latent_tables import LATENT_RGB_SDXL as LATENT_RGB_4CH
 from native_runtime.torch_primitives import tensor_to_pils, tensor_to_uint8_gpu
 from stream_contracts import (
-    _UNSET,
+    UNSET,
     StreamDispatchRequest,
-    _resolve_stream_dispatch_request,
+    resolve_stream_dispatch_request,
 )
 from native_runtime.wan_vae import (
     WAN21_LATENT_RGB_16CH,
@@ -588,24 +590,24 @@ def _map_external_sampler(scheduler_name: str, family: str) -> tuple[str, str]:
 
 
 def run_external_stream(
-    facade: ExternalPipelineFacade | StreamDispatchRequest = _UNSET,
-    caps: dict[str, Any] = _UNSET,
-    req: Any = _UNSET,
-    prompts: list[str] = _UNSET,
-    labels: list[str] = _UNSET,
-    seeds: list[int] = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    input_pil: Image.Image | None = _UNSET,
-    mask_pil: Image.Image | None = _UNSET,
-    cancel_event: Any = _UNSET,
-    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    facade: ExternalPipelineFacade | StreamDispatchRequest = UNSET,
+    caps: dict[str, Any] = UNSET,
+    req: Any = UNSET,
+    prompts: list[str] = UNSET,
+    labels: list[str] = UNSET,
+    seeds: list[int] = UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    input_pil: Image.Image | None = UNSET,
+    mask_pil: Image.Image | None = UNSET,
+    cancel_event: Any = UNSET,
+    emit: Callable[[dict[str, Any]], None] = UNSET,
     *,
     request: StreamDispatchRequest | None = None,
     guard: Any = None,
 ) -> tuple[list[Image.Image], int]:
     """Execute external-backend sampling at native target resolution with full CFG and live step previews."""
-    dispatch = _resolve_stream_dispatch_request(
+    dispatch = resolve_stream_dispatch_request(
         "run_external_stream",
         facade,
         caps,

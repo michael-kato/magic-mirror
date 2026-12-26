@@ -7,7 +7,6 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 configure_gpu_env()
 
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -62,10 +61,6 @@ from engine_core.catalog import (
     LATENT_RGB_SDXL as LATENT_RGB_SDXL,
     MODEL_PRESETS as MODEL_PRESETS,
     STYLE_LENSES as STYLE_LENSES,
-    GenerateRequest,
-    StreamRunMetadata,
-    StreamRunResult,
-    StreamStepEvent,
 )
 from engine_core.labels import (
     resolve_class_labels as _resolve_class_labels_impl,
@@ -123,7 +118,13 @@ from native_runtime import (
     load_native_local_model,
     run_native_stream,
 )
-from stream_contracts import _UNSET
+from stream_contracts import (
+    UNSET,
+    GenerateRequest as GenerateRequest,
+    StreamRunMetadata as StreamRunMetadata,
+    StreamRunResult as StreamRunResult,
+    StreamStepEvent as StreamStepEvent,
+)
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
 
 # Keep third-party diffusers/transformers loggers & progress bars quiet without mutating root handlers
@@ -543,16 +544,16 @@ class DiffusionEngine:
         req: GenerateRequest,
         metadata: StreamRunMetadata | None = None,
         *,
-        display_prompt: str = _UNSET,
-        grid: int = _UNSET,
-        batch_size: int = _UNSET,
-        total_steps: int = _UNSET,
-        width: int = _UNSET,
-        height: int = _UNSET,
-        is_video: bool = _UNSET,
-        seeds: list[int] = _UNSET,
-        labels: list[str] = _UNSET,
-        num_frames: int | None = _UNSET,
+        display_prompt: str = UNSET,
+        grid: int = UNSET,
+        batch_size: int = UNSET,
+        total_steps: int = UNSET,
+        width: int = UNSET,
+        height: int = UNSET,
+        is_video: bool = UNSET,
+        seeds: list[int] = UNSET,
+        labels: list[str] = UNSET,
+        num_frames: int | None = UNSET,
     ) -> None:
         _emit_run_start_impl(
             self,
@@ -575,16 +576,16 @@ class DiffusionEngine:
     def _build_step_payload(
         event: StreamStepEvent | None = None,
         *,
-        run_id: str = _UNSET,
-        step: int = _UNSET,
-        total_steps: int = _UNSET,
-        stage: str = _UNSET,
-        decoder: str = _UNSET,
-        elapsed_ms: int = _UNSET,
-        step_ms: int = _UNSET,
-        is_video: bool = _UNSET,
-        media: Any = _UNSET,
-        fps: int | None = _UNSET,
+        run_id: str = UNSET,
+        step: int = UNSET,
+        total_steps: int = UNSET,
+        stage: str = UNSET,
+        decoder: str = UNSET,
+        elapsed_ms: int = UNSET,
+        step_ms: int = UNSET,
+        is_video: bool = UNSET,
+        media: Any = UNSET,
+        fps: int | None = UNSET,
     ) -> dict[str, Any]:
         return _build_step_payload_impl(
             event,
@@ -606,16 +607,16 @@ class DiffusionEngine:
         req: GenerateRequest,
         result: StreamRunResult | None = None,
         *,
-        is_video: bool = _UNSET,
-        media: Any = _UNSET,
-        total_steps: int = _UNSET,
-        elapsed_ms: int = _UNSET,
-        step_ms: int = _UNSET,
-        seeds: list[int] = _UNSET,
-        labels: list[str] = _UNSET,
-        stage: str = _UNSET,
-        token_maps: list[dict[str, Any]] | None = _UNSET,
-        decoder: str = _UNSET,
+        is_video: bool = UNSET,
+        media: Any = UNSET,
+        total_steps: int = UNSET,
+        elapsed_ms: int = UNSET,
+        step_ms: int = UNSET,
+        seeds: list[int] = UNSET,
+        labels: list[str] = UNSET,
+        stage: str = UNSET,
+        token_maps: list[dict[str, Any]] | None = UNSET,
+        decoder: str = UNSET,
     ) -> None:
         _finalize_stream_run_impl(
             self,

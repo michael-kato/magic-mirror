@@ -48,7 +48,7 @@ from .safetensors_io import (
     has_wan22_ti2v_patch_embedding,
     read_safetensors_header,
 )
-from .sampler import CancelledError, VideoSamplingConfig, _UNSET, _make_seeded_noise
+from .sampler import UNSET, CancelledError, VideoSamplingConfig, _make_seeded_noise
 from .torch_primitives import BaseRMSNorm
 
 
@@ -766,19 +766,19 @@ def sample_wan22_video_streaming(
     cond_pos: torch.Tensor,
     cond_neg: torch.Tensor,
     seeds: list[int],
-    width: int = _UNSET,
-    height: int = _UNSET,
-    num_frames: int = _UNSET,
-    steps: int = _UNSET,
-    cfg: float = _UNSET,
-    half_step_cfg: bool = _UNSET,
-    device: torch.device = _UNSET,
-    dtype: torch.dtype = _UNSET,
-    cancel_event: Any = _UNSET,
-    emit_video_preview: Callable[[torch.Tensor, float, str, int, int], None] = _UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    num_frames: int = UNSET,
+    steps: int = UNSET,
+    cfg: float = UNSET,
+    half_step_cfg: bool = UNSET,
+    device: torch.device = UNSET,
+    dtype: torch.dtype = UNSET,
+    cancel_event: Any = UNSET,
+    emit_video_preview: Callable[[torch.Tensor, float, str, int, int], None] = UNSET,
     cond_frame0_lat_in: torch.Tensor | None = None,
-    sampler_name: str = _UNSET,
-    shift: float = _UNSET,
+    sampler_name: str = UNSET,
+    shift: float = UNSET,
     *,
     config: VideoSamplingConfig | None = None,
     guard: ResourceGuard | None = None,
@@ -800,7 +800,7 @@ def sample_wan22_video_streaming(
     if config is not None:
         if not isinstance(config, VideoSamplingConfig):
             raise TypeError(f"config must be a VideoSamplingConfig instance, got {type(config).__name__}")
-        provided = [k for k, v in legacy_config_args.items() if v is not _UNSET]
+        provided = [k for k, v in legacy_config_args.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both 'config' and legacy sampling argument(s): {', '.join(provided)}"
@@ -808,7 +808,7 @@ def sample_wan22_video_streaming(
         resolved = config
     else:
         required = ("width", "height", "num_frames", "steps", "cfg", "half_step_cfg")
-        missing = [k for k in required if legacy_config_args[k] is _UNSET]
+        missing = [k for k in required if legacy_config_args[k] is UNSET]
         if missing:
             raise TypeError(
                 f"sample_wan22_video_streaming() missing required argument(s): {', '.join(missing)}"
@@ -816,7 +816,7 @@ def sample_wan22_video_streaming(
         optional_kwargs = {
             k: v
             for k, v in legacy_config_args.items()
-            if k not in required and v is not _UNSET
+            if k not in required and v is not UNSET
         }
         resolved = VideoSamplingConfig(
             width=width,
@@ -836,7 +836,7 @@ def sample_wan22_video_streaming(
             ("cancel_event", cancel_event),
             ("emit_video_preview", emit_video_preview),
         )
-        if val is _UNSET
+        if val is UNSET
     ]
     if missing_runtime:
         raise TypeError(

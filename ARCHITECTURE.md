@@ -11,7 +11,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
         ├── tabs/      (5 workspace tabs + shared widgets, export service, drawers & Model Hub dialog)
         ├── help_guide.py
         ├── model_hub.py (free no-sign-up model catalog & streaming downloader)
-        ├── device_config.py / resource_guard.py / vram_eviction.py / error_recovery.py / logging_utils.py / gpu_accel.py
+        ├── device_config.py / resource_guard/ / error_recovery.py / logging_utils.py / gpu_accel.py
         ├── brain3d.py (3D interactive canvas embedded in Model Viewer tab)
         ├── xray.py / lora_sculptor.py / reverse_lens.py / model_atlas.py / model_forensics.py / prompt_probe.py
         └── engine.py  (DiffusionEngine, GenerateRequest, CATALOG_MODEL_PRESETS)
@@ -70,8 +70,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `device_config.py` | Centralized execution device mode resolution (`auto`, `cpu`, `cuda`, `mps`) across CLI flags (`--cpu`, `--device`), `MAGIC_MIRROR_DEVICE`, and UI toggles. |
 | `gpu_accel.py` | Cross-vendor GPU auto-configuration for AMD ROCm (AOTriton SDPA, hipBLASLt, FAST MIOpen) and NVIDIA CUDA (TF32, cuDNN autotuning, Flash/cuDNN SDPA). `configure_gpu_env()` must run before importing `torch`; `configure_torch_backends(torch)` runs after. |
 | `logging_utils.py` | Central logging configuration and in-memory diagnostic ring buffer that keeps `diffusers`, `transformers`, `huggingface_hub`, `torch`, and Qt output concise without writing automatic disk logs. |
-| `resource_guard.py` | Low-overhead cross-platform (Linux sysfs/`/proc/meminfo` & Windows telemetry) watchdog monitoring system-wide GPU VRAM, GTT spillover, temperature, and host RAM with CPU-mode bypass, shared guard singleton, and compatibility re-exports for `vram_eviction.py`. |
-| `vram_eviction.py` | Per-process GPU VRAM scanner and safe eviction engine (`VramProcess`, `EvictResult`, `list_vram_processes`, `evict_vram_processes`, `evict_vram_process`) combining AMD ROCm KFD sysfs, Linux DRM fdinfo, and optional `nvidia-smi` with compositor/ancestor protection. |
+| `resource_guard/` | Low-overhead cross-platform (Linux sysfs/`/proc/meminfo` & Windows telemetry) watchdog monitoring system-wide GPU VRAM, GTT spillover, temperature, and host RAM with CPU-mode bypass, shared guard singleton, and per-process GPU VRAM eviction (`resource_guard.eviction`). |
 | `error_recovery.py` | Shared plain-language error recovery mapping, action guards, and diagnostic sanitization surfaced in the UI recovery banner. |
 
 ---

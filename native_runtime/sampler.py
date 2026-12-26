@@ -18,11 +18,15 @@ import torch.nn.functional as F
 from domain_types import ModelFamily, PreviewDecoder
 from resource_guard import MemoryWatchdogContext, ResourceGuard, emergency_release_memory
 from stream_contracts import (
-    _UNSET,
-    _UnsetType as _UnsetType,
+    UNSET,
     StreamDispatchRequest,  # noqa: F401
-    _resolve_stream_dispatch_request,  # noqa: F401
+    UnsetType as UnsetType,
+    resolve_stream_dispatch_request,  # noqa: F401
 )
+
+_UNSET = UNSET
+_UnsetType = UnsetType
+_resolve_stream_dispatch_request = resolve_stream_dispatch_request
 
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
 
@@ -111,27 +115,27 @@ def sample_flow_streaming(
     cond_pos: torch.Tensor,
     cond_neg: torch.Tensor,
     seeds: list[int],
-    width: int = _UNSET,
-    height: int = _UNSET,
-    steps: int = _UNSET,
-    cfg: float = _UNSET,
-    sampler_name: str = _UNSET,
-    half_step_cfg: bool = _UNSET,
-    preview_stage: str = _UNSET,
-    step_delay_ms: int = _UNSET,
-    device: torch.device = _UNSET,
-    dtype: torch.dtype = _UNSET,
-    cancel_event: Any = _UNSET,
-    emit_preview: Callable[[torch.Tensor, float, str, int, int], None] = _UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    steps: int = UNSET,
+    cfg: float = UNSET,
+    sampler_name: str = UNSET,
+    half_step_cfg: bool = UNSET,
+    preview_stage: str = UNSET,
+    step_delay_ms: int = UNSET,
+    device: torch.device = UNSET,
+    dtype: torch.dtype = UNSET,
+    cancel_event: Any = UNSET,
+    emit_preview: Callable[[torch.Tensor, float, str, int, int], None] = UNSET,
     emit_crisp_stage: Callable[[torch.Tensor, float, str, int, int], None] | None = None,
-    has_fast_tae: bool = _UNSET,
-    use_teacache: bool = _UNSET,
+    has_fast_tae: bool = UNSET,
+    use_teacache: bool = UNSET,
     base_latent_in: torch.Tensor | None = None,
-    denoise_strength: float = _UNSET,
-    shift: float = _UNSET,
-    multiplier: float = _UNSET,
-    liteca_mode: str = _UNSET,
-    liteca_config: LiteCaConfig | None = _UNSET,
+    denoise_strength: float = UNSET,
+    shift: float = UNSET,
+    multiplier: float = UNSET,
+    liteca_mode: str = UNSET,
+    liteca_config: LiteCaConfig | None = UNSET,
     *,
     config: FlowSamplingConfig | None = None,
     guard: ResourceGuard | None = None,
@@ -161,7 +165,7 @@ def sample_flow_streaming(
     if config is not None:
         if not isinstance(config, FlowSamplingConfig):
             raise TypeError(f"config must be a FlowSamplingConfig instance, got {type(config).__name__}")
-        provided = [k for k, v in legacy_config_args.items() if v is not _UNSET]
+        provided = [k for k, v in legacy_config_args.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both 'config' and legacy sampling argument(s): {', '.join(provided)}"
@@ -169,7 +173,7 @@ def sample_flow_streaming(
         resolved = config
     else:
         required = ("width", "height", "steps", "cfg", "sampler_name", "half_step_cfg", "preview_stage", "step_delay_ms")
-        missing = [k for k in required if legacy_config_args[k] is _UNSET]
+        missing = [k for k in required if legacy_config_args[k] is UNSET]
         if missing:
             raise TypeError(
                 f"sample_flow_streaming() missing required argument(s): {', '.join(missing)}"
@@ -177,7 +181,7 @@ def sample_flow_streaming(
         optional_kwargs = {
             k: v
             for k, v in legacy_config_args.items()
-            if k not in required and v is not _UNSET
+            if k not in required and v is not UNSET
         }
         resolved = FlowSamplingConfig(
             width=width,
@@ -199,7 +203,7 @@ def sample_flow_streaming(
             ("cancel_event", cancel_event),
             ("emit_preview", emit_preview),
         )
-        if val is _UNSET
+        if val is UNSET
     ]
     if missing_runtime:
         raise TypeError(

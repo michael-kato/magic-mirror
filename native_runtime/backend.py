@@ -35,6 +35,8 @@ from forensics_contract import (
     CrossAttnLayerInfo,
     ForensicsCapabilities,
     UnsupportedForensicsCapabilityError,
+)
+from forensics_diffusers_adapter import (
     align_tokens_to_seq_len,
     discover_cross_attn_layers_from_module,
     extract_raw_vocab_from_encoder,
@@ -55,9 +57,9 @@ from resource_guard import (
 )
 from domain_types import ModelFamily, PreflightAction, PreviewDecoder, StreamEventType
 from stream_contracts import (
-    _UNSET,
+    UNSET,
     StreamDispatchRequest,
-    _resolve_stream_dispatch_request,
+    resolve_stream_dispatch_request,
 )
 
 from .asset_scan import find_matching_asset, scan_asset_files
@@ -2190,24 +2192,24 @@ def _ensure_facade_vae(facade: Any, emit: Callable[[dict[str, Any]], None] | Non
 
 
 def run_native_stream(
-    facade: NativeLocalPipelineFacade | StreamDispatchRequest = _UNSET,
-    caps: dict[str, Any] = _UNSET,
-    req: Any = _UNSET,
-    prompts: list[str] = _UNSET,
-    labels: list[str] = _UNSET,
-    seeds: list[int] = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    input_pil: Image.Image | None = _UNSET,
-    mask_pil: Image.Image | None = _UNSET,
-    cancel_event: Any = _UNSET,
-    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    facade: NativeLocalPipelineFacade | StreamDispatchRequest = UNSET,
+    caps: dict[str, Any] = UNSET,
+    req: Any = UNSET,
+    prompts: list[str] = UNSET,
+    labels: list[str] = UNSET,
+    seeds: list[int] = UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    input_pil: Image.Image | None = UNSET,
+    mask_pil: Image.Image | None = UNSET,
+    cancel_event: Any = UNSET,
+    emit: Callable[[dict[str, Any]], None] = UNSET,
     *,
     request: StreamDispatchRequest | None = None,
     guard: ResourceGuard | None = None,
 ) -> tuple[list[Any], int]:
     """Run pure-PyTorch Cosmos Image or Wan 2.2 TI2V-5B with live streaming."""
-    dispatch = _resolve_stream_dispatch_request(
+    dispatch = resolve_stream_dispatch_request(
         "run_native_stream",
         facade,
         caps,
@@ -2476,17 +2478,17 @@ def run_native_stream(
 
 
 def _run_wan22_video_stream(
-    facade: NativeLocalPipelineFacade | StreamDispatchRequest = _UNSET,
-    caps: dict[str, Any] = _UNSET,
-    req: Any = _UNSET,
-    prompts: list[str] = _UNSET,
-    labels: list[str] = _UNSET,
-    seeds: list[int] = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    input_pil: Image.Image | None = _UNSET,
-    cancel_event: Any = _UNSET,
-    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    facade: NativeLocalPipelineFacade | StreamDispatchRequest = UNSET,
+    caps: dict[str, Any] = UNSET,
+    req: Any = UNSET,
+    prompts: list[str] = UNSET,
+    labels: list[str] = UNSET,
+    seeds: list[int] = UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    input_pil: Image.Image | None = UNSET,
+    cancel_event: Any = UNSET,
+    emit: Callable[[dict[str, Any]], None] = UNSET,
     *,
     request: StreamDispatchRequest | None = None,
     guard: ResourceGuard | None = None,
@@ -2498,7 +2500,7 @@ def _run_wan22_video_stream(
       - Streams ALL latent frames live via true-color 48-channel Wan 2.2 RGB projection
       - Offloads DiT before final 3D Causal 48-channel Wan 2.2 VAE decode
     """
-    dispatch = _resolve_stream_dispatch_request(
+    dispatch = resolve_stream_dispatch_request(
         "_run_wan22_video_stream",
         facade,
         caps,

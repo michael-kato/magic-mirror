@@ -15,17 +15,17 @@ from PIL import Image
 
 from backend_contracts import LocalPipelineFacade
 from domain_types import PreviewDecoder, StreamEventType
-from engine_core.catalog import (
-    STYLE_LENSES,
+from engine_core.catalog import STYLE_LENSES
+from engine_core.loader import get_call_params
+from engine_core.preview import _normalize_video_frames
+from logging_utils import log_warning
+from stream_contracts import (
+    UNSET,
     GenerateRequest,
     StreamRunMetadata,
     StreamRunResult,
     StreamStepEvent,
 )
-from engine_core.loader import get_call_params
-from engine_core.preview import _normalize_video_frames
-from logging_utils import log_warning
-from stream_contracts import _UNSET
 
 
 class _GenerationCancelled(Exception):
@@ -83,16 +83,16 @@ def emit_run_start(
     req: GenerateRequest,
     metadata: StreamRunMetadata | None = None,
     *,
-    display_prompt: str = _UNSET,
-    grid: int = _UNSET,
-    batch_size: int = _UNSET,
-    total_steps: int = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    is_video: bool = _UNSET,
-    seeds: list[int] = _UNSET,
-    labels: list[str] = _UNSET,
-    num_frames: int | None = _UNSET,
+    display_prompt: str = UNSET,
+    grid: int = UNSET,
+    batch_size: int = UNSET,
+    total_steps: int = UNSET,
+    width: int = UNSET,
+    height: int = UNSET,
+    is_video: bool = UNSET,
+    seeds: list[int] = UNSET,
+    labels: list[str] = UNSET,
+    num_frames: int | None = UNSET,
 ) -> None:
     legacy: dict[str, Any] = {
         "display_prompt": display_prompt,
@@ -109,7 +109,7 @@ def emit_run_start(
     if metadata is not None:
         if not isinstance(metadata, StreamRunMetadata):
             raise TypeError(f"metadata must be a StreamRunMetadata instance, got {type(metadata).__name__}")
-        provided = [k for k, v in legacy.items() if v is not _UNSET]
+        provided = [k for k, v in legacy.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both 'metadata' and legacy run-start argument(s): {', '.join(provided)}"
@@ -117,7 +117,7 @@ def emit_run_start(
         resolved = metadata
     else:
         required = {k: v for k, v in legacy.items() if k != "num_frames"}
-        missing = [k for k, v in required.items() if v is _UNSET]
+        missing = [k for k, v in required.items() if v is UNSET]
         if missing:
             raise TypeError(f"_emit_run_start() missing required argument(s): {', '.join(missing)}")
         resolved = StreamRunMetadata(
@@ -130,7 +130,7 @@ def emit_run_start(
             is_video=is_video,
             seeds=seeds,
             labels=labels,
-            num_frames=(None if num_frames is _UNSET else num_frames),
+            num_frames=(None if num_frames is UNSET else num_frames),
         )
     emit(
         {
@@ -194,16 +194,16 @@ def spatial_attention_context(
 def build_step_payload(
     event: StreamStepEvent | None = None,
     *,
-    run_id: str = _UNSET,
-    step: int = _UNSET,
-    total_steps: int = _UNSET,
-    stage: str = _UNSET,
-    decoder: str = _UNSET,
-    elapsed_ms: int = _UNSET,
-    step_ms: int = _UNSET,
-    is_video: bool = _UNSET,
-    media: Any = _UNSET,
-    fps: int | None = _UNSET,
+    run_id: str = UNSET,
+    step: int = UNSET,
+    total_steps: int = UNSET,
+    stage: str = UNSET,
+    decoder: str = UNSET,
+    elapsed_ms: int = UNSET,
+    step_ms: int = UNSET,
+    is_video: bool = UNSET,
+    media: Any = UNSET,
+    fps: int | None = UNSET,
 ) -> dict[str, Any]:
     legacy: dict[str, Any] = {
         "run_id": run_id,
@@ -220,7 +220,7 @@ def build_step_payload(
     if event is not None:
         if not isinstance(event, StreamStepEvent):
             raise TypeError(f"event must be a StreamStepEvent instance, got {type(event).__name__}")
-        provided = [k for k, v in legacy.items() if v is not _UNSET]
+        provided = [k for k, v in legacy.items() if v is not UNSET]
         if provided:
             raise TypeError(
                 f"Cannot specify both 'event' and legacy step argument(s): {', '.join(provided)}"
@@ -228,7 +228,7 @@ def build_step_payload(
         resolved = event
     else:
         required = {k: v for k, v in legacy.items() if k != "fps"}
-        missing = [k for k, v in required.items() if v is _UNSET]
+        missing = [k for k, v in required.items() if v is UNSET]
         if missing:
             raise TypeError(f"_build_step_payload() missing required argument(s): {', '.join(missing)}")
         resolved = StreamStepEvent(
@@ -241,7 +241,7 @@ def build_step_payload(
             step_ms=step_ms,
             is_video=is_video,
             media=media,
-            fps=(None if fps is _UNSET else fps),
+            fps=(None if fps is UNSET else fps),
         )
     payload: dict[str, Any] = {
         "type": StreamEventType.STEP,
@@ -269,16 +269,16 @@ def finalize_stream_run(
     req: GenerateRequest,
     result: StreamRunResult | None = None,
     *,
-    is_video: bool = _UNSET,
-    media: Any = _UNSET,
-    total_steps: int = _UNSET,
-    elapsed_ms: int = _UNSET,
-    step_ms: int = _UNSET,
-    seeds: list[int] = _UNSET,
-    labels: list[str] = _UNSET,
-    stage: str = _UNSET,
-    token_maps: list[dict[str, Any]] | None = _UNSET,
-    decoder: str = _UNSET,
+    is_video: bool = UNSET,
+    media: Any = UNSET,
+    total_steps: int = UNSET,
+    elapsed_ms: int = UNSET,
+    step_ms: int = UNSET,
+    seeds: list[int] = UNSET,
+    labels: list[str] = UNSET,
+    stage: str = UNSET,
+    token_maps: list[dict[str, Any]] | None = UNSET,
+    decoder: str = UNSET,
 ) -> None:
     legacy: dict[str, Any] = {
         "is_video": is_video,
@@ -294,8 +294,8 @@ def finalize_stream_run(
     if result is not None:
         if not isinstance(result, StreamRunResult):
             raise TypeError(f"result must be a StreamRunResult instance, got {type(result).__name__}")
-        provided = [k for k, v in legacy.items() if v is not _UNSET]
-        if decoder is not _UNSET:
+        provided = [k for k, v in legacy.items() if v is not UNSET]
+        if decoder is not UNSET:
             provided.append("decoder")
         if provided:
             raise TypeError(
@@ -303,7 +303,7 @@ def finalize_stream_run(
             )
         resolved = result
     else:
-        missing = [k for k, v in legacy.items() if v is _UNSET]
+        missing = [k for k, v in legacy.items() if v is UNSET]
         if missing:
             raise TypeError(f"_finalize_stream_run() missing required argument(s): {', '.join(missing)}")
         resolved = StreamRunResult(
@@ -316,7 +316,7 @@ def finalize_stream_run(
             labels=labels,
             stage=stage,
             token_maps=token_maps,
-            decoder=(PreviewDecoder.VAE if decoder is _UNSET else decoder),
+            decoder=(PreviewDecoder.VAE if decoder is UNSET else decoder),
         )
 
     if resolved.is_video:
