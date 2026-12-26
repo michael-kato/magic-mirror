@@ -1664,3 +1664,290 @@ def test_wan22_video_stream_batches_cold_prompt_pair_in_single_umt5_pass(
     assert torch.allclose(captured["cond_neg"], ref_neg.repeat(2, 1, 1), atol=1e-4)
 
 
+def test_video_tab_defaults_half_step_unchecked_and_emits_batched_cfg(qapp: Any) -> None:
+    from unittest.mock import MagicMock
+
+    from tabs.video_tab import VideoGenTab
+
+    tab = VideoGenTab(MagicMock(), {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    try:
+        assert tab.chk_half_step.isChecked() is False
+        tooltip = tab.chk_half_step.toolTip().lower()
+        assert "batched cfg" in tooltip
+        assert "dequantization" in tooltip
+
+        emitted: list[dict[str, Any]] = []
+        tab.generate_requested.connect(emitted.append)
+        tab.edit_prompt.setText("a cinematic ocean wave crashing at sunset")
+        tab._on_generate_clicked()
+        assert len(emitted) == 1
+        assert emitted[-1]["half_step_cfg"] is False
+
+        tab.chk_half_step.setChecked(True)
+        tab._on_generate_clicked()
+        assert len(emitted) == 2
+        assert emitted[-1]["half_step_cfg"] is True
+    finally:
+        tab.close()
+
+
+def _make_quantized_wan22_facade() -> tuple[Any, int]:
+    torch.manual_seed(91)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1, dtype=torch.float32)
+    quantized_layers = 0
+    for mod in dit.modules():
+        if isinstance(mod, GGUFLinear) and mod.in_features % 32 == 0 and mod.weight is not None:
+            w_np = mod.weight.detach().float().numpy()
+            raw = _pack_q8_0(w_np)
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(mod.out_features, mod.in_features // 32, 34)
+            scales = torch.from_numpy(
+                arr[:, :, :2].copy().view(np.float16).reshape(mod.out_features, mod.in_features // 32)
+            )
+            qdata = torch.from_numpy(arr[:, :, 2:].copy().view(np.int8).reshape(mod.out_features, mod.in_features))
+            mod.set_gguf_weight(qdata, scales, GGML_TYPE_Q8_0, torch.float32)
+            quantized_layers += 1
+    assert quantized_layers > 0
+
+    class _FakeVAE:
+        def decode(self, z: torch.Tensor) -> torch.Tensor:
+            b, _c, t_lat, h_lat, w_lat = z.shape
+            return torch.zeros((b, 3, t_lat, h_lat * 2, w_lat * 2), dtype=torch.float32)
+
+    cond_pos = torch.randn(1, 4, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 4, 64, dtype=torch.float32)
+
+    facade = backend.NativeLocalPipelineFacade.__new__(backend.NativeLocalPipelineFacade)
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.float32
+    facade.is_video_model = True
+    facade.is_wan22_video = True
+    facade.cpu_decode_default = False
+    facade.latent_fmt = Wan22LatentFormat()
+    facade.dit = dit
+    facade.vae = _FakeVAE()
+    facade._cond_cache = {}
+    facade._move_only = lambda _active: None  # type: ignore[method-assign]
+    facade.encode_prompts_cached = lambda prompts: [  # type: ignore[method-assign]
+        cond_neg if p == "blurry" else cond_pos for p in prompts
+    ]
+    return facade, quantized_layers
+
+
+def test_wan22_default_video_run_uses_batched_cfg_and_dequantizes_once_per_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from engine_core.catalog import GenerateRequest
+
+    facade, quantized_layers = _make_quantized_wan22_facade()
+
+    dequant_calls = 0
+    orig_dequant = gguf_loader.dequantize_gguf_tensor
+
+    def _counting_dequant(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return orig_dequant(*args, **kwargs)
+
+    monkeypatch.setattr(gguf_loader, "dequantize_gguf_tensor", _counting_dequant)
+
+    captured_configs: list[Any] = []
+    captured_previews: list[tuple[float, str]] = []
+    orig_sampler = backend.sample_wan22_video_streaming
+
+    def _spy_sampler(*args: Any, **kwargs: Any) -> torch.Tensor:
+        captured_configs.append(kwargs.get("config"))
+        orig_emit_preview = kwargs["emit_video_preview"]
+
+        def _spy_preview(lat_5d: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
+            captured_previews.append((step_num, stage_label))
+            orig_emit_preview(lat_5d, step_num, stage_label, cw, ch)
+
+        kwargs["emit_video_preview"] = _spy_preview
+        return orig_sampler(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "sample_wan22_video_streaming", _spy_sampler)
+
+    steps = 4
+    events: list[dict[str, Any]] = []
+    # Request omitting half_step_cfg should default to False (batched CFG) in _run_wan22_video_stream
+    req_omitted = SimpleNamespace(
+        run_id="wan22_default_omitted",
+        steps=steps,
+        num_frames=5,
+        guidance_scale=5.0,
+        negative_prompt="blurry",
+        preview_decoder="latent_rgb",
+        scheduler="euler",
+    )
+
+    dequant_calls = 0
+    vids, out_steps = backend._run_wan22_video_stream(
+        facade=facade,
+        caps={},
+        req=req_omitted,
+        prompts=["a neon city street in rain"],
+        labels=["clip1"],
+        seeds=[11],
+        width=64,
+        height=64,
+        input_pil=None,
+        cancel_event=threading.Event(),
+        emit=events.append,
+        guard=_disabled_guard(),
+    )
+
+    assert out_steps == steps
+    assert len(vids) == 1
+    assert captured_configs[-1].half_step_cfg is False
+    assert dequant_calls == steps * quantized_layers
+    assert [s for s, st in captured_previews if st == "x0"] == [1, 2, 3]
+    assert all(st != "cfg½" for _s, st in captured_previews)
+    step_events = [ev for ev in events if ev.get("type") == "step"]
+    assert all(ev.get("stage") in {"noise", "x0"} for ev in step_events)
+    assert all(ev.get("stage") != "cfg½" for ev in step_events)
+
+    # VideoTab default GenerateRequest payload (half_step_cfg=False) also dequantizes once per layer per step
+    req_tab_default = GenerateRequest(
+        run_id="wan22_tab_default",
+        prompt="a neon city street in rain",
+        negative_prompt="blurry",
+        steps=steps,
+        num_frames=5,
+        guidance_scale=5.0,
+        is_video=True,
+        preview_decoder="latent_rgb",
+        scheduler="euler",
+        half_step_cfg=False,
+    )
+    dequant_calls = 0
+    backend._run_wan22_video_stream(
+        facade=facade,
+        caps={},
+        req=req_tab_default,
+        prompts=["a neon city street in rain"],
+        labels=["clip1"],
+        seeds=[11],
+        width=64,
+        height=64,
+        input_pil=None,
+        cancel_event=threading.Event(),
+        emit=lambda _ev: None,
+        guard=_disabled_guard(),
+    )
+    assert captured_configs[-1].half_step_cfg is False
+    assert dequant_calls == steps * quantized_layers
+
+
+def test_wan22_explicit_half_step_cfg_emits_half_step_previews_and_matches_batched_cfg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    facade, quantized_layers = _make_quantized_wan22_facade()
+
+    dequant_calls = 0
+    orig_dequant = gguf_loader.dequantize_gguf_tensor
+
+    def _counting_dequant(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return orig_dequant(*args, **kwargs)
+
+    monkeypatch.setattr(gguf_loader, "dequantize_gguf_tensor", _counting_dequant)
+
+    captured_latents: list[torch.Tensor] = []
+    captured_configs: list[Any] = []
+    captured_previews_by_run: list[list[tuple[float, str]]] = []
+    orig_sampler = backend.sample_wan22_video_streaming
+
+    def _spy_sampler(*args: Any, **kwargs: Any) -> torch.Tensor:
+        captured_configs.append(kwargs.get("config"))
+        run_previews: list[tuple[float, str]] = []
+        captured_previews_by_run.append(run_previews)
+        orig_emit_preview = kwargs["emit_video_preview"]
+
+        def _spy_preview(lat_5d: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
+            run_previews.append((step_num, stage_label))
+            orig_emit_preview(lat_5d, step_num, stage_label, cw, ch)
+
+        kwargs["emit_video_preview"] = _spy_preview
+        lat = orig_sampler(*args, **kwargs)
+        captured_latents.append(lat.detach().clone())
+        return lat
+
+    monkeypatch.setattr(backend, "sample_wan22_video_streaming", _spy_sampler)
+
+    steps = 4
+    # 1) Default batched CFG run
+    req_batched = SimpleNamespace(
+        run_id="wan22_batched",
+        steps=steps,
+        num_frames=5,
+        guidance_scale=5.0,
+        negative_prompt="blurry",
+        preview_decoder="latent_rgb",
+        scheduler="euler",
+    )
+    dequant_calls = 0
+    backend._run_wan22_video_stream(
+        facade=facade,
+        caps={},
+        req=req_batched,
+        prompts=["a glowing lantern"],
+        labels=["clip1"],
+        seeds=[17],
+        width=64,
+        height=64,
+        input_pil=None,
+        cancel_event=threading.Event(),
+        emit=lambda _ev: None,
+        guard=_disabled_guard(),
+    )
+    batched_dequant_calls = dequant_calls
+
+    # 2) Explicit half_step_cfg=True run
+    events_half: list[dict[str, Any]] = []
+    req_half = SimpleNamespace(
+        run_id="wan22_half_step",
+        steps=steps,
+        num_frames=5,
+        guidance_scale=5.0,
+        negative_prompt="blurry",
+        preview_decoder="latent_rgb",
+        scheduler="euler",
+        half_step_cfg=True,
+    )
+    dequant_calls = 0
+    backend._run_wan22_video_stream(
+        facade=facade,
+        caps={},
+        req=req_half,
+        prompts=["a glowing lantern"],
+        labels=["clip1"],
+        seeds=[17],
+        width=64,
+        height=64,
+        input_pil=None,
+        cancel_event=threading.Event(),
+        emit=events_half.append,
+        guard=_disabled_guard(),
+    )
+    half_step_dequant_calls = dequant_calls
+
+    assert captured_configs[0].half_step_cfg is False
+    assert captured_configs[1].half_step_cfg is True
+    assert batched_dequant_calls == steps * quantized_layers
+    assert half_step_dequant_calls == (2 * (steps - 1) + 1) * quantized_layers
+
+    half_steps = [step for step, stage in captured_previews_by_run[1] if stage == "cfg½"]
+    full_steps = [step for step, stage in captured_previews_by_run[1] if stage == "x0"]
+    assert half_steps == [0.5, 1.5, 2.5]
+    assert full_steps == [1, 2, 3]
+    assert torch.allclose(captured_latents[0], captured_latents[1], atol=1e-5, rtol=1e-5)
+
+
+

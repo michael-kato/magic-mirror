@@ -2417,7 +2417,7 @@ def _run_wan22_video_stream(
 
     cfg = float(req.guidance_scale)
     batch_size = len(seeds)
-    use_half_step = bool(getattr(req, "half_step_cfg", True))
+    use_half_step = bool(getattr(req, "half_step_cfg", False))
     req_decoder = str(getattr(req, "preview_decoder", "") or "").strip().lower()
     use_tiny_cpu = _resolve_native_cpu_decode(facade, req)
     use_full_vae_preview = (req_decoder == PreviewDecoder.VAE) and not use_tiny_cpu
