@@ -68,11 +68,15 @@ from hosted_backend import (
     run_hosted_stream,
 )
 from native_runtime import (
+    NanoFlowPipelineFacade,
     NativeLocalPipelineFacade,
     StreamDispatchRequest,
     discover_local_models,
+    is_builtin_model_id,
     is_native_supported,
+    load_builtin_model,
     load_native_local_model,
+    run_builtin_stream,
     run_native_stream,
 )
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
@@ -844,6 +848,22 @@ class DiffusionEngine:
                 if self.device == "cuda":
                     torch.cuda.empty_cache()
 
+                if is_builtin_model_id(model_id):
+                    facade, caps = load_builtin_model(model_id, emit=emit)
+                    self.pipe = facade
+                    self.model_id = model_id
+                    self.family = "nanoflow"
+                    self.offload_mode = offload_mode
+                    self.active_offload = "cpu"
+                    self.text_encoder_path = None
+                    self.vae_path = None
+                    self.capabilities = caps
+                    self.default_scheduler_cls = None
+                    self.default_scheduler_config = None
+                    self.loading = False
+                    self.status_message = f"Ready — {facade.short_name} (Offline CPU)"
+                    return self.get_status(query_cuda=False)
+
                 if is_hosted_model_id(model_id):
                     if not allow_online:
                         raise ValueError(
@@ -1526,6 +1546,7 @@ class DiffusionEngine:
         labels: list[str],
         stage: str,
         token_maps: list[dict[str, Any]] | None,
+        decoder: str = "vae",
     ) -> None:
         if is_video:
             self._last_run_videos[req.run_id] = media
@@ -1538,7 +1559,7 @@ class DiffusionEngine:
                 step=total_steps,
                 total_steps=total_steps,
                 stage="final",
-                decoder="vae",
+                decoder=decoder,
                 elapsed_ms=elapsed_ms,
                 step_ms=step_ms,
                 is_video=is_video,
@@ -1640,6 +1661,88 @@ class DiffusionEngine:
         with self._lock:
             self._cancel_event.clear()
             self.generating = True
+
+            if isinstance(self.pipe, NanoFlowPipelineFacade):
+                grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
+                    req,
+                    default_size=int(self.capabilities.get("default_size", 128)),
+                    align=8,
+                    min_dim=64,
+                    max_dim=256,
+                )
+                base_prompt = req.prompt.strip()
+                try:
+                    if not base_prompt:
+                        raise ValueError("Enter a prompt to generate with Built-in NanoFlow CPU.")
+                    if batch_size > 1 and req.variation_mode == "lenses":
+                        lenses = STYLE_LENSES[:batch_size]
+                        prompts = [tpl.format(prompt=base_prompt) for _, tpl in lenses]
+                        labels = [name for name, _ in lenses]
+                    else:
+                        prompts = [base_prompt] * batch_size
+                        labels = [f"Seed {s}" for s in seeds]
+                except Exception as exc:
+                    self._abort_setup_error(emit, req.run_id, exc)
+                    return
+
+                self.status_message = f"{self.pipe.short_name}: generating offline on CPU…"
+                t_start = time.perf_counter()
+                self._emit_run_start(
+                    emit,
+                    req,
+                    display_prompt=base_prompt,
+                    grid=grid,
+                    batch_size=batch_size,
+                    total_steps=steps * batch_size,
+                    width=width,
+                    height=height,
+                    is_video=False,
+                    seeds=seeds,
+                    labels=labels,
+                )
+                try:
+                    final_pils, total_actual = run_builtin_stream(
+                        self.pipe,
+                        self.capabilities,
+                        req,
+                        prompts,
+                        labels,
+                        seeds,
+                        width,
+                        height,
+                        steps,
+                        self._cancel_event,
+                        emit,
+                    )
+                    if self._cancel_event.is_set():
+                        self._emit_cancelled(emit, req.run_id, t_start)
+                        return
+                    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                    step_ms = int(elapsed_ms / max(1, total_actual))
+                    self._finalize_stream_run(
+                        emit,
+                        req,
+                        is_video=False,
+                        media=final_pils,
+                        total_steps=total_actual,
+                        elapsed_ms=elapsed_ms,
+                        step_ms=step_ms,
+                        seeds=seeds,
+                        labels=labels,
+                        stage="nanoflow",
+                        token_maps=None,
+                        decoder="tiny_cpu",
+                    )
+                except InterruptedError:
+                    self._emit_cancelled(emit, req.run_id, t_start)
+                except Exception as exc:
+                    self._handle_stream_exception(emit, req.run_id, exc, t_start)
+                finally:
+                    self._finish_stream_status(
+                        emit,
+                        f"Ready — {self.pipe.short_name} (Offline CPU)",
+                    )
+                return
 
             if isinstance(self.pipe, HostedPipelineFacade):
                 if bool(getattr(req, "is_video", False)):

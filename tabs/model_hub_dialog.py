@@ -99,6 +99,7 @@ class ModelHubDialog(QDialog):
 
     models_changed = Signal(str)        # emitted with newly downloaded path (or "" on manual rescan)
     use_hosted_requested = Signal(str)  # emitted with hosted model ID (e.g. "hosted:pollinations:flux")
+    use_builtin_requested = Signal(str)  # emitted with built-in model ID (e.g. "builtin:nanoflow")
 
     def __init__(
         self,
@@ -151,6 +152,13 @@ class ModelHubDialog(QDialog):
         title_col.addWidget(lbl_title)
         title_col.addWidget(lbl_sub)
 
+        self.btn_try_builtin = QPushButton("⚡ Use Built-in CPU (Offline)")
+        self.btn_try_builtin.setObjectName("PrimaryBtn")
+        self.btn_try_builtin.setToolTip(
+            "Start generating immediately on CPU with Built-in NanoFlow (64–128px, 100% offline, zero downloads)"
+        )
+        self.btn_try_builtin.clicked.connect(self._on_use_builtin_clicked)
+
         self.btn_try_hosted = QPushButton("☁ Use Free Hosted Model")
         self.btn_try_hosted.setObjectName("TealBtn")
         self.btn_try_hosted.setAccessibleName("Use free hosted model")
@@ -158,6 +166,7 @@ class ModelHubDialog(QDialog):
         self.btn_try_hosted.clicked.connect(self._on_use_hosted_clicked)
 
         hl.addLayout(title_col, 1)
+        hl.addWidget(self.btn_try_builtin)
         hl.addWidget(self.btn_try_hosted)
         root.addWidget(hdr)
 
@@ -669,6 +678,10 @@ class ModelHubDialog(QDialog):
     def _on_rescan_clicked(self) -> None:
         self.models_changed.emit("")
         self.lbl_dl_status.setText("Rescanned local model folders.")
+
+    def _on_use_builtin_clicked(self) -> None:
+        self.use_builtin_requested.emit("builtin:nanoflow")
+        self.accept()
 
     def _on_use_hosted_clicked(self) -> None:
         self.use_hosted_requested.emit("hosted:pollinations:flux")

@@ -381,11 +381,14 @@ def test_image_tab_empty_local_fallback_and_local_first_priority(qapp: QApplicat
         # Before discovery completes, banner stays hidden
         assert tab.no_local_banner.isVisible() is False
 
-        # Discovery completes with ZERO local models -> banner appears & Free Hosted is ready!
+        # Discovery completes with ZERO local models -> banner appears & Built-in NanoFlow CPU is default above Hosted!
         tab.set_local_assets({"models": [], "text_encoders": [], "vaes": []})
         qapp.processEvents()
         assert tab.no_local_banner.isVisible() is True
-        assert tab.selected_model_id() == "hosted:pollinations:flux"
+        assert tab.selected_model_id() == "builtin:nanoflow"
+        assert tab.allow_online_download() is False
+        # Free Hosted remains selectable right below Built-in NanoFlow
+        assert tab.select_model_by_id("hosted:pollinations:flux") is True
         assert tab.allow_online_download() is True
 
         # Dismiss button hides banner

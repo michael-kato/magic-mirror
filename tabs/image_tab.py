@@ -36,6 +36,12 @@ from PySide6.QtWidgets import (
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import HOSTED_MODEL_PRESETS, get_hosted_preset, is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
+from native_runtime.nano_flow import (
+    BUILTIN_MODEL_PRESETS,
+    NANOFLOW_MODEL_ID,
+    get_builtin_preset,
+    is_builtin_model_id,
+)
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -409,18 +415,25 @@ class ImageGenTab(BaseWorkspaceTab):
         nl_lay.setSpacing(8)
 
         lbl_nl = QLabel(
-            "☁ No local models found in ~/models — generate right away with a Free Hosted model "
-            "(no sign-up), or download free local models from Hugging Face, ModelScope, Civitai & more."
+            "⚡ No local models found in ~/models — generate offline right away with Built-in · NanoFlow CPU "
+            "(64–128px, Offline), use a Free Hosted model (no sign-up), or download local weights."
         )
         lbl_nl.setObjectName("CardSub")
         lbl_nl.setWordWrap(True)
+
+        self.btn_banner_use_builtin = QPushButton("⚡ Use Built-in CPU (Offline)")
+        self.btn_banner_use_builtin.setObjectName("PrimaryBtn")
+        self.btn_banner_use_builtin.setToolTip(
+            "Generate 64–128px images locally on CPU with Built-in NanoFlow (100% offline, zero downloads)"
+        )
+        self.btn_banner_use_builtin.clicked.connect(self._on_use_builtin_cpu_clicked)
 
         self.btn_banner_use_hosted = QPushButton("☁ Use Free Hosted")
         self.btn_banner_use_hosted.setObjectName("TealBtn")
         self.btn_banner_use_hosted.clicked.connect(self._on_use_default_hosted_clicked)
 
         self.btn_banner_get_models = QPushButton("⬇ Get Models & Links…")
-        self.btn_banner_get_models.setObjectName("PrimaryBtn")
+        self.btn_banner_get_models.setObjectName("GhostBtn")
         self.btn_banner_get_models.clicked.connect(self.get_models_requested.emit)
 
         self.btn_banner_dismiss = QPushButton("✕")
@@ -429,6 +442,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_banner_dismiss.clicked.connect(self._on_dismiss_no_local_banner)
 
         nl_lay.addWidget(lbl_nl, 1)
+        nl_lay.addWidget(self.btn_banner_use_builtin)
         nl_lay.addWidget(self.btn_banner_use_hosted)
         nl_lay.addWidget(self.btn_banner_get_models)
         nl_lay.addWidget(self.btn_banner_dismiss)
@@ -805,7 +819,11 @@ class ImageGenTab(BaseWorkspaceTab):
         prev_vae = self.combo_vae.currentData()
         self._local_assets = local_assets
         self._assets_loaded = True
-        if not was_loaded and is_hosted_model_id(prev_mid) and (local_assets.get("models") or []):
+        if (
+            not was_loaded
+            and (is_hosted_model_id(prev_mid) or is_builtin_model_id(prev_mid))
+            and (local_assets.get("models") or [])
+        ):
             prev_mid = ""
 
         self.combo_te.blockSignals(True)
@@ -846,8 +864,16 @@ class ImageGenTab(BaseWorkspaceTab):
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
 
+        # Built-in offline CPU presets (listed below local models and above hosted presets)
+        if self._assets_loaded or self.chk_online_presets.isChecked():
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for bpreset in BUILTIN_MODEL_PRESETS:
+                self._preset_by_id[bpreset["id"]] = bpreset
+                self.combo_model.addItem(bpreset["name"], bpreset["id"])
+
         # Free no-sign-up hosted models (added once local discovery finishes so startup stays empty until ready,
-        # and listed below local models so local models always remain the default when present)
+        # and listed below local models and built-in CPU presets)
         if self._assets_loaded or self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
@@ -890,12 +916,22 @@ class ImageGenTab(BaseWorkspaceTab):
         self._no_local_banner_dismissed = True
         self.no_local_banner.setVisible(False)
 
+    def _on_use_builtin_cpu_clicked(self) -> None:
+        if self.select_model_by_id(NANOFLOW_MODEL_ID):
+            self._on_load_clicked()
+
     def _on_use_default_hosted_clicked(self) -> None:
         if self.select_model_by_id("hosted:pollinations:flux"):
             self._on_load_clicked()
 
     def select_model_by_id(self, model_id: str) -> bool:
         idx = self.combo_model.findData(model_id)
+        if idx < 0 and is_builtin_model_id(model_id):
+            preset = get_builtin_preset(model_id)
+            if preset is not None:
+                self._preset_by_id[preset["id"]] = preset
+                self.combo_model.addItem(preset["name"], preset["id"])
+                idx = self.combo_model.findData(model_id)
         if idx >= 0:
             self.combo_model.setCurrentIndex(idx)
             return True

@@ -478,7 +478,7 @@ def test_magic_mirror_window_async_startup_and_manual_browse_preservation(
         assert win.image_tab.combo_model.count() >= 100
         assert win.image_tab.combo_te.count() == 21  # Auto + 20 encoders
         assert win.image_tab.combo_vae.count() == 21  # Auto + 20 VAEs
-        assert win.video_tab.combo_model.count() == 100
+        assert win.video_tab.combo_model.count() >= 100
         assert win.video_tab.combo_te.count() == 21
         assert win.video_tab.combo_vae.count() == 21
         assert win.comic_tab.combo_model.count() > 0

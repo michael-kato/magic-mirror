@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
+from native_runtime.nano_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -548,6 +549,25 @@ class VideoGenTab(BaseWorkspaceTab):
         "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) — "
         "select one above or download one via '⬇ Get Models'."
     )
+    _FRAMES_TOOLTIP_ENABLED = "Number of video frames to synthesize"
+    _FRAMES_TOOLTIP_DISABLED = "Built-in NanoFlow CPU renders a single 1-frame preview (multi-frame video is not supported)"
+    _FPS_TOOLTIP_ENABLED = "Playback frame rate (FPS)"
+    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame CPU presets"
+    _I2V_TOOLTIP_DISABLED = "The active model does not support start-frame image conditioning (I2V)"
+
+    def _set_video_capabilities(self, *, is_video: bool, supports_image: bool) -> None:
+        self.spin_frames.setEnabled(is_video)
+        self.spin_frames.setToolTip(self._FRAMES_TOOLTIP_ENABLED if is_video else self._FRAMES_TOOLTIP_DISABLED)
+        if not is_video:
+            self.spin_frames.blockSignals(True)
+            self.spin_frames.setValue(1)
+            self.spin_frames.blockSignals(False)
+        self.spin_fps.setEnabled(is_video)
+        self.spin_fps.setToolTip(self._FPS_TOOLTIP_ENABLED if is_video else self._FPS_TOOLTIP_DISABLED)
+        self.btn_pick_i2v.setEnabled(supports_image)
+        self.btn_pick_i2v.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
+        self.btn_grab_img.setEnabled(supports_image)
+        self.btn_grab_img.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
 
     def _sync_hosted_capability_state(self) -> None:
         mid = self.selected_model_id()
@@ -580,9 +600,11 @@ class VideoGenTab(BaseWorkspaceTab):
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved = self._settings_store.get_model_settings(mid) if mid else {}
+        caps = status.get("capabilities") or {}
+        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(mid)
 
         target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
-        target_res = (128, 192) if is_cpu_default else (832, 480)
+        target_res = ((128, 128) if is_builtin else (128, 192)) if is_cpu_default else (832, 480)
         target_frames = 1 if is_cpu_default else 25
         target_steps = 6 if is_cpu_default else 24
 
@@ -612,7 +634,12 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_steps.blockSignals(False)
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Sync hosted capability gating and auto-select Tiny CPU or GPU video defaults."""
+        """Gate unsupported video controls, hosted capability state, and Tiny CPU or GPU defaults."""
+        caps = status.get("capabilities") or {}
+        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
+        is_video = bool(caps.get("is_video", True)) and not is_builtin
+        supports_image = bool(caps.get("supports_image", True)) and not is_builtin
+        self._set_video_capabilities(is_video=is_video, supports_image=supports_image)
         self._is_hosted = is_hosted_status(status)
         self._sync_hosted_capability_state()
         self._apply_device_defaults(status, force_gpu_restore=False)
@@ -622,11 +649,14 @@ class VideoGenTab(BaseWorkspaceTab):
         self._apply_device_defaults(status, force_gpu_restore=True)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        was_loaded = self._assets_loaded
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
         self._local_assets = local_assets
         self._assets_loaded = True
+        if not was_loaded and is_builtin_model_id(prev_mid) and (local_assets.get("models") or []):
+            prev_mid = ""
 
         self.combo_te.blockSignals(True)
         self.combo_te.clear()
@@ -666,6 +696,12 @@ class VideoGenTab(BaseWorkspaceTab):
             prefix = "" if (is_video_model_meta(m) or m["id"] in self._manual_models) else "[Other] "
             self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
             self._preset_by_id[m["id"]] = m
+        if self._assets_loaded or self.chk_online_presets.isChecked():
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for bpreset in BUILTIN_MODEL_PRESETS:
+                self._preset_by_id[bpreset["id"]] = bpreset
+                self.combo_model.addItem(bpreset["name"], bpreset["id"])
         if self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
