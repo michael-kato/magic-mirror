@@ -14,8 +14,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QListWidgetItem
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QFocusEvent, QHideEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QListWidgetItem, QToolTip
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -378,3 +379,250 @@ def test_sync_sculpt_state_updates_dampen_checkbox_and_action_buttons(qapp: QApp
     assert tab.btn_fade_head.isHidden() is False
     assert tab.btn_restore_head.isEnabled() is False
     assert tab.btn_restore_head.isHidden() is True
+
+
+def _make_mouse_event(
+    ev_type: QEvent.Type,
+    pos: QPointF,
+    button: Qt.MouseButton,
+    buttons: Qt.MouseButton,
+) -> QMouseEvent:
+    return QMouseEvent(ev_type, pos, pos, button, buttons, Qt.KeyboardModifier.NoModifier)
+
+
+def test_heatmap_drag_batches_left_and_right_strokes_on_release(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _make_dummy_engine()
+    tab = ModelViewerTab(engine)
+    tab.set_xray_2d_result(_make_xray_result())
+    hm = tab.xray_heatmap
+    hm.resize(400, 220)
+    hm.set_brush_scale(0.25)
+
+    tooltips: list[str] = []
+    monkeypatch.setattr(QToolTip, "showText", lambda _pt, text, _w=None: tooltips.append(text))
+
+    batch_calls: list[list[tuple[int, int, float]]] = []
+    shrink_calls: list[tuple] = []
+    restore_calls: list[tuple] = []
+    tab.sculpt_heads_requested.connect(batch_calls.append)
+    tab.shrink_head_requested.connect(lambda *a: shrink_calls.append(a))
+    tab.restore_head_requested.connect(lambda *a: restore_calls.append(a))
+
+    c00 = hm._cell_rect(0, 0).center()
+    c01 = hm._cell_rect(0, 1).center()
+    c10 = hm._cell_rect(1, 0).center()
+
+    # Left-press on (0, 0): buffers locally, does not emit yet
+    hm.mousePressEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonPress, c00, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    )
+    assert hm._pending_stroke == {(0, 0): pytest.approx(0.25)}
+    assert hm._effective_scale(0, 0) == pytest.approx(0.25)
+    assert batch_calls == []
+    assert shrink_calls == []
+
+    # Drag across (0, 1) and (1, 0): previews locally and updates tooltip, still no emit
+    hm.mouseMoveEvent(
+        _make_mouse_event(QEvent.Type.MouseMove, c01, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+    )
+    hm.mouseMoveEvent(
+        _make_mouse_event(QEvent.Type.MouseMove, c10, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+    )
+    assert hm._pending_stroke == {
+        (0, 0): pytest.approx(0.25),
+        (0, 1): pytest.approx(0.25),
+        (1, 0): pytest.approx(0.25),
+    }
+    assert tooltips and "Region Scale: <b>0.25</b>" in tooltips[-1]
+    assert not hm.grab().isNull()
+    assert batch_calls == []
+
+    # Release commits the entire batch once and clears local stroke state
+    hm.mouseReleaseEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonRelease, c10, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    )
+    assert len(batch_calls) == 1
+    assert dict(((li, hi), sc) for li, hi, sc in batch_calls[0]) == {
+        (0, 0): pytest.approx(0.25),
+        (0, 1): pytest.approx(0.25),
+        (1, 0): pytest.approx(0.25),
+    }
+    assert hm._drag_button is None
+    assert hm._last_painted_cell is None
+    assert hm._pending_stroke == {}
+    assert shrink_calls == []
+    assert restore_calls == []
+
+    # Right-drag restores multiple heads in a single batch on release
+    hm.head_scales = {(0, 0): 0.25, (0, 1): 0.25, (1, 0): 0.25}
+    hm.mousePressEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonPress, c00, Qt.MouseButton.RightButton, Qt.MouseButton.RightButton)
+    )
+    hm.mouseMoveEvent(
+        _make_mouse_event(QEvent.Type.MouseMove, c10, Qt.MouseButton.NoButton, Qt.MouseButton.RightButton)
+    )
+    assert hm._effective_scale(0, 0) == pytest.approx(1.0)
+    assert hm._effective_scale(1, 0) == pytest.approx(1.0)
+    assert len(batch_calls) == 1
+
+    hm.mouseReleaseEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonRelease, c10, Qt.MouseButton.RightButton, Qt.MouseButton.NoButton)
+    )
+    assert len(batch_calls) == 2
+    assert dict(((li, hi), sc) for li, hi, sc in batch_calls[1]) == {
+        (0, 0): pytest.approx(1.0),
+        (1, 0): pytest.approx(1.0),
+    }
+
+    # Press + release on empty margin must not emit an empty batch
+    margin_pt = QPointF(5.0, 5.0)
+    hm.mousePressEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonPress, margin_pt, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    )
+    hm.mouseReleaseEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonRelease, margin_pt, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    )
+    assert len(batch_calls) == 2
+
+
+def test_heatmap_resets_sticky_drag_state_and_prevents_hover_sculpting(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _make_dummy_engine()
+    tab = ModelViewerTab(engine)
+    tab.set_xray_2d_result(_make_xray_result())
+    hm = tab.xray_heatmap
+    hm.resize(400, 220)
+    hm.set_brush_scale(0.20)
+
+    batch_calls: list[list[tuple[int, int, float]]] = []
+    tab.sculpt_heads_requested.connect(batch_calls.append)
+
+    c00 = hm._cell_rect(0, 0).center()
+    c01 = hm._cell_rect(0, 1).center()
+    c11 = hm._cell_rect(1, 1).center()
+
+    # 1) Disabling via on_busy_changed(True) mid-drag clears _drag_button and discards preview
+    hm.mousePressEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonPress, c00, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    )
+    assert hm._drag_button == Qt.MouseButton.LeftButton
+    assert (0, 0) in hm._pending_stroke
+
+    tab.on_busy_changed(True)
+    assert hm._drag_button is None
+    assert hm._pending_stroke == {}
+
+    # Re-enabling and hovering with no button held must never sculpt
+    tab.on_busy_changed(False)
+    hm.mouseMoveEvent(
+        _make_mouse_event(QEvent.Type.MouseMove, c01, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+    )
+    hm.mouseMoveEvent(
+        _make_mouse_event(QEvent.Type.MouseMove, c11, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+    )
+    assert hm._pending_stroke == {}
+    assert batch_calls == []
+
+    # 2) focusOutEvent clears drag state and prevents hover sculpting
+    hm.mousePressEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonPress, c00, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    )
+    hm.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+    assert hm._drag_button is None
+    assert hm._pending_stroke == {}
+    hm.mouseMoveEvent(
+        _make_mouse_event(QEvent.Type.MouseMove, c01, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+    )
+    assert hm._pending_stroke == {}
+
+    # 3) hideEvent clears drag state
+    hm.mousePressEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonPress, c00, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    )
+    hm.hideEvent(QHideEvent())
+    assert hm._drag_button is None
+    assert hm._pending_stroke == {}
+
+    # 4) leaveEvent preserves stroke while button is held, clears it when released outside
+    hm.mousePressEvent(
+        _make_mouse_event(QEvent.Type.MouseButtonPress, c00, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    )
+    monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.MouseButton.LeftButton))
+    hm.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert hm._drag_button == Qt.MouseButton.LeftButton
+    assert (0, 0) in hm._pending_stroke
+
+    monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.MouseButton.NoButton))
+    hm.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert hm._drag_button is None
+    assert hm._pending_stroke == {}
+
+    # 5) mouseMoveEvent guard clears stale _drag_button if button is no longer in event.buttons()
+    hm._drag_button = Qt.MouseButton.LeftButton
+    hm.mouseMoveEvent(
+        _make_mouse_event(QEvent.Type.MouseMove, c11, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+    )
+    assert hm._drag_button is None
+    assert hm._pending_stroke == {}
+    assert batch_calls == []
+
+
+def test_window_sculpt_heads_batch_applies_once_and_guards_busy(qapp: QApplication) -> None:
+    win = magic_mirror.MagicMirrorWindow()
+    try:
+        win.engine.pipe = SimpleNamespace(is_hosted=False)
+        win.viewer_tab.set_xray_2d_result(_make_xray_result())
+        hm = win.viewer_tab.xray_heatmap
+        hm.resize(400, 220)
+        hm.set_brush_scale(0.30)
+
+        attach_mock = MagicMock()
+        sync_spy = MagicMock(wraps=win._sync_sculpt_across_tabs)
+        win._start_attach_sculptor = attach_mock  # type: ignore[method-assign]
+        win._sync_sculpt_across_tabs = sync_spy  # type: ignore[method-assign]
+
+        # Busy guard on both ModelViewerTab and MagicMirrorWindow
+        win._busy = True
+        win.viewer_tab.on_busy_changed(True)
+        win.viewer_tab._on_heatmap_cells_sculpted([(0, 0, 0.30)])
+        win._on_sculpt_heads_batch([(0, 0, 0.30), (0, 1, 0.30)])
+        assert win.engine.sculptor.head_scales == {}
+        attach_mock.assert_not_called()
+        sync_spy.assert_not_called()
+
+        # Idle multi-cell drag commits all heads with one sync and one sculptor attach
+        win._busy = False
+        win.viewer_tab.on_busy_changed(False)
+        c00 = hm._cell_rect(0, 0).center()
+        c01 = hm._cell_rect(0, 1).center()
+        c10 = hm._cell_rect(1, 0).center()
+
+        hm.mousePressEvent(
+            _make_mouse_event(QEvent.Type.MouseButtonPress, c00, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        )
+        hm.mouseMoveEvent(
+            _make_mouse_event(QEvent.Type.MouseMove, c01, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        )
+        hm.mouseMoveEvent(
+            _make_mouse_event(QEvent.Type.MouseMove, c10, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        )
+        attach_mock.assert_not_called()
+        sync_spy.assert_not_called()
+
+        hm.mouseReleaseEvent(
+            _make_mouse_event(QEvent.Type.MouseButtonRelease, c10, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+        )
+        assert win.engine.sculptor.head_scales == {
+            (0, 0): pytest.approx(0.30),
+            (0, 1): pytest.approx(0.30),
+            (1, 0): pytest.approx(0.30),
+        }
+        assert sync_spy.call_count == 1
+        assert attach_mock.call_count == 1
+    finally:
+        win.close()
