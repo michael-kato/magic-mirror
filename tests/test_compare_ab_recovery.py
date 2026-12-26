@@ -102,7 +102,18 @@ def _make_mock_engine(pipe: Any = None) -> MagicMock:
     eng.pipe = pipe if pipe is not None else object()
     eng.model_id = "sdxl-turbo-fp16.safetensors"
     eng.device = "cpu"
-    eng.list_local_assets.return_value = {"models": [], "text_encoders": [], "vaes": []}
+    eng.list_local_assets.return_value = {
+        "models": [
+            {
+                "id": eng.model_id,
+                "name": "SDXL Turbo",
+                "family": "sdxl",
+                "modality": "image",
+            }
+        ],
+        "text_encoders": [],
+        "vaes": [],
+    }
     eng.get_status.return_value = {
         "model_id": eng.model_id,
         "family": "sdxl",

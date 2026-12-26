@@ -149,6 +149,28 @@ class ComicTab(BaseWorkspaceTab):
     compare_panel_requested = Signal(str)                  # panel prompt for A/B compare
     toast_requested = Signal(str)
 
+    _ALL_RESOLUTIONS: tuple[tuple[int, int], ...] = (
+        (64, 64),
+        (96, 96),
+        (128, 128),
+        (192, 192),
+        (256, 256),
+        (512, 512),
+        (640, 640),
+        (640, 448),
+        (448, 640),
+        (768, 512),
+        (512, 768),
+    )
+    _STYLE_TOOLTIP_ENABLED = (
+        "Crisp Comic: razor-sharp backgrounds + tight face/style match (best for 4-panel pages & turnarounds).\n"
+        "Free Pose: zero spatial bias (best for extreme angles & cross-page locked reference images)."
+    )
+    _CONSISTENCY_TOOLTIP_DISABLED = (
+        "Cross-panel character consistency, style mode, and reference locking require a local Cosmos Image model — "
+        "Built-in NanoFlow CPU renders each panel independently."
+    )
+
     def __init__(
         self,
         engine: Any,
@@ -169,6 +191,10 @@ class ComicTab(BaseWorkspaceTab):
         self._busy = False
         self._cpu_decode_default: bool = False
         self._is_hosted = False
+        self._is_builtin = False
+        self._supports_consistency = True
+        self._min_size: int | None = None
+        self._max_size: int | None = None
         self._panel_edits: list[QLineEdit] = []
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
@@ -249,10 +275,7 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_style.setAccessibleName("Consistency mode")
         self.combo_style.addItem("Crisp Comic (Shared KV)", "concat_rope")
         self.combo_style.addItem("Free Pose (Position-Free)", "blend")
-        self.combo_style.setToolTip(
-            "Crisp Comic: razor-sharp backgrounds + tight face/style match (best for 4-panel pages & turnarounds).\n"
-            "Free Pose: zero spatial bias (best for extreme angles & cross-page locked reference images)."
-        )
+        self.combo_style.setToolTip(self._STYLE_TOOLTIP_ENABLED)
         self.combo_style.setFixedWidth(182)
         lbl_mode.setBuddy(self.combo_style)
 
@@ -284,19 +307,7 @@ class ComicTab(BaseWorkspaceTab):
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Panel resolution")
-        for w, h in (
-            (64, 64),
-            (96, 96),
-            (128, 128),
-            (192, 192),
-            (256, 256),
-            (512, 512),
-            (640, 640),
-            (640, 448),
-            (448, 640),
-            (768, 512),
-            (512, 768),
-        ):
+        for w, h in self._ALL_RESOLUTIONS:
             self.combo_res.addItem(f"{w}×{h}", (w, h))
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (512, 512):
@@ -542,14 +553,76 @@ class ComicTab(BaseWorkspaceTab):
             if idx_cnt >= 0 and self.combo_count.currentIndex() != idx_cnt:
                 self.combo_count.setCurrentIndex(idx_cnt)
 
+    def _sync_consistency_controls(self) -> None:
+        can_cons = (not self._busy) and self._supports_consistency
+        self.combo_style.setEnabled(can_cons)
+        self.combo_style.setToolTip(
+            self._STYLE_TOOLTIP_ENABLED if self._supports_consistency else self._CONSISTENCY_TOOLTIP_DISABLED
+        )
+        self.slider_cons.setEnabled(can_cons)
+        self.slider_cons.setToolTip("" if self._supports_consistency else self._CONSISTENCY_TOOLTIP_DISABLED)
+        self.btn_pick_ref.setEnabled(can_cons)
+        self.btn_pick_ref.setToolTip("" if self._supports_consistency else self._CONSISTENCY_TOOLTIP_DISABLED)
+        self.btn_clear_ref.setEnabled(can_cons)
+        self.btn_clear_ref.setToolTip("" if self._supports_consistency else self._CONSISTENCY_TOOLTIP_DISABLED)
+        self.btn_lock_sel.setEnabled(self._supports_consistency and bool(self._final_pils))
+        self.btn_lock_sel.setToolTip("" if self._supports_consistency else self._CONSISTENCY_TOOLTIP_DISABLED)
+
+    def _apply_size_bounds(self, min_size: int | None, max_size: int | None) -> None:
+        self._min_size = int(min_size) if min_size is not None else None
+        self._max_size = int(max_size) if max_size is not None else None
+        allowed = [
+            (w, h)
+            for (w, h) in self._ALL_RESOLUTIONS
+            if (self._min_size is None or (w >= self._min_size and h >= self._min_size))
+            and (self._max_size is None or (w <= self._max_size and h <= self._max_size))
+        ] or list(self._ALL_RESOLUTIONS)
+
+        cur_data = self.combo_res.currentData()
+        cur_w, cur_h = (int(cur_data[0]), int(cur_data[1])) if isinstance(cur_data, tuple) and len(cur_data) == 2 else (512, 512)
+
+        self.combo_res.blockSignals(True)
+        self.combo_res.clear()
+        for w, h in allowed:
+            self.combo_res.addItem(f"{w}×{h}", (w, h))
+        if (cur_w, cur_h) in allowed:
+            target_idx = allowed.index((cur_w, cur_h))
+        else:
+            target_idx = min(range(len(allowed)), key=lambda i: abs(allowed[i][0] - cur_w) + abs(allowed[i][1] - cur_h))
+        self.combo_res.setCurrentIndex(target_idx)
+        self.combo_res.blockSignals(False)
+
+        if self._min_size is not None or self._max_size is not None:
+            lo = self._min_size if self._min_size is not None else min(min(w, h) for w, h in allowed)
+            hi = self._max_size if self._max_size is not None else max(max(w, h) for w, h in allowed)
+            self.combo_res.setToolTip(
+                f"Panel resolution is limited to {lo}–{hi}px for Built-in NanoFlow CPU — load a local Cosmos Image model for higher resolutions."
+            )
+        else:
+            self.combo_res.setToolTip("")
+
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Sync hosted capability gating and auto-select Tiny CPU or GPU comic defaults."""
-        self._is_hosted = is_hosted_status(status)
+        """Sync hosted/builtin capability gating and auto-select Tiny CPU or GPU comic defaults."""
+        caps = status.get("capabilities") or {}
+        is_hosted = is_hosted_status(status)
+        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
+        self._is_hosted = is_hosted
+        self._is_builtin = is_builtin
+        self._supports_consistency = bool(caps.get("supports_consistency", not (is_hosted or is_builtin)))
+        min_size = caps.get("min_size", 64 if is_builtin else None)
+        max_size = caps.get("max_size", 256 if is_builtin else None)
+        self._apply_size_bounds(min_size, max_size)
+        self._sync_consistency_controls()
         self._sync_hosted_capability_state()
         if self._is_hosted and not self.selected_model_id():
             self.lbl_status.setText(
                 "Free Hosted model active — Comic & Sheet requires a local Cosmos Image model. "
                 "Download one via '⬇ Get Models'."
+            )
+        elif self._is_builtin:
+            self.lbl_status.setText(
+                "Built-in NanoFlow CPU active (offline, up to 256×256) — "
+                "panels render independently without Cosmos character consistency."
             )
         elif not self._is_hosted:
             self.lbl_status.setText("Load any native Cosmos Image checkpoint and click Generate Panels.")
@@ -711,11 +784,12 @@ class ComicTab(BaseWorkspaceTab):
             if i < len(self._panel_edits):
                 self._panel_edits[i].setText(str(txt))
         st = str(cfg.get("style", "concat_rope"))
-        for i in range(self.combo_style.count()):
-            if self.combo_style.itemData(i) == st:
-                self.combo_style.setCurrentIndex(i)
-                break
-        if "consistency" in cfg:
+        if self.combo_style.isEnabled():
+            for i in range(self.combo_style.count()):
+                if self.combo_style.itemData(i) == st:
+                    self.combo_style.setCurrentIndex(i)
+                    break
+        if "consistency" in cfg and self.slider_cons.isEnabled():
             self.slider_cons.setValue(int(round(float(cfg["consistency"]) * 100)))
         if not silent:
             self.toast_requested.emit(f"Loaded preset: {name}")
@@ -726,7 +800,7 @@ class ComicTab(BaseWorkspaceTab):
 
     def set_reference_image(self, pil_img: Image.Image, label: str = "Locked character") -> None:
         get_shared_ui_task_runner().invalidate(self, "pick_ref")
-        self.btn_pick_ref.setEnabled(True)
+        self._sync_consistency_controls()
         self._ref_pil = pil_img.copy().convert("RGB")
         pix = pil_to_qpixmap(self._ref_pil).scaled(
             38, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -755,7 +829,7 @@ class ComicTab(BaseWorkspaceTab):
             open_fn=safe_open_image,
             on_success=lambda img, name=file_name: self.set_reference_image(img, name),
             on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_ref),
-            on_finally=lambda: self.btn_pick_ref.setEnabled(True),
+            on_finally=self._sync_consistency_controls,
         )
 
     def _on_lock_selected_panel(self) -> None:
@@ -765,7 +839,7 @@ class ComicTab(BaseWorkspaceTab):
 
     def _on_clear_ref(self) -> None:
         get_shared_ui_task_runner().invalidate(self, "pick_ref")
-        self.btn_pick_ref.setEnabled(True)
+        self._sync_consistency_controls()
         self._ref_pil = None
         self.lbl_ref_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
         self.lbl_ref_thumb.setText("AUTO")
@@ -860,10 +934,9 @@ class ComicTab(BaseWorkspaceTab):
             self.combo_count,
             self.combo_model,
             self.combo_res,
-            self.btn_pick_ref,
-            self.btn_clear_ref,
         ):
             ctrl.setEnabled(not busy)
+        self._sync_consistency_controls()
         self._sync_hosted_capability_state()
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
@@ -890,12 +963,18 @@ class ComicTab(BaseWorkspaceTab):
             if not is_live and imgs:
                 self._final_pils = list(imgs)
                 self.btn_save_page.setEnabled(True)
-                self.btn_lock_sel.setEnabled(True)
+                self._sync_consistency_controls()
                 self.btn_to_vid.setEnabled(True)
                 dec_note = f" ({dec})" if dec else ""
-                self.lbl_status.setText(
-                    f"Done{dec_note} — {len(imgs)} consistent panels ready! Click any panel to lock as Ref or animate in Video I2V."
-                )
+                if self._is_builtin or not self._supports_consistency:
+                    self.lbl_status.setText(
+                        f"Done{dec_note} — {len(imgs)} NanoFlow CPU panels ready (independent offline renders). "
+                        "Save the comic page PNG or load a local Cosmos Image model for cross-panel consistency."
+                    )
+                else:
+                    self.lbl_status.setText(
+                        f"Done{dec_note} — {len(imgs)} consistent panels ready! Click any panel to lock as Ref or animate in Video I2V."
+                    )
 
     def _on_tile_clicked(self, idx: int) -> None:
         self._selected_panel = idx

@@ -1108,7 +1108,18 @@ class MagicMirrorWindow(QMainWindow):
             info = map_exception_to_recovery(
                 "A/B Compare requires a local model with Negative Sculpt support and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to compare sculpted edits.",
-                operation="compare_ab",
+                operation=RecoveryOperation.COMPARE_AB,
+            )
+            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
+            return
+        is_builtin = is_builtin_model_id(req_mid) or (
+            not req_mid and MirrorWorker._is_builtin_pipe(getattr(self.engine, "pipe", None))
+        )
+        if is_builtin:
+            info = map_exception_to_recovery(
+                "A/B Compare requires a local model with Negative Sculpt support and is not available for "
+                "Built-in NanoFlow CPU. Download a free local model via '⬇ Get Models' to compare sculpted edits.",
+                operation=RecoveryOperation.COMPARE_AB,
             )
             self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
             return

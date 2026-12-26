@@ -15,6 +15,7 @@ from engine import DiffusionEngine, GenerateRequest
 from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_model_id
 from logging_utils import record_diagnostic
+from native_runtime.nano_flow import is_builtin_model_id
 from model_atlas import (
     EmbeddingAtlas,
     SnippetResolver,
@@ -141,6 +142,11 @@ class MirrorWorker(QObject):
                     "A/B Compare requires a local model with Negative Sculpt support and cannot run on a remote hosted model. "
                     "Download a free local model via '⬇ Get Models' to compare sculpted edits."
                 )
+            if is_builtin_model_id(req_mid) or (not req_mid and self._is_builtin_pipe(pipe)):
+                raise RuntimeError(
+                    "A/B Compare requires a local model with Negative Sculpt support and is not available for "
+                    "Built-in NanoFlow CPU. Download a free local model via '⬇ Get Models' to compare sculpted edits."
+                )
             base_id = uuid.uuid4().hex[:8]
             seed = int(kw.get("seed", -1))
             if seed < 0:
@@ -200,6 +206,10 @@ class MirrorWorker(QObject):
     @staticmethod
     def _is_hosted_pipe(pipe: Any) -> bool:
         return isinstance(pipe, HostedPipelineFacade) or getattr(pipe, "is_hosted", False) is True
+
+    @staticmethod
+    def _is_builtin_pipe(pipe: Any) -> bool:
+        return getattr(pipe, "is_builtin", False) is True
 
     def _require_local_pipe(self, feature: str) -> Any:
         from forensics_contract import adapt_pipeline, require_capability

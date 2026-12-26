@@ -81,6 +81,11 @@ def test_builtin_catalog_and_offline_load_model(monkeypatch: pytest.MonkeyPatch)
     assert caps["supports_mask"] is False
     assert caps["supports_image"] is False
     assert caps["is_video"] is False
+    assert caps["supports_sculpt"] is False
+    assert caps["supports_consistency"] is False
+    assert caps["supports_video_export"] is False
+    assert caps["min_size"] == 64
+    assert caps["max_size"] == 256
 
 
 @pytest.mark.parametrize("size", [64, 128])
@@ -419,3 +424,285 @@ def test_banner_and_model_hub_builtin_shortcuts_and_window_status_pill(
                 win._worker._require_local_pipe("3D Model Viewer")
         finally:
             win.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Explicit NanoFlow Capability Gating, Safe Export, Resolution Caps, Compare A/B
+# ---------------------------------------------------------------------------
+
+
+def test_video_tab_nanoflow_export_gating_motion_presets_and_restore(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    eng = DiffusionEngine()
+    st = eng.load_model(NANOFLOW_MODEL_ID, allow_online=False)
+    empty_assets: dict[str, Any] = {"models": [], "text_encoders": [], "vaes": []}
+
+    vid_tab = VideoGenTab(eng, empty_assets, {}, lambda: None)
+    try:
+        vid_tab.set_local_assets(empty_assets)
+        vid_tab.on_model_loaded(st)
+
+        # Export buttons disabled before generation with explanatory tooltip
+        assert vid_tab.btn_mp4.isEnabled() is False
+        assert vid_tab.btn_gif.isEnabled() is False
+        assert "local video model" in vid_tab.btn_mp4.toolTip().lower()
+        assert "local video model" in vid_tab.btn_gif.toolTip().lower()
+
+        # Resolution choices capped to 64..256px
+        res_choices = [vid_tab.combo_res.itemData(i) for i in range(vid_tab.combo_res.count())]
+        assert res_choices
+        assert all(64 <= w <= 256 and 64 <= h <= 256 for w, h in res_choices)
+
+        # Busy -> idle transition after NanoFlow generation keeps btn_mp4 and btn_gif disabled
+        vid_tab.on_busy_changed(True)
+        assert vid_tab.btn_mp4.isEnabled() is False
+        assert vid_tab.btn_gif.isEnabled() is False
+        vid_tab.on_busy_changed(False)
+        assert vid_tab.btn_mp4.isEnabled() is False
+        assert vid_tab.btn_gif.isEnabled() is False
+
+        # Run a real single-frame NanoFlow generation and verify Ctrl+S / _export_video never crashes or emits export
+        toasts: list[str] = []
+        exports: list[tuple[Any, ...]] = []
+        vid_tab.toast_requested.connect(toasts.append)
+        vid_tab.export_video_requested.connect(lambda *a: exports.append(a))
+
+        req = GenerateRequest(
+            run_id="nano-vid-test",
+            prompt="calm ocean horizon at dawn",
+            grid=1,
+            steps=1,
+            width=64,
+            height=64,
+            seed=42,
+            model_id=NANOFLOW_MODEL_ID,
+        )
+        eng.generate_stream(req, vid_tab.handle_stream_event)
+        assert vid_tab._active_run_id == "nano-vid-test"
+
+        vid_tab.trigger_save()
+        vid_tab._export_video("gif")
+        assert exports == []
+        assert len(toasts) == 2
+        assert all("local video model" in t.lower() or "single-frame" in t.lower() for t in toasts)
+
+        # Selecting builtin preset in _on_model_changed keeps spin_frames == 1
+        vid_tab._on_model_changed()
+        assert vid_tab.spin_frames.value() == 1
+
+        # Applying a motion preset updates prompt/steps without mutating disabled spin_frames or spin_fps
+        prev_fps = vid_tab.spin_fps.value()
+        vid_tab._apply_motion_preset(
+            "Orbit (25f)",
+            {"prompt": "orbital camera around crystal tower", "frames": 49, "fps": 30, "steps": 8, "cfg": 4.0},
+        )
+        assert vid_tab.edit_prompt.text() == "orbital camera around crystal tower"
+        assert vid_tab.spin_steps.value() == 8
+        assert vid_tab.spin_frames.value() == 1
+        assert vid_tab.spin_fps.value() == prev_fps
+
+        # Switching back to a local GPU video model restores export buttons, controls, and full resolutions
+        vid_tab.on_model_loaded(
+            {
+                "model_id": "/models/wan22.safetensors",
+                "cpu_decode_default": False,
+                "capabilities": {
+                    "is_video": True,
+                    "supports_image": True,
+                    "supports_video_export": True,
+                    "is_builtin": False,
+                },
+            }
+        )
+        assert vid_tab.btn_mp4.isEnabled() is True
+        assert vid_tab.btn_gif.isEnabled() is True
+        assert vid_tab.spin_frames.isEnabled() is True
+        assert vid_tab.spin_fps.isEnabled() is True
+        restored_res = [vid_tab.combo_res.itemData(i) for i in range(vid_tab.combo_res.count())]
+        assert (832, 480) in restored_res
+        assert (1280, 704) in restored_res
+    finally:
+        vid_tab.close()
+
+
+def test_image_tab_and_compare_ab_nanoflow_gating_and_restore(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    eng = DiffusionEngine()
+    st = eng.load_model(NANOFLOW_MODEL_ID, allow_online=False)
+    empty_assets: dict[str, Any] = {"models": [], "text_encoders": [], "vaes": []}
+
+    img_tab = ImageGenTab(eng, empty_assets, {}, lambda: None)
+    try:
+        img_tab.set_local_assets(empty_assets)
+        img_tab.on_model_loaded(st)
+
+        # Compare A/B disabled before and after busy cycle with explanatory tooltip
+        assert img_tab.btn_compare.isEnabled() is False
+        assert "Negative Sculpt" in img_tab.btn_compare.toolTip()
+        img_tab.on_busy_changed(True)
+        img_tab.on_busy_changed(False)
+        assert img_tab.btn_compare.isEnabled() is False
+
+        # Resolution combo and size slider restricted to 64..256px
+        res_choices = [img_tab.combo_res.itemData(i) for i in range(img_tab.combo_res.count())]
+        assert res_choices
+        assert all(64 <= w <= 256 and 64 <= h <= 256 for w, h in res_choices)
+        assert max(img_tab._active_size_steps) <= 256
+        assert img_tab.slider_size.maximum() == len(img_tab._active_size_steps) - 1
+
+        # Applying a 1024px preset clamps to <= 256px instead of exceeding bounds
+        img_tab._apply_settings_dict({"width": 1024, "height": 1024, "steps": 6, "cfg": 3.5})
+        w, h = img_tab.combo_res.currentData()
+        assert w <= 256 and h <= 256
+
+        # Switching back to a local GPU image model restores Compare A/B and full resolutions
+        img_tab.on_model_loaded(
+            {
+                "model_id": "/models/cosmos_demo.safetensors",
+                "cpu_decode_default": False,
+                "capabilities": {
+                    "is_builtin": False,
+                    "supports_sculpt": True,
+                    "supports_mask": True,
+                    "supports_image": True,
+                    "supports_strength": True,
+                },
+            }
+        )
+        assert img_tab.btn_compare.isEnabled() is True
+        restored_res = [img_tab.combo_res.itemData(i) for i in range(img_tab.combo_res.count())]
+        assert (1024, 1024) in restored_res
+        assert 1024 in img_tab._active_size_steps
+    finally:
+        img_tab.close()
+
+    # MirrorWorker.compare_ab fails fast on builtin model without running generate_stream
+    mock_eng = MagicMock()
+    mock_eng.pipe = eng.pipe
+    worker = magic_mirror.MirrorWorker(mock_eng, MagicMock())
+    worker_errors: list[Any] = []
+    worker_done: list[dict[str, Any]] = []
+    worker.error.connect(worker_errors.append)
+    worker.ab_done.connect(worker_done.append)
+
+    worker.compare_ab({"prompt": "glowing fox", "model_id": NANOFLOW_MODEL_ID})
+    assert mock_eng.generate_stream.call_count == 0
+    assert len(worker_errors) == 1
+    assert "Get Models" in worker_errors[0].details or "Get Models" in worker_errors[0].guidance
+    assert worker_done and worker_done[0]["status"] == "error"
+
+    # MagicMirrorWindow._start_compare shows recovery banner and does not emit sig_compare
+    with (
+        patch.object(magic_mirror, "DiffusionEngine", return_value=eng),
+        patch.object(magic_mirror, "apply_safe_vram_ceiling"),
+        patch.object(magic_mirror.ResourceGuard, "start_polling"),
+        patch.object(magic_mirror.ResourceGuard, "stop_polling"),
+        patch.object(eng, "list_local_assets", return_value=empty_assets),
+    ):
+        win = magic_mirror.MagicMirrorWindow()
+        try:
+            dispatched: list[dict[str, Any]] = []
+            win.sig_compare.disconnect()
+            win.sig_compare.connect(dispatched.append)
+
+            win._start_compare({"prompt": "glowing fox", "model_id": NANOFLOW_MODEL_ID})
+            assert dispatched == []
+            assert win.recovery_banner.isHidden() is False
+            assert win.recovery_banner.current_info is not None
+            assert win.recovery_banner.current_info.operation == "compare_ab"
+        finally:
+            win.close()
+
+
+def test_comic_tab_nanoflow_gating_status_copy_and_restore(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "_detect_device", lambda: ("cpu", engine.torch.float32, False, "Mock CPU"))
+    eng = DiffusionEngine()
+    st = eng.load_model(NANOFLOW_MODEL_ID, allow_online=False)
+    empty_assets: dict[str, Any] = {"models": [], "text_encoders": [], "vaes": []}
+
+    com_tab = ComicTab(eng, empty_assets, {}, lambda: None)
+    try:
+        com_tab.set_local_assets(empty_assets)
+        com_tab.on_model_loaded(st)
+
+        # Style, consistency, and reference lock controls disabled with explanatory tooltips
+        for ctrl in (
+            com_tab.combo_style,
+            com_tab.slider_cons,
+            com_tab.btn_pick_ref,
+            com_tab.btn_clear_ref,
+            com_tab.btn_lock_sel,
+        ):
+            assert ctrl.isEnabled() is False
+            assert "Cosmos" in ctrl.toolTip()
+
+        # Resolution choices capped to <= 256px
+        res_choices = [com_tab.combo_res.itemData(i) for i in range(com_tab.combo_res.count())]
+        assert res_choices
+        assert all(64 <= w <= 256 and 64 <= h <= 256 for w, h in res_choices)
+
+        # Accurate NanoFlow CPU status copy before generation
+        assert "NanoFlow CPU" in com_tab.lbl_status.text()
+        assert "Load any native Cosmos" not in com_tab.lbl_status.text()
+
+        # Busy cycle + final step completion keeps consistency/ref lock disabled and shows NanoFlow CPU copy
+        com_tab.on_busy_changed(True)
+        com_tab.handle_comic_event(
+            {
+                "type": "step",
+                "step": 2,
+                "total_steps": 2,
+                "stage": "final",
+                "decoder": "tiny_cpu",
+                "step_ms": 0,
+                "pil_images": [Image.new("RGB", (64, 64), (20, 40, 80))],
+            }
+        )
+        com_tab.on_busy_changed(False)
+        assert com_tab.btn_save_page.isEnabled() is True
+        assert com_tab.btn_lock_sel.isEnabled() is False
+        assert com_tab.btn_pick_ref.isEnabled() is False
+        assert com_tab.combo_style.isEnabled() is False
+        assert com_tab.slider_cons.isEnabled() is False
+        assert "NanoFlow CPU" in com_tab.lbl_status.text()
+        assert "consistent panels ready" not in com_tab.lbl_status.text()
+
+        # Switching back to local Cosmos Image restores controls, full resolutions, and Cosmos copy
+        com_tab.on_model_loaded(
+            {
+                "model_id": "/models/cosmos_demo.safetensors",
+                "cpu_decode_default": False,
+                "capabilities": {"is_builtin": False, "supports_consistency": True},
+            }
+        )
+        assert com_tab.combo_style.isEnabled() is True
+        assert com_tab.slider_cons.isEnabled() is True
+        assert com_tab.btn_pick_ref.isEnabled() is True
+        restored_res = [com_tab.combo_res.itemData(i) for i in range(com_tab.combo_res.count())]
+        assert (512, 512) in restored_res
+        assert (768, 512) in restored_res
+        assert "Cosmos Image" in com_tab.lbl_status.text()
+        com_tab.handle_comic_event(
+            {
+                "type": "step",
+                "step": 4,
+                "total_steps": 4,
+                "stage": "final",
+                "decoder": "vae",
+                "step_ms": 0,
+                "pil_images": [Image.new("RGB", (64, 64), (20, 40, 80))],
+            }
+        )
+        assert com_tab.btn_lock_sel.isEnabled() is True
+        assert "consistent panels ready" in com_tab.lbl_status.text()
+    finally:
+        com_tab.close()

@@ -76,6 +76,27 @@ class VideoGenTab(BaseWorkspaceTab):
     probe_model_requested = Signal()
     toast_requested = Signal(str)
 
+    _ALL_RESOLUTIONS: tuple[tuple[int, int], ...] = (
+        (64, 64),
+        (96, 96),
+        (128, 128),
+        (128, 192),
+        (192, 128),
+        (256, 160),
+        (256, 256),
+        (1280, 704),
+        (832, 480),
+        (960, 544),
+        (1024, 576),
+        (704, 480),
+        (704, 416),
+        (640, 384),
+        (512, 512),
+        (480, 640),
+        (384, 640),
+    )
+    _RES_TOOLTIP_DEFAULT = "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride)."
+
     def __init__(
         self,
         engine: Any,
@@ -98,6 +119,10 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self._busy = False
         self._is_hosted = False
+        self._is_video = True
+        self._supports_video_export = True
+        self._min_size: int | None = None
+        self._max_size: int | None = None
         self._active_run_id = ""
         self._active_seeds: list[int] = []
         self._history: list[dict[str, Any]] = []
@@ -251,33 +276,13 @@ class VideoGenTab(BaseWorkspaceTab):
         lbl_res.setObjectName("MutedText")
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Video resolution")
-        for w, h in (
-            (64, 64),
-            (96, 96),
-            (128, 128),
-            (128, 192),
-            (192, 128),
-            (256, 160),
-            (256, 256),
-            (1280, 704),
-            (832, 480),
-            (960, 544),
-            (1024, 576),
-            (704, 480),
-            (704, 416),
-            (640, 384),
-            (512, 512),
-            (480, 640),
-            (384, 640),
-        ):
+        for w, h in self._ALL_RESOLUTIONS:
             self.combo_res.addItem(f"{w} × {h}", (w, h))
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (832, 480):
                 self.combo_res.setCurrentIndex(i)  # default 832 × 480
                 break
-        self.combo_res.setToolTip(
-            "Wan 2.2 TI2V-5B works natively at 832×480, 704×480, and 1280×704 (32px stride)."
-        )
+        self.combo_res.setToolTip(self._RES_TOOLTIP_DEFAULT)
         self.combo_res.setFixedWidth(116)
         lbl_res.setBuddy(self.combo_res)
 
@@ -554,10 +559,65 @@ class VideoGenTab(BaseWorkspaceTab):
     _FRAMES_TOOLTIP_ENABLED = "Number of video frames to synthesize"
     _FRAMES_TOOLTIP_DISABLED = "Built-in NanoFlow CPU renders a single 1-frame preview (multi-frame video is not supported)"
     _FPS_TOOLTIP_ENABLED = "Playback frame rate (FPS)"
-    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame CPU presets"
-    _I2V_TOOLTIP_DISABLED = "The active model does not support start-frame image conditioning (I2V)"
+    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame CPU presets — load a local video model to configure FPS."
+    _I2V_TOOLTIP_DISABLED = "Start-frame image conditioning (I2V) is unavailable for the active model — load a local I2V video model to enable it."
+    _VIDEO_EXPORT_TOOLTIP_DISABLED = (
+        "Multi-frame MP4/GIF export requires a local video model (such as Wan 2.1 or Wan 2.2) — "
+        "Built-in NanoFlow CPU renders a single 1-frame preview."
+    )
 
-    def _set_video_capabilities(self, *, is_video: bool, supports_image: bool) -> None:
+    def _sync_video_export_buttons(self) -> None:
+        supported = self._is_video and self._supports_video_export
+        can_export = (not self._busy) and supported
+        tip = "" if supported else self._VIDEO_EXPORT_TOOLTIP_DISABLED
+        for btn in (self.btn_mp4, self.btn_gif):
+            btn.setEnabled(can_export)
+            btn.setToolTip(tip)
+
+    def _apply_size_bounds(self, min_size: int | None, max_size: int | None) -> None:
+        self._min_size = int(min_size) if min_size is not None else None
+        self._max_size = int(max_size) if max_size is not None else None
+        allowed = [
+            (w, h)
+            for (w, h) in self._ALL_RESOLUTIONS
+            if (self._min_size is None or (w >= self._min_size and h >= self._min_size))
+            and (self._max_size is None or (w <= self._max_size and h <= self._max_size))
+        ] or list(self._ALL_RESOLUTIONS)
+
+        cur_data = self.combo_res.currentData()
+        cur_w, cur_h = (int(cur_data[0]), int(cur_data[1])) if isinstance(cur_data, tuple) and len(cur_data) == 2 else (832, 480)
+
+        self.combo_res.blockSignals(True)
+        self.combo_res.clear()
+        for w, h in allowed:
+            self.combo_res.addItem(f"{w} × {h}", (w, h))
+        if (cur_w, cur_h) in allowed:
+            target_idx = allowed.index((cur_w, cur_h))
+        else:
+            target_idx = min(range(len(allowed)), key=lambda i: abs(allowed[i][0] - cur_w) + abs(allowed[i][1] - cur_h))
+        self.combo_res.setCurrentIndex(target_idx)
+        self.combo_res.blockSignals(False)
+
+        if self._min_size is not None or self._max_size is not None:
+            lo = self._min_size if self._min_size is not None else min(min(w, h) for w, h in allowed)
+            hi = self._max_size if self._max_size is not None else max(max(w, h) for w, h in allowed)
+            self.combo_res.setToolTip(
+                f"Resolution is limited to {lo}–{hi}px for Built-in NanoFlow CPU — load a local video model for higher resolutions."
+            )
+        else:
+            self.combo_res.setToolTip(self._RES_TOOLTIP_DEFAULT)
+
+    def _set_video_capabilities(
+        self,
+        *,
+        is_video: bool,
+        supports_image: bool,
+        supports_video_export: bool | None = None,
+    ) -> None:
+        self._is_video = bool(is_video)
+        self._supports_video_export = bool(
+            self._is_video and (self._is_video if supports_video_export is None else supports_video_export)
+        )
         self.spin_frames.setEnabled(is_video)
         self.spin_frames.setToolTip(self._FRAMES_TOOLTIP_ENABLED if is_video else self._FRAMES_TOOLTIP_DISABLED)
         if not is_video:
@@ -570,6 +630,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_pick_i2v.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
         self.btn_grab_img.setEnabled(supports_image)
         self.btn_grab_img.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
+        self._sync_video_export_buttons()
 
     def _sync_hosted_capability_state(self) -> None:
         mid = self.selected_model_id()
@@ -641,7 +702,15 @@ class VideoGenTab(BaseWorkspaceTab):
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
         is_video = bool(caps.get("is_video", True)) and not is_builtin
         supports_image = bool(caps.get("supports_image", True)) and not is_builtin
-        self._set_video_capabilities(is_video=is_video, supports_image=supports_image)
+        supports_video_export = bool(caps.get("supports_video_export", is_video)) and is_video
+        min_size = caps.get("min_size", 64 if is_builtin else None)
+        max_size = caps.get("max_size", 256 if is_builtin else None)
+        self._set_video_capabilities(
+            is_video=is_video,
+            supports_image=supports_image,
+            supports_video_export=supports_video_export,
+        )
+        self._apply_size_bounds(min_size, max_size)
         self._is_hosted = is_hosted_status(status)
         self._sync_hosted_capability_state()
         self._apply_device_defaults(status, force_gpu_restore=False)
@@ -848,8 +917,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_mp4, self.btn_gif):
+        for b in (self.btn_load, self.btn_browse):
             b.setEnabled(not busy)
+        self._sync_video_export_buttons()
         self._sync_hosted_capability_state()
         self.insights_drawer.set_busy(busy)
 
@@ -916,8 +986,15 @@ class VideoGenTab(BaseWorkspaceTab):
         family = str(preset.get("family", ModelFamily.WAN))
         fam_presets = get_family_presets(family)
         if preset:
-            self.spin_frames.setValue(int(preset.get("default_frames") or 25))
-            self.spin_fps.setValue(int(preset.get("default_fps") or 24))
+            is_builtin_preset = bool(preset.get("is_builtin")) or is_builtin_model_id(mid)
+            if is_builtin_preset:
+                self.spin_frames.blockSignals(True)
+                self.spin_frames.setValue(1)
+                self.spin_frames.blockSignals(False)
+            elif self.spin_frames.isEnabled():
+                self.spin_frames.setValue(int(preset.get("default_frames") or 25))
+            if self.spin_fps.isEnabled():
+                self.spin_fps.setValue(int(preset.get("default_fps") or 24))
             self.spin_steps.setValue(int(preset.get("default_steps", 24)))
             self.spin_cfg.setValue(float(preset.get("default_cfg", 5.0)))
             dw = int(preset.get("default_width", 832))
@@ -969,9 +1046,9 @@ class VideoGenTab(BaseWorkspaceTab):
         if cfg.get("negative"):
             self.edit_neg.setText(str(cfg["negative"]))
             self._last_auto_neg = str(cfg["negative"])
-        if "frames" in cfg:
+        if "frames" in cfg and self.spin_frames.isEnabled():
             self.spin_frames.setValue(int(cfg["frames"]))
-        if "fps" in cfg:
+        if "fps" in cfg and self.spin_fps.isEnabled():
             self.spin_fps.setValue(int(cfg["fps"]))
         if "steps" in cfg:
             self.spin_steps.setValue(int(cfg["steps"]))
@@ -1322,9 +1399,36 @@ class VideoGenTab(BaseWorkspaceTab):
         self.slider_step.blockSignals(False)
         self._render_step(nxt)
 
+    def _has_exportable_video(self) -> bool:
+        if not (self._is_video and self._supports_video_export):
+            return False
+        if not self._active_run_id:
+            return False
+        if self._history:
+            has_video_frames = any(
+                bool((rec.get("pil_videos") or [None])[0])
+                for rec in self._history
+            )
+            if not has_video_frames:
+                return False
+        cached = getattr(self.engine, "_last_run_videos", None)
+        if isinstance(cached, dict) and not cached.get(self._active_run_id):
+            return False
+        return True
+
     def _export_video(self, fmt: str) -> None:
+        if not (self._is_video and self._supports_video_export):
+            self.toast_requested.emit(
+                "Multi-frame video export requires a local video model — Built-in NanoFlow CPU renders single-frame previews only."
+            )
+            return
         if not self._active_run_id:
             self.toast_requested.emit("Generate a video clip first before exporting")
+            return
+        if not self._has_exportable_video():
+            self.toast_requested.emit(
+                "No multi-frame video clip is available to export — generate with a local video model or save the current frame as PNG."
+            )
             return
         seed = int(self._active_seeds[0]) if self._active_seeds else (
             int(self.spin_seed.value()) if int(self.spin_seed.value()) >= 0 else None

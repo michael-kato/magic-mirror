@@ -95,6 +95,20 @@ class ImageGenTab(BaseWorkspaceTab):
     toast_requested = Signal(str)
 
     _SIZE_STEPS = (64, 96, 128, 192, 256, 512, 640, 768, 1024)
+    _ALL_RESOLUTIONS: tuple[tuple[int, int], ...] = (
+        (64, 64),
+        (96, 96),
+        (128, 128),
+        (192, 192),
+        (256, 256),
+        (512, 512),
+        (640, 384),
+        (640, 640),
+        (704, 480),
+        (768, 768),
+        (832, 480),
+        (1024, 1024),
+    )
     _MASK_TOOLTIP_ENABLED = "Toggle interactive inpainting mask painter"
     _MASK_TOOLTIP_DISABLED = "The active model does not support inpainting masks — download a local model via '⬇ Get Models'."
     _IMG2IMG_TOOLTIP_ENABLED = "Pick an input image for image-to-image generation"
@@ -148,6 +162,10 @@ class ImageGenTab(BaseWorkspaceTab):
         self._cache_generation = 0
         self._input_pil: Image.Image | None = None
         self._is_hosted: bool = False
+        self._is_builtin: bool = False
+        self._min_size: int | None = None
+        self._max_size: int | None = None
+        self._active_size_steps: list[int] = list(self._SIZE_STEPS)
         self._supports_mask: bool = True
         self._supports_image: bool = True
         self._supports_strength: bool = True
@@ -567,20 +585,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Exact image resolution")
-        for w, h in (
-            (64, 64),
-            (96, 96),
-            (128, 128),
-            (192, 192),
-            (256, 256),
-            (512, 512),
-            (640, 384),
-            (640, 640),
-            (704, 480),
-            (768, 768),
-            (832, 480),
-            (1024, 1024),
-        ):
+        for w, h in self._ALL_RESOLUTIONS:
             self.combo_res.addItem(f"{w} × {h}", (w, h))
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (768, 768):
@@ -1151,13 +1156,27 @@ class ImageGenTab(BaseWorkspaceTab):
         self._grid = grid
         self.lbl_grid_count.setText(f"{grid}×{grid} = {grid * grid}")
 
+        matched_res = False
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (w, h):
                 self.combo_res.blockSignals(True)
                 self.combo_res.setCurrentIndex(i)
                 self.combo_res.blockSignals(False)
+                matched_res = True
                 break
-        nearest = min(range(len(self._SIZE_STEPS)), key=lambda i: abs(self._SIZE_STEPS[i] - max(w, h)))
+        if not matched_res and self.combo_res.count() > 0:
+            best_idx = min(
+                range(self.combo_res.count()),
+                key=lambda i: (
+                    abs(int(self.combo_res.itemData(i)[0]) - w) + abs(int(self.combo_res.itemData(i)[1]) - h)
+                ),
+            )
+            self.combo_res.blockSignals(True)
+            self.combo_res.setCurrentIndex(best_idx)
+            self.combo_res.blockSignals(False)
+            w, h = self.combo_res.itemData(best_idx)
+        size_steps = self._active_size_steps or list(self._SIZE_STEPS)
+        nearest = min(range(len(size_steps)), key=lambda i: abs(size_steps[i] - max(w, h)))
         self.slider_size.blockSignals(True)
         self.slider_size.setValue(nearest)
         self.slider_size.blockSignals(False)
@@ -1480,8 +1499,57 @@ class ImageGenTab(BaseWorkspaceTab):
         self.slider_cfg.setValue(max(0, min(30, int(round(val * 2)))))
         self.slider_cfg.blockSignals(False)
 
+    def _apply_size_bounds(self, min_size: int | None, max_size: int | None) -> None:
+        self._min_size = int(min_size) if min_size is not None else None
+        self._max_size = int(max_size) if max_size is not None else None
+        allowed_res = [
+            (w, h)
+            for (w, h) in self._ALL_RESOLUTIONS
+            if (self._min_size is None or (w >= self._min_size and h >= self._min_size))
+            and (self._max_size is None or (w <= self._max_size and h <= self._max_size))
+        ] or list(self._ALL_RESOLUTIONS)
+        allowed_steps = [
+            s
+            for s in self._SIZE_STEPS
+            if (self._min_size is None or s >= self._min_size)
+            and (self._max_size is None or s <= self._max_size)
+        ] or list(self._SIZE_STEPS)
+
+        cur_data = self.combo_res.currentData()
+        cur_w, cur_h = (int(cur_data[0]), int(cur_data[1])) if isinstance(cur_data, tuple) and len(cur_data) == 2 else (768, 768)
+
+        self.combo_res.blockSignals(True)
+        self.combo_res.clear()
+        for w, h in allowed_res:
+            self.combo_res.addItem(f"{w} × {h}", (w, h))
+        if (cur_w, cur_h) in allowed_res:
+            target_idx = allowed_res.index((cur_w, cur_h))
+        else:
+            target_idx = min(range(len(allowed_res)), key=lambda i: abs(allowed_res[i][0] - cur_w) + abs(allowed_res[i][1] - cur_h))
+        self.combo_res.setCurrentIndex(target_idx)
+        self.combo_res.blockSignals(False)
+
+        sel_w, sel_h = allowed_res[target_idx]
+        self._active_size_steps = allowed_steps
+        nearest = min(range(len(allowed_steps)), key=lambda i: abs(allowed_steps[i] - max(sel_w, sel_h)))
+        self.slider_size.blockSignals(True)
+        self.slider_size.setRange(0, len(allowed_steps) - 1)
+        self.slider_size.setValue(nearest)
+        self.slider_size.blockSignals(False)
+        self.lbl_size_val.setText(f"Size: {sel_w}" if sel_w == sel_h else f"Size: {sel_w}×{sel_h}")
+
+        if self._min_size is not None or self._max_size is not None:
+            lo = self._min_size if self._min_size is not None else min(allowed_steps)
+            hi = self._max_size if self._max_size is not None else max(allowed_steps)
+            tip = f"Resolution is limited to {lo}–{hi}px for Built-in NanoFlow CPU — load a local model for higher resolutions."
+        else:
+            tip = ""
+        self.combo_res.setToolTip(tip)
+        self.slider_size.setToolTip(tip)
+
     def _on_size_slider_changed(self, idx: int) -> None:
-        sz = self._SIZE_STEPS[max(0, min(len(self._SIZE_STEPS) - 1, idx))]
+        size_steps = self._active_size_steps or list(self._SIZE_STEPS)
+        sz = size_steps[max(0, min(len(size_steps) - 1, idx))]
         self.lbl_size_val.setText(f"Size: {sz}")
         for i in range(self.combo_res.count()):
             if self.combo_res.itemData(i) == (sz, sz):
@@ -1496,7 +1564,8 @@ class ImageGenTab(BaseWorkspaceTab):
             return
         w, h = int(data[0]), int(data[1])
         self.lbl_size_val.setText(f"Size: {w}" if w == h else f"Size: {w}×{h}")
-        nearest = min(range(len(self._SIZE_STEPS)), key=lambda i: abs(self._SIZE_STEPS[i] - max(w, h)))
+        size_steps = self._active_size_steps or list(self._SIZE_STEPS)
+        nearest = min(range(len(size_steps)), key=lambda i: abs(size_steps[i] - max(w, h)))
         self.slider_size.blockSignals(True)
         self.slider_size.setValue(nearest)
         self.slider_size.blockSignals(False)
@@ -1547,9 +1616,10 @@ class ImageGenTab(BaseWorkspaceTab):
                         self.combo_res.setCurrentIndex(i)
                         self.combo_res.blockSignals(False)
                         break
+                size_steps = self._active_size_steps or list(self._SIZE_STEPS)
                 nearest = min(
-                    range(len(self._SIZE_STEPS)),
-                    key=lambda i: abs(self._SIZE_STEPS[i] - max(default_w, default_h)),
+                    range(len(size_steps)),
+                    key=lambda i: abs(size_steps[i] - max(default_w, default_h)),
                 )
                 self.slider_size.blockSignals(True)
                 self.slider_size.setValue(nearest)
@@ -1582,9 +1652,10 @@ class ImageGenTab(BaseWorkspaceTab):
                     self.combo_res.setCurrentIndex(i)
                     self.combo_res.blockSignals(False)
                     break
-            if target_size in self._SIZE_STEPS:
+            size_steps = self._active_size_steps or list(self._SIZE_STEPS)
+            if target_size in size_steps:
                 self.slider_size.blockSignals(True)
-                self.slider_size.setValue(self._SIZE_STEPS.index(target_size))
+                self.slider_size.setValue(size_steps.index(target_size))
                 self.slider_size.blockSignals(False)
                 self.lbl_size_val.setText(f"Size: {target_size}")
 
@@ -1601,11 +1672,16 @@ class ImageGenTab(BaseWorkspaceTab):
         """Sync capability gating, hosted defaults, and Tiny CPU or GPU defaults."""
         caps = status.get("capabilities") or {}
         is_hosted = is_hosted_status(status)
+        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
         self._is_hosted = is_hosted
-        self._set_mask_supported(bool(caps.get("supports_mask", not is_hosted)))
-        self._supports_image = bool(caps.get("supports_image", not is_hosted))
-        self._supports_strength = bool(caps.get("supports_strength", not is_hosted))
-        self._supports_compare = bool(caps.get("supports_sculpt", not is_hosted))
+        self._is_builtin = is_builtin
+        self._set_mask_supported(bool(caps.get("supports_mask", not (is_hosted or is_builtin))))
+        self._supports_image = bool(caps.get("supports_image", not (is_hosted or is_builtin)))
+        self._supports_strength = bool(caps.get("supports_strength", not (is_hosted or is_builtin)))
+        self._supports_compare = bool(caps.get("supports_sculpt", not (is_hosted or is_builtin)))
+        min_size = caps.get("min_size", 64 if is_builtin else None)
+        max_size = caps.get("max_size", 256 if is_builtin else None)
+        self._apply_size_bounds(min_size, max_size)
         self._sync_capability_controls()
         self._apply_device_defaults(status, force_gpu_restore=False)
 
