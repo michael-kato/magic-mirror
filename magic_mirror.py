@@ -946,7 +946,7 @@ class MagicMirrorWindow(QMainWindow):
         bind("Ctrl+F", self._shortcut_find)
         bind("Escape", self._on_escape)
         bind("F1", lambda: self._show_help_dialog(HelpAboutDialog.TAB_CHEAT_SHEET))
-        for i in range(4):
+        for i in range(len(ImageGenTab._WORKFLOW_PRESETS)):
             bind(f"Alt+{i + 1}", lambda idx=i: self._shortcut_preset(idx))
 
     def _shortcut_generate(self) -> None:

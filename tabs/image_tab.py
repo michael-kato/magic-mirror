@@ -1004,7 +1004,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def apply_preset_index(self, idx: int) -> None:
         if 0 <= idx < len(self._WORKFLOW_PRESETS):
             label, cfg = self._WORKFLOW_PRESETS[idx]
-            self._apply_preset(label.split()[0], cfg)
+            self._apply_preset(label.split("  ")[0], cfg)
 
     def step_delta(self, delta: int) -> None:
         if not self._history:
@@ -1032,7 +1032,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def _show_presets_menu(self) -> None:
         menu = QMenu(self)
         for i, (label, cfg) in enumerate(self._WORKFLOW_PRESETS):
-            shortcut_hint = f"   Alt+{i + 1}" if i < 4 else ""
+            shortcut_hint = f"   Alt+{i + 1}"
             act = menu.addAction(f"{label}{shortcut_hint}")
             act.triggered.connect(lambda _c=False, name=label.split("  ")[0], d=cfg: self._apply_preset(name, d))
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
