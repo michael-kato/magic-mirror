@@ -204,6 +204,9 @@ class Embedding3DCanvas(QWidget):
         self._head_heat_cache: dict[tuple[int, int], float] = {}
         self._head_heat_cache_key: tuple[int, int, str] | None = None
         self._head_heat_cache_refs: tuple[ModelDictionaryResult | None, ConceptXRayResult | None] = (None, None)
+        self._pulsing_heads_cache: bool | None = None
+        self._pulsing_heads_cache_key: tuple[int, int, str] | None = None
+        self._pulsing_heads_cache_refs: tuple[ModelDictionaryResult | None, ConceptXRayResult | None] = (None, None)
 
         # Cached contiguous float64 coordinates & static word metadata for embedding/neighborhood modes
         self._atlas_cache_source: EmbeddingAtlas | None = None
@@ -251,15 +254,50 @@ class Embedding3DCanvas(QWidget):
         self._settle_timer.setInterval(620)
         self._settle_timer.timeout.connect(self.viewport_settled.emit)
 
+    def _has_unresolved_probe(self) -> bool:
+        if self.probe_info is None:
+            return False
+        pkey = str(self.probe_info.get("key", "")).strip().lower()
+        return pkey not in self.snippets
+
+    def _has_pulsing_layer_heads(self) -> bool:
+        if self.dict_res is None and self.xray_res is None:
+            return False
+        q = (self.active_query or self.search_text).strip().lower()
+        cache_key = (id(self.dict_res), id(self.xray_res), q)
+        if self._pulsing_heads_cache is not None and self._pulsing_heads_cache_key == cache_key:
+            return self._pulsing_heads_cache
+
+        has_hot = False
+        if self.xray_res is not None or q:
+            if self.dict_res is not None:
+                layer_heads = self.dict_res.layer_heads
+                entry_map = self.dict_res.entry_map
+            else:
+                assert self.xray_res is not None
+                layer_heads = self.xray_res.layer_heads
+                entry_map = {}
+
+            for li, n_h in enumerate(layer_heads):
+                for hi in range(n_h):
+                    if self._head_heat(li, hi, entry_map.get((li, hi))) > 0.45:
+                        has_hot = True
+                        break
+                if has_hot:
+                    break
+
+        self._pulsing_heads_cache = has_hot
+        self._pulsing_heads_cache_key = cache_key
+        self._pulsing_heads_cache_refs = (self.dict_res, self.xray_res)
+        return has_hot
+
+    def _needs_pulse(self) -> bool:
+        if self.view_mode == "layers":
+            return bool(self.is_generating or self._has_pulsing_layer_heads())
+        return bool(self.resolving_keys or self._has_unresolved_probe())
+
     def _needs_animation(self) -> bool:
-        return bool(
-            self.auto_rotate
-            or self.is_generating
-            or self.search_text
-            or self.active_query
-            or self.resolving_keys
-            or self.xray_res is not None
-        )
+        return bool(self.auto_rotate or self._needs_pulse())
 
     def _sync_anim_timer(self) -> None:
         if self.isVisible() and self._needs_animation():
@@ -324,7 +362,7 @@ class Embedding3DCanvas(QWidget):
         if self.auto_rotate and not self._dragging and self.hover_key is None and self.probe_info is None:
             self.yaw += 0.0032
             dirty = True
-        if self.is_generating or self.search_text or self.active_query or self.resolving_keys or self.xray_res is not None:
+        if self._needs_pulse():
             self.pulse_phase += 0.12 if (self.is_generating or self.resolving_keys) else 0.06
             dirty = True
         if dirty:
@@ -357,6 +395,7 @@ class Embedding3DCanvas(QWidget):
         self.view_mode = mode
         self.selected_key = None
         self.selection_changed.emit(None)
+        self._sync_anim_timer()
         self.reset_camera()
 
     def set_scene_data(
@@ -398,6 +437,7 @@ class Embedding3DCanvas(QWidget):
             self.nbr_coords = None
         self._rebuild_atlas_cache()
         self._rebuild_nbr_cache()
+        self._sync_anim_timer()
         self.update()
 
     def set_heatmap_query_result(self, res: dict[str, Any]) -> None:
@@ -602,6 +642,9 @@ class Embedding3DCanvas(QWidget):
         self._head_heat_cache.clear()
         self._head_heat_cache_key = None
         self._head_heat_cache_refs = (None, None)
+        self._pulsing_heads_cache = None
+        self._pulsing_heads_cache_key = None
+        self._pulsing_heads_cache_refs = (None, None)
 
     def _refresh_dict_metadata(self) -> None:
         self._dict_meta_source = self.dict_res
@@ -2044,6 +2087,7 @@ class Embedding3DCanvas(QWidget):
                     pkey = "probe:" + "|".join(f"{w}:{round(wt, 2)}" for w, wt in recipe)
                     self.probe_info = {"key": pkey, "pos": wpos, "recipe": recipe}
                     self.selected_key = ("probe", pkey)
+                    self._sync_anim_timer()
                     self.probe_dropped.emit(self.probe_info)
                     self.update()
                     return
