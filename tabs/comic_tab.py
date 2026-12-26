@@ -195,10 +195,10 @@ class ComicTab(BaseWorkspaceTab):
         # Row 0: Cosmos Model + Story Presets + Generate
         r0 = QHBoxLayout()
         r0.setSpacing(8)
-        mlbl = QLabel("Cosmos Model")
+        mlbl = QLabel("Model")
         mlbl.setObjectName("MutedText")
         self.combo_model = QComboBox()
-        self.combo_model.setAccessibleName("Cosmos model selector")
+        self.combo_model.setAccessibleName("Comic model selector")
         self.combo_model.setMinimumWidth(240)
         self.combo_model.currentIndexChanged.connect(lambda _idx: self._sync_hosted_capability_state())
         mlbl.setBuddy(self.combo_model)
@@ -428,8 +428,8 @@ class ComicTab(BaseWorkspaceTab):
         dec_lbl = QLabel("Decoder")
         dec_lbl.setObjectName("MutedText")
         self.combo_decoder = QComboBox()
-        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", PreviewDecoder.LATENT_RGB)
-        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / CPU Decode)", PreviewDecoder.LATENT_RGB)
+        self.combo_decoder.addItem("CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
         self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         dec_row.addWidget(dec_lbl)
         dec_row.addWidget(self.combo_decoder, 1)
@@ -442,13 +442,13 @@ class ComicTab(BaseWorkspaceTab):
 
         exp_row = QHBoxLayout()
         exp_row.setSpacing(6)
-        self.btn_save_page = QPushButton("Save Comic Page PNG")
+        self.btn_save_page = QPushButton("Save Page PNG")
         self.btn_save_page.setObjectName("PrimaryBtn")
         self.btn_save_page.setAccessibleName("Save comic page as PNG")
         self.btn_save_page.setEnabled(False)
         self.btn_save_page.clicked.connect(self._on_save_page)
 
-        self.btn_to_vid = QPushButton("→ Animate Panel (I2V)")
+        self.btn_to_vid = QPushButton("→ Video I2V")
         self.btn_to_vid.setObjectName("TealBtn")
         self.btn_to_vid.setAccessibleName("Animate selected panel in Video tab")
         self.btn_to_vid.setEnabled(False)
@@ -459,7 +459,7 @@ class ComicTab(BaseWorkspaceTab):
         exp_row.addWidget(self.btn_to_vid, 1)
         ll.addLayout(exp_row)
 
-        self.lbl_status = QLabel("Load any native Cosmos Image checkpoint and click Generate Panels.")
+        self.lbl_status = QLabel("Pick a local model or Built-in CPU and click Generate Panels.")
         self.lbl_status.setObjectName("CardSub")
         self.lbl_status.setWordWrap(True)
         ll.addWidget(self.lbl_status)
@@ -513,9 +513,9 @@ class ComicTab(BaseWorkspaceTab):
         saved = self._settings_store.get_model_settings(mid) if mid else {}
 
         target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
-        target_res = (128, 128) if is_cpu_default else (512, 512)
-        target_steps = 4 if is_cpu_default else 16
-        target_panels = 1 if is_cpu_default else 4
+        target_res = (512, 512)
+        target_steps = 8 if is_cpu_default else 16
+        target_panels = 4
 
         if "decoder" not in saved:
             idx = self.combo_decoder.findData(target_dec)
@@ -621,6 +621,7 @@ class ComicTab(BaseWorkspaceTab):
             lbl = QLabel(tag)
             lbl.setObjectName("MutedText")
             ed = QLineEdit(old_texts[i] if i < len(old_texts) else "")
+            ed.setCursorPosition(0)
             ed.setAccessibleName(f"Panel {i + 1} scene and pose prompt")
             ed.setPlaceholderText(f"Scene, pose, expression & camera for panel {i + 1}…")
             ed.returnPressed.connect(self._on_generate_clicked)
@@ -707,9 +708,11 @@ class ComicTab(BaseWorkspaceTab):
         self._rebuild_panel_slots(n)
 
         self.edit_char.setText(str(cfg.get("character", "")))
+        self.edit_char.setCursorPosition(0)
         for i, txt in enumerate(panels):
             if i < len(self._panel_edits):
                 self._panel_edits[i].setText(str(txt))
+                self._panel_edits[i].setCursorPosition(0)
         st = str(cfg.get("style", "concat_rope"))
         for i in range(self.combo_style.count()):
             if self.combo_style.itemData(i) == st:
