@@ -22,6 +22,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from .backend import (
     _AsyncFramePresenter,
     _ensure_facade_vae,
@@ -262,7 +263,7 @@ def run_consistent_cosmos_panels(
     device = facade.device
     dtype = facade.dtype
     use_tiny_cpu = _resolve_native_cpu_decode(facade, SimpleNamespace(preview_decoder=preview_decoder))
-    cpu_decoder = _get_facade_cpu_decoder(facade, family="wan21") if use_tiny_cpu else None
+    cpu_decoder = _get_facade_cpu_decoder(facade, family=ModelFamily.WAN21) if use_tiny_cpu else None
     sigmas = build_flow_sigmas(steps, shift=3.0, schedule="simple")
     t_start = time.perf_counter()
     last_emit_t = t_start
@@ -327,7 +328,7 @@ def run_consistent_cosmos_panels(
         if use_tiny_cpu and cpu_decoder is not None:
             pils, dec_name = cpu_decoder.decode_preview(cat_lat, width, height, max_preview_side=256)
         elif has_tae and step_num > 0:
-            dec_name = "taew21"
+            dec_name = PreviewDecoder.TAEW21
             if hasattr(facade.tae, "decode_to_uint8_gpu"):
                 with torch.inference_mode():
                     u8_gpu = facade.tae.decode_to_uint8_gpu(
@@ -337,12 +338,12 @@ def run_consistent_cosmos_panels(
                 pils = facade.tae.decode_to_pils(cat_lat.detach().to(device=device, dtype=dtype))
         else:
             u8_gpu = latent_to_rgb_uint8_gpu(cat_lat, width, height, max_preview_side=256)
-            dec_name = "latent_rgb"
+            dec_name = PreviewDecoder.LATENT_RGB
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
         ev: dict[str, Any] = {
-            "type": "step",
+            "type": StreamEventType.STEP,
             "run_id": run_id,
             "step": step_num,
             "total_steps": steps,
@@ -514,7 +515,7 @@ def run_consistent_cosmos_panels(
                     "Full Wan/Qwen VAE (qwen_image_vae.safetensors) is required for Full VAE decode."
                 )
             facade._move_only("vae")
-            final_decoder = "vae"
+            final_decoder = PreviewDecoder.VAE
             with torch.inference_mode():
                 for z_out in final_lats_out:
                     dec = vae_mod.decode_2d(z_out.squeeze(2).to(device=device, dtype=dtype))

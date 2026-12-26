@@ -1,9 +1,10 @@
 """Shared Qt thread-pool async UI task runner with generation tokens and widget lifetime guards."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 import weakref
 
 from PySide6.QtCore import (
@@ -11,16 +12,36 @@ from PySide6.QtCore import (
     QObject,
     QRunnable,
     Qt,
+    QThread,
     QThreadPool,
     Signal,
     Slot,
 )
 from shiboken6 import isValid
 
+from error_recovery import RecoveryInfo, map_exception_to_recovery
+from logging_utils import record_diagnostic
+
+if TYPE_CHECKING:
+    from PIL import Image
+
 __all__ = [
     "UiTaskRunner",
     "get_shared_ui_task_runner",
+    "shutdown_qthread",
+    "BatchSaveResult",
+    "submit_open_image",
+    "submit_save_image",
+    "submit_save_images_batch",
+    "submit_save_text_report",
+    "submit_classify_local_model",
 ]
+
+
+def _common_module() -> Any:
+    from . import common
+
+    return common
 
 
 @dataclass
@@ -209,3 +230,290 @@ def get_shared_ui_task_runner() -> UiTaskRunner:
     if _SHARED_UI_TASK_RUNNER is None:
         _SHARED_UI_TASK_RUNNER = UiTaskRunner()
     return _SHARED_UI_TASK_RUNNER
+
+
+def _is_qt_object_valid(obj: object) -> bool:
+    try:
+        return bool(isValid(obj))
+    except TypeError:
+        return True
+
+
+def shutdown_qthread(
+    thread: QThread | None,
+    timeout_ms: int,
+    cancel_fn: Callable[[], None] | None = None,
+) -> bool:
+    """Gracefully stop a QThread, detaching it on timeout to avoid Qt destruction aborts.
+
+    Returns ``True`` if the thread is already stopped or exited cleanly within ``timeout_ms``,
+    and ``False`` if it timed out and was detached with ``setParent(None)`` and ``deleteLater``.
+    """
+    if cancel_fn is not None:
+        try:
+            cancel_fn()
+        except Exception as exc:
+            record_diagnostic("thread_shutdown", type(exc).__name__, str(exc), level="warning")
+
+    if thread is None or not _is_qt_object_valid(thread):
+        return True
+    if not thread.isRunning():
+        return True
+
+    thread.quit()
+    if thread.wait(max(0, int(timeout_ms))):
+        return True
+
+    record_diagnostic(
+        "thread_shutdown",
+        "ThreadShutdownTimeout",
+        f"Detaching {type(thread).__name__} after {timeout_ms}ms timeout",
+        level="warning",
+    )
+    thread.setParent(None)
+    thread.finished.connect(thread.deleteLater)
+    return False
+
+
+@dataclass
+class BatchSaveResult:
+    """Summary returned by ``submit_save_images_batch`` after saving a snapshot of tiles."""
+
+    saved_count: int
+    failed_count: int
+    total_count: int
+    first_error: RecoveryInfo | None = None
+
+
+def submit_open_image(
+    path: str | Path,
+    *,
+    owner: QObject | None = None,
+    key: str | None = None,
+    convert_rgb: bool = True,
+    open_fn: Callable[..., tuple[Image.Image | None, RecoveryInfo | None]] | None = None,
+    on_success: Callable[[Image.Image], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Decode an image file on the shared UI thread pool and deliver callbacks on the GUI thread."""
+    common_mod = _common_module()
+    target_path = Path(path)
+    loader = open_fn or common_mod.safe_open_image
+    task_runner = runner or common_mod.get_shared_ui_task_runner()
+
+    def _work() -> tuple[Image.Image | None, RecoveryInfo | None]:
+        return loader(target_path, convert_rgb=convert_rgb)
+
+    def _on_done(result: tuple[Image.Image | None, RecoveryInfo | None]) -> None:
+        img, err = result
+        if err is not None or img is None:
+            if err is not None and on_error is not None:
+                on_error(err)
+            return
+        if on_success is not None:
+            on_success(img)
+
+    def _on_exc(exc: Exception) -> None:
+        record_diagnostic("file_open", type(exc).__name__, str(exc), level="error")
+        info = map_exception_to_recovery(exc, operation="open_image", context={"path": str(target_path)})
+        if on_error is not None:
+            on_error(info)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=_on_done,
+        on_error=_on_exc,
+        on_finally=on_finally,
+    )
+
+
+def submit_save_image(
+    img: Image.Image,
+    path: str | Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    owner: QObject | None = None,
+    key: str | None = None,
+    save_fn: Callable[..., RecoveryInfo | None] | None = None,
+    on_success: Callable[[Path], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Encode and write a PIL image on the shared UI thread pool and deliver callbacks on the GUI thread."""
+    common_mod = _common_module()
+    dest = Path(path)
+    meta_snapshot = dict(metadata) if metadata is not None else None
+    saver = save_fn or common_mod.safe_save_image
+    task_runner = runner or common_mod.get_shared_ui_task_runner()
+
+    def _work() -> RecoveryInfo | None:
+        return saver(img, dest, metadata=meta_snapshot)
+
+    def _on_done(err: RecoveryInfo | None) -> None:
+        if err is not None:
+            if on_error is not None:
+                on_error(err)
+            return
+        if on_success is not None:
+            on_success(dest)
+
+    def _on_exc(exc: Exception) -> None:
+        record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+        info = map_exception_to_recovery(exc, operation="save_image", context={"path": str(dest)})
+        if on_error is not None:
+            on_error(info)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=_on_done,
+        on_error=_on_exc,
+        on_finally=on_finally,
+    )
+
+
+def submit_save_images_batch(
+    items: Sequence[tuple[Image.Image, str | Path, dict[str, Any] | None]],
+    *,
+    owner: QObject | None = None,
+    key: str | None = None,
+    save_fn: Callable[..., RecoveryInfo | None] | None = None,
+    on_complete: Callable[[BatchSaveResult], None] | None = None,
+    on_error: Callable[[Exception], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Save a pre-snapshotted sequence of ``(image, path, metadata)`` items on the shared UI thread pool."""
+    common_mod = _common_module()
+    work_items = [
+        (im, Path(dest), dict(meta) if meta is not None else None)
+        for im, dest, meta in items
+    ]
+    saver = save_fn or common_mod.safe_save_image
+    task_runner = runner or common_mod.get_shared_ui_task_runner()
+
+    def _work() -> BatchSaveResult:
+        saved_count = 0
+        failed_count = 0
+        first_error: RecoveryInfo | None = None
+        for im, dest, meta in work_items:
+            try:
+                err = saver(im, dest, metadata=meta)
+            except Exception as exc:
+                record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+                err = map_exception_to_recovery(exc, operation="save_image", context={"path": str(dest)})
+            if err is not None:
+                failed_count += 1
+                if first_error is None:
+                    first_error = err
+            else:
+                saved_count += 1
+        return BatchSaveResult(
+            saved_count=saved_count,
+            failed_count=failed_count,
+            total_count=len(work_items),
+            first_error=first_error,
+        )
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=on_complete,
+        on_error=on_error,
+        on_finally=on_finally,
+    )
+
+
+def submit_save_text_report(
+    path: str | Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    owner: QObject | None = None,
+    key: str | None = None,
+    write_fn: Callable[[Path, str, str], Any] | None = None,
+    on_success: Callable[[Path], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Write a text or Markdown report to disk on the shared UI thread pool."""
+    common_mod = _common_module()
+    dest = Path(path)
+    task_runner = runner or common_mod.get_shared_ui_task_runner()
+
+    def _work() -> RecoveryInfo | None:
+        try:
+            if write_fn is not None:
+                write_fn(dest, text, encoding)
+            else:
+                dest.write_text(text, encoding=encoding)
+            return None
+        except Exception as exc:
+            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+            return map_exception_to_recovery(exc, operation="save_report", context={"path": str(dest)})
+
+    def _on_done(err: RecoveryInfo | None) -> None:
+        if err is not None:
+            if on_error is not None:
+                on_error(err)
+            return
+        if on_success is not None:
+            on_success(dest)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=_on_done,
+        on_finally=on_finally,
+    )
+
+
+def submit_classify_local_model(
+    path: str | Path,
+    *,
+    text_encoder_files: Sequence[Path] | None = None,
+    vae_files: Sequence[Path] | None = None,
+    owner: QObject | None = None,
+    key: str | None = None,
+    classify_fn: Callable[..., dict[str, Any]] | None = None,
+    on_success: Callable[[dict[str, Any]], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Classify a local model checkpoint header on the shared UI thread pool."""
+    common_mod = _common_module()
+    model_path = Path(path)
+    te_snapshot = [Path(p) for p in text_encoder_files] if text_encoder_files is not None else None
+    vae_snapshot = [Path(p) for p in vae_files] if vae_files is not None else None
+    task_runner = runner or common_mod.get_shared_ui_task_runner()
+
+    def _work() -> dict[str, Any]:
+        fn = classify_fn
+        if fn is None:
+            from native_runtime.backend import classify_local_model as fn
+        return fn(model_path, text_encoder_files=te_snapshot, vae_files=vae_snapshot)
+
+    def _on_exc(exc: Exception) -> None:
+        record_diagnostic("file_open", type(exc).__name__, str(exc), level="error")
+        info = map_exception_to_recovery(exc, operation="open_model", context={"path": str(model_path)})
+        if on_error is not None:
+            on_error(info)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=on_success,
+        on_error=_on_exc,
+        on_finally=on_finally,
+    )

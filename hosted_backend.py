@@ -16,13 +16,30 @@ import base64
 import io
 import time
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
 import requests
 from PIL import Image
 
+from backend_contracts import BackendCapabilities, build_backend_capabilities
+from domain_types import ModelFamily, StreamEventType
+from forensics_contract import (
+    CrossAttnLayerInfo,
+    ForensicsCapabilities,
+    UnsupportedForensicsCapabilityError,
+)
 from logging_utils import log_warning
+from model_schema import ModelSpec
+from stream_contracts import (
+    _UNSET,
+    StreamDispatchRequest,
+    _resolve_stream_dispatch_request,
+)
+
+if TYPE_CHECKING:
+    import torch
 
 HOSTED_MODEL_PREFIX = "hosted:"
 
@@ -32,75 +49,81 @@ AI_HORDE_ANON_KEY = "0000000000"
 AI_HORDE_CLIENT_AGENT = "MagicMirror:0.1:github.com/magic-mirror"
 
 HOSTED_MODEL_PRESETS: list[dict[str, Any]] = [
-    {
-        "id": "hosted:pollinations:flux",
-        "name": "☁ Free Hosted · Pollinations Flux (No Sign-Up)",
-        "short_name": "Pollinations Flux",
-        "provider": "pollinations",
-        "remote_model": "flux",
-        "family": "hosted",
-        "arch": "Free Hosted · Pollinations",
-        "input_kind": "text",
-        "modality": "image",
-        "is_hosted": True,
-        "default_steps": 1,
-        "default_cfg": 0.0,
-        "default_size": 768,
-        "default_width": 768,
-        "default_height": 768,
-        "default_scheduler": "default",
-        "description": (
+    ModelSpec(
+        id="hosted:pollinations:flux",
+        name="☁ Free Hosted · Pollinations Flux (No Sign-Up)",
+        family=ModelFamily.HOSTED,
+        arch="Free Hosted · Pollinations",
+        input_kind="text",
+        modality="image",
+        default_steps=1,
+        default_cfg=0.0,
+        default_size=768,
+        default_width=768,
+        default_height=768,
+        default_scheduler="default",
+        description=(
             "Free community-hosted Flux image generation via Pollinations.ai. "
             "No account or API key required — prompts are sent over HTTPS."
         ),
-        "homepage": "https://pollinations.ai/",
-    },
-    {
-        "id": "hosted:pollinations:turbo",
-        "name": "☁ Free Hosted · Pollinations Turbo (No Sign-Up)",
-        "short_name": "Pollinations Turbo",
-        "provider": "pollinations",
-        "remote_model": "turbo",
-        "family": "hosted",
-        "arch": "Free Hosted · Pollinations",
-        "input_kind": "text",
-        "modality": "image",
-        "is_hosted": True,
-        "default_steps": 1,
-        "default_cfg": 0.0,
-        "default_size": 512,
-        "default_width": 512,
-        "default_height": 512,
-        "default_scheduler": "default",
-        "description": (
+        extra={
+            "short_name": "Pollinations Flux",
+            "provider": "pollinations",
+            "remote_model": "flux",
+            "is_hosted": True,
+            "homepage": "https://pollinations.ai/",
+        },
+    ).to_dict(),
+    ModelSpec(
+        id="hosted:pollinations:turbo",
+        name="☁ Free Hosted · Pollinations Turbo (No Sign-Up)",
+        family=ModelFamily.HOSTED,
+        arch="Free Hosted · Pollinations",
+        input_kind="text",
+        modality="image",
+        default_steps=1,
+        default_cfg=0.0,
+        default_size=512,
+        default_width=512,
+        default_height=512,
+        default_scheduler="default",
+        description=(
             "Fast, free keyless Turbo image generation via Pollinations.ai. "
             "No sign-up required — great for rapid previews without local GPU weights."
         ),
-        "homepage": "https://pollinations.ai/",
-    },
-    {
-        "id": "hosted:aihorde:auto",
-        "name": "☁ Free Hosted · AI Horde Community (No Sign-Up)",
-        "short_name": "AI Horde Community",
-        "provider": "aihorde",
-        "remote_model": "auto",
-        "family": "hosted",
-        "arch": "Free Hosted · AI Horde",
-        "input_kind": "text",
-        "modality": "image",
-        "is_hosted": True,
-        "default_steps": 24,
-        "default_cfg": 7.0,
-        "default_size": 512,
-        "default_width": 512,
-        "default_height": 512,
-        "default_scheduler": "default",
-        "description": (
+        extra={
+            "short_name": "Pollinations Turbo",
+            "provider": "pollinations",
+            "remote_model": "turbo",
+            "is_hosted": True,
+            "homepage": "https://pollinations.ai/",
+        },
+    ).to_dict(),
+    ModelSpec(
+        id="hosted:aihorde:auto",
+        name="☁ Free Hosted · AI Horde Community (No Sign-Up)",
+        family=ModelFamily.HOSTED,
+        arch="Free Hosted · AI Horde",
+        input_kind="text",
+        modality="image",
+        default_steps=24,
+        default_cfg=7.0,
+        default_size=512,
+        default_width=512,
+        default_height=512,
+        default_scheduler="default",
+        description=(
             "Volunteer-powered Stable Diffusion network using the anonymous key "
             "(no sign-up). Supports negative prompts, steps, and CFG; queue wait times vary."
         ),
-        "homepage": "https://aihorde.net/",
-    },
+        extra={
+            "short_name": "AI Horde Community",
+            "provider": "aihorde",
+            "remote_model": "auto",
+            "is_hosted": True,
+            "homepage": "https://aihorde.net/",
+        },
+    ).to_dict(),
 ]
 
 _PRESET_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in HOSTED_MODEL_PRESETS}
@@ -108,6 +131,16 @@ _PRESET_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in HOSTED_MODEL_PRESE
 
 def is_hosted_model_id(model_id: str | None) -> bool:
     return bool(model_id and str(model_id).strip().startswith(HOSTED_MODEL_PREFIX))
+
+
+def is_hosted_status(status: dict[str, Any] | None) -> bool:
+    """Return True when an engine status dictionary represents a remote hosted model."""
+    if not isinstance(status, dict):
+        return False
+    caps = status.get("capabilities")
+    if isinstance(caps, dict) and "is_hosted" in caps:
+        return bool(caps.get("is_hosted"))
+    return is_hosted_model_id(str(status.get("model_id") or ""))
 
 
 def get_hosted_preset(model_id: str) -> dict[str, Any] | None:
@@ -130,6 +163,101 @@ class HostedPipelineFacade:
         self.vae = None
         self.tokenizer = None
 
+    def capabilities(self) -> ForensicsCapabilities:
+        return ForensicsCapabilities(
+            supports_weight_inspection=False,
+            supports_text_encoding=False,
+            supports_vocab_embeddings=False,
+            supports_native_snippets=False,
+            supports_concept_batch=False,
+            is_video=False,
+            is_hosted=True,
+            latent_channels=0,
+            latent_downsample=0,
+            backend_name="HostedPipelineFacade",
+            unavailable_reason=(
+                f"{self.short_name} is a remote hosted model without local weights or text encoder. "
+                "Download a free local model via '⬇ Get Models' to run forensics and inspection tools."
+            ),
+        )
+
+    def _fail_unsupported(self, capability: str) -> Any:
+        caps = self.capabilities()
+        raise UnsupportedForensicsCapabilityError(
+            capability,
+            caps.backend_name,
+            caps.unavailable_reason,
+        )
+
+    def get_device(self) -> torch.device | None:
+        return None
+
+    def get_denoiser(self) -> torch.nn.Module | None:
+        return None
+
+    def discover_cross_attn_layers(
+        self, text_dim: int | None = None
+    ) -> list[CrossAttnLayerInfo]:
+        return self._fail_unsupported("weight_inspection")
+
+    def extract_tokens(self, text: str) -> tuple[list[str], list[bool]]:
+        words = text.split() or ["<empty>"]
+        return words, [True] * len(words)
+
+    def extract_tokens_batch(
+        self, texts: list[str]
+    ) -> list[tuple[list[str], list[bool]]]:
+        return [self.extract_tokens(t) for t in texts]
+
+    def encode_text(
+        self,
+        text: str,
+        device: torch.device | str | None = None,
+    ) -> tuple[torch.Tensor, list[str], list[bool]]:
+        return self._fail_unsupported("text_encoding")
+
+    def encode_text_batch(
+        self,
+        texts: list[str],
+        device: torch.device | str | None = None,
+        max_batch_size: int = 16,
+    ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
+        return self._fail_unsupported("text_encoding")
+
+    def encode_concepts(
+        self,
+        words: list[str],
+        *,
+        device: torch.device | str | None = None,
+        max_fallback_words: int | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> tuple[list[str], torch.Tensor]:
+        return self._fail_unsupported("text_encoding")
+
+    def encode_probe_phrases(
+        self,
+        texts: list[str],
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        return self._fail_unsupported("text_encoding")
+
+    def extract_raw_vocab_embeddings(
+        self, target_dim: int
+    ) -> tuple[list[str], torch.Tensor] | None:
+        return None
+
+    def render_snippets(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        tier: str = "glimpse",
+        cancel_event: Any = None,
+        on_snippet: Callable[[str, str, Image.Image, int], None] | None = None,
+        guard: Any = None,
+    ) -> list[tuple[str, str, Image.Image]]:
+        return self._fail_unsupported("native_snippets")
+
     def unload(self) -> None:
         """No local GPU resources to release for hosted models."""
         return None
@@ -138,7 +266,7 @@ class HostedPipelineFacade:
 def load_hosted_model(
     model_id: str,
     emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[HostedPipelineFacade, dict[str, Any]]:
+) -> tuple[HostedPipelineFacade, BackendCapabilities]:
     """Initialize a HostedPipelineFacade without making network requests until generation."""
     preset = get_hosted_preset(model_id)
     if preset is None:
@@ -147,39 +275,45 @@ def load_hosted_model(
 
     facade = HostedPipelineFacade(preset)
     is_horde = facade.provider == "aihorde"
-    caps: dict[str, Any] = {
-        "pipeline_class": "HostedPipelineFacade",
-        "is_dit": False,
-        "is_video": False,
-        "is_hosted": True,
-        "provider": facade.provider,
-        "remote_model": facade.remote_model,
-        "short_name": facade.short_name,
-        "arch": preset.get("arch", "Free Hosted"),
-        "family": "hosted",
-        "latent_channels": 0,
-        "scheduler_class": "Remote",
-        "is_flow_match": False,
-        "supports_prompt": True,
-        "supports_negative_prompt": is_horde,
-        "supports_class_labels": False,
-        "supports_image": False,
-        "native_image": False,
-        "supports_mask": False,
-        "native_mask": False,
-        "supports_control_image": False,
-        "supports_strength": False,
-        "supports_guidance_scale": is_horde,
-        "supports_size": True,
-        "default_size": int(preset.get("default_size", 768)),
-        "default_frames": 1,
-        "default_fps": 16,
-        "class_count": 0,
-        "class_examples": [],
-        "cpu_decode_default": False,
-    }
+    caps: BackendCapabilities = build_backend_capabilities(
+        pipeline_class="HostedPipelineFacade",
+        is_dit=False,
+        is_video=False,
+        is_hosted=True,
+        provider=facade.provider,
+        remote_model=facade.remote_model,
+        short_name=facade.short_name,
+        arch=preset.get("arch", "Free Hosted"),
+        family=ModelFamily.HOSTED,
+        latent_channels=0,
+        scheduler_class="Remote",
+        is_flow_match=False,
+        supports_prompt=True,
+        supports_negative_prompt=is_horde,
+        supports_class_labels=False,
+        supports_image=False,
+        native_image=False,
+        supports_mask=False,
+        native_mask=False,
+        supports_control_image=False,
+        supports_strength=False,
+        supports_sculpt=False,
+        supports_guidance_scale=is_horde,
+        supports_size=True,
+        default_size=int(preset.get("default_size", 768)),
+        default_frames=1,
+        default_fps=16,
+        class_count=0,
+        class_examples=[],
+        call_params=(
+            ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale"]
+            if is_horde
+            else ["prompt", "width", "height"]
+        ),
+        cpu_decode_default=False,
+    )
     if emit:
-        emit({"type": "status", "message": f"Ready — {facade.short_name} (Free Hosted · No Sign-Up)"})
+        emit({"type": StreamEventType.STATUS, "message": f"Ready — {facade.short_name} (Free Hosted · No Sign-Up)"})
     return facade, caps
 
 
@@ -240,29 +374,164 @@ def _generate_pollinations_tile(
     return _decode_image_bytes(resp.content, "Pollinations.ai")
 
 
-def _generate_aihorde_tile(
-    prompt: str,
+@dataclass(frozen=True)
+class AiHordeTileRequest:
+    """Immutable request parameters for generating a single tile via AI Horde."""
+
+    prompt: str
+    negative_prompt: str = ""
+    width: int = 512
+    height: int = 512
+    steps: int = 24
+    cfg: float = 7.0
+    seed: int = 0
+    cancel_event: Any = None
+    emit: Callable[[dict[str, Any]], None] | None = None
+    tile_index: int = 0
+    batch_size: int = 1
+    poll_interval_s: float = 2.0
+    max_wait_s: float = 240.0
+
+
+def _resolve_aihorde_tile_request(
+    prompt: str | AiHordeTileRequest,
     *,
-    negative_prompt: str,
-    width: int,
-    height: int,
-    steps: int,
-    cfg: float,
-    seed: int,
+    request: AiHordeTileRequest | None,
+    negative_prompt: Any,
+    width: Any,
+    height: Any,
+    steps: Any,
+    cfg: Any,
+    seed: Any,
     cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None] | None = None,
-    tile_index: int = 0,
-    batch_size: int = 1,
-    poll_interval_s: float = 2.0,
-    max_wait_s: float = 240.0,
+    emit: Any,
+    tile_index: Any,
+    batch_size: Any,
+    poll_interval_s: Any,
+    max_wait_s: Any,
+) -> AiHordeTileRequest:
+    legacy_tail: dict[str, Any] = {
+        "negative_prompt": negative_prompt,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": cfg,
+        "seed": seed,
+        "cancel_event": cancel_event,
+        "emit": emit,
+        "tile_index": tile_index,
+        "batch_size": batch_size,
+        "poll_interval_s": poll_interval_s,
+        "max_wait_s": max_wait_s,
+    }
+    if isinstance(prompt, AiHordeTileRequest):
+        if request is not None:
+            raise TypeError(
+                "_generate_aihorde_tile() received AiHordeTileRequest both positionally and via 'request'"
+            )
+        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both AiHordeTileRequest and legacy tile argument(s): {', '.join(provided)}"
+            )
+        return prompt
+
+    if request is not None:
+        if not isinstance(request, AiHordeTileRequest):
+            raise TypeError(f"request must be an AiHordeTileRequest instance, got {type(request).__name__}")
+        all_legacy = {"prompt": prompt, **legacy_tail}
+        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
+        if provided:
+            raise TypeError(
+                f"Cannot specify both 'request' and legacy tile argument(s): {', '.join(provided)}"
+            )
+        return request
+
+    required = {
+        "prompt": prompt,
+        "negative_prompt": negative_prompt,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": cfg,
+        "seed": seed,
+        "cancel_event": cancel_event,
+    }
+    missing = [k for k, v in required.items() if v is _UNSET]
+    if missing:
+        raise TypeError(f"_generate_aihorde_tile() missing required argument(s): {', '.join(missing)}")
+
+    return AiHordeTileRequest(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        cfg=cfg,
+        seed=seed,
+        cancel_event=cancel_event,
+        emit=(None if emit is _UNSET else emit),
+        tile_index=(0 if tile_index is _UNSET else tile_index),
+        batch_size=(1 if batch_size is _UNSET else batch_size),
+        poll_interval_s=(2.0 if poll_interval_s is _UNSET else poll_interval_s),
+        max_wait_s=(240.0 if max_wait_s is _UNSET else max_wait_s),
+    )
+
+
+def _generate_aihorde_tile(
+    prompt: str | AiHordeTileRequest = _UNSET,
+    *,
+    request: AiHordeTileRequest | None = None,
+    negative_prompt: str = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    steps: int = _UNSET,
+    cfg: float = _UNSET,
+    seed: int = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] | None = _UNSET,
+    tile_index: int = _UNSET,
+    batch_size: int = _UNSET,
+    poll_interval_s: float = _UNSET,
+    max_wait_s: float = _UNSET,
 ) -> Image.Image:
+    tile_req = _resolve_aihorde_tile_request(
+        prompt,
+        request=request,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        cfg=cfg,
+        seed=seed,
+        cancel_event=cancel_event,
+        emit=emit,
+        tile_index=tile_index,
+        batch_size=batch_size,
+        poll_interval_s=poll_interval_s,
+        max_wait_s=max_wait_s,
+    )
+    prompt_str = tile_req.prompt
+    negative_prompt = tile_req.negative_prompt
+    width = tile_req.width
+    height = tile_req.height
+    steps = tile_req.steps
+    cfg = tile_req.cfg
+    seed = tile_req.seed
+    cancel_event = tile_req.cancel_event
+    emit = tile_req.emit
+    tile_index = tile_req.tile_index
+    batch_size = tile_req.batch_size
+    poll_interval_s = tile_req.poll_interval_s
+    max_wait_s = tile_req.max_wait_s
+
     # AI Horde anonymous requests allow up to 512-1024px (multiples of 64) and <= 50 steps.
     w = max(256, min(1024, (int(width) // 64) * 64 or 512))
     h = max(256, min(1024, (int(height) // 64) * 64 or 512))
     clamped_steps = max(8, min(50, int(steps or 24)))
     clamped_cfg = max(1.0, min(15.0, float(cfg if cfg > 0 else 7.0)))
 
-    full_prompt = prompt.strip()
+    full_prompt = prompt_str.strip()
     if negative_prompt.strip():
         full_prompt = f"{full_prompt} ### {negative_prompt.strip()}"
 
@@ -360,7 +629,7 @@ def _generate_aihorde_tile(
                     if q_pos
                     else f"AI Horde{tile_tag}: generating on volunteer GPU (~{wait_s}s)…"
                 )
-                emit({"type": "status", "message": msg})
+                emit({"type": StreamEventType.STATUS, "message": msg})
 
             sleep_end = time.monotonic() + poll_interval_s
             while time.monotonic() < sleep_end:
@@ -391,18 +660,49 @@ def _generate_aihorde_tile(
 
 
 def run_hosted_stream(
-    facade: HostedPipelineFacade,
-    _capabilities: dict[str, Any],
-    req: Any,
-    prompts: list[str],
-    _labels: list[str],
-    seeds: list[int],
-    width: int,
-    height: int,
-    cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    facade: HostedPipelineFacade | StreamDispatchRequest = _UNSET,
+    _capabilities: dict[str, Any] = _UNSET,
+    req: Any = _UNSET,
+    prompts: list[str] = _UNSET,
+    _labels: list[str] = _UNSET,
+    seeds: list[int] = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    *,
+    request: StreamDispatchRequest | None = None,
 ) -> tuple[list[Image.Image], int]:
     """Generate 1..N grid images via a free no-signup hosted provider and stream tile progress."""
+    dispatch = _resolve_stream_dispatch_request(
+        "run_hosted_stream",
+        facade,
+        _capabilities,
+        req,
+        prompts,
+        _labels,
+        seeds,
+        width,
+        height,
+        _UNSET,
+        _UNSET,
+        cancel_event,
+        emit,
+        request,
+        include_input=False,
+        include_mask=False,
+        caps_name="_capabilities",
+        labels_name="_labels",
+    )
+    hosted_facade: HostedPipelineFacade = dispatch.facade
+    req = dispatch.req
+    prompts = dispatch.prompts
+    seeds = dispatch.seeds
+    width = dispatch.width
+    height = dispatch.height
+    cancel_event = dispatch.cancel_event
+    emit = dispatch.emit
+
     batch_size = len(prompts)
     placeholder = Image.new("RGB", (width, height), (14, 18, 30))
     images: list[Image.Image] = [placeholder.copy() for _ in range(batch_size)]
@@ -418,39 +718,41 @@ def run_hosted_stream(
 
         emit(
             {
-                "type": "status",
+                "type": StreamEventType.STATUS,
                 "message": (
-                    f"{facade.short_name}: requesting image {idx + 1}/{batch_size}…"
+                    f"{hosted_facade.short_name}: requesting image {idx + 1}/{batch_size}…"
                     if batch_size > 1
-                    else f"{facade.short_name}: generating remotely…"
+                    else f"{hosted_facade.short_name}: generating remotely…"
                 ),
             }
         )
 
-        if facade.provider == "pollinations":
+        if hosted_facade.provider == "pollinations":
             img = _generate_pollinations_tile(
                 tile_prompt,
-                model=facade.remote_model,
+                model=hosted_facade.remote_model,
                 width=width,
                 height=height,
                 seed=tile_seed,
             )
-        elif facade.provider == "aihorde":
+        elif hosted_facade.provider == "aihorde":
             img = _generate_aihorde_tile(
-                tile_prompt,
-                negative_prompt=str(getattr(req, "negative_prompt", "") or ""),
-                width=width,
-                height=height,
-                steps=int(getattr(req, "steps", 24) or 24),
-                cfg=float(getattr(req, "guidance_scale", 7.0) or 7.0),
-                seed=tile_seed,
-                cancel_event=cancel_event,
-                emit=emit,
-                tile_index=idx,
-                batch_size=batch_size,
+                AiHordeTileRequest(
+                    prompt=tile_prompt,
+                    negative_prompt=str(getattr(req, "negative_prompt", "") or ""),
+                    width=width,
+                    height=height,
+                    steps=int(getattr(req, "steps", 24) or 24),
+                    cfg=float(getattr(req, "guidance_scale", 7.0) or 7.0),
+                    seed=tile_seed,
+                    cancel_event=cancel_event,
+                    emit=emit,
+                    tile_index=idx,
+                    batch_size=batch_size,
+                )
             )
         else:
-            raise ValueError(f"Unsupported hosted provider: {facade.provider}")
+            raise ValueError(f"Unsupported hosted provider: {hosted_facade.provider}")
 
         if cancel_event is not None and cancel_event.is_set():
             break
@@ -459,12 +761,12 @@ def run_hosted_stream(
         if batch_size > 1 and idx + 1 < batch_size:
             emit(
                 {
-                    "type": "step",
+                    "type": StreamEventType.STEP,
                     "run_id": req.run_id,
                     "step": idx + 1,
                     "total_steps": batch_size,
-                    "stage": "hosted",
-                    "decoder": "hosted",
+                    "stage": ModelFamily.HOSTED,
+                    "decoder": ModelFamily.HOSTED,
                     "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
                     "step_ms": int((time.perf_counter() - tile_t0) * 1000),
                     "is_video": False,

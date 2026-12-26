@@ -8,6 +8,7 @@ from assets import load_text_asset
 __all__ = [
     "BUTTON_ID_SELECTORS",
     "THEME_TOKENS",
+    "THEME_ALPHA_TOKENS",
     "build_magic_mirror_style",
     "MAGIC_MIRROR_STYLE",
 ]
@@ -17,12 +18,14 @@ BUTTON_ID_SELECTORS: tuple[str, ...] = (
     "#TealBtn",
     "#StopBtn",
     "#EraseBtn",
+    "#DangerBtn",
     "#GhostBtn",
     "#SegBtn",
     "#ChipBtn",
     "#PresetPill",
     "#GuardPillBtn",
     "#BoosterChip",
+    "#DemoPillActionBtn",
     "#ErrorRetryBtn",
     "#ErrorCopyBtn",
 )
@@ -45,6 +48,8 @@ THEME_TOKENS: dict[str, str] = {
     "surface_tab_selected": "#171e32",
     "surface_menu_hover": "#1d2742",
     "surface_list_selected": "#242e4f",
+    "surface_table_alt": "#0f1422",
+    "surface_table_header": "#13192b",
     "surface_disabled": "#141926",
     "surface_checkbox_disabled": "#121622",
     "surface_checkbox_checked_disabled": "#2b2847",
@@ -80,6 +85,7 @@ THEME_TOKENS: dict[str, str] = {
     "text_card_sub": "#93a0bd",
     "text_tab_idle": "#8f9dbd",
     "text_muted": "#8492b0",
+    "text_hint": "#7583a3",
     "text_disabled": "#8d99b5",
     # Accents & Focus
     "accent_purple": "#5d4ce6",
@@ -122,6 +128,12 @@ THEME_TOKENS: dict[str, str] = {
     "erase_fg": "#fff2f4",
     "erase_hover_bg": "#be3750",
     "erase_hover_border": "#f07288",
+    # #DangerBtn (WCAG AA >= 4.5:1)
+    "danger_bg": "#a62639",
+    "danger_border": "#e05368",
+    "danger_fg": "#ffffff",
+    "danger_hover_bg": "#be2e45",
+    "danger_hover_border": "#f27488",
     # #GhostBtn
     "ghost_bg": "#121727",
     "ghost_border": "#242e48",
@@ -156,6 +168,25 @@ THEME_TOKENS: dict[str, str] = {
     "guard_hover_bg": "#1a263e",
     "guard_hover_border": "#46e0cd",
     "guard_hover_fg": "#e9fffb",
+    # Severity variants (warn & critical for #GuardPillBtn and #GhostBtn, WCAG AA >= 4.5:1)
+    "severity_warn_bg": "#2f2414",
+    "severity_warn_border": "#e6a84c",
+    "severity_warn_fg": "#ffe2a8",
+    "severity_warn_hover_bg": "#3d2f1a",
+    "severity_warn_hover_border": "#f2be6b",
+    "severity_warn_hover_fg": "#fff2d1",
+    "severity_critical_bg": "#381620",
+    "severity_critical_border": "#ef5369",
+    "severity_critical_fg": "#ffd0d7",
+    "severity_critical_hover_bg": "#4a1d2a",
+    "severity_critical_hover_border": "#f77487",
+    "severity_critical_hover_fg": "#ffe8ec",
+    # Demo & #DemoPillActionBtn (WCAG AA >= 4.5:1)
+    "demo_fg": "#ffb95f",
+    "demo_action_bg": "#14b8a6",
+    "demo_action_fg": "#042420",
+    "demo_action_hover_border": "#71f8e4",
+    "demo_action_hover_fg": "#031e1a",
     # #BoosterChip
     "booster_bg": "#141a2b",
     "booster_border": "#25304d",
@@ -200,10 +231,24 @@ THEME_TOKENS: dict[str, str] = {
     "splitter_handle": "#192033",
 }
 
+THEME_ALPHA_TOKENS: dict[str, str] = {
+    "overlay_inspector_bg": "rgba(14, 18, 30, 235)",
+    "overlay_demo_bg": "rgba(255, 185, 95, 32)",
+    "overlay_demo_border": "rgba(255, 185, 95, 96)",
+    "overlay_demo_pill_bg": "rgba(16, 20, 32, 232)",
+    "overlay_demo_pill_border": "rgba(70, 224, 205, 115)",
+    "overlay_empty_badge_bg": "rgba(70, 224, 205, 24)",
+    "overlay_empty_badge_border": "rgba(70, 224, 205, 90)",
+    "overlay_toast_bg": "rgba(20, 26, 44, 240)",
+}
 
-def build_magic_mirror_style(tokens: dict[str, str] | None = None) -> str:
-    """Build the dark-studio Qt Style Sheet from centralized color tokens."""
-    t = {**THEME_TOKENS, **(tokens or {})}
+
+def build_magic_mirror_style(
+    tokens: dict[str, str] | None = None,
+    alpha_tokens: dict[str, str] | None = None,
+) -> str:
+    """Build the dark-studio Qt Style Sheet from centralized color and alpha tokens."""
+    t = {**THEME_ALPHA_TOKENS, **THEME_TOKENS, **(alpha_tokens or {}), **(tokens or {})}
     disabled_btn_selectors = ",\n".join(
         [
             "QPushButton:disabled",

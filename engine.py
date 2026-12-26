@@ -8,10 +8,9 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 
 configure_gpu_env()
 
-from logging_utils import configure_logging, configure_logging_env, log_warning
+from logging_utils import configure_logging_env, log_warning
 
 configure_logging_env()
-configure_logging()
 
 import copy
 import gc
@@ -30,6 +29,8 @@ import numpy as np
 import torch
 configure_torch_backends(torch)
 from PIL import Image
+from native_runtime.latent_tables import LATENT_RGB_SDXL
+from native_runtime.torch_primitives import tensor_to_pils
 _DIFFUSERS_IMPORT_ERROR: Exception | None = None
 try:
     from diffusers import (
@@ -60,7 +61,14 @@ try:
 except Exception:
     WanImageToVideoPipeline = None  # type: ignore[assignment,misc]
 
+from backend_contracts import (
+    BackendCapabilities,
+    LocalPipelineFacade,
+    build_backend_capabilities,
+)
 from device_config import resolve_compute_device
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
+from model_schema import ModelSpec
 from hosted_backend import (
     HOSTED_MODEL_PRESETS,
     HostedPipelineFacade,
@@ -69,175 +77,236 @@ from hosted_backend import (
     run_hosted_stream,
 )
 from native_runtime import (
+    NanoFlowPipelineFacade,
     NativeLocalPipelineFacade,
     StreamDispatchRequest,
     discover_local_models,
+    is_builtin_model_id,
     is_native_supported,
+    load_builtin_model,
     load_native_local_model,
+    run_builtin_stream,
     run_native_stream,
 )
+from stream_contracts import _UNSET
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
-
-# Re-apply quiet logging after importing diffusers/transformers so their loggers & progress bars stay silent
-configure_logging()
 
 
 class _GenerationCancelled(Exception):
     """Internal exception raised inside scheduler.step to stop any pipeline immediately."""
 
 
+@dataclass(frozen=True)
+class StreamRunMetadata:
+    """Immutable metadata describing the start of a streaming generation run."""
+
+    display_prompt: str
+    grid: int
+    batch_size: int
+    total_steps: int
+    width: int
+    height: int
+    is_video: bool
+    seeds: list[int]
+    labels: list[str]
+    num_frames: int | None = None
+
+
+@dataclass(frozen=True)
+class StreamStepEvent:
+    """Immutable payload fields for an intermediate or final streaming step event."""
+
+    run_id: str
+    step: int
+    total_steps: int
+    stage: str
+    decoder: str
+    elapsed_ms: int
+    step_ms: int
+    is_video: bool
+    media: Any
+    fps: int | None = None
+
+
+@dataclass(frozen=True)
+class StreamRunResult:
+    """Immutable summary of a completed streaming generation run."""
+
+    is_video: bool
+    media: Any
+    total_steps: int
+    elapsed_ms: int
+    step_ms: int
+    seeds: list[int]
+    labels: list[str]
+    stage: str
+    token_maps: list[dict[str, Any]] | None = None
+    decoder: str = "vae"
+
+
 CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
-    {
-        "id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
-        "name": "Wan 2.2 TI2V 5B (Video + I2V DiT)",
-        "family": "wan",
-        "arch": "Video DiT",
-        "input_kind": "video",
-        "default_steps": 24,
-        "default_cfg": 5.0,
-        "default_size": 512,
-        "default_width": 704,
-        "default_height": 480,
-        "default_frames": 17,
-        "default_fps": 16,
-        "default_scheduler": "default",
-        "taesd_id": None,
-        "description": "Wan 2.2 5B Text/Image-to-Video Diffusion Transformer — live temporal video streaming",
-    },
-    {
-        "id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        "name": "Wan 2.1 T2V 1.3B (Fast Video DiT)",
-        "family": "wan",
-        "arch": "Video DiT",
-        "input_kind": "video",
-        "default_steps": 20,
-        "default_cfg": 5.0,
-        "default_size": 512,
-        "default_width": 640,
-        "default_height": 384,
-        "default_frames": 17,
-        "default_fps": 16,
-        "default_scheduler": "default",
-        "taesd_id": None,
-        "description": "Fast 1.3B Text-to-Video Diffusion Transformer — rapid temporal preview streaming",
-    },
-    {
-        "id": "stable-diffusion-v1-5/stable-diffusion-v1-5",
-        "name": "Stable Diffusion 1.5 (UNet)",
-        "family": "sd15",
-        "arch": "UNet",
-        "input_kind": "text",
-        "default_steps": 20,
-        "default_cfg": 7.5,
-        "default_size": 512,
-        "default_scheduler": "euler_a",
-        "taesd_id": "madebyollin/taesd",
-        "description": "Classic 20-step UNet — fast 3×3 parallel streaming & img2img/inpaint",
-    },
-    {
-        "id": "facebook/DiT-XL-2-256",
-        "name": "DiT-XL-2 256 (Class-Conditional DiT)",
-        "family": "dit",
-        "arch": "DiT",
-        "input_kind": "class_labels",
-        "default_steps": 25,
-        "default_cfg": 4.0,
-        "default_size": 256,
-        "default_scheduler": "default",
-        "taesd_id": "madebyollin/taesd",
-        "description": "Original Peebles & Xie Diffusion Transformer — 1000 ImageNet classes",
-    },
-    {
-        "id": "facebook/DiT-XL-2-512",
-        "name": "DiT-XL-2 512 (Class-Conditional DiT)",
-        "family": "dit",
-        "arch": "DiT",
-        "input_kind": "class_labels",
-        "default_steps": 25,
-        "default_cfg": 4.0,
-        "default_size": 512,
-        "default_scheduler": "default",
-        "taesd_id": "madebyollin/taesd",
-        "description": "High-res 512px Class-Conditional Diffusion Transformer",
-    },
-    {
-        "id": "PixArt-alpha/PixArt-Sigma-XL-2-512-MS",
-        "name": "PixArt-Σ 512 (Text DiT)",
-        "family": "pixart",
-        "arch": "DiT",
-        "input_kind": "text",
-        "default_steps": 20,
-        "default_cfg": 4.5,
-        "default_size": 512,
-        "default_scheduler": "default",
-        "taesd_id": "madebyollin/taesdxl",
-        "description": "Lightweight 0.6B Text-to-Image Diffusion Transformer",
-    },
-    {
-        "id": "Efficient-Large-Model/Sana_600M_512px_diffusers",
-        "name": "Sana 0.6B 512 (Linear DiT, 32-ch)",
-        "family": "sana",
-        "arch": "DiT",
-        "input_kind": "text",
-        "default_steps": 18,
-        "default_cfg": 4.5,
-        "default_size": 512,
-        "default_scheduler": "default",
-        "taesd_id": None,
-        "description": "Ultra-fast Linear Diffusion Transformer with 32-channel DC-AE",
-    },
-    {
-        "id": "stabilityai/sdxl-turbo",
-        "name": "SDXL-Turbo (UNet)",
-        "family": "sdxl",
-        "arch": "UNet",
-        "input_kind": "text",
-        "default_steps": 6,
-        "default_cfg": 0.0,
-        "default_size": 512,
-        "default_scheduler": "default",
-        "taesd_id": "madebyollin/taesdxl",
-        "description": "Fast distilled SDXL — rapid 3×3 parallel visualizations",
-    },
-    {
-        "id": "stabilityai/sd-turbo",
-        "name": "SD-Turbo (UNet)",
-        "family": "sd15",
-        "arch": "UNet",
-        "input_kind": "text",
-        "default_steps": 6,
-        "default_cfg": 0.0,
-        "default_size": 512,
-        "default_scheduler": "default",
-        "taesd_id": "madebyollin/taesd",
-        "description": "Lightest turbo model for instant 3×3 exploration",
-    },
-    {
-        "id": "stabilityai/stable-diffusion-3.5-medium",
-        "name": "SD 3.5 Medium (MMDiT, 16-ch Flow)",
-        "family": "sd3",
-        "arch": "MMDiT",
-        "input_kind": "text",
-        "default_steps": 24,
-        "default_cfg": 4.5,
-        "default_size": 512,
-        "default_scheduler": "default",
-        "taesd_id": "madebyollin/taesd3",
-        "description": "Multimodal Diffusion Transformer with 16-ch VAE & Flow Matching (gated HF repo)",
-    },
-    {
-        "id": "black-forest-labs/FLUX.1-schnell",
-        "name": "FLUX.1-schnell (12B Packed DiT)",
-        "family": "flux",
-        "arch": "DiT",
-        "input_kind": "text",
-        "default_steps": 4,
-        "default_cfg": 0.0,
-        "default_size": 512,
-        "default_scheduler": "default",
-        "taesd_id": "madebyollin/taef1",
-        "description": "12B Rectified-Flow DiT (uses auto CPU offload on 16 GB VRAM)",
-    },
+    ModelSpec(
+        id="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        name="Wan 2.2 TI2V 5B (Video + I2V DiT)",
+        family=ModelFamily.WAN,
+        arch="Video DiT",
+        modality="video",
+        input_kind="video",
+        default_steps=24,
+        default_cfg=5.0,
+        default_size=512,
+        default_width=704,
+        default_height=480,
+        default_frames=17,
+        default_fps=16,
+        default_scheduler="default",
+        description="Wan 2.2 5B Text/Image-to-Video Diffusion Transformer — live temporal video streaming",
+        extra={"taesd_id": None},
+    ).to_dict(),
+    ModelSpec(
+        id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+        name="Wan 2.1 T2V 1.3B (Fast Video DiT)",
+        family=ModelFamily.WAN,
+        arch="Video DiT",
+        modality="video",
+        input_kind="video",
+        default_steps=20,
+        default_cfg=5.0,
+        default_size=512,
+        default_width=640,
+        default_height=384,
+        default_frames=17,
+        default_fps=16,
+        default_scheduler="default",
+        description="Fast 1.3B Text-to-Video Diffusion Transformer — rapid temporal preview streaming",
+        extra={"taesd_id": None},
+    ).to_dict(),
+    ModelSpec(
+        id="stable-diffusion-v1-5/stable-diffusion-v1-5",
+        name="Stable Diffusion 1.5 (UNet)",
+        family=ModelFamily.SD15,
+        arch="UNet",
+        modality="image",
+        input_kind="text",
+        default_steps=20,
+        default_cfg=7.5,
+        default_size=512,
+        default_scheduler="euler_a",
+        description="Classic 20-step UNet — fast 3×3 parallel streaming & img2img/inpaint",
+        extra={"taesd_id": "madebyollin/taesd"},
+    ).to_dict(),
+    ModelSpec(
+        id="facebook/DiT-XL-2-256",
+        name="DiT-XL-2 256 (Class-Conditional DiT)",
+        family=ModelFamily.DIT,
+        arch="DiT",
+        modality="image",
+        input_kind="class_labels",
+        default_steps=25,
+        default_cfg=4.0,
+        default_size=256,
+        default_scheduler="default",
+        description="Original Peebles & Xie Diffusion Transformer — 1000 ImageNet classes",
+        extra={"taesd_id": "madebyollin/taesd"},
+    ).to_dict(),
+    ModelSpec(
+        id="facebook/DiT-XL-2-512",
+        name="DiT-XL-2 512 (Class-Conditional DiT)",
+        family=ModelFamily.DIT,
+        arch="DiT",
+        modality="image",
+        input_kind="class_labels",
+        default_steps=25,
+        default_cfg=4.0,
+        default_size=512,
+        default_scheduler="default",
+        description="High-res 512px Class-Conditional Diffusion Transformer",
+        extra={"taesd_id": "madebyollin/taesd"},
+    ).to_dict(),
+    ModelSpec(
+        id="PixArt-alpha/PixArt-Sigma-XL-2-512-MS",
+        name="PixArt-Σ 512 (Text DiT)",
+        family=ModelFamily.PIXART,
+        arch="DiT",
+        modality="image",
+        input_kind="text",
+        default_steps=20,
+        default_cfg=4.5,
+        default_size=512,
+        default_scheduler="default",
+        description="Lightweight 0.6B Text-to-Image Diffusion Transformer",
+        extra={"taesd_id": "madebyollin/taesdxl"},
+    ).to_dict(),
+    ModelSpec(
+        id="Efficient-Large-Model/Sana_600M_512px_diffusers",
+        name="Sana 0.6B 512 (Linear DiT, 32-ch)",
+        family=ModelFamily.SANA,
+        arch="DiT",
+        modality="image",
+        input_kind="text",
+        default_steps=18,
+        default_cfg=4.5,
+        default_size=512,
+        default_scheduler="default",
+        description="Ultra-fast Linear Diffusion Transformer with 32-channel DC-AE",
+        extra={"taesd_id": None},
+    ).to_dict(),
+    ModelSpec(
+        id="stabilityai/sdxl-turbo",
+        name="SDXL-Turbo (UNet)",
+        family=ModelFamily.SDXL,
+        arch="UNet",
+        modality="image",
+        input_kind="text",
+        default_steps=6,
+        default_cfg=0.0,
+        default_size=512,
+        default_scheduler="default",
+        description="Fast distilled SDXL — rapid 3×3 parallel visualizations",
+        extra={"taesd_id": "madebyollin/taesdxl"},
+    ).to_dict(),
+    ModelSpec(
+        id="stabilityai/sd-turbo",
+        name="SD-Turbo (UNet)",
+        family=ModelFamily.SD15,
+        arch="UNet",
+        modality="image",
+        input_kind="text",
+        default_steps=6,
+        default_cfg=0.0,
+        default_size=512,
+        default_scheduler="default",
+        description="Lightest turbo model for instant 3×3 exploration",
+        extra={"taesd_id": "madebyollin/taesd"},
+    ).to_dict(),
+    ModelSpec(
+        id="stabilityai/stable-diffusion-3.5-medium",
+        name="SD 3.5 Medium (MMDiT, 16-ch Flow)",
+        family=ModelFamily.SD3,
+        arch="MMDiT",
+        modality="image",
+        input_kind="text",
+        default_steps=24,
+        default_cfg=4.5,
+        default_size=512,
+        default_scheduler="default",
+        description="Multimodal Diffusion Transformer with 16-ch VAE & Flow Matching (gated HF repo)",
+        extra={"taesd_id": "madebyollin/taesd3"},
+    ).to_dict(),
+    ModelSpec(
+        id="black-forest-labs/FLUX.1-schnell",
+        name="FLUX.1-schnell (12B Packed DiT)",
+        family=ModelFamily.FLUX,
+        arch="DiT",
+        modality="image",
+        input_kind="text",
+        default_steps=4,
+        default_cfg=0.0,
+        default_size=512,
+        default_scheduler="default",
+        description="12B Rectified-Flow DiT (uses auto CPU offload on 16 GB VRAM)",
+        extra={"taesd_id": "madebyollin/taef1"},
+    ).to_dict(),
 ]
 
 # Backward-compatible alias for external callers; prefer CATALOG_MODEL_PRESETS.
@@ -262,13 +331,6 @@ LATENT_RGB_SD15 = (
     (0.187, 0.286, 0.173),
     (-0.158, 0.189, 0.264),
     (-0.184, -0.271, -0.473),
-)
-
-LATENT_RGB_SDXL = (
-    (0.3448, 0.4168, 0.4395),
-    (-0.1953, -0.0290, 0.0250),
-    (0.1074, 0.0886, -0.0163),
-    (-0.3730, -0.2499, -0.2088),
 )
 
 LATENT_RGB_SD3 = (
@@ -328,8 +390,9 @@ class GenerateRequest:
     height: int = 512
     num_frames: int = 17
     fps: int = 16
+    is_video: bool = False
     seed: int = -1
-    preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
+    preview_decoder: str = PreviewDecoder.TAESD  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
     scheduler: str = "default"
     variation_mode: str = "seeds"  # "seeds" | "lenses"
@@ -345,6 +408,7 @@ class GenerateRequest:
     teacache: bool = False
     liteca_mode: str = "balanced"  # "off" | "balanced" | "fast" (only active when teacache=True)
     crisp_stages: bool = True
+    allow_online: bool = False
 
 
 def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtype, bool, str]:
@@ -352,18 +416,7 @@ def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtyp
 
 
 def _tensor_to_pils(tensor: torch.Tensor) -> list[Image.Image]:
-    arr = (
-        tensor.detach()
-        .float()
-        .clamp(0.0, 1.0)
-        .mul(255.0)
-        .round()
-        .to(torch.uint8)
-        .permute(0, 2, 3, 1)
-        .cpu()
-        .numpy()
-    )
-    return [Image.fromarray(frame) for frame in arr]
+    return tensor_to_pils(tensor, layout="nchw", value_range="zero_one", round_values=True)  # type: ignore[return-value]
 
 
 def _frame_to_pil(frame: Any) -> Image.Image:
@@ -474,7 +527,7 @@ class DiffusionEngine:
         self.taesd: AutoencoderTiny | None = None
         self.taesd_id: str | None = None
         self.model_id: str | None = None
-        self.family: str = "sd15"
+        self.family: str = ModelFamily.SD15
         self.offload_mode: str = "auto"
         self.active_offload: str = "cpu" if self.device == "cpu" else "gpu"
         self.text_encoder_path: str | None = None
@@ -593,6 +646,170 @@ class DiffusionEngine:
             except Exception:
                 pass
 
+    def resolve_spatial_stride(self, model_id: str | None = None, *, is_video: bool = False) -> int:
+        """Return the latent spatial stride (16 or 32) for preflight token/memory checks."""
+        caps = getattr(self, "capabilities", None) or {}
+        stride = int(caps.get("spatial_stride", 16))
+        if is_video and stride == 16:
+            mid = str(model_id or self.model_id or "").lower()
+            if "wan2.2" in mid or "ti2v" in mid:
+                return 32
+        return stride
+
+    def generate_comic(
+        self,
+        kw: dict[str, Any],
+        *,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[Image.Image]:
+        """Generate consistent multi-panel comic sheets with engine-owned cancellation and final decoder selection."""
+        from types import SimpleNamespace
+
+        from native_runtime.backend import _get_facade_cpu_decoder, _resolve_native_cpu_decode
+        from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
+
+        self._cancel_event.clear()
+        pipe = getattr(self, "pipe", None)
+        if pipe is None:
+            raise RuntimeError("Load a native Cosmos Image or Built-in NanoFlow CPU model first.")
+        if getattr(pipe, "is_hosted", False):
+            raise RuntimeError(
+                "Comic & Sheet requires a local native Cosmos Image model and cannot run on a remote hosted model. "
+                "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
+            )
+        if getattr(pipe, "is_builtin", False):
+            from native_runtime.sampler import CancelledError
+
+            panel_prompts = tuple(kw["panel_prompts"])
+            seeds = tuple(kw["seeds"])
+            run_id = str(kw.get("run_id", "comic"))
+            w = max(64, min(256, (int(kw.get("width", 128)) // 8) * 8))
+            h = max(64, min(256, (int(kw.get("height", 128)) // 8) * 8))
+            steps = max(1, int(kw.get("steps", 6)))
+            cfg = float(kw.get("cfg", 3.5))
+            neg = str(kw.get("negative_prompt", "") or "")
+            n_panels = len(panel_prompts)
+            total_steps = steps * max(1, n_panels)
+            placeholder = Image.new("RGB", (w, h), (14, 18, 30))
+            panel_pils = [placeholder.copy() for _ in range(n_panels)]
+            self.generating = True
+            try:
+                for p_idx, p_prompt in enumerate(panel_prompts):
+                    if self._cancel_event.is_set():
+                        raise CancelledError("Comic panel run cancelled")
+                    if emit is not None:
+                        emit({
+                            "type": "status",
+                            "message": f"NanoFlow CPU: generating panel {p_idx + 1}/{n_panels} offline…",
+                        })
+                    step_t0 = time.perf_counter()
+
+                    def _on_panel_step(
+                        step_i: int,
+                        _panel_steps: int,
+                        _sigma: float,
+                        _latent: Any,
+                        prev_img: Any,
+                        *,
+                        _p_idx: int = p_idx,
+                    ) -> None:
+                        nonlocal step_t0
+                        if self._cancel_event.is_set():
+                            raise CancelledError("Comic panel run cancelled")
+                        now = time.perf_counter()
+                        step_ms = int((now - step_t0) * 1000)
+                        step_t0 = now
+                        if prev_img is not None:
+                            panel_pils[_p_idx] = prev_img
+                        if emit is not None:
+                            emit({
+                                "type": "step",
+                                "run_id": run_id,
+                                "step": _p_idx * steps + step_i,
+                                "total_steps": total_steps,
+                                "stage": "preview",
+                                "decoder": "tiny_cpu",
+                                "step_ms": step_ms,
+                                "pil_images": list(panel_pils),
+                            })
+
+                    res = pipe.pipeline.generate(
+                        p_prompt,
+                        negative_prompt=neg,
+                        width=w,
+                        height=h,
+                        steps=steps,
+                        cfg=cfg,
+                        seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
+                        on_step=_on_panel_step,
+                        cancel_event=self._cancel_event,
+                    )
+                    if self._cancel_event.is_set():
+                        raise CancelledError("Comic panel run cancelled")
+                    panel_pils[p_idx] = res.image
+
+                if panel_pils and not self._cancel_event.is_set() and emit is not None:
+                    emit({
+                        "type": "step",
+                        "run_id": run_id,
+                        "step": total_steps,
+                        "total_steps": total_steps,
+                        "stage": "final",
+                        "decoder": "tiny_cpu",
+                        "step_ms": 0,
+                        "pil_images": panel_pils,
+                    })
+                return panel_pils
+            finally:
+                self.generating = False
+
+        preview_decoder = kw.get("preview_decoder")
+        run_meta: dict[str, Any] = {}
+        self.generating = True
+        try:
+            final_pils = run_consistent_cosmos_panels(
+                pipe,
+                config=ConsistentPanelConfig(
+                    panel_prompts=tuple(kw["panel_prompts"]),
+                    character_prompt=str(kw.get("character_prompt", "")),
+                    negative_prompt=str(kw.get("negative_prompt", "")),
+                    seeds=tuple(kw["seeds"]),
+                    width=int(kw.get("width", 512)),
+                    height=int(kw.get("height", 512)),
+                    steps=int(kw.get("steps", 16)),
+                    cfg=float(kw.get("cfg", 4.5)),
+                    consistency=float(kw.get("consistency", 0.65)),
+                    style=str(kw.get("style", "concat_rope")),
+                    chunk_size=2,
+                    run_id=str(kw.get("run_id", "comic")),
+                ),
+                reference_pil=kw.get("reference_pil"),
+                preview_decoder=preview_decoder,
+                result_meta=run_meta,
+                cancel_event=self._cancel_event,
+                emit=emit,
+            )
+            if final_pils and not self._cancel_event.is_set() and emit is not None:
+                if "decoder" in run_meta:
+                    final_decoder = str(run_meta["decoder"])
+                elif _resolve_native_cpu_decode(pipe, SimpleNamespace(preview_decoder=preview_decoder)):
+                    final_decoder = _get_facade_cpu_decoder(pipe, family="wan21").active_tier_name
+                else:
+                    final_decoder = "vae"
+                emit({
+                    "type": "step",
+                    "run_id": str(kw.get("run_id", "comic")),
+                    "step": int(kw.get("steps", 16)),
+                    "total_steps": int(kw.get("steps", 16)),
+                    "stage": "final",
+                    "decoder": final_decoder,
+                    "step_ms": 0,
+                    "pil_images": final_pils,
+                })
+            return final_pils
+        finally:
+            self.generating = False
+
     def _infer_family(self, pipe: Any, model_id: str) -> tuple[str, str | None, bool]:
         cls_name = pipe.__class__.__name__.lower()
         mid = model_id.lower()
@@ -601,24 +818,24 @@ class DiffusionEngine:
         latent_ch = getattr(vae_cfg, "latent_channels", 4) if vae_cfg is not None else 3
 
         if "wan" in cls_name or "wan" in mid:
-            return "wan", None, True
+            return ModelFamily.WAN, None, True
         if "flux" in cls_name or "flux" in mid:
-            return "flux", "madebyollin/taef1", True
+            return ModelFamily.FLUX, "madebyollin/taef1", True
         if "stablediffusion3" in cls_name or "sd3" in mid or "stable-diffusion-3" in mid:
-            return "sd3", "madebyollin/taesd3", True
+            return ModelFamily.SD3, "madebyollin/taesd3", True
         if "dit" in cls_name and "hunyuan" not in cls_name:
-            return "dit", "madebyollin/taesd", True
+            return ModelFamily.DIT, "madebyollin/taesd", True
         if "pixart" in cls_name or "pixart" in mid:
-            return "pixart", "madebyollin/taesdxl", True
+            return ModelFamily.PIXART, "madebyollin/taesdxl", True
         if "sana" in cls_name or "sana" in mid:
-            return "sana", None, True
+            return ModelFamily.SANA, None, True
         if "auraflow" in cls_name or "auraflow" in mid:
-            return "auraflow", "madebyollin/taesdxl", True
+            return ModelFamily.AURAFLOW, "madebyollin/taesdxl", True
         if "hunyuan" in cls_name or "hunyuan" in mid:
-            return "hunyuan", "madebyollin/taesdxl", True
+            return ModelFamily.HUNYUAN, "madebyollin/taesdxl", True
         if "lumina" in cls_name or "lumina" in mid:
             tae = "madebyollin/taef1" if latent_ch == 16 else "madebyollin/taesdxl"
-            return "lumina", tae, True
+            return ModelFamily.LUMINA, tae, True
         if "cogview" in cls_name or "qwen" in cls_name or has_transformer:
             if latent_ch == 16:
                 return "dit16", "madebyollin/taef1", True
@@ -626,12 +843,12 @@ class DiffusionEngine:
                 return "dit4", "madebyollin/taesdxl", True
             return "dit_other", None, True
         if "xl" in cls_name or "sdxl" in mid:
-            return "sdxl", "madebyollin/taesdxl", False
+            return ModelFamily.SDXL, "madebyollin/taesdxl", False
         if latent_ch == 4:
-            return "sd15", "madebyollin/taesd", False
+            return ModelFamily.SD15, "madebyollin/taesd", False
         return "other", None, has_transformer
 
-    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> dict[str, Any]:
+    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> BackendCapabilities:
         params = _get_call_params(pipe)
         vae = getattr(pipe, "vae", None)
         vae_cfg = getattr(vae, "config", None)
@@ -642,7 +859,7 @@ class DiffusionEngine:
 
         sched_name = pipe.scheduler.__class__.__name__ if getattr(pipe, "scheduler", None) else ""
         is_flow_match = "flowmatch" in sched_name.lower() or "rectified" in sched_name.lower()
-        is_video = bool("num_frames" in params or "wan" in family)
+        is_video = bool("num_frames" in params or ModelFamily.WAN in family)
 
         native_img2img = "image" in params or "input_images" in params
         native_inpaint = "mask_image" in params
@@ -650,11 +867,11 @@ class DiffusionEngine:
 
         can_auto_img2img = native_img2img
         can_auto_inpaint = native_inpaint
-        if not native_img2img and family == "wan":
+        if not native_img2img and family == ModelFamily.WAN:
             can_auto_img2img = WanImageToVideoPipeline is not None and hasattr(WanImageToVideoPipeline, "from_pipe")
         elif not native_img2img and "prompt" in params:
             can_auto_img2img = hasattr(AutoPipelineForImage2Image, "from_pipe")
-        if not native_inpaint and "prompt" in params and family != "wan":
+        if not native_inpaint and "prompt" in params and family != ModelFamily.WAN:
             can_auto_inpaint = hasattr(AutoPipelineForInpainting, "from_pipe")
 
         labels_map = getattr(pipe, "labels", None)
@@ -689,39 +906,51 @@ class DiffusionEngine:
             if 128 <= inferred <= 1024:
                 default_size = inferred
 
-        return {
-            "pipeline_class": pipe.__class__.__name__,
-            "is_dit": is_dit,
-            "is_video": is_video,
-            "arch": "Video DiT" if is_video else ("DiT" if is_dit else "UNet"),
-            "family": family,
-            "latent_channels": int(latent_ch) if isinstance(latent_ch, int) else 4,
-            "scheduler_class": sched_name,
-            "is_flow_match": is_flow_match,
-            "supports_prompt": "prompt" in params,
-            "supports_negative_prompt": "negative_prompt" in params,
-            "supports_class_labels": "class_labels" in params,
-            "supports_image": native_img2img or can_auto_img2img,
-            "native_image": native_img2img,
-            "supports_mask": native_inpaint or can_auto_inpaint,
-            "native_mask": native_inpaint,
-            "supports_control_image": native_control,
-            "supports_strength": "strength" in params or can_auto_img2img,
-            "supports_guidance_scale": "guidance_scale" in params,
-            "supports_size": "width" in params and "height" in params,
-            "default_size": default_size,
-            "default_frames": 17,
-            "default_fps": 16,
-            "class_count": class_count,
-            "class_examples": class_examples,
-            "call_params": sorted(params),
-        }
+        return build_backend_capabilities(
+            pipeline_class=pipe.__class__.__name__,
+            is_dit=is_dit,
+            is_video=is_video,
+            arch="Video DiT" if is_video else ("DiT" if is_dit else "UNet"),
+            family=family,
+            latent_channels=int(latent_ch) if isinstance(latent_ch, int) else 4,
+            scheduler_class=sched_name,
+            is_flow_match=is_flow_match,
+            supports_prompt="prompt" in params,
+            supports_negative_prompt="negative_prompt" in params,
+            supports_class_labels="class_labels" in params,
+            supports_image=native_img2img or can_auto_img2img,
+            native_image=native_img2img,
+            supports_mask=native_inpaint or can_auto_inpaint,
+            native_mask=native_inpaint,
+            supports_control_image=native_control,
+            supports_strength="strength" in params or can_auto_img2img,
+            supports_guidance_scale="guidance_scale" in params,
+            supports_size="width" in params and "height" in params,
+            default_size=default_size,
+            default_frames=17,
+            default_fps=16,
+            class_count=class_count,
+            class_examples=class_examples,
+            call_params=sorted(params),
+        )
 
     def _choose_dtype(self, model_id: str) -> torch.dtype:
         if self.device != "cuda":
             return self.default_fp16
         mid = model_id.lower()
-        dit_hints = ("wan", "flux", "sd3", "stable-diffusion-3", "pixart", "sana", "auraflow", "lumina", "cogview", "qwen", "dit")
+        dit_hints = (
+            ModelFamily.WAN,
+            ModelFamily.FLUX,
+            ModelFamily.SD3,
+            "stable-diffusion-3",
+            ModelFamily.PIXART,
+            ModelFamily.SANA,
+            ModelFamily.AURAFLOW,
+            ModelFamily.LUMINA,
+            "cogview",
+            "qwen",
+            ModelFamily.DIT,
+        )
         if self.bf16_ok and any(h in mid for h in dit_hints):
             return torch.bfloat16
         return torch.float16
@@ -764,14 +993,15 @@ class DiffusionEngine:
             self.status_message = "Model unloaded · RAM freed" if self.device == "cpu" else "Model unloaded · VRAM freed"
             st = self.get_status()
             if emit:
-                emit({"type": "status", "message": self.status_message, "status": st})
+                emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": st})
             return st
 
     def set_device(self, device: str | None) -> dict[str, Any]:
-        """Switch compute device cleanly while idle, unloading any active model first."""
+        """Switch compute device cleanly while idle, unloading any active local model first."""
         if self.loading or self.generating:
             raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
-        if self.pipe is not None or self.model_id is not None:
+        keep_hosted = isinstance(self.pipe, HostedPipelineFacade)
+        if not keep_hosted and (self.pipe is not None or self.model_id is not None):
             self.unload_model()
         with self._lock:
             if self.loading or self.generating:
@@ -780,13 +1010,17 @@ class DiffusionEngine:
                 _detect_device() if device is None else _detect_device(device)
             )
             self.dtype = self.default_fp16
-            self.active_offload = "cpu" if self.device == "cpu" else "gpu"
             self._cached_vram_gb = (None, None)
-            self.status_message = (
-                "CPU Mode · Idle — select a model and enter a prompt"
-                if self.device == "cpu"
-                else f"{self.device_name} · Idle — select a model and enter a prompt"
-            )
+            if keep_hosted and isinstance(self.pipe, HostedPipelineFacade):
+                self.active_offload = "hosted"
+                self.status_message = f"Ready — {self.pipe.short_name} (Free Hosted · No Sign-Up)"
+            else:
+                self.active_offload = "cpu" if self.device == "cpu" else "gpu"
+                self.status_message = (
+                    "CPU Mode · Idle — select a model and enter a prompt"
+                    if self.device == "cpu"
+                    else f"{self.device_name} · Idle — select a model and enter a prompt"
+                )
             return self.get_status(query_cuda=(self.device == "cuda"))
 
     def load_model(
@@ -825,7 +1059,7 @@ class DiffusionEngine:
             self.loading = True
             self.status_message = f"Loading {model_id}..."
             if emit:
-                emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
             try:
                 self.sculptor.clear_hooks()
@@ -841,6 +1075,22 @@ class DiffusionEngine:
                 if self.device == "cuda":
                     torch.cuda.empty_cache()
 
+                if is_builtin_model_id(model_id):
+                    facade, caps = load_builtin_model(model_id, emit=emit)
+                    self.pipe = facade
+                    self.model_id = model_id
+                    self.family = "nanoflow"
+                    self.offload_mode = offload_mode
+                    self.active_offload = "cpu"
+                    self.text_encoder_path = None
+                    self.vae_path = None
+                    self.capabilities = caps
+                    self.default_scheduler_cls = None
+                    self.default_scheduler_config = None
+                    self.loading = False
+                    self.status_message = f"Ready — {facade.short_name} (Offline CPU)"
+                    return self.get_status(query_cuda=False)
+
                 if is_hosted_model_id(model_id):
                     if not allow_online:
                         raise ValueError(
@@ -850,7 +1100,7 @@ class DiffusionEngine:
                     facade, caps = load_hosted_model(model_id, emit=emit)
                     self.pipe = facade
                     self.model_id = model_id
-                    self.family = "hosted"
+                    self.family = ModelFamily.HOSTED
                     self.offload_mode = offload_mode
                     self.active_offload = "hosted"
                     self.text_encoder_path = None
@@ -881,8 +1131,9 @@ class DiffusionEngine:
                             text_encoder_path=text_encoder_path,
                             vae_path=vae_path,
                             emit=emit,
+                            device=self.device,
                         )
-                        offload_tag = "ext_fallback"
+                        offload_tag = "cpu" if self.device == "cpu" else "ext_fallback"
                     self.pipe = facade
                     self.model_id = model_id
                     self.family = caps["family"]
@@ -895,13 +1146,13 @@ class DiffusionEngine:
                     self.default_scheduler_config = None
 
                     self.sculptor.clear_hooks()
-                    self.sculptor.lora_weights.clear()
+                    self.sculptor.clear_lora_weights()
                     self.sculptor.reset_head_scales()
                     self.sculptor.attach(facade)
 
                     self.loading = False
                     self.status_message = f"Ready — {model_path.name} ({caps['arch']})"
-                    return self.get_status(query_cuda=True)
+                    return self.get_status(query_cuda=(self.device == "cuda"))
 
                 if not allow_online and not model_path.exists():
                     raise ValueError(
@@ -991,7 +1242,7 @@ class DiffusionEngine:
                     pipe = pipe.to(self.device)
 
                 # SDXL VAE overflows in fp16; upcast VAE to fp32
-                if family == "sdxl" and hasattr(pipe, "vae") and pipe.vae is not None and target_dtype == torch.float16:
+                if family == ModelFamily.SDXL and hasattr(pipe, "vae") and pipe.vae is not None and target_dtype == torch.float16:
                     pipe.vae.to(dtype=torch.float32)
 
                 # Keep Diffusers default AttnProcessor2_0 fused SDPA active when CUDA SDPA or ROCm AOTriton is enabled;
@@ -1026,7 +1277,7 @@ class DiffusionEngine:
                 self.capabilities = self._inspect_capabilities(pipe, family, is_dit)
 
                 self.sculptor.clear_hooks()
-                self.sculptor.lora_weights.clear()
+                self.sculptor.clear_lora_weights()
                 self.sculptor.reset_head_scales()
                 self.sculptor.attach(self.pipe)
                 if getattr(pipe, "scheduler", None) is not None:
@@ -1040,7 +1291,7 @@ class DiffusionEngine:
                 if taesd_id:
                     self.status_message = f"Loading live preview decoder ({taesd_id})..."
                     if emit:
-                        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                        emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
                     try:
                         taesd = AutoencoderTiny.from_pretrained(taesd_id, dtype=target_dtype, local_files_only=True)
                         self.taesd = taesd.to(self.device)
@@ -1061,7 +1312,7 @@ class DiffusionEngine:
             finally:
                 self.loading = False
                 if emit:
-                    emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                    emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
     def _get_active_pipeline(self, has_image: bool, has_mask: bool) -> Any:
         """Select native pipeline or zero-copy Img2Img / Inpainting view sharing weights."""
@@ -1084,7 +1335,7 @@ class DiffusionEngine:
         if has_image:
             if "image" in params or "input_images" in params:
                 return pipe
-            if self.family == "wan" and WanImageToVideoPipeline is not None:
+            if self.family == ModelFamily.WAN and WanImageToVideoPipeline is not None:
                 if self._i2v_pipe is None:
                     try:
                         self._i2v_pipe = WanImageToVideoPipeline.from_pipe(pipe)
@@ -1109,7 +1360,19 @@ class DiffusionEngine:
             return
         # Flow-matching and specialized DiT schedulers should preserve native scheduler when "default"
         is_flow = self.capabilities.get("is_flow_match", False)
-        if is_flow or self.family in ("wan", "sd3", "flux", "sana", "auraflow", "lumina") or scheduler_name == "default":
+        if (
+            is_flow
+            or self.family
+            in (
+                ModelFamily.WAN,
+                ModelFamily.SD3,
+                ModelFamily.FLUX,
+                ModelFamily.SANA,
+                ModelFamily.AURAFLOW,
+                ModelFamily.LUMINA,
+            )
+            or scheduler_name == "default"
+        ):
             active_pipe.scheduler = self.default_scheduler_cls.from_config(self.default_scheduler_config)
             return
 
@@ -1232,10 +1495,14 @@ class DiffusionEngine:
 
     def _get_latent_rgb_matrix(self, channels: int, device: torch.device) -> torch.Tensor:
         if channels == 4:
-            vals = LATENT_RGB_SDXL if self.family in ("sdxl", "pixart", "auraflow", "hunyuan") else LATENT_RGB_SD15
+            vals = (
+                LATENT_RGB_SDXL
+                if self.family in (ModelFamily.SDXL, ModelFamily.PIXART, ModelFamily.AURAFLOW, ModelFamily.HUNYUAN)
+                else LATENT_RGB_SD15
+            )
             return torch.tensor(vals, device=device, dtype=torch.float32)
         if channels == 16:
-            vals = LATENT_RGB_FLUX if self.family == "flux" else LATENT_RGB_SD3
+            vals = LATENT_RGB_FLUX if self.family == ModelFamily.FLUX else LATENT_RGB_SD3
             return torch.tensor(vals, device=device, dtype=torch.float32)
         # Deterministic orthogonal projection for arbitrary channel DiTs (e.g. 32-ch Sana DC-AE)
         cached = self._fallback_rgb_cache.get(channels)
@@ -1264,11 +1531,11 @@ class DiffusionEngine:
         prev_h = max(32, int(round(height * scale)))
 
         mode = decoder_mode
-        if mode in ("taesd", "tiny_cpu"):
-            mode = "latent_rgb"
+        if mode in (PreviewDecoder.TAESD, PreviewDecoder.TINY_CPU):
+            mode = PreviewDecoder.LATENT_RGB
 
         vae = getattr(active_pipe, "vae", None)
-        if mode == "vae" and vae is not None:
+        if mode == PreviewDecoder.VAE and vae is not None:
             vae_cfg = getattr(vae, "config", None)
             vae_dev = getattr(vae, "device", torch.device(self.device))
             if getattr(vae_dev, "type", "") == "meta":
@@ -1329,12 +1596,12 @@ class DiffusionEngine:
             return _tensor_to_pils(rgb)
 
         mode = decoder_mode
-        if mode == "tiny_cpu":
-            mode = "latent_rgb"
-        if mode == "taesd" and self.taesd is None:
-            mode = "latent_rgb"
+        if mode == PreviewDecoder.TINY_CPU:
+            mode = PreviewDecoder.LATENT_RGB
+        if mode == PreviewDecoder.TAESD and self.taesd is None:
+            mode = PreviewDecoder.LATENT_RGB
 
-        if mode == "latent_rgb":
+        if mode == PreviewDecoder.LATENT_RGB:
             mat = self._get_latent_rgb_matrix(latents.shape[1], latents.device)
             rgb = torch.einsum("bchw,cd->bdhw", latents.float(), mat)
             rgb = (rgb * 0.5 + 0.5).clamp(0.0, 1.0)
@@ -1343,7 +1610,7 @@ class DiffusionEngine:
             )
             return _tensor_to_pils(rgb)
 
-        if mode == "taesd" and self.taesd is not None:
+        if mode == PreviewDecoder.TAESD and self.taesd is not None:
             tae_ch = getattr(self.taesd.config, "latent_channels", latents.shape[1])
             if latents.shape[1] == tae_ch:
                 sf = getattr(self.taesd.config, "scaling_factor", 1.0) or 1.0
@@ -1406,40 +1673,79 @@ class DiffusionEngine:
         exc: Exception,
     ) -> None:
         self.generating = False
-        emit({"type": "error", "run_id": run_id, "message": str(exc)})
-        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+        emit({"type": StreamEventType.ERROR, "run_id": run_id, "message": str(exc)})
+        emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
     def _emit_run_start(
         self,
         emit: Callable[[dict[str, Any]], None],
         req: GenerateRequest,
+        metadata: StreamRunMetadata | None = None,
         *,
-        display_prompt: str,
-        grid: int,
-        batch_size: int,
-        total_steps: int,
-        width: int,
-        height: int,
-        is_video: bool,
-        seeds: list[int],
-        labels: list[str],
-        num_frames: int | None = None,
+        display_prompt: str = _UNSET,
+        grid: int = _UNSET,
+        batch_size: int = _UNSET,
+        total_steps: int = _UNSET,
+        width: int = _UNSET,
+        height: int = _UNSET,
+        is_video: bool = _UNSET,
+        seeds: list[int] = _UNSET,
+        labels: list[str] = _UNSET,
+        num_frames: int | None = _UNSET,
     ) -> None:
+        legacy: dict[str, Any] = {
+            "display_prompt": display_prompt,
+            "grid": grid,
+            "batch_size": batch_size,
+            "total_steps": total_steps,
+            "width": width,
+            "height": height,
+            "is_video": is_video,
+            "seeds": seeds,
+            "labels": labels,
+            "num_frames": num_frames,
+        }
+        if metadata is not None:
+            if not isinstance(metadata, StreamRunMetadata):
+                raise TypeError(f"metadata must be a StreamRunMetadata instance, got {type(metadata).__name__}")
+            provided = [k for k, v in legacy.items() if v is not _UNSET]
+            if provided:
+                raise TypeError(
+                    f"Cannot specify both 'metadata' and legacy run-start argument(s): {', '.join(provided)}"
+                )
+            resolved = metadata
+        else:
+            required = {k: v for k, v in legacy.items() if k != "num_frames"}
+            missing = [k for k, v in required.items() if v is _UNSET]
+            if missing:
+                raise TypeError(f"_emit_run_start() missing required argument(s): {', '.join(missing)}")
+            resolved = StreamRunMetadata(
+                display_prompt=display_prompt,
+                grid=grid,
+                batch_size=batch_size,
+                total_steps=total_steps,
+                width=width,
+                height=height,
+                is_video=is_video,
+                seeds=seeds,
+                labels=labels,
+                num_frames=(None if num_frames is _UNSET else num_frames),
+            )
         emit(
             {
-                "type": "run_start",
+                "type": StreamEventType.RUN_START,
                 "run_id": req.run_id,
-                "prompt": display_prompt,
-                "grid": grid,
-                "batch_size": batch_size,
-                "total_steps": total_steps,
-                "width": width,
-                "height": height,
-                "is_video": is_video,
-                "num_frames": int(req.num_frames) if num_frames is None else num_frames,
+                "prompt": resolved.display_prompt,
+                "grid": resolved.grid,
+                "batch_size": resolved.batch_size,
+                "total_steps": resolved.total_steps,
+                "width": resolved.width,
+                "height": resolved.height,
+                "is_video": resolved.is_video,
+                "num_frames": int(req.num_frames) if resolved.num_frames is None else resolved.num_frames,
                 "fps": int(req.fps),
-                "seeds": seeds,
-                "labels": labels,
+                "seeds": resolved.seeds,
+                "labels": resolved.labels,
                 "model_id": self.model_id,
                 "decoder": req.preview_decoder,
                 "stage": req.preview_stage,
@@ -1448,19 +1754,25 @@ class DiffusionEngine:
 
     @contextmanager
     def _sculptor_context(self, pipe: Any, *, bypass: bool) -> Iterator[None]:
-        prev_lora_enabled = self.sculptor.lora_enabled
-        prev_dampen_enabled = self.sculptor.dampen_enabled
-        if bypass:
-            self.sculptor.lora_enabled = False
-            self.sculptor.dampen_enabled = False
-        self.sculptor.attach(pipe)
+        with self.sculptor._lock:
+            if bypass:
+                prev_lora_enabled, prev_dampen_enabled = self.sculptor.set_enabled_flags(
+                    lora_enabled=False,
+                    dampen_enabled=False,
+                )
+            else:
+                prev_lora_enabled, prev_dampen_enabled = self.sculptor.set_enabled_flags()
+            self.sculptor.attach(pipe)
         try:
             yield
         finally:
             if bypass:
-                self.sculptor.lora_enabled = prev_lora_enabled
-                self.sculptor.dampen_enabled = prev_dampen_enabled
-                self.sculptor.attach(pipe)
+                with self.sculptor._lock:
+                    self.sculptor.set_enabled_flags(
+                        lora_enabled=prev_lora_enabled,
+                        dampen_enabled=prev_dampen_enabled,
+                    )
+                    self.sculptor.attach(pipe)
 
     @staticmethod
     def _spatial_attention_context(
@@ -1477,20 +1789,20 @@ class DiffusionEngine:
 
     @staticmethod
     def _build_step_payload(
+        event: StreamStepEvent | None = None,
         *,
-        run_id: str,
-        step: int,
-        total_steps: int,
-        stage: str,
-        decoder: str,
-        elapsed_ms: int,
-        step_ms: int,
-        is_video: bool,
-        media: Any,
-        fps: int | None = None,
+        run_id: str = _UNSET,
+        step: int = _UNSET,
+        total_steps: int = _UNSET,
+        stage: str = _UNSET,
+        decoder: str = _UNSET,
+        elapsed_ms: int = _UNSET,
+        step_ms: int = _UNSET,
+        is_video: bool = _UNSET,
+        media: Any = _UNSET,
+        fps: int | None = _UNSET,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "type": "step",
+        legacy: dict[str, Any] = {
             "run_id": run_id,
             "step": step,
             "total_steps": total_steps,
@@ -1499,63 +1811,145 @@ class DiffusionEngine:
             "elapsed_ms": elapsed_ms,
             "step_ms": step_ms,
             "is_video": is_video,
+            "media": media,
+            "fps": fps,
         }
-        if is_video:
-            if fps is not None:
-                payload["fps"] = int(fps)
-            payload["pil_videos"] = media
+        if event is not None:
+            if not isinstance(event, StreamStepEvent):
+                raise TypeError(f"event must be a StreamStepEvent instance, got {type(event).__name__}")
+            provided = [k for k, v in legacy.items() if v is not _UNSET]
+            if provided:
+                raise TypeError(
+                    f"Cannot specify both 'event' and legacy step argument(s): {', '.join(provided)}"
+                )
+            resolved = event
         else:
-            payload["pil_images"] = media
+            required = {k: v for k, v in legacy.items() if k != "fps"}
+            missing = [k for k, v in required.items() if v is _UNSET]
+            if missing:
+                raise TypeError(f"_build_step_payload() missing required argument(s): {', '.join(missing)}")
+            resolved = StreamStepEvent(
+                run_id=run_id,
+                step=step,
+                total_steps=total_steps,
+                stage=stage,
+                decoder=decoder,
+                elapsed_ms=elapsed_ms,
+                step_ms=step_ms,
+                is_video=is_video,
+                media=media,
+                fps=(None if fps is _UNSET else fps),
+            )
+        payload: dict[str, Any] = {
+            "type": StreamEventType.STEP,
+            "run_id": resolved.run_id,
+            "step": resolved.step,
+            "total_steps": resolved.total_steps,
+            "stage": resolved.stage,
+            "decoder": resolved.decoder,
+            "elapsed_ms": resolved.elapsed_ms,
+            "step_ms": resolved.step_ms,
+            "is_video": resolved.is_video,
+        }
+        if resolved.is_video:
+            if resolved.fps is not None:
+                payload["fps"] = int(resolved.fps)
+            payload["pil_videos"] = resolved.media
+        else:
+            payload["pil_images"] = resolved.media
         return payload
 
     def _finalize_stream_run(
         self,
         emit: Callable[[dict[str, Any]], None],
         req: GenerateRequest,
+        result: StreamRunResult | None = None,
         *,
-        is_video: bool,
-        media: Any,
-        total_steps: int,
-        elapsed_ms: int,
-        step_ms: int,
-        seeds: list[int],
-        labels: list[str],
-        stage: str,
-        token_maps: list[dict[str, Any]] | None,
+        is_video: bool = _UNSET,
+        media: Any = _UNSET,
+        total_steps: int = _UNSET,
+        elapsed_ms: int = _UNSET,
+        step_ms: int = _UNSET,
+        seeds: list[int] = _UNSET,
+        labels: list[str] = _UNSET,
+        stage: str = _UNSET,
+        token_maps: list[dict[str, Any]] | None = _UNSET,
+        decoder: str = _UNSET,
     ) -> None:
-        if is_video:
-            self._last_run_videos[req.run_id] = media
+        legacy: dict[str, Any] = {
+            "is_video": is_video,
+            "media": media,
+            "total_steps": total_steps,
+            "elapsed_ms": elapsed_ms,
+            "step_ms": step_ms,
+            "seeds": seeds,
+            "labels": labels,
+            "stage": stage,
+            "token_maps": token_maps,
+        }
+        if result is not None:
+            if not isinstance(result, StreamRunResult):
+                raise TypeError(f"result must be a StreamRunResult instance, got {type(result).__name__}")
+            provided = [k for k, v in legacy.items() if v is not _UNSET]
+            if decoder is not _UNSET:
+                provided.append("decoder")
+            if provided:
+                raise TypeError(
+                    f"Cannot specify both 'result' and legacy finalize argument(s): {', '.join(provided)}"
+                )
+            resolved = result
+        else:
+            missing = [k for k, v in legacy.items() if v is _UNSET]
+            if missing:
+                raise TypeError(f"_finalize_stream_run() missing required argument(s): {', '.join(missing)}")
+            resolved = StreamRunResult(
+                is_video=is_video,
+                media=media,
+                total_steps=total_steps,
+                elapsed_ms=elapsed_ms,
+                step_ms=step_ms,
+                seeds=seeds,
+                labels=labels,
+                stage=stage,
+                token_maps=token_maps,
+                decoder=("vae" if decoder is _UNSET else decoder),
+            )
+
+        if resolved.is_video:
+            self._last_run_videos[req.run_id] = resolved.media
             while len(self._last_run_videos) > self._MAX_CACHED_RUN_VIDEOS:
                 del self._last_run_videos[next(iter(self._last_run_videos))]
 
         emit(
             self._build_step_payload(
-                run_id=req.run_id,
-                step=total_steps,
-                total_steps=total_steps,
-                stage="final",
-                decoder="vae",
-                elapsed_ms=elapsed_ms,
-                step_ms=step_ms,
-                is_video=is_video,
-                media=media,
-                fps=int(req.fps) if is_video else None,
+                StreamStepEvent(
+                    run_id=req.run_id,
+                    step=resolved.total_steps,
+                    total_steps=resolved.total_steps,
+                    stage="final",
+                    decoder=resolved.decoder or PreviewDecoder.VAE,
+                    elapsed_ms=resolved.elapsed_ms,
+                    step_ms=resolved.step_ms,
+                    is_video=resolved.is_video,
+                    media=resolved.media,
+                    fps=int(req.fps) if resolved.is_video else None,
+                )
             )
         )
 
         complete_payload: dict[str, Any] = {
-            "type": "run_complete",
+            "type": StreamEventType.RUN_COMPLETE,
             "run_id": req.run_id,
-            "total_steps": total_steps,
-            "elapsed_ms": elapsed_ms,
-            "seeds": seeds,
-            "labels": labels,
-            "stage": stage,
-            "is_video": is_video,
+            "total_steps": resolved.total_steps,
+            "elapsed_ms": resolved.elapsed_ms,
+            "seeds": resolved.seeds,
+            "labels": resolved.labels,
+            "stage": resolved.stage,
+            "is_video": resolved.is_video,
             "fps": int(req.fps),
         }
-        if token_maps is not None:
-            complete_payload["token_maps"] = token_maps
+        if resolved.token_maps is not None:
+            complete_payload["token_maps"] = resolved.token_maps
         emit(complete_payload)
 
     @staticmethod
@@ -1566,7 +1960,7 @@ class DiffusionEngine:
     ) -> None:
         emit(
             {
-                "type": "cancelled",
+                "type": StreamEventType.CANCELLED,
                 "run_id": run_id,
                 "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
             }
@@ -1588,7 +1982,7 @@ class DiffusionEngine:
         else:
             emit(
                 {
-                    "type": "error",
+                    "type": StreamEventType.ERROR,
                     "run_id": run_id,
                     "message": str(exc),
                 }
@@ -1601,7 +1995,7 @@ class DiffusionEngine:
     ) -> None:
         self.generating = False
         self.status_message = status_message
-        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+        emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
     def generate_stream(
         self,
@@ -1625,7 +2019,7 @@ class DiffusionEngine:
                 offload_mode=req.offload_mode,
                 text_encoder_path=req.text_encoder_path,
                 vae_path=req.vae_path,
-                allow_online=is_hosted_model_id(req.model_id),
+                allow_online=bool(req.allow_online or is_hosted_model_id(req.model_id)),
             )
         elif self.pipe is None:
             raise ValueError(
@@ -1637,7 +2031,100 @@ class DiffusionEngine:
             self._cancel_event.clear()
             self.generating = True
 
+            if isinstance(self.pipe, NanoFlowPipelineFacade):
+                grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
+                    req,
+                    default_size=int(self.capabilities.get("default_size", 128)),
+                    align=8,
+                    min_dim=64,
+                    max_dim=256,
+                )
+                base_prompt = req.prompt.strip()
+                try:
+                    if not base_prompt:
+                        raise ValueError("Enter a prompt to generate with Built-in NanoFlow CPU.")
+                    if batch_size > 1 and req.variation_mode == "lenses":
+                        lenses = STYLE_LENSES[:batch_size]
+                        prompts = [tpl.format(prompt=base_prompt) for _, tpl in lenses]
+                        labels = [name for name, _ in lenses]
+                    else:
+                        prompts = [base_prompt] * batch_size
+                        labels = [f"Seed {s}" for s in seeds]
+                except Exception as exc:
+                    self._abort_setup_error(emit, req.run_id, exc)
+                    return
+
+                self.status_message = f"{self.pipe.short_name}: generating offline on CPU…"
+                t_start = time.perf_counter()
+                self._emit_run_start(
+                    emit,
+                    req,
+                    display_prompt=base_prompt,
+                    grid=grid,
+                    batch_size=batch_size,
+                    total_steps=steps * batch_size,
+                    width=width,
+                    height=height,
+                    is_video=False,
+                    seeds=seeds,
+                    labels=labels,
+                )
+                try:
+                    final_pils, total_actual = run_builtin_stream(
+                        self.pipe,
+                        self.capabilities,
+                        req,
+                        prompts,
+                        labels,
+                        seeds,
+                        width,
+                        height,
+                        steps,
+                        self._cancel_event,
+                        emit,
+                    )
+                    if self._cancel_event.is_set():
+                        self._emit_cancelled(emit, req.run_id, t_start)
+                        return
+                    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                    step_ms = int(elapsed_ms / max(1, total_actual))
+                    self._finalize_stream_run(
+                        emit,
+                        req,
+                        is_video=False,
+                        media=final_pils,
+                        total_steps=total_actual,
+                        elapsed_ms=elapsed_ms,
+                        step_ms=step_ms,
+                        seeds=seeds,
+                        labels=labels,
+                        stage="nanoflow",
+                        token_maps=None,
+                        decoder="tiny_cpu",
+                    )
+                except InterruptedError:
+                    self._emit_cancelled(emit, req.run_id, t_start)
+                except Exception as exc:
+                    self._handle_stream_exception(emit, req.run_id, exc, t_start)
+                finally:
+                    self._finish_stream_status(
+                        emit,
+                        f"Ready — {self.pipe.short_name} (Offline CPU)",
+                    )
+                return
+
             if isinstance(self.pipe, HostedPipelineFacade):
+                if bool(getattr(req, "is_video", False)):
+                    self._abort_setup_error(
+                        emit,
+                        req.run_id,
+                        ValueError(
+                            "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) "
+                            "and cannot run on a free hosted image model. Download a local video model "
+                            "via '⬇ Get Models' or select one in the Video tab."
+                        ),
+                    )
+                    return
                 grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
                     req,
                     default_size=int(self.capabilities.get("default_size", 768)),
@@ -1665,29 +2152,34 @@ class DiffusionEngine:
                 self._emit_run_start(
                     emit,
                     req,
-                    display_prompt=base_prompt,
-                    grid=grid,
-                    batch_size=batch_size,
-                    total_steps=batch_size,
-                    width=width,
-                    height=height,
-                    is_video=False,
-                    seeds=seeds,
-                    labels=labels,
+                    StreamRunMetadata(
+                        display_prompt=base_prompt,
+                        grid=grid,
+                        batch_size=batch_size,
+                        total_steps=batch_size,
+                        width=width,
+                        height=height,
+                        is_video=False,
+                        seeds=seeds,
+                        labels=labels,
+                    ),
                 )
                 try:
-                    final_pils, total_actual = run_hosted_stream(
-                        self.pipe,
-                        self.capabilities,
-                        req,
-                        prompts,
-                        labels,
-                        seeds,
-                        width,
-                        height,
-                        self._cancel_event,
-                        emit,
+                    dispatch = StreamDispatchRequest(
+                        facade=self.pipe,
+                        caps=self.capabilities,
+                        req=req,
+                        prompts=prompts,
+                        labels=labels,
+                        seeds=seeds,
+                        width=width,
+                        height=height,
+                        input_pil=None,
+                        mask_pil=None,
+                        cancel_event=self._cancel_event,
+                        emit=emit,
                     )
+                    final_pils, total_actual = run_hosted_stream(dispatch)
                     if self._cancel_event.is_set():
                         self._emit_cancelled(emit, req.run_id, t_start)
                         return
@@ -1695,15 +2187,17 @@ class DiffusionEngine:
                     self._finalize_stream_run(
                         emit,
                         req,
-                        is_video=False,
-                        media=final_pils,
-                        total_steps=total_actual,
-                        elapsed_ms=elapsed_ms,
-                        step_ms=0,
-                        seeds=seeds,
-                        labels=labels,
-                        stage="hosted",
-                        token_maps=None,
+                        StreamRunResult(
+                            is_video=False,
+                            media=final_pils,
+                            total_steps=total_actual,
+                            elapsed_ms=elapsed_ms,
+                            step_ms=0,
+                            seeds=seeds,
+                            labels=labels,
+                            stage="hosted",
+                            token_maps=None,
+                        ),
                     )
                 except InterruptedError:
                     self._emit_cancelled(emit, req.run_id, t_start)
@@ -1716,7 +2210,7 @@ class DiffusionEngine:
                     )
                 return
 
-            if isinstance(self.pipe, NativeLocalPipelineFacade) or type(self.pipe).__name__ == "ExternalPipelineFacade":
+            if isinstance(self.pipe, NativeLocalPipelineFacade) or isinstance(self.pipe, LocalPipelineFacade):
                 is_native_video = bool(getattr(self.pipe, "is_video_model", False))
                 native_align = 32 if is_native_video else 16
                 grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
@@ -1761,15 +2255,17 @@ class DiffusionEngine:
                 self._emit_run_start(
                     emit,
                     req,
-                    display_prompt=display_prompt,
-                    grid=grid,
-                    batch_size=batch_size,
-                    total_steps=steps,
-                    width=width,
-                    height=height,
-                    is_video=is_native_video,
-                    seeds=seeds,
-                    labels=labels,
+                    StreamRunMetadata(
+                        display_prompt=display_prompt,
+                        grid=grid,
+                        batch_size=batch_size,
+                        total_steps=steps,
+                        width=width,
+                        height=height,
+                        is_video=is_native_video,
+                        seeds=seeds,
+                        labels=labels,
+                    ),
                 )
 
                 try:
@@ -1813,15 +2309,17 @@ class DiffusionEngine:
                             self._finalize_stream_run(
                                 emit,
                                 req,
-                                is_video=is_native_video,
-                                media=final_pils,
-                                total_steps=total_actual,
-                                elapsed_ms=elapsed_ms,
-                                step_ms=0,
-                                seeds=seeds,
-                                labels=labels,
-                                stage=req.preview_stage,
-                                token_maps=token_maps,
+                                StreamRunResult(
+                                    is_video=is_native_video,
+                                    media=final_pils,
+                                    total_steps=total_actual,
+                                    elapsed_ms=elapsed_ms,
+                                    step_ms=0,
+                                    seeds=seeds,
+                                    labels=labels,
+                                    stage=req.preview_stage,
+                                    token_maps=token_maps,
+                                ),
                             )
                         except Exception as exc:
                             self._handle_stream_exception(emit, req.run_id, exc, t_start)
@@ -1995,16 +2493,18 @@ class DiffusionEngine:
             self._emit_run_start(
                 emit,
                 req,
-                display_prompt=display_prompt,
-                grid=grid,
-                batch_size=batch_size,
-                total_steps=steps,
-                width=width,
-                height=height,
-                is_video=is_video,
-                seeds=seeds,
-                labels=labels,
-                num_frames=call_kwargs.get("num_frames", int(req.num_frames)),
+                StreamRunMetadata(
+                    display_prompt=display_prompt,
+                    grid=grid,
+                    batch_size=batch_size,
+                    total_steps=steps,
+                    width=width,
+                    height=height,
+                    is_video=is_video,
+                    seeds=seeds,
+                    labels=labels,
+                    num_frames=call_kwargs.get("num_frames", int(req.num_frames)),
+                ),
             )
 
             # One-shot forward pre-hook (with kwargs!) on transformer or unet to capture Step 0 initial noise
@@ -2044,15 +2544,17 @@ class DiffusionEngine:
                         )
                         emit(
                             self._build_step_payload(
-                                run_id=req.run_id,
-                                step=0,
-                                total_steps=actual_total,
-                                stage="noise",
-                                decoder=req.preview_decoder,
-                                elapsed_ms=int((time.perf_counter() - t_start) * 1000),
-                                step_ms=0,
-                                is_video=is_vid,
-                                media=media,
+                                StreamStepEvent(
+                                    run_id=req.run_id,
+                                    step=0,
+                                    total_steps=actual_total,
+                                    stage="noise",
+                                    decoder=req.preview_decoder,
+                                    elapsed_ms=int((time.perf_counter() - t_start) * 1000),
+                                    step_ms=0,
+                                    is_video=is_vid,
+                                    media=media,
+                                )
                             )
                         )
                 except Exception:
@@ -2143,15 +2645,17 @@ class DiffusionEngine:
                         last_step_t = now
                         emit(
                             self._build_step_payload(
-                                run_id=req.run_id,
-                                step=step_num,
-                                total_steps=total_actual,
-                                stage=actual_stage,
-                                decoder=req.preview_decoder,
-                                elapsed_ms=int((now - t_start) * 1000),
-                                step_ms=step_ms,
-                                is_video=is_vid,
-                                media=media,
+                                StreamStepEvent(
+                                    run_id=req.run_id,
+                                    step=step_num,
+                                    total_steps=total_actual,
+                                    stage=actual_stage,
+                                    decoder=req.preview_decoder,
+                                    elapsed_ms=int((now - t_start) * 1000),
+                                    step_ms=step_ms,
+                                    is_video=is_vid,
+                                    media=media,
+                                )
                             )
                         )
                     except Exception:
@@ -2195,15 +2699,17 @@ class DiffusionEngine:
                         self._finalize_stream_run(
                             emit,
                             req,
-                            is_video=has_video_frames,
-                            media=media,
-                            total_steps=total_actual,
-                            elapsed_ms=elapsed_ms,
-                            step_ms=step_ms,
-                            seeds=seeds,
-                            labels=labels,
-                            stage=step_state["stage"],
-                            token_maps=token_maps,
+                            StreamRunResult(
+                                is_video=has_video_frames,
+                                media=media,
+                                total_steps=total_actual,
+                                elapsed_ms=elapsed_ms,
+                                step_ms=step_ms,
+                                seeds=seeds,
+                                labels=labels,
+                                stage=step_state["stage"],
+                                token_maps=token_maps,
+                            ),
                         )
                     except Exception as exc:
                         self._handle_stream_exception(emit, req.run_id, exc, t_start)

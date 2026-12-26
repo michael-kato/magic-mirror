@@ -1,6 +1,7 @@
 """Shared compatibility facade, image/metadata helpers, and BaseWorkspaceTab for Magic Mirror tabs."""
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -10,20 +11,30 @@ from PySide6.QtCore import Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QMenu, QWidget  # noqa: F401 - QMenu kept for PictureTile & test monkeypatch seam
 
+from domain_types import ModelFamily
 from error_recovery import RecoveryInfo, map_exception_to_recovery
 from logging_utils import record_diagnostic
 
 from .task_runner import (  # noqa: F401
     _SHARED_UI_TASK_RUNNER,
+    BatchSaveResult,
     UiTaskRunner,
+    _is_qt_object_valid,
     _PendingUiTask,
     _UiTaskDispatcher,
     _UiTaskRunnable,
     get_shared_ui_task_runner,
+    shutdown_qthread,
+    submit_classify_local_model,
+    submit_open_image,
+    submit_save_image,
+    submit_save_images_batch,
+    submit_save_text_report,
 )
 from .theme import (  # noqa: F401
     BUTTON_ID_SELECTORS,
     MAGIC_MIRROR_STYLE,
+    THEME_ALPHA_TOKENS,
     THEME_TOKENS,
     build_magic_mirror_style,
 )
@@ -40,6 +51,22 @@ from .tile_widgets import (  # noqa: F401
     _SharedMorphClock,
     get_shared_morph_clock,
 )
+
+
+class WorkspaceTabId(StrEnum):
+    """
+    UI tab identifiers for ``MagicMirrorWindow`` workspace registration and routing.
+
+    Intentionally separate from ``domain_types.PreflightAction``: although
+    ``"image_gen"`` and ``"video_gen"`` share wire strings with preflight actions,
+    tab IDs identify UI panels rather than resource-guard admission checks.
+    """
+
+    IMAGE_GEN = "image_gen"
+    VIDEO_GEN = "video_gen"
+    COMIC_SHEET = "comic_sheet"
+    MODEL_VIEWER = "model_viewer"
+    SCULPT = "sculpt"
 
 
 def _build_inferno_lut() -> np.ndarray:
@@ -82,12 +109,21 @@ def blend_attention(img: Image.Image, heat_map: np.ndarray, opacity: float = 0.6
 
 
 def is_video_model_meta(meta: dict[str, Any]) -> bool:
-    if meta.get("modality") == "video" or meta.get("input_kind") == "video" or meta.get("default_frames"):
+    modality = meta.get("modality")
+    if modality == "video":
         return True
-    if meta.get("modality") == "image":
+    if modality == "image":
         return False
+    if meta.get("input_kind") == "video":
+        return True
+    default_frames = meta.get("default_frames")
+    try:
+        if default_frames is not None and not isinstance(default_frames, bool) and int(default_frames) > 1:
+            return True
+    except (TypeError, ValueError):
+        pass
     blob = " ".join(str(meta.get(k, "")).lower() for k in ("id", "name", "family"))
-    return any(tok in blob for tok in ("video", "wan", "t2v", "i2v", "ti2v"))
+    return any(tok in blob for tok in ("video", ModelFamily.WAN, "t2v", "i2v", "ti2v"))
 
 
 def safe_open_image(
@@ -154,5 +190,42 @@ class BaseWorkspaceTab(QWidget):
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Called when any model finishes loading into the shared engine."""
 
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Called when the shared execution device changes (e.g. GPU <-> CPU mode)."""
+
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
+
+    def stop_timers(self) -> None:
+        """Stop any active Qt timers owned by this tab."""
+        for tile in self.findChildren(PictureTile):
+            tile.pause_morph()
+
+    def on_shutdown(self) -> None:
+        """Stop tab timers and invalidate pending UiTaskRunner callbacks on window shutdown."""
+        self.stop_timers()
+        get_shared_ui_task_runner().invalidate_owner(self)
+
+    def closeEvent(self, event: Any) -> None:
+        self.on_shutdown()
+        super().closeEvent(event)
+
+    def trigger_primary_action(self) -> bool:
+        """Run this tab's primary Ctrl+Return action (e.g. generate or search). Returns True if handled."""
+        return False
+
+    def trigger_next_seed(self) -> bool:
+        """Run this tab's Ctrl+R next-seed action. Returns True if handled."""
+        return False
+
+    def trigger_save(self) -> bool:
+        """Run this tab's Ctrl+S save/export action. Returns True if handled."""
+        return False
+
+    def focus_search(self) -> bool:
+        """Focus this tab's search input for Ctrl+F. Returns True if handled."""
+        return False
+
+    def prompt_redaction_texts(self) -> list[str]:
+        """Return active prompt strings (>= 3 chars) to redact from copied diagnostic reports."""
+        return []
