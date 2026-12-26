@@ -34,7 +34,8 @@ from model_hub import (
     normalize_download_target,
 )
 from native_runtime.backend import register_model_root
-from tabs.common import MAGIC_MIRROR_STYLE
+from tabs.common import MAGIC_MIRROR_STYLE, shutdown_qthread
+from tabs.settings_store import AppSettingsStore, get_shared_settings_store
 
 # Keep strong Python references to detached QThreads until Qt's finished signal fires
 # so Python GC never destroys a QThread wrapper while its OS thread is still exiting.
@@ -104,6 +105,7 @@ class ModelHubDialog(QDialog):
         parent: QWidget | None = None,
         *,
         initial_tab: int = TAB_QUICK_DOWNLOAD,
+        settings_store: AppSettingsStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Get Free Models & Hosting Links — Magic Mirror")
@@ -111,7 +113,11 @@ class ModelHubDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.setStyleSheet(MAGIC_MIRROR_STYLE)
 
-        self._dest_root: Path = default_models_dir()
+        self._settings_store: AppSettingsStore = (
+            settings_store if settings_store is not None else get_shared_settings_store()
+        )
+        saved_dest = self._settings_store.get_model_hub_dest_dir()
+        self._dest_root: Path = Path(saved_dest) if saved_dest else default_models_dir()
         self._dl_thread: _ModelDownloadThread | None = None
         self._dl_buttons: list[QPushButton] = []
         self._catalog_filter: str = "all"
@@ -650,7 +656,11 @@ class ModelHubDialog(QDialog):
             register_model_root(self._dest_root)
             self.edit_dest_dir.setText(str(self._dest_root))
             self._refresh_url_subdir_labels()
-            self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
+            if self._settings_store.set_model_hub_dest_dir(self._dest_root):
+                self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
+            else:
+                err = self._settings_store.last_error or "Could not write settings file"
+                self.lbl_dl_status.setText(f"⚠ Failed to save models folder: {err}")
 
     def _on_open_models_folder(self) -> None:
         self._dest_root.mkdir(parents=True, exist_ok=True)
@@ -678,26 +688,26 @@ class ModelHubDialog(QDialog):
         if th is None:
             return
         self._dl_thread = None
-        for sig, slot in (
-            (th.progress, self._on_dl_progress),
-            (th.finished_ok, self._on_dl_finished),
-            (th.failed, self._on_dl_failed),
-            (th.cancelled, self._on_dl_cancelled),
+        for attr, slot in (
+            ("progress", self._on_dl_progress),
+            ("finished_ok", self._on_dl_finished),
+            ("failed", self._on_dl_failed),
+            ("cancelled", self._on_dl_cancelled),
         ):
+            sig = getattr(th, attr, None)
+            if sig is None or not hasattr(sig, "disconnect"):
+                continue
             try:
                 sig.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
         if th.isRunning():
-            th.cancel()
-            if not th.wait(wait_ms):
-                th.setParent(None)
+            cancel_fn = getattr(th, "cancel", None)
+            if not shutdown_qthread(th, wait_ms, cancel_fn=cancel_fn):
                 _DETACHED_DOWNLOAD_THREADS.add(th)
-                th.finished.connect(th.deleteLater)
                 th.finished.connect(lambda t=th: _DETACHED_DOWNLOAD_THREADS.discard(t))
                 if not th.isRunning():
                     _DETACHED_DOWNLOAD_THREADS.discard(th)
-                    th.deleteLater()
 
     def done(self, result: int) -> None:
         self._teardown_download_thread()

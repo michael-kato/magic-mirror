@@ -368,7 +368,7 @@ class ModelInsightsDrawer(QFrame):
         )
 
     def closeEvent(self, event: Any) -> None:
-        get_shared_ui_task_runner().invalidate_owner(self)
+        self.on_shutdown()
         super().closeEvent(event)
 
     def _on_apply_neg(self) -> None:
@@ -392,6 +392,12 @@ class ModelInsightsDrawer(QFrame):
         self._has_valid_report = False
         self.txt_report.setPlainText(f"Failed to inspect {path}:\n{exc}")
         self._update_report_actions_enabled()
+
+    def on_shutdown(self) -> None:
+        """Stop drawer timers and invalidate any in-flight UiTaskRunner callbacks."""
+        if hasattr(self, "_copy_reset_timer"):
+            self._copy_reset_timer.stop()
+        get_shared_ui_task_runner().invalidate_owner(self)
 
     def _on_inspect_safetensors(self) -> None:
         start_dir = self._resolve_inspect_start_dir()

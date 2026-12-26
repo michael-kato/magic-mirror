@@ -53,6 +53,7 @@ from .common import (
 )
 from .export_service import CATEGORY_VIDEOS, build_export_path, set_export_dir
 from .model_insights import ModelInsightsDrawer
+from .settings_store import AppSettingsStore, coerce_tab_settings_args
 
 
 class VideoGenTab(BaseWorkspaceTab):
@@ -75,19 +76,18 @@ class VideoGenTab(BaseWorkspaceTab):
         self,
         engine: Any,
         local_assets: dict[str, Any],
-        model_settings: dict[str, dict[str, Any]],
-        save_settings_cb: Any,
+        settings_store: AppSettingsStore | dict[str, Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        resolved_store, resolved_parent = coerce_tab_settings_args(settings_store, parent)
+        super().__init__(resolved_parent)
         self.engine = engine
         self._local_assets = local_assets
         self._assets_loaded: bool = bool(
             local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
         )
         self._manual_models: dict[str, dict[str, Any]] = {}
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
+        self._settings_store: AppSettingsStore = resolved_store
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
         self._cpu_decode_default: bool = False
@@ -557,8 +557,7 @@ class VideoGenTab(BaseWorkspaceTab):
             return
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
-        saved_raw = self._model_settings.get(mid) if mid else None
-        saved = saved_raw if isinstance(saved_raw, dict) else {}
+        saved = self._settings_store.get_model_settings(mid) if mid else {}
 
         target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
         target_res = (128, 192) if is_cpu_default else (832, 480)
@@ -580,7 +579,7 @@ class VideoGenTab(BaseWorkspaceTab):
                     self.combo_res.blockSignals(False)
                     break
 
-        if "num_frames" not in saved and "frames" not in saved:
+        if "num_frames" not in saved:
             self.spin_frames.blockSignals(True)
             self.spin_frames.setValue(target_frames)
             self.spin_frames.blockSignals(False)
@@ -835,6 +834,12 @@ class VideoGenTab(BaseWorkspaceTab):
     def stop_timers(self) -> None:
         self._stop_vid()
         self._stop_replay()
+
+    def on_shutdown(self) -> None:
+        self.stop_timers()
+        if hasattr(self, "insights_drawer"):
+            self.insights_drawer.on_shutdown()
+        super().on_shutdown()
 
     # ------------------------------------------------------------------
     # Actions

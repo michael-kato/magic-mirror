@@ -316,7 +316,7 @@ def test_comic_tab_implements_all_five_picture_tile_actions(qapp: QApplication, 
     from tabs.comic_tab import ComicTab
 
     eng = _make_mock_engine()
-    tab = ComicTab(eng, {"models": []}, {}, lambda: None)
+    tab = ComicTab(eng, {"models": []})
     img = Image.new("RGB", (64, 64), (100, 150, 200))
     tab._final_pils = [img, img.copy()]
 
@@ -361,7 +361,7 @@ def test_tab_file_errors_emit_recovery_instead_of_silent_failure(qapp: QApplicat
     bad_img.write_bytes(b"corrupt")
 
     # ImageGenTab open & save errors
-    img_tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    img_tab = ImageGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     img_errors: list[RecoveryInfo] = []
     img_tab.recovery_requested.connect(lambda info, _cb: img_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
@@ -377,7 +377,7 @@ def test_tab_file_errors_emit_recovery_instead_of_silent_failure(qapp: QApplicat
     assert len(img_errors) == 2
 
     # VideoGenTab open error
-    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []}, {}, lambda: None)
+    vid_tab = VideoGenTab(eng, {"models": [], "text_encoders": [], "vaes": []})
     vid_errors: list[RecoveryInfo] = []
     vid_tab.recovery_requested.connect(lambda info, _cb: vid_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):
@@ -386,7 +386,7 @@ def test_tab_file_errors_emit_recovery_instead_of_silent_failure(qapp: QApplicat
     assert len(vid_errors) == 1 and vid_errors[0].category == "file_read"
 
     # ComicTab open & save errors
-    comic_tab = ComicTab(eng, {"models": []}, {}, lambda: None)
+    comic_tab = ComicTab(eng, {"models": []})
     comic_errors: list[RecoveryInfo] = []
     comic_tab.recovery_requested.connect(lambda info, _cb: comic_errors.append(info))
     with patch.object(QFileDialog, "getOpenFileName", return_value=(str(bad_img), "")):

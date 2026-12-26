@@ -66,6 +66,7 @@ from .export_service import (
     set_export_dir,
 )
 from .model_insights import ModelInsightsDrawer
+from .settings_store import AppSettingsStore, coerce_tab_settings_args
 from .widgets import MaskCanvasWidget
 
 
@@ -100,19 +101,18 @@ class ImageGenTab(BaseWorkspaceTab):
         self,
         engine: Any,
         local_assets: dict[str, Any],
-        model_settings: dict[str, dict[str, Any]],
-        save_settings_cb: Any,
+        settings_store: AppSettingsStore | dict[str, Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        resolved_store, resolved_parent = coerce_tab_settings_args(settings_store, parent)
+        super().__init__(resolved_parent)
         self.engine = engine
         self._local_assets = local_assets
         self._assets_loaded: bool = bool(
             local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
         )
         self._manual_models: dict[str, dict[str, Any]] = {}
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
+        self._settings_store: AppSettingsStore = resolved_store
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
         self._cpu_decode_default: bool = False
@@ -1027,6 +1027,12 @@ class ImageGenTab(BaseWorkspaceTab):
         self._stop_replay()
         self._live_timer.stop()
 
+    def on_shutdown(self) -> None:
+        self.stop_timers()
+        if hasattr(self, "insights_drawer"):
+            self.insights_drawer.on_shutdown()
+        super().on_shutdown()
+
     # ------------------------------------------------------------------
     # Settings & Presets
     # ------------------------------------------------------------------
@@ -1139,35 +1145,41 @@ class ImageGenTab(BaseWorkspaceTab):
         if not mid:
             return
         w, h = self.combo_res.currentData() or (768, 768)
-        self._model_settings[mid] = {
-            "steps": int(self.spin_steps.value()),
-            "cfg": float(self.spin_cfg.value()),
-            "grid": int(self.spin_grid.value()),
-            "width": int(w),
-            "height": int(h),
-            "decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
-            "stage": str(self.combo_stage.currentData() or "x0"),
-            "text_encoder_path": self.combo_te.currentData(),
-            "vae_path": self.combo_vae.currentData(),
-            "negative_prompt": self.edit_neg.text(),
-            "half_step_cfg": bool(self.chk_half_step.isChecked()),
-            "teacache": bool(self.chk_teacache.isChecked()),
-            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
-            "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
-            "scheduler": str(self.combo_sampler.currentData() or "euler"),
-        }
-        self._save_settings_cb()
+        ok = self._settings_store.set_model_settings(
+            mid,
+            {
+                "steps": int(self.spin_steps.value()),
+                "cfg": float(self.spin_cfg.value()),
+                "grid": int(self.spin_grid.value()),
+                "width": int(w),
+                "height": int(h),
+                "decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
+                "stage": str(self.combo_stage.currentData() or "x0"),
+                "text_encoder_path": self.combo_te.currentData(),
+                "vae_path": self.combo_vae.currentData(),
+                "negative_prompt": self.edit_neg.text(),
+                "half_step_cfg": bool(self.chk_half_step.isChecked()),
+                "teacache": bool(self.chk_teacache.isChecked()),
+                "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
+                "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
+                "scheduler": str(self.combo_sampler.currentData() or "euler"),
+            },
+        )
         self._refresh_model_cfg_buttons()
-        self.toast_requested.emit(f"Saved settings for {Path(mid).name}")
+        if ok:
+            self.toast_requested.emit(f"Saved settings for {Path(mid).name}")
+        else:
+            err = self._settings_store.last_error or "Could not write settings file"
+            self.toast_requested.emit(f"Failed to save settings: {err}")
 
     def _on_load_saved_model_cfg_clicked(self) -> None:
         mid = self.selected_model_id()
-        if mid in self._model_settings:
-            self._apply_settings_dict(self._model_settings[mid])
+        if self._settings_store.has_model_settings(mid):
+            self._apply_settings_dict(self._settings_store.get_model_settings(mid))
             self.toast_requested.emit(f"Loaded saved settings for {Path(mid).name}")
 
     def _refresh_model_cfg_buttons(self) -> None:
-        has_saved = self.selected_model_id() in self._model_settings
+        has_saved = self._settings_store.has_model_settings(self.selected_model_id())
         self.btn_load_model_cfg.setEnabled(has_saved)
         self.btn_load_model_cfg.setText("Load Saved" if has_saved else "No Saved")
 
@@ -1177,8 +1189,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self._refresh_model_cfg_buttons()
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
-        if mid in self._model_settings:
-            self._apply_settings_dict(self._model_settings[mid])
+        if self._settings_store.has_model_settings(mid):
+            self._apply_settings_dict(self._settings_store.get_model_settings(mid))
         elif preset:
             self._apply_settings_dict(preset)
             if self._cpu_decode_default:
@@ -1432,8 +1444,7 @@ class ImageGenTab(BaseWorkspaceTab):
             return
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
-        saved_raw = self._model_settings.get(mid) if mid else None
-        saved = saved_raw if isinstance(saved_raw, dict) else {}
+        saved = self._settings_store.get_model_settings(mid) if mid else {}
 
         target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
         target_res = (128, 128) if is_cpu_default else (768, 768)

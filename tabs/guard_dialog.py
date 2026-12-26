@@ -41,6 +41,7 @@ from resource_guard import (
 )
 
 from .common import MAGIC_MIRROR_STYLE, get_shared_ui_task_runner
+from .settings_store import AppSettingsStore, get_shared_settings_store
 
 
 def _fmt_vram_bytes(nbytes: int) -> str:
@@ -66,6 +67,7 @@ class SystemGuardDialog(QDialog):
         vram_scanner: Callable[[], list[VramProcess]] | None = None,
         vram_evictor: Callable[..., list[EvictResult]] | None = None,
         confirm_evict: bool = True,
+        settings_store: AppSettingsStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
@@ -74,6 +76,9 @@ class SystemGuardDialog(QDialog):
         self._vram_scanner = vram_scanner or (lambda: list_vram_processes(min_mb=1.0))
         self._vram_evictor = vram_evictor or evict_vram_processes
         self._confirm_evict = bool(confirm_evict)
+        self._settings_store: AppSettingsStore = (
+            settings_store if settings_store is not None else get_shared_settings_store()
+        )
         self._vram_procs: list[VramProcess] = []
         self._vram_scan_busy: bool = False
         self._cache_stats_busy: bool = False
@@ -633,6 +638,9 @@ class SystemGuardDialog(QDialog):
         p.min_ram_avail_gb = float(self.spin_min_ram.value())
         p.emergency_vram_free_gb = float(self.spin_emerg_vram.value())
         p.max_other_gpu_busy_pct = int(self.spin_max_other_gpu.value())
+        if not self._settings_store.set_guard_policy(p):
+            err = self._settings_store.last_error or "Could not write settings file"
+            self._set_evict_feedback(f"⚠ Failed to save guard policy: {err}")
 
     def _on_toggle_json(self, checked: bool) -> None:
         self.txt_diag.setVisible(checked)

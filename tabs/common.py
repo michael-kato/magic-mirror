@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QRunnable,
     QSize,
     Qt,
+    QThread,
     QThreadPool,
     QTimer,
     Signal,
@@ -623,6 +624,49 @@ def get_shared_ui_task_runner() -> UiTaskRunner:
     if _SHARED_UI_TASK_RUNNER is None:
         _SHARED_UI_TASK_RUNNER = UiTaskRunner()
     return _SHARED_UI_TASK_RUNNER
+
+
+def _is_qt_object_valid(obj: object) -> bool:
+    try:
+        return bool(isValid(obj))
+    except TypeError:
+        return True
+
+
+def shutdown_qthread(
+    thread: QThread | None,
+    timeout_ms: int,
+    cancel_fn: Callable[[], None] | None = None,
+) -> bool:
+    """Gracefully stop a QThread, detaching it on timeout to avoid Qt destruction aborts.
+
+    Returns ``True`` if the thread is already stopped or exited cleanly within ``timeout_ms``,
+    and ``False`` if it timed out and was detached with ``setParent(None)`` and ``deleteLater``.
+    """
+    if cancel_fn is not None:
+        try:
+            cancel_fn()
+        except Exception as exc:
+            record_diagnostic("thread_shutdown", type(exc).__name__, str(exc), level="warning")
+
+    if thread is None or not _is_qt_object_valid(thread):
+        return True
+    if not thread.isRunning():
+        return True
+
+    thread.quit()
+    if thread.wait(max(0, int(timeout_ms))):
+        return True
+
+    record_diagnostic(
+        "thread_shutdown",
+        "ThreadShutdownTimeout",
+        f"Detaching {type(thread).__name__} after {timeout_ms}ms timeout",
+        level="warning",
+    )
+    thread.setParent(None)
+    thread.finished.connect(thread.deleteLater)
+    return False
 
 
 def safe_open_image(
@@ -1315,6 +1359,16 @@ class BaseWorkspaceTab(QWidget):
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
 
-    def closeEvent(self, event: Any) -> None:
+    def stop_timers(self) -> None:
+        """Stop any active Qt timers owned by this tab."""
+        for tile in self.findChildren(PictureTile):
+            tile.pause_morph()
+
+    def on_shutdown(self) -> None:
+        """Stop tab timers and invalidate pending UiTaskRunner callbacks on window shutdown."""
+        self.stop_timers()
         get_shared_ui_task_runner().invalidate_owner(self)
+
+    def closeEvent(self, event: Any) -> None:
+        self.on_shutdown()
         super().closeEvent(event)

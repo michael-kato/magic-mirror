@@ -89,6 +89,7 @@ from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent
 from native_runtime.sampler import CancelledError
 from tabs import (
     MAGIC_MIRROR_STYLE,
+    AppSettingsStore,
     BaseWorkspaceTab,
     ComicTab,
     ImageGenTab,
@@ -99,6 +100,9 @@ from tabs import (
     SystemGuardDialog,
     TabSpec,
     VideoGenTab,
+    get_shared_ui_task_runner,
+    set_shared_settings_store,
+    shutdown_qthread,
 )
 from xray import ConceptXRayResult, SuppressionRule, scan_concept_xray
 from prompt_probe import probe_model_text_activations
@@ -534,24 +538,28 @@ class MirrorWorker(QObject):
 # Main Window — Modular Tabbed Shell
 # ---------------------------------------------------------------------------
 
-class _AssetDiscoveryThread(QThread):
-    """Lightweight background thread for startup local model/encoder/VAE discovery."""
+_EMPTY_LOCAL_ASSETS: dict[str, Any] = {
+    "models": [],
+    "text_encoders": [],
+    "vaes": [],
+    "native_runtime": True,
+}
 
-    assets_ready = Signal(object)
 
-    def __init__(self, discover_fn: Any, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._discover_fn = discover_fn
-
-    def run(self) -> None:
-        try:
-            assets = self._discover_fn()
-            if isinstance(assets, dict):
-                self.assets_ready.emit(assets)
-                return
-        except Exception:
-            pass
-        self.assets_ready.emit({"models": [], "text_encoders": [], "vaes": [], "native_runtime": True})
+def _discover_local_assets_safe(discover_fn: Callable[[], Any]) -> dict[str, Any]:
+    """Run local asset discovery and return a safe empty payload on error or invalid output."""
+    try:
+        assets = discover_fn()
+        if isinstance(assets, dict):
+            return assets
+    except Exception as exc:
+        record_diagnostic("asset_discovery", type(exc).__name__, str(exc), level="warning")
+    return {
+        "models": [],
+        "text_encoders": [],
+        "vaes": [],
+        "native_runtime": True,
+    }
 
 
 class MagicMirrorWindow(QMainWindow):
@@ -573,28 +581,37 @@ class MagicMirrorWindow(QMainWindow):
     sig_guard_abort = Signal(str, object)  # (reason, ResourceSnapshot)
     sig_ui_exception = Signal(str, str)    # (exc_type, sanitized_message)
 
-    def __init__(self, device: str | None = None) -> None:
+    def __init__(
+        self,
+        device: str | None = None,
+        *,
+        settings_store: AppSettingsStore | None = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle("Magic Mirror — Diffusion Studio & 3D Model Viewer")
         self.resize(1520, 920)
         self.setMinimumSize(1160, 720)
 
+        self.settings_store: AppSettingsStore = (
+            settings_store
+            if settings_store is not None
+            else AppSettingsStore(legacy_settings_path=SETTINGS_PATH)
+        )
+        set_shared_settings_store(self.settings_store)
+
         self.engine = DiffusionEngine(device=device)
-        self.guard = ResourceGuard(GuardPolicy(), execution_device=self.engine.device)
+        guard_policy = GuardPolicy()
+        self.settings_store.apply_guard_policy(guard_policy)
+        self.guard = ResourceGuard(guard_policy, execution_device=self.engine.device)
         set_shared_guard(self.guard)
         if self.guard.policy.enabled and self.engine.device == "cuda":
             apply_safe_vram_ceiling(
                 self.guard.policy.process_vram_fraction,
                 reserve_gb=self.guard.policy.min_vram_free_gb,
             )
-        self._local_assets: dict[str, Any] = {
-            "models": [],
-            "text_encoders": [],
-            "vaes": [],
-            "native_runtime": True,
-        }
+        self._local_assets: dict[str, Any] = dict(_EMPTY_LOCAL_ASSETS)
         self._assets_ready = False
-        self._model_settings: dict[str, dict[str, Any]] = self._load_settings_file()
+        self._discovery_in_flight = False
         self._busy = False
         self._pending_post_load_cb: Callable[[], None] | None = None
         self._pending_select_model_path: str = ""
@@ -653,10 +670,8 @@ class MagicMirrorWindow(QMainWindow):
         self._on_telemetry_snapshot(self.guard.latest())
         self._set_status_text("Scanning local models…")
 
-        # Discover local models, text encoders, and VAEs off the UI thread
-        self._discovery_thread = _AssetDiscoveryThread(self.engine.list_local_assets, self)
-        self._discovery_thread.assets_ready.connect(self._on_local_assets_ready)
-        self._discovery_thread.start()
+        # Discover local models, text encoders, and VAEs off the UI thread via UiTaskRunner
+        self._start_local_asset_discovery()
 
         # Connect zero-GPU-context sysfs/proc resource poller + emergency watchdog
         self.sig_telemetry.connect(self._on_telemetry_snapshot)
@@ -671,22 +686,25 @@ class MagicMirrorWindow(QMainWindow):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
     # ------------------------------------------------------------------
-    # Settings Persistence
+    # Local Asset Discovery (UiTaskRunner)
     # ------------------------------------------------------------------
 
-    def _load_settings_file(self) -> dict[str, dict[str, Any]]:
-        try:
-            if SETTINGS_PATH.is_file():
-                return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        return {}
+    def _start_local_asset_discovery(self) -> None:
+        if self._discovery_in_flight:
+            return
+        self._discovery_in_flight = True
 
-    def _save_settings_file(self) -> None:
-        try:
-            SETTINGS_PATH.write_text(json.dumps(self._model_settings, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        def _on_done() -> None:
+            self._discovery_in_flight = False
+
+        get_shared_ui_task_runner().submit(
+            lambda: _discover_local_assets_safe(self.engine.list_local_assets),
+            owner=self,
+            key="local_asset_discovery",
+            on_success=self._on_local_assets_ready,
+            on_error=lambda _exc: self._on_local_assets_ready(dict(_EMPTY_LOCAL_ASSETS)),
+            on_finally=_on_done,
+        )
 
     # ------------------------------------------------------------------
     # UI Construction & Modular Tab Registration
@@ -791,9 +809,9 @@ class MagicMirrorWindow(QMainWindow):
         self.tabs.setObjectName("MainTabs")
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
-        self.image_tab = ImageGenTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
-        self.video_tab = VideoGenTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
-        self.comic_tab = ComicTab(self.engine, self._local_assets, self._model_settings, self._save_settings_file)
+        self.image_tab = ImageGenTab(self.engine, self._local_assets, self.settings_store)
+        self.video_tab = VideoGenTab(self.engine, self._local_assets, self.settings_store)
+        self.comic_tab = ComicTab(self.engine, self._local_assets, self.settings_store)
         self.viewer_tab = ModelViewerTab(self.engine)
         self.sculpt_tab = SculptTab(self.engine)
 
@@ -1006,7 +1024,7 @@ class MagicMirrorWindow(QMainWindow):
         self._show_help_dialog(HelpAboutDialog.TAB_SHORTCUTS_ABOUT)
 
     def _show_model_hub_dialog(self, initial_tab: int = ModelHubDialog.TAB_QUICK_DOWNLOAD) -> None:
-        dlg = ModelHubDialog(self, initial_tab=initial_tab)
+        dlg = ModelHubDialog(self, initial_tab=initial_tab, settings_store=self.settings_store)
         dlg.models_changed.connect(self._on_hub_models_changed)
         dlg.use_hosted_requested.connect(self._on_use_hosted_from_hub)
         self._model_hub_dialog = dlg
@@ -1026,12 +1044,10 @@ class MagicMirrorWindow(QMainWindow):
             self._start_load_model(hosted_id, "auto", None, None, True)
 
     def _rescan_local_assets(self) -> None:
-        if hasattr(self, "_discovery_thread") and self._discovery_thread.isRunning():
+        if self._discovery_in_flight:
             return
         self._set_status_text("Rescanning local models…")
-        self._discovery_thread = _AssetDiscoveryThread(self.engine.list_local_assets, self)
-        self._discovery_thread.assets_ready.connect(self._on_local_assets_ready)
-        self._discovery_thread.start()
+        self._start_local_asset_discovery()
 
     def _unload_current_model(self) -> dict[str, Any] | None:
         if self._busy:
@@ -1054,6 +1070,7 @@ class MagicMirrorWindow(QMainWindow):
             self.guard,
             parent=self,
             unload_model_cb=self._unload_current_model,
+            settings_store=self.settings_store,
         )
         dlg.vram_changed.connect(self._on_vram_evicted)
         self._guard_dialog = dlg
@@ -1841,17 +1858,10 @@ class MagicMirrorWindow(QMainWindow):
     def closeEvent(self, event: Any) -> None:
         register_ui_error_callback(None)
         self.guard.stop_polling()
-        self.image_tab.stop_timers()
-        self.video_tab.stop_timers()
-        if hasattr(self.viewer_tab, "stop_timers"):
-            self.viewer_tab.stop_timers()
-        self._cancel_active()
-        if hasattr(self, "_discovery_thread") and self._discovery_thread.isRunning():
-            if not self._discovery_thread.wait(3000):
-                self._discovery_thread.setParent(None)
-                self._discovery_thread.finished.connect(self._discovery_thread.deleteLater)
-        self._thread.quit()
-        self._thread.wait(3000)
+        for spec in self._tab_specs:
+            spec.widget.on_shutdown()
+        get_shared_ui_task_runner().invalidate_owner(self)
+        shutdown_qthread(self._thread, 3000, cancel_fn=self._cancel_active)
         super().closeEvent(event)
 
 
