@@ -20,6 +20,7 @@ from resource_guard import (
     EvictResult,
     GuardPolicy,
     ResourceGuard,
+    ResourceSnapshot,
     VramProcess,
     evict_vram_process,
     list_vram_processes,
@@ -332,5 +333,146 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
         )
         assert not dlg.btn_unload_mirror.isEnabled()
         assert unloaded_mirror["called"] is True
+        # Per-row Unload button must also be disabled once no model is loaded
+        row_unload_btn = dlg.tbl_vram_procs.cellWidget(1, 5)
+        assert isinstance(row_unload_btn, QPushButton)
+        assert row_unload_btn.text() == "Unload"
+        assert not row_unload_btn.isEnabled()
+    finally:
+        dlg.close()
+
+
+def test_cpu_mode_hides_free_vram_button_and_formats_dialog_telemetry() -> None:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    app.setStyleSheet(MAGIC_MIRROR_STYLE)
+
+    win = magic_mirror.MagicMirrorWindow()
+    try:
+        win.show()
+        app.processEvents()
+
+        # CPU Mode hides btn_evict_vram while keeping pill_health accessible
+        win.engine.device = "cpu"
+        cpu_snap = ResourceSnapshot(
+            timestamp=1.0,
+            ram_total_gb=32.0,
+            ram_avail_gb=24.5,
+            health="ok",
+            execution_device="cpu",
+        )
+        win._on_telemetry_snapshot(cpu_snap)
+        app.processEvents()
+        assert not win.btn_evict_vram.isVisible()
+        assert win.pill_health.isVisible()
+
+        # GPU Mode restores btn_evict_vram visibility
+        win.engine.device = "cuda"
+        gpu_snap = ResourceSnapshot(
+            timestamp=2.0,
+            vram_total_gb=16.0,
+            vram_used_gb=4.0,
+            vram_free_gb=12.0,
+            ram_total_gb=32.0,
+            ram_avail_gb=24.5,
+            gpu_busy_pct=15,
+            gpu_temp_c=48.0,
+            health="ok",
+            execution_device="auto",
+        )
+        win._on_telemetry_snapshot(gpu_snap)
+        app.processEvents()
+        assert win.btn_evict_vram.isVisible()
+    finally:
+        win.close()
+
+    # SystemGuardDialog telemetry formatting & per-row Unload gating when no model is loaded
+    unloaded_engine = SimpleNamespace(
+        pipe=None,
+        model_id=None,
+        device="cpu",
+        get_status=lambda: {"device": "cpu", "model_id": None},
+    )
+    guard = ResourceGuard(GuardPolicy(), execution_device="cpu")
+    self_proc = VramProcess(
+        pid=os.getpid(),
+        name="python3",
+        cmdline="python3 magic_mirror.py",
+        vram_bytes=2 * 1024**3,
+        source="kfd",
+        uid=getattr(os, "getuid", lambda: 1000)(),
+        is_self=True,
+        is_protected=False,
+        can_signal=False,
+        reason="Magic Mirror",
+    )
+    other_proc = VramProcess(
+        pid=7002,
+        name="blender",
+        cmdline="blender --render",
+        vram_bytes=3 * 1024**3,
+        source="kfd",
+        uid=getattr(os, "getuid", lambda: 1000)(),
+        is_self=False,
+        is_protected=False,
+        can_signal=True,
+        reason="User GPU app",
+    )
+
+    dlg = SystemGuardDialog(
+        unloaded_engine,
+        guard,
+        vram_scanner=lambda: [self_proc, other_proc],
+        confirm_evict=False,
+    )
+    try:
+        dlg._apply_vram_processes([self_proc, other_proc])
+
+        # Per-row Unload button must be disabled when no model is loaded; Evict stays enabled
+        unload_btn = dlg.tbl_vram_procs.cellWidget(0, 5)
+        evict_btn = dlg.tbl_vram_procs.cellWidget(1, 5)
+        assert isinstance(unload_btn, QPushButton)
+        assert unload_btn.text() == "Unload"
+        assert not unload_btn.isEnabled()
+        assert not dlg.btn_unload_mirror.isEnabled()
+        assert isinstance(evict_btn, QPushButton)
+        assert evict_btn.text() == "Evict"
+        assert evict_btn.isEnabled()
+
+        # Loading a model enables both btn_unload_mirror and per-row Unload
+        unloaded_engine.model_id = "Cosmos.safetensors"
+        dlg._update_evict_buttons()
+        assert unload_btn.isEnabled()
+        assert dlg.btn_unload_mirror.isEnabled()
+
+        # CPU Mode telemetry uses CPU Mode RAM label without 'VRAM n/a'
+        dlg.update_telemetry(
+            ResourceSnapshot(
+                timestamp=1.0,
+                ram_total_gb=32.0,
+                ram_avail_gb=24.5,
+                health="ok",
+                execution_device="cpu",
+            )
+        )
+        cpu_text = dlg.lbl_live_telemetry.text()
+        assert "CPU Mode" in cpu_text
+        assert "VRAM n/a" not in cpu_text
+        assert "RAM 24.5/32 GB free" in cpu_text
+
+        # GPU Mode with missing VRAM readings stays labeled 'VRAM n/a' (not mislabeled as CPU Mode)
+        dlg.update_telemetry(
+            ResourceSnapshot(
+                timestamp=2.0,
+                ram_total_gb=32.0,
+                ram_avail_gb=24.5,
+                health="ok",
+                execution_device="auto",
+            )
+        )
+        gpu_missing_text = dlg.lbl_live_telemetry.text()
+        assert "VRAM n/a" in gpu_missing_text
+        assert "CPU Mode" not in gpu_missing_text
     finally:
         dlg.close()

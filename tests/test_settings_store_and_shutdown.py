@@ -31,7 +31,7 @@ from tabs import (
     set_shared_settings_store,
     shutdown_qthread,
 )
-from tabs.settings_store import SCHEMA_VERSION, normalize_model_settings
+from tabs.settings_store import SCHEMA_VERSION, GuardPolicySettings, normalize_model_settings
 
 
 @pytest.fixture(scope="module")
@@ -327,6 +327,79 @@ def test_guard_dialog_and_model_hub_dialog_persist_across_restarts(
         assert hub2.edit_dest_dir.text() == str(custom_models_dir)
     finally:
         hub2.close()
+
+
+def test_guard_policy_vram_thresholds_clamped_on_load_and_edit(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    cfg_path = tmp_path / "settings.json"
+    # 1) Persisted inverted or equal limits self-heal on startup load
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "guard_policy": {
+                    "enabled": True,
+                    "min_vram_free_gb": 1.0,
+                    "min_ram_avail_gb": 6.0,
+                    "emergency_vram_free_gb": 2.5,
+                    "max_other_gpu_busy_pct": 88,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = AppSettingsStore(path=cfg_path, migrate_legacy=False)
+    loaded = store.get_guard_policy()
+    assert loaded.min_vram_free_gb == pytest.approx(1.0)
+    assert loaded.emergency_vram_free_gb == pytest.approx(0.85)
+    assert loaded.emergency_vram_free_gb < loaded.min_vram_free_gb
+
+    # Equal values at the 0.5 GB minimum clamp to 0.35 GB (above the 0.3 GB floor)
+    at_floor = GuardPolicySettings.from_dict(
+        {"min_vram_free_gb": 0.5, "emergency_vram_free_gb": 0.5}
+    )
+    assert at_floor.min_vram_free_gb == pytest.approx(0.5)
+    assert at_floor.emergency_vram_free_gb == pytest.approx(0.35)
+
+    # 2) Dialog clamps inverted initial policy during setup and on live edits without recursive writes
+    guard = ResourceGuard(GuardPolicy(min_vram_free_gb=1.0, emergency_vram_free_gb=2.0), execution_device="cpu")
+    save_calls = 0
+    orig_set_guard_policy = store.set_guard_policy
+
+    def _counting_set_guard_policy(policy: GuardPolicy | GuardPolicySettings) -> bool:
+        nonlocal save_calls
+        save_calls += 1
+        return orig_set_guard_policy(policy)
+
+    dlg = SystemGuardDialog(_make_stub_engine(), guard, settings_store=store)
+    try:
+        assert dlg.spin_min_vram.value() == pytest.approx(1.0)
+        assert dlg.spin_emerg_vram.maximum() == pytest.approx(0.85)
+        assert dlg.spin_emerg_vram.value() == pytest.approx(0.85)
+
+        with patch.object(store, "set_guard_policy", side_effect=_counting_set_guard_policy):
+            # Lowering min_vram to its 0.5 GB floor clamps emerg_vram to 0.35 GB in a single write
+            dlg.spin_min_vram.setValue(0.5)
+            assert save_calls == 1
+            assert dlg.spin_emerg_vram.maximum() == pytest.approx(0.35)
+            assert dlg.spin_emerg_vram.value() == pytest.approx(0.35)
+            assert guard.policy.min_vram_free_gb == pytest.approx(0.5)
+            assert guard.policy.emergency_vram_free_gb == pytest.approx(0.35)
+
+            # Raising emerg_vram above min_vram - 0.15 is capped by the spinbox maximum
+            dlg.spin_min_vram.setValue(2.0)
+            assert dlg.spin_emerg_vram.maximum() == pytest.approx(1.85)
+            dlg.spin_emerg_vram.setValue(3.0)
+            assert dlg.spin_emerg_vram.value() == pytest.approx(1.85)
+            assert guard.policy.emergency_vram_free_gb == pytest.approx(1.85)
+    finally:
+        dlg.close()
+
+    # Persisted settings reflect the clamped thresholds
+    reloaded = AppSettingsStore(path=cfg_path, migrate_legacy=False).get_guard_policy()
+    assert reloaded.min_vram_free_gb == pytest.approx(2.0)
+    assert reloaded.emergency_vram_free_gb == pytest.approx(1.85)
 
 
 # ---------------------------------------------------------------------------

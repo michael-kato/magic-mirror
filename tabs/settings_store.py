@@ -186,6 +186,9 @@ def normalize_model_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+MIN_VRAM_THRESHOLD_GAP_GB = 0.15
+
+
 @dataclass
 class GuardPolicySettings:
     """Persisted subset of ResourceGuard policy thresholds edited in SystemGuardDialog."""
@@ -198,12 +201,14 @@ class GuardPolicySettings:
 
     @classmethod
     def from_policy(cls, policy: GuardPolicy) -> GuardPolicySettings:
-        return cls(
-            enabled=bool(policy.enabled),
-            min_vram_free_gb=float(policy.min_vram_free_gb),
-            min_ram_avail_gb=float(policy.min_ram_avail_gb),
-            emergency_vram_free_gb=float(policy.emergency_vram_free_gb),
-            max_other_gpu_busy_pct=int(policy.max_other_gpu_busy_pct),
+        return cls.from_dict(
+            {
+                "enabled": bool(policy.enabled),
+                "min_vram_free_gb": float(policy.min_vram_free_gb),
+                "min_ram_avail_gb": float(policy.min_ram_avail_gb),
+                "emergency_vram_free_gb": float(policy.emergency_vram_free_gb),
+                "max_other_gpu_busy_pct": int(policy.max_other_gpu_busy_pct),
+            }
         )
 
     @classmethod
@@ -240,12 +245,25 @@ class GuardPolicySettings:
             min_val=0,
             max_val=100,
         )
+        resolved_min_vram = defaults.min_vram_free_gb if min_vram is None else min_vram
+        resolved_min_ram = defaults.min_ram_avail_gb if min_ram is None else min_ram
+        resolved_emerg_vram = defaults.emergency_vram_free_gb if emerg_vram is None else emerg_vram
+        resolved_max_gpu_pct = defaults.max_other_gpu_busy_pct if max_gpu_pct is None else max_gpu_pct
+        max_emerg_vram = max(0.0, round(resolved_min_vram - MIN_VRAM_THRESHOLD_GAP_GB, 2))
+        if resolved_emerg_vram > max_emerg_vram:
+            logger.warning(
+                "Clamping guard_policy.emergency_vram_free_gb=%r to %.2f (below min_vram_free_gb=%.2f)",
+                resolved_emerg_vram,
+                max_emerg_vram,
+                resolved_min_vram,
+            )
+            resolved_emerg_vram = max_emerg_vram
         return cls(
             enabled=enabled,
-            min_vram_free_gb=defaults.min_vram_free_gb if min_vram is None else min_vram,
-            min_ram_avail_gb=defaults.min_ram_avail_gb if min_ram is None else min_ram,
-            emergency_vram_free_gb=defaults.emergency_vram_free_gb if emerg_vram is None else emerg_vram,
-            max_other_gpu_busy_pct=defaults.max_other_gpu_busy_pct if max_gpu_pct is None else max_gpu_pct,
+            min_vram_free_gb=resolved_min_vram,
+            min_ram_avail_gb=resolved_min_ram,
+            emergency_vram_free_gb=resolved_emerg_vram,
+            max_other_gpu_busy_pct=resolved_max_gpu_pct,
         )
 
     def to_dict(self) -> dict[str, Any]:
