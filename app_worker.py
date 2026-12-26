@@ -380,6 +380,7 @@ class MirrorWorker(QObject):
     @Slot(str, str)
     def save_lora(self, path: str, model_id: str) -> None:
         try:
+            self._require_local_pipe("Save Negative LoRA")
             saved = self.engine.sculptor.save_lora(path, model_id=model_id, bake_head_dampening=True)
             self.lora_saved.emit(str(saved))
         except Exception as exc:

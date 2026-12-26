@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_worker import MirrorWorker
+from backend_contracts import resolve_sculpt_capability, resolve_weight_inspection_capability
 from device_config import parse_device_cli_args
 from domain_types import PreflightAction, StreamEventType
 from engine import DiffusionEngine
@@ -986,8 +987,49 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.snippet_cancel.set()
         self.engine.cancel()
 
+    def _require_capability_or_notify(
+        self,
+        capability: str,
+        operation: str,
+        *,
+        req_mid: str = "",
+    ) -> bool:
+        pipe = getattr(self.engine, "pipe", None)
+        active_mid = str(getattr(self.engine, "model_id", "") or "")
+        caps = getattr(self.engine, "capabilities", None)
+        use_active = (not req_mid) or (req_mid == active_mid)
+        status_or_caps = caps if use_active else None
+        target_pipe = pipe if use_active else None
+        target_mid = req_mid or active_mid
+
+        if capability == "sculpt":
+            supported, reason = resolve_sculpt_capability(
+                status_or_caps,
+                pipe=target_pipe,
+                model_id=target_mid,
+            )
+        else:
+            supported, reason = resolve_weight_inspection_capability(
+                status_or_caps,
+                pipe=target_pipe,
+                model_id=target_mid,
+            )
+        if not supported:
+            info = map_exception_to_recovery(reason, operation=operation)
+            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
+            return False
+        return True
+
     def _run_background_auto_scan(self) -> None:
-        if self._busy or getattr(self.engine, "pipe", None) is None:
+        pipe = getattr(self.engine, "pipe", None)
+        if self._busy or pipe is None:
+            return
+        can_inspect, _reason = resolve_weight_inspection_capability(
+            getattr(self.engine, "capabilities", None),
+            pipe=pipe,
+            model_id=str(getattr(self.engine, "model_id", "") or ""),
+        )
+        if not can_inspect:
             return
         if self._preflight_or_notify(PreflightAction.SCAN_3D, is_background=True):
             self._set_busy(True)
@@ -1101,16 +1143,7 @@ class MagicMirrorWindow(QMainWindow):
         self._last_retry_cb = self.image_tab.trigger_compare
         self._dismiss_recovery_banner()
         req_mid = str(kw.get("model_id") or "")
-        is_hosted = is_hosted_model_id(req_mid) or (
-            not req_mid and MirrorWorker._is_hosted_pipe(getattr(self.engine, "pipe", None))
-        )
-        if is_hosted:
-            info = map_exception_to_recovery(
-                "A/B Compare requires a local model with Negative Sculpt support and cannot run on a remote hosted model. "
-                "Download a free local model via '⬇ Get Models' to compare sculpted edits.",
-                operation="compare_ab",
-            )
-            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
+        if not self._require_capability_or_notify("sculpt", RecoveryOperation.COMPARE_AB, req_mid=req_mid):
             return
         if not self._preflight_or_notify(
             PreflightAction.IMAGE_GEN,
@@ -1272,6 +1305,8 @@ class MagicMirrorWindow(QMainWindow):
         if getattr(self.engine, "pipe", None) is None:
             info = map_exception_to_recovery("Load an image or video model first.", operation=RecoveryOperation.PROBE_ACTIVATIONS)
             self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
+            return
+        if not self._require_capability_or_notify("weight_inspection", RecoveryOperation.PROBE_ACTIVATIONS):
             return
         self._last_operation = RecoveryOperation.PROBE_ACTIVATIONS
         self._last_retry_cb = self._start_probe_activations
@@ -1479,6 +1514,8 @@ class MagicMirrorWindow(QMainWindow):
     def _on_add_sculpt_rule(self, rule: SuppressionRule) -> None:
         if self._busy:
             return
+        if not self._require_capability_or_notify("sculpt", RecoveryOperation.REBUILD_LORA):
+            return
         self.engine.sculptor.add_rule(rule)
         self._sync_sculpt_across_tabs()
         self._start_rebuild_lora()
@@ -1550,6 +1587,8 @@ class MagicMirrorWindow(QMainWindow):
     def _on_erase_word(self, word: str) -> None:
         if self._busy:
             return
+        if not self._require_capability_or_notify("sculpt", RecoveryOperation.REBUILD_LORA):
+            return
         self.engine.sculptor.add_rule(
             SuppressionRule(erase=word, strength=1.0, rank=8, enabled=True, label=word)
         )
@@ -1559,6 +1598,8 @@ class MagicMirrorWindow(QMainWindow):
 
     def _on_carve_axis(self, layer_idx: int, _head_idx: int, label: str, vec: list[float]) -> None:
         if self._busy:
+            return
+        if not self._require_capability_or_notify("sculpt", RecoveryOperation.REBUILD_LORA):
             return
         self.engine.sculptor.add_rule(
             SuppressionRule(erase="", axis_vector=vec, target_layers=[layer_idx], strength=1.0, rank=8, enabled=True, label=label)

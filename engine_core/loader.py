@@ -263,6 +263,8 @@ def inspect_capabilities(
         supports_strength="strength" in params or can_auto_img2img,
         supports_guidance_scale="guidance_scale" in params,
         supports_size="width" in params and "height" in params,
+        supports_weight_inspection=True,
+        supports_sculpt=True,
         default_size=_infer_default_size(pipe),
         default_frames=17,
         default_fps=16,

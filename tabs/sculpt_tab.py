@@ -22,8 +22,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from backend_contracts import resolve_sculpt_capability
 from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_status
+from native_runtime.nano_flow import is_builtin_model_id
 from xray import NegativeLoRASculptor, SuppressionRule
 
 from .common import BaseWorkspaceTab, WorkspaceTabId
@@ -57,6 +59,10 @@ class SculptTab(BaseWorkspaceTab):
         self.engine = engine
         self._busy = False
         self._is_hosted = False
+        self._is_builtin = False
+        self._has_status_caps = False
+        self._supports_sculpt = True
+        self._sculpt_reason = ""
         self._build_ui()
         self.refresh_view()
 
@@ -259,14 +265,41 @@ class SculptTab(BaseWorkspaceTab):
         pipe = getattr(self.engine, "pipe", None)
         return isinstance(pipe, HostedPipelineFacade) or getattr(pipe, "is_hosted", False) is True
 
+    def _resolve_active_sculpt_capability(self) -> tuple[bool, str]:
+        if not self._supports_sculpt:
+            return False, self._sculpt_reason or self._HOSTED_SCULPT_TOOLTIP
+        pipe = getattr(self.engine, "pipe", None)
+        if self._has_status_caps:
+            if pipe is not None:
+                supported, reason = resolve_sculpt_capability(None, pipe=pipe)
+                if not supported:
+                    return False, reason
+            return True, ""
+        caps = getattr(self.engine, "capabilities", None)
+        mid = getattr(self.engine, "model_id", None)
+        if pipe is not None or isinstance(caps, Mapping):
+            supported, reason = resolve_sculpt_capability(
+                caps if isinstance(caps, Mapping) else None,
+                pipe=pipe,
+                model_id=str(mid) if isinstance(mid, str) else None,
+            )
+            if not supported:
+                return False, reason
+        if self._is_hosted_active():
+            return False, self._HOSTED_SCULPT_TOOLTIP
+        return True, ""
+
     def _has_loaded_model(self) -> bool:
-        return getattr(self.engine, "pipe", None) is not None and not self._is_hosted_active()
+        if getattr(self.engine, "pipe", None) is None:
+            return False
+        supported, _reason = self._resolve_active_sculpt_capability()
+        return supported
 
     def _update_model_guard_state(self) -> None:
-        hosted = self._is_hosted_active()
+        supported, reason = self._resolve_active_sculpt_capability()
         loaded = self._has_loaded_model()
-        can_use = (not self._busy) and (not hosted)
-        for b in (
+        can_use = (not self._busy) and supported
+        guarded_controls = (
             self.btn_add,
             self.btn_remove_rule,
             self.btn_clear_rules,
@@ -276,15 +309,20 @@ class SculptTab(BaseWorkspaceTab):
             self.btn_load,
             self.btn_compare,
             self.slider_scale,
-        ):
+        )
+        for b in guarded_controls:
             b.setEnabled(can_use)
 
-        if hosted:
-            tip = self._HOSTED_SCULPT_TOOLTIP
-            for b in (self.btn_add, self.btn_rebuild, self.btn_load, self.btn_save, self.btn_compare):
+        if not supported:
+            tip = reason or self._HOSTED_SCULPT_TOOLTIP
+            for b in guarded_controls:
                 b.setToolTip(tip)
         elif loaded:
             self.btn_add.setToolTip("Add a suppression rule and rebuild the Negative LoRA")
+            self.btn_remove_rule.setToolTip("")
+            self.btn_clear_rules.setToolTip("")
+            self.btn_reset_heads.setToolTip("")
+            self.slider_scale.setToolTip("")
             self.btn_rebuild.setToolTip("Rebuild the closed-form Negative LoRA for the active model")
             self.btn_load.setToolTip("Load a saved .safetensors Negative LoRA into the active model")
             self.btn_save.setToolTip("Save the active Negative LoRA to a .safetensors file")
@@ -292,13 +330,31 @@ class SculptTab(BaseWorkspaceTab):
         else:
             tip = "Load a model from the Image or Video tab first before building or applying a Negative LoRA."
             self.btn_add.setToolTip(tip)
+            self.btn_remove_rule.setToolTip("")
+            self.btn_clear_rules.setToolTip("")
+            self.btn_reset_heads.setToolTip("")
+            self.slider_scale.setToolTip("")
             self.btn_rebuild.setToolTip(tip)
             self.btn_load.setToolTip(tip)
             self.btn_save.setToolTip("")
             self.btn_compare.setToolTip("")
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        self._is_hosted = is_hosted_status(status)
+        pipe = getattr(self.engine, "pipe", None)
+        caps = status.get("capabilities") or {}
+        mid = str(status.get("model_id") or "")
+        self._is_hosted = is_hosted_status(status) or bool(getattr(pipe, "is_hosted", False))
+        self._is_builtin = (
+            bool(caps.get("is_builtin", False))
+            or is_builtin_model_id(mid)
+            or bool(getattr(pipe, "is_builtin", False))
+        )
+        self._has_status_caps = True
+        self._supports_sculpt, self._sculpt_reason = resolve_sculpt_capability(
+            status,
+            pipe=pipe,
+            model_id=mid,
+        )
         self._update_model_guard_state()
 
     def on_busy_changed(self, busy: bool) -> None:
@@ -354,11 +410,9 @@ class SculptTab(BaseWorkspaceTab):
         self.lbl_scale.setText(f"Global Erase Strength: {pct}%")
 
     def _emit_model_required(self, operation: str = RecoveryOperation.REBUILD_LORA) -> None:
-        if self._is_hosted_active():
-            msg = (
-                "Negative Sculpt requires a local model and cannot run on a remote hosted model. "
-                "Download a free local model via '⬇ Get Models' to build or load a Negative LoRA."
-            )
+        supported, reason = self._resolve_active_sculpt_capability()
+        if not supported:
+            msg = reason or self._HOSTED_SCULPT_TOOLTIP
         else:
             msg = "Load a model first."
         info = map_exception_to_recovery(msg, operation=operation)

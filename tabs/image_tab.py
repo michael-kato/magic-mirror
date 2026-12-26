@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend_contracts import resolve_sculpt_capability
 from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import HOSTED_MODEL_PRESETS, get_hosted_preset, is_hosted_model_id, is_hosted_status
@@ -152,6 +153,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._supports_image: bool = True
         self._supports_strength: bool = True
         self._supports_compare: bool = True
+        self._compare_disabled_reason: str = ""
         self._pending_live_regen = False
         self._no_local_banner_dismissed = False
 
@@ -1394,7 +1396,9 @@ class ImageGenTab(BaseWorkspaceTab):
         )
         self.btn_compare.setEnabled(can_compare)
         self.btn_compare.setToolTip(
-            self._COMPARE_TOOLTIP_ENABLED if self._supports_compare else self._COMPARE_TOOLTIP_DISABLED
+            self._COMPARE_TOOLTIP_ENABLED
+            if self._supports_compare
+            else (self._compare_disabled_reason or self._COMPARE_TOOLTIP_DISABLED)
         )
 
     def _set_mask_supported(self, supported: bool) -> None:
@@ -1599,14 +1603,19 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Sync capability gating, hosted defaults, and Tiny CPU or GPU defaults."""
+        pipe = getattr(self.engine, "pipe", None)
         caps = status.get("capabilities") or {}
         is_hosted = is_hosted_status(status)
         self._is_hosted = is_hosted
         self._set_mask_supported(bool(caps.get("supports_mask", not is_hosted)))
         self._supports_image = bool(caps.get("supports_image", not is_hosted))
         self._supports_strength = bool(caps.get("supports_strength", not is_hosted))
-        self._supports_compare = bool(caps.get("supports_sculpt", not is_hosted))
+        self._supports_compare, self._compare_disabled_reason = resolve_sculpt_capability(
+            status,
+            pipe=pipe,
+        )
         self._sync_capability_controls()
+        self.insights_drawer.set_model_capabilities(status, pipe=pipe)
         self._apply_device_defaults(status, force_gpu_restore=False)
 
     def on_device_changed(self, status: dict[str, Any]) -> None:

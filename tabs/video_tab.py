@@ -644,6 +644,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self._set_video_capabilities(is_video=is_video, supports_image=supports_image)
         self._is_hosted = is_hosted_status(status)
         self._sync_hosted_capability_state()
+        self.insights_drawer.set_model_capabilities(status, pipe=getattr(self.engine, "pipe", None))
         self._apply_device_defaults(status, force_gpu_restore=False)
 
     def on_device_changed(self, status: dict[str, Any]) -> None:
