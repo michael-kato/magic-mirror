@@ -31,7 +31,6 @@ cpu = [
 
 [dependency-groups]
 dev = [
-    "pytest>=8.0.0",
     "ruff>=0.8.0",
 ]
 
@@ -63,13 +62,6 @@ explicit = true
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["."]
-filterwarnings = [
-    "default",
-]
 
 [tool.ruff]
 target-version = "py312"

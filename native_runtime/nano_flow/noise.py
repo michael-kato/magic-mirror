@@ -171,7 +171,8 @@ def _synthesize_prior_latent(
     rgb_b = [0.0] * plane_size
 
     combined_seed = (seed ^ (cond.prompt_hash & 0x7FFFFFFF)) & 0x7FFFFFFF
-    horizon_y = 0.62 if cond.has_water else 0.66
+    horizon_y = float(getattr(cond, "horizon_y", 0.62 if cond.has_water else 0.66))
+    cloud_density = float(getattr(cond, "cloud_density", 1.0))
     lx, ly = cond.light_pos
     inv_w = 1.0 / max(1, lat_w - 1)
     inv_h = 1.0 / max(1, lat_h - 1)
@@ -204,7 +205,7 @@ def _synthesize_prior_latent(
     far_ridge = [0.0] * lat_w
     near_ridge = [0.0] * lat_w
     skyline_h = [0.0] * lat_w
-    if cond.archetype not in ("orb", "space"):
+    if cond.archetype not in ("orb", "space", "abstract"):
         for x_idx in range(lat_w):
             u = x_idx * inv_w
             if cond.archetype == "city":
@@ -229,6 +230,8 @@ def _synthesize_prior_latent(
     orb_neb_grid: list[float] | None = None
     space_neb1_grid: list[float] | None = None
     space_neb2_grid: list[float] | None = None
+    abs_warp_grid: list[float] | None = None
+    abs_flow_grid: list[float] | None = None
     cloud_grid: list[float] | None = None
     ridge_grid: list[float] | None = None
     near_grid: list[float] | None = None
@@ -237,6 +240,9 @@ def _synthesize_prior_latent(
 
     if cond.archetype == "orb":
         orb_neb_grid = _fbm_grid(lat_h, lat_w, 3.5, 3.5, combined_seed, 3)
+    elif cond.archetype == "abstract":
+        abs_warp_grid = _fbm_grid(lat_h, lat_w, 3.0, 3.0, combined_seed + 3, 4)
+        abs_flow_grid = _fbm_grid(lat_h, lat_w, 5.2, 5.2, combined_seed + 37, 4, ox=2.3, oy=-1.7)
     elif cond.archetype == "space":
         space_neb1_grid = _fbm_grid(lat_h, lat_w, 3.2, 3.2, combined_seed, 4)
         space_neb2_grid = _fbm_grid(
@@ -326,6 +332,21 @@ def _synthesize_prior_latent(
                     g_c = base_col[1] * (0.28 + 0.85 * ndotl) + cond.light_color[1] * (0.55 * fresnel + 0.90 * spec)
                     b_c = base_col[2] * (0.28 + 0.85 * ndotl) + cond.light_color[2] * (0.55 * fresnel + 0.90 * spec)
 
+            elif cond.archetype == "abstract":
+                w_n = abs_warp_grid[px] if abs_warp_grid is not None else 0.5
+                f_n = abs_flow_grid[px] if abs_flow_grid is not None else 0.5
+                swirl_t = 0.5 + 0.5 * math.sin((u * 4.5 + w_n * 3.8) + (v * 3.5 - f_n * 3.2))
+                band_t = 0.5 + 0.5 * math.cos((v * 5.0 + f_n * 4.2) - (u * 2.5 + w_n * 2.8))
+                r_c, g_c, b_c = _lerp_rgb(cond.sky_top, cond.sky_horizon, swirl_t)
+                r_c, g_c, b_c = _lerp_rgb((r_c, g_c, b_c), cond.accent_color, band_t * 0.72)
+                r_c, g_c, b_c = _lerp_rgb((r_c, g_c, b_c), cond.ground_color, max(0.0, 0.45 - w_n) * 0.9)
+                dx = (u - lx) * (lat_w / max(1.0, float(lat_h)))
+                dy = v - ly
+                glow = math.exp(-(dx * dx + dy * dy) * 7.0) * 0.55
+                r_c += cond.light_color[0] * glow
+                g_c += cond.light_color[1] * glow
+                b_c += cond.light_color[2] * glow
+
             elif cond.archetype == "space":
                 # Deep-space nebula + shaded planet with atmospheric rim
                 neb1 = space_neb1_grid[px] if space_neb1_grid is not None else 0.0
@@ -381,7 +402,7 @@ def _synthesize_prior_latent(
                 # Volumetric clouds in upper sky
                 if cond.has_clouds and v < horizon_y and cloud_grid is not None:
                     cloud_n = cloud_grid[px]
-                    cloud_mask = max(0.0, (cloud_n - 0.50) * 2.2) * (1.0 - sky_t * 0.55)
+                    cloud_mask = max(0.0, (cloud_n - 0.50) * 2.2 * cloud_density) * (1.0 - sky_t * 0.55)
                     cloud_col = _lerp_rgb(cond.sky_horizon, cond.light_color, 0.55)
                     r_c, g_c, b_c = _lerp_rgb((r_c, g_c, b_c), cloud_col, min(0.85, cloud_mask))
 

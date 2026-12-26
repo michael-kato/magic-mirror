@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QIntValidator, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -86,6 +86,7 @@ class ImageGenTab(BaseWorkspaceTab):
     tab_title = "Image Generation"
 
     load_model_requested = Signal(str, str, object, object, bool)
+    compress_cpu_requested = Signal(float)  # sparsity ratio (0.0 .. 0.65)
     generate_requested = Signal(object)
     compare_requested = Signal(object)
     cancel_requested = Signal()
@@ -108,8 +109,8 @@ class ImageGenTab(BaseWorkspaceTab):
         ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": PreviewDecoder.LATENT_RGB}),
         ("Balanced  (18 steps · 768px · 1×1)", {"steps": 18, "cfg": 4.5, "width": 768, "height": 768, "grid": 1, "decoder": PreviewDecoder.LATENT_RGB}),
         ("Detail  (32 steps · 1024px · 1×1)", {"steps": 32, "cfg": 5.5, "width": 1024, "height": 1024, "grid": 1, "decoder": PreviewDecoder.LATENT_RGB}),
-        ("Tiny CPU 64px  (4 steps · 64px · 1×1)", {"steps": 4, "cfg": 3.0, "width": 64, "height": 64, "grid": 1, "decoder": PreviewDecoder.TINY_CPU}),
-        ("Micro CPU 128px  (6 steps · 128px · 1×1)", {"steps": 6, "cfg": 3.5, "width": 128, "height": 128, "grid": 1, "decoder": PreviewDecoder.TINY_CPU}),
+        ("CPU Fast 256px  (6 steps · 256px · 1×1)", {"steps": 6, "cfg": 3.5, "width": 256, "height": 256, "grid": 1, "decoder": PreviewDecoder.TINY_CPU}),
+        ("CPU Crisp 512px  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 4.0, "width": 512, "height": 512, "grid": 1, "decoder": PreviewDecoder.TINY_CPU}),
     )
 
     def __init__(
@@ -329,19 +330,32 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.lbl_size_val = QLabel("Size: 768")
         self.lbl_size_val.setObjectName("MutedText")
-        self.lbl_size_val.setMinimumWidth(64)
-        self.slider_size = QSlider(Qt.Orientation.Horizontal)
-        self.slider_size.setAccessibleName("Image resolution preset slider")
-        self.slider_size.setRange(0, len(self._SIZE_STEPS) - 1)
-        self.slider_size.setValue(self._SIZE_STEPS.index(768))
-        self.slider_size.setFixedWidth(96)
-        self.slider_size.valueChanged.connect(self._on_size_slider_changed)
-        self.lbl_size_val.setBuddy(self.slider_size)
+        self.lbl_size_val.setMinimumWidth(72)
+        self._res_validator = QIntValidator(16, 4096, self)
+        self.edit_width = QLineEdit("768")
+        self.edit_width.setObjectName("ResInput")
+        self.edit_width.setAccessibleName("Image width in pixels")
+        self.edit_width.setValidator(self._res_validator)
+        self.edit_width.setFixedWidth(54)
+        self.edit_width.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.edit_width.setToolTip("Output image width in pixels (snapped to a multiple of 8)")
+        self.edit_width.editingFinished.connect(self._on_res_text_edited)
+        self.lbl_res_x = QLabel("×")
+        self.lbl_res_x.setObjectName("MutedText")
+        self.edit_height = QLineEdit("768")
+        self.edit_height.setObjectName("ResInput")
+        self.edit_height.setAccessibleName("Image height in pixels")
+        self.edit_height.setValidator(self._res_validator)
+        self.edit_height.setFixedWidth(54)
+        self.edit_height.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.edit_height.setToolTip("Output image height in pixels (snapped to a multiple of 8)")
+        self.edit_height.editingFinished.connect(self._on_res_text_edited)
+        self.lbl_size_val.setBuddy(self.edit_width)
 
         self.combo_fast_dec = QComboBox()
         self.combo_fast_dec.setAccessibleName("Live preview decoder mode")
         self.combo_fast_dec.addItem("Fast RGB Stream", PreviewDecoder.LATENT_RGB)
-        self.combo_fast_dec.addItem("Tiny CPU Decode", PreviewDecoder.TINY_CPU)
+        self.combo_fast_dec.addItem("CPU Decode", PreviewDecoder.TINY_CPU)
         self.combo_fast_dec.addItem("Crisp Preview (TAESD)", PreviewDecoder.TAESD)
         self.combo_fast_dec.addItem("Full VAE (Slower)", PreviewDecoder.VAE)
         self.combo_fast_dec.setToolTip("Selects the latent preview/final decoder only (use the top-bar device toggle for full CPU execution).")
@@ -355,7 +369,9 @@ class ImageGenTab(BaseWorkspaceTab):
         sl_row.addWidget(self.slider_cfg, 1)
         sl_row.addSpacing(8)
         sl_row.addWidget(self.lbl_size_val)
-        sl_row.addWidget(self.slider_size)
+        sl_row.addWidget(self.edit_width)
+        sl_row.addWidget(self.lbl_res_x)
+        sl_row.addWidget(self.edit_height)
         sl_row.addSpacing(6)
         sl_row.addWidget(self.combo_fast_dec)
         p_outer.addLayout(sl_row)
@@ -384,6 +400,26 @@ class ImageGenTab(BaseWorkspaceTab):
         self.chk_morph.setAccessibleName("Enable smooth sub-step morphing")
         self.chk_morph.setChecked(True)
 
+        self.combo_sparse_level = QComboBox()
+        self.combo_sparse_level.setAccessibleName("Sparse CPU pruning level")
+        self.combo_sparse_level.addItem("INT8 (0% prune)", 0.0)
+        self.combo_sparse_level.addItem("INT8 + 15% Sparse", 0.15)
+        self.combo_sparse_level.addItem("INT8 + 30% Sparse", 0.30)
+        self.combo_sparse_level.addItem("INT8 + 50% Sparse", 0.50)
+        self.combo_sparse_level.setToolTip(
+            "Select how much structured MLP neuron pruning to apply alongside Selective INT8 quantization."
+        )
+        self.combo_sparse_level.setFixedWidth(156)
+
+        self.btn_sparse_cpu = QPushButton("⚡ Sparse CPU")
+        self.btn_sparse_cpu.setObjectName("TealBtn")
+        self.btn_sparse_cpu.setAccessibleName("Override loaded model with Sparse CPU INT8 build")
+        self.btn_sparse_cpu.setToolTip(
+            "Override the currently loaded model in RAM with a fast low-res Sparse CPU INT8 build "
+            "(does not modify files on disk; click Load Model to restore full weights)."
+        )
+        self.btn_sparse_cpu.clicked.connect(self._on_compress_cpu_clicked)
+
         self.btn_save_model_cfg = QPushButton("Save for Model")
         self.btn_save_model_cfg.setObjectName("GhostBtn")
         self.btn_save_model_cfg.setAccessibleName("Save settings for current model")
@@ -402,10 +438,102 @@ class ImageGenTab(BaseWorkspaceTab):
         rt_row.addWidget(self.chk_crisp_stages)
         rt_row.addWidget(self.chk_morph)
         rt_row.addStretch(1)
+        rt_row.addWidget(self.combo_sparse_level)
+        rt_row.addWidget(self.btn_sparse_cpu)
         rt_row.addWidget(self.btn_save_model_cfg)
         rt_row.addWidget(self.btn_load_model_cfg)
         rt_row.addWidget(self.btn_presets)
         p_outer.addLayout(rt_row)
+
+        # Row 4: Contextual Built-in CPU controls (visible when Built-in CPU model is selected)
+        self.nano_panel = QFrame()
+        self.nano_panel.setObjectName("MetaCard")
+        self.nano_panel.setVisible(False)
+        np_lay = QHBoxLayout(self.nano_panel)
+        np_lay.setContentsMargins(10, 5, 10, 5)
+        np_lay.setSpacing(8)
+
+        lbl_nano_hdr = QLabel("CPU Controls")
+        lbl_nano_hdr.setObjectName("SectionTitle")
+        self.combo_nano_archetype = QComboBox()
+        self.combo_nano_archetype.setAccessibleName("CPU scene layout")
+        for label, key in (
+            ("Scene: Auto", "auto"),
+            ("Landscape", "landscape"),
+            ("Seascape", "seascape"),
+            ("Forest", "forest"),
+            ("Desert", "desert"),
+            ("City", "city"),
+            ("Space", "space"),
+            ("Orb / Subject", "orb"),
+            ("Abstract", "abstract"),
+        ):
+            self.combo_nano_archetype.addItem(label, key)
+        self.combo_nano_archetype.setToolTip("Override the scene layout inferred from the prompt.")
+
+        self.combo_nano_mood = QComboBox()
+        self.combo_nano_mood.setAccessibleName("CPU lighting mood")
+        for label, key in (
+            ("Mood: Auto", "auto"),
+            ("Daylight", "day"),
+            ("Sunset", "sunset"),
+            ("Night", "night"),
+            ("Snow / Ice", "snow"),
+            ("Noir (B&W)", "noir"),
+        ):
+            self.combo_nano_mood.addItem(label, key)
+        self.combo_nano_mood.setToolTip("Override the lighting and color mood inferred from the prompt.")
+
+        lbl_nano_shift = QLabel("Shift")
+        lbl_nano_shift.setObjectName("MutedText")
+        self.spin_nano_shift = QDoubleSpinBox()
+        self.spin_nano_shift.setAccessibleName("CPU sigma shift")
+        self.spin_nano_shift.setRange(0.5, 8.0)
+        self.spin_nano_shift.setSingleStep(0.25)
+        self.spin_nano_shift.setValue(3.0)
+        self.spin_nano_shift.setFixedWidth(64)
+        self.spin_nano_shift.setToolTip("Flow-matching sigma schedule shift (higher concentrates steps at high noise).")
+        lbl_nano_shift.setBuddy(self.spin_nano_shift)
+
+        lbl_nano_pstr = QLabel("Prompt")
+        lbl_nano_pstr.setObjectName("MutedText")
+        self.spin_nano_prompt_strength = QDoubleSpinBox()
+        self.spin_nano_prompt_strength.setAccessibleName("CPU prompt influence")
+        self.spin_nano_prompt_strength.setRange(0.0, 2.0)
+        self.spin_nano_prompt_strength.setSingleStep(0.1)
+        self.spin_nano_prompt_strength.setValue(1.0)
+        self.spin_nano_prompt_strength.setFixedWidth(62)
+        self.spin_nano_prompt_strength.setToolTip("Strength of prompt-driven color shift, horizon, and palette modulation.")
+        lbl_nano_pstr.setBuddy(self.spin_nano_prompt_strength)
+
+        lbl_nano_detail = QLabel("Detail")
+        lbl_nano_detail.setObjectName("MutedText")
+        self.spin_nano_detail = QDoubleSpinBox()
+        self.spin_nano_detail.setAccessibleName("CPU detail sharpness")
+        self.spin_nano_detail.setRange(0.0, 1.5)
+        self.spin_nano_detail.setSingleStep(0.05)
+        self.spin_nano_detail.setValue(0.40)
+        self.spin_nano_detail.setFixedWidth(62)
+        self.spin_nano_detail.setToolTip("Sharpness / unsharp-mask detail strength on final decode.")
+        lbl_nano_detail.setBuddy(self.spin_nano_detail)
+
+        self.chk_nano_raw_decode = QCheckBox("Raw latent")
+        self.chk_nano_raw_decode.setAccessibleName("CPU raw latent decode")
+        self.chk_nano_raw_decode.setChecked(False)
+        self.chk_nano_raw_decode.setToolTip("Skip post-decode contrast/color polish and show the raw decoded latent.")
+
+        np_lay.addWidget(lbl_nano_hdr)
+        np_lay.addWidget(self.combo_nano_archetype)
+        np_lay.addWidget(self.combo_nano_mood)
+        np_lay.addWidget(lbl_nano_shift)
+        np_lay.addWidget(self.spin_nano_shift)
+        np_lay.addWidget(lbl_nano_pstr)
+        np_lay.addWidget(self.spin_nano_prompt_strength)
+        np_lay.addWidget(lbl_nano_detail)
+        np_lay.addWidget(self.spin_nano_detail)
+        np_lay.addWidget(self.chk_nano_raw_decode)
+        np_lay.addStretch(1)
+        p_outer.addWidget(self.nano_panel)
 
         root.addWidget(pbar)
 
@@ -418,8 +546,8 @@ class ImageGenTab(BaseWorkspaceTab):
         nl_lay.setSpacing(8)
 
         lbl_nl = QLabel(
-            "⚡ No local models found in ~/models — generate offline right away with Built-in · NanoFlow CPU "
-            "(64–128px, Offline), use a Free Hosted model (no sign-up), or download local weights."
+            "⚡ No local models found in ~/models — generate offline right away with Built-in · CPU, "
+            "use a Free Hosted model (no sign-up), or download local weights."
         )
         lbl_nl.setObjectName("CardSub")
         lbl_nl.setWordWrap(True)
@@ -427,7 +555,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_banner_use_builtin = QPushButton("⚡ Use Built-in CPU (Offline)")
         self.btn_banner_use_builtin.setObjectName("PrimaryBtn")
         self.btn_banner_use_builtin.setToolTip(
-            "Generate 64–128px images locally on CPU with Built-in NanoFlow (100% offline, zero downloads)"
+            "Generate 64–1024px images locally on CPU (100% offline, zero downloads)"
         )
         self.btn_banner_use_builtin.clicked.connect(self._on_use_builtin_cpu_clicked)
 
@@ -595,7 +723,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.combo_decoder = QComboBox()
         self.combo_decoder.setAccessibleName("Image preview decoder")
         self.combo_decoder.addItem("Fast Preview (Latent RGB)", PreviewDecoder.LATENT_RGB)
-        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
         self.combo_decoder.addItem("Crisp Preview (TAESD)", PreviewDecoder.TAESD)
         self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         self.combo_decoder.setToolTip("Selects the latent decoder only (use the top-bar device toggle for full CPU execution).")
@@ -771,7 +899,8 @@ class ImageGenTab(BaseWorkspaceTab):
             self.btn_compare,
             self.slider_steps,
             self.slider_cfg,
-            self.slider_size,
+            self.edit_width,
+            self.edit_height,
             self.combo_fast_dec,
             self.chk_half_step,
             self.chk_teacache,
@@ -990,7 +1119,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds):
+        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_sparse_cpu):
             b.setEnabled(not busy)
         self._sync_capability_controls()
         self.insights_drawer.set_busy(busy)
@@ -1151,17 +1280,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self._grid = grid
         self.lbl_grid_count.setText(f"{grid}×{grid} = {grid * grid}")
 
-        for i in range(self.combo_res.count()):
-            if self.combo_res.itemData(i) == (w, h):
-                self.combo_res.blockSignals(True)
-                self.combo_res.setCurrentIndex(i)
-                self.combo_res.blockSignals(False)
-                break
-        nearest = min(range(len(self._SIZE_STEPS)), key=lambda i: abs(self._SIZE_STEPS[i] - max(w, h)))
-        self.slider_size.blockSignals(True)
-        self.slider_size.setValue(nearest)
-        self.slider_size.blockSignals(False)
-        self.lbl_size_val.setText(f"Size: {w}" if w == h else f"Size: {w}×{h}")
+        self._set_resolution_widgets(w, h)
 
         for combo in (self.combo_decoder, self.combo_fast_dec):
             for i in range(combo.count()):
@@ -1205,6 +1324,22 @@ class ImageGenTab(BaseWorkspaceTab):
                     break
         if "crisp_stages" in cfg_dict:
             self.chk_crisp_stages.setChecked(bool(cfg_dict["crisp_stages"]))
+        if "nano_archetype" in cfg_dict:
+            idx_a = self.combo_nano_archetype.findData(cfg_dict["nano_archetype"])
+            if idx_a >= 0:
+                self.combo_nano_archetype.setCurrentIndex(idx_a)
+        if "nano_mood" in cfg_dict:
+            idx_m = self.combo_nano_mood.findData(cfg_dict["nano_mood"])
+            if idx_m >= 0:
+                self.combo_nano_mood.setCurrentIndex(idx_m)
+        if "nano_shift" in cfg_dict:
+            self.spin_nano_shift.setValue(float(cfg_dict["nano_shift"]))
+        if "nano_prompt_strength" in cfg_dict:
+            self.spin_nano_prompt_strength.setValue(float(cfg_dict["nano_prompt_strength"]))
+        if "nano_detail_strength" in cfg_dict:
+            self.spin_nano_detail.setValue(float(cfg_dict["nano_detail_strength"]))
+        if "nano_strict_decode" in cfg_dict:
+            self.chk_nano_raw_decode.setChecked(bool(cfg_dict["nano_strict_decode"]))
         sched = cfg_dict.get("scheduler", cfg_dict.get("default_scheduler"))
         if sched:
             for i in range(self.combo_sampler.count()):
@@ -1216,7 +1351,7 @@ class ImageGenTab(BaseWorkspaceTab):
         mid = self.selected_model_id()
         if not mid:
             return
-        w, h = self.combo_res.currentData() or (768, 768)
+        w, h = self._current_resolution()
         ok = self._settings_store.set_model_settings(
             mid,
             {
@@ -1235,6 +1370,12 @@ class ImageGenTab(BaseWorkspaceTab):
                 "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
                 "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
                 "scheduler": str(self.combo_sampler.currentData() or "euler"),
+                "nano_archetype": str(self.combo_nano_archetype.currentData() or "auto"),
+                "nano_mood": str(self.combo_nano_mood.currentData() or "auto"),
+                "nano_shift": float(self.spin_nano_shift.value()),
+                "nano_prompt_strength": float(self.spin_nano_prompt_strength.value()),
+                "nano_detail_strength": float(self.spin_nano_detail.value()),
+                "nano_strict_decode": bool(self.chk_nano_raw_decode.isChecked()),
             },
         )
         self._refresh_model_cfg_buttons()
@@ -1260,6 +1401,10 @@ class ImageGenTab(BaseWorkspaceTab):
         self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
         self._refresh_model_cfg_buttons()
         mid = self.selected_model_id()
+        is_cpu_builtin = is_builtin_model_id(mid)
+        self.nano_panel.setVisible(is_cpu_builtin)
+        for gpu_ctrl in (self.chk_half_step, self.chk_teacache, self.chk_crisp_stages, self.chk_morph, self.combo_fast_dec, self.combo_sparse_level, self.btn_sparse_cpu):
+            gpu_ctrl.setVisible(not is_cpu_builtin)
         preset = self._preset_by_id.get(mid) or {}
         if self._settings_store.has_model_settings(mid):
             self._apply_settings_dict(self._settings_store.get_model_settings(mid))
@@ -1300,7 +1445,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_browse_model(self) -> None:
         models_dir = Path.home() / "models"
         start_dir = str(models_dir) if models_dir.is_dir() else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", start_dir, "Models (*.safetensors *.ckpt)")
+        path, _ = QFileDialog.getOpenFileName(self, "Choose Image Model", start_dir, "Models (*.safetensors *.ckpt *.gguf)")
         if not path:
             return
         te_files = (
@@ -1396,6 +1541,10 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_compare.setToolTip(
             self._COMPARE_TOOLTIP_ENABLED if self._supports_compare else self._COMPARE_TOOLTIP_DISABLED
         )
+        is_cpu_builtin = is_builtin_model_id(self.selected_model_id())
+        self.nano_panel.setVisible(is_cpu_builtin)
+        for gpu_ctrl in (self.chk_half_step, self.chk_teacache, self.chk_crisp_stages, self.chk_morph, self.combo_fast_dec, self.combo_sparse_level, self.btn_sparse_cpu):
+            gpu_ctrl.setVisible(not is_cpu_builtin)
 
     def _set_mask_supported(self, supported: bool) -> None:
         self._supports_mask = bool(supported)
@@ -1480,26 +1629,50 @@ class ImageGenTab(BaseWorkspaceTab):
         self.slider_cfg.setValue(max(0, min(30, int(round(val * 2)))))
         self.slider_cfg.blockSignals(False)
 
-    def _on_size_slider_changed(self, idx: int) -> None:
-        sz = self._SIZE_STEPS[max(0, min(len(self._SIZE_STEPS) - 1, idx))]
-        self.lbl_size_val.setText(f"Size: {sz}")
+    def _clamp_res_dim(self, val: int) -> int:
+        clamped = max(64, min(4096, int(val)))
+        return max(64, (clamped // 8) * 8)
+
+    def _current_resolution(self) -> tuple[int, int]:
+        fallback = self.combo_res.currentData()
+        fb_w, fb_h = (int(fallback[0]), int(fallback[1])) if isinstance(fallback, tuple) and len(fallback) == 2 else (768, 768)
+        try:
+            w = self._clamp_res_dim(int(self.edit_width.text().strip()))
+        except ValueError:
+            w = fb_w
+        try:
+            h = self._clamp_res_dim(int(self.edit_height.text().strip()))
+        except ValueError:
+            h = fb_h
+        return w, h
+
+    def _set_resolution_widgets(self, w: int, h: int) -> None:
+        w = int(w)
+        h = int(h)
+        self.edit_width.blockSignals(True)
+        self.edit_width.setText(str(w))
+        self.edit_width.blockSignals(False)
+        self.edit_height.blockSignals(True)
+        self.edit_height.setText(str(h))
+        self.edit_height.blockSignals(False)
+        self.lbl_size_val.setText(f"Size: {w}" if w == h else f"Size: {w}×{h}")
         for i in range(self.combo_res.count()):
-            if self.combo_res.itemData(i) == (sz, sz):
+            if self.combo_res.itemData(i) == (w, h):
                 self.combo_res.blockSignals(True)
                 self.combo_res.setCurrentIndex(i)
                 self.combo_res.blockSignals(False)
                 break
+
+    def _on_res_text_edited(self) -> None:
+        w, h = self._current_resolution()
+        self._set_resolution_widgets(w, h)
 
     def _on_res_combo_changed(self, _idx: int) -> None:
         data = self.combo_res.currentData()
         if not isinstance(data, tuple) or len(data) != 2:
             return
         w, h = int(data[0]), int(data[1])
-        self.lbl_size_val.setText(f"Size: {w}" if w == h else f"Size: {w}×{h}")
-        nearest = min(range(len(self._SIZE_STEPS)), key=lambda i: abs(self._SIZE_STEPS[i] - max(w, h)))
-        self.slider_size.blockSignals(True)
-        self.slider_size.setValue(nearest)
-        self.slider_size.blockSignals(False)
+        self._set_resolution_widgets(w, h)
 
     def _on_fast_dec_changed(self, _idx: int) -> None:
         val = self.combo_fast_dec.currentData()
@@ -1541,31 +1714,16 @@ class ImageGenTab(BaseWorkspaceTab):
                 default_size = int(preset.get("default_size", caps.get("default_size", 768)))
                 default_w = int(preset.get("default_width", default_size))
                 default_h = int(preset.get("default_height", default_size))
-                for i in range(self.combo_res.count()):
-                    if self.combo_res.itemData(i) == (default_w, default_h):
-                        self.combo_res.blockSignals(True)
-                        self.combo_res.setCurrentIndex(i)
-                        self.combo_res.blockSignals(False)
-                        break
-                nearest = min(
-                    range(len(self._SIZE_STEPS)),
-                    key=lambda i: abs(self._SIZE_STEPS[i] - max(default_w, default_h)),
-                )
-                self.slider_size.blockSignals(True)
-                self.slider_size.setValue(nearest)
-                self.slider_size.blockSignals(False)
-                self.lbl_size_val.setText(
-                    f"Size: {default_w}" if default_w == default_h else f"Size: {default_w}×{default_h}"
-                )
+                self._set_resolution_widgets(default_w, default_h)
             return
 
         if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.TINY_CPU:
             return
 
+        is_builtin = is_builtin_model_id(mid)
         target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
-        target_res = (128, 128) if is_cpu_default else (768, 768)
-        target_size = target_res[0]
-        target_steps = 6 if is_cpu_default else 24
+        target_res = (512, 512) if (is_builtin or is_cpu_default) else (768, 768)
+        target_steps = 8 if is_builtin else (8 if is_cpu_default else 24)
 
         if "decoder" not in saved:
             for combo in (self.combo_decoder, self.combo_fast_dec):
@@ -1576,17 +1734,7 @@ class ImageGenTab(BaseWorkspaceTab):
                     combo.blockSignals(False)
 
         if "width" not in saved and "height" not in saved:
-            for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == target_res:
-                    self.combo_res.blockSignals(True)
-                    self.combo_res.setCurrentIndex(i)
-                    self.combo_res.blockSignals(False)
-                    break
-            if target_size in self._SIZE_STEPS:
-                self.slider_size.blockSignals(True)
-                self.slider_size.setValue(self._SIZE_STEPS.index(target_size))
-                self.slider_size.blockSignals(False)
-                self.lbl_size_val.setText(f"Size: {target_size}")
+            self._set_resolution_widgets(target_res[0], target_res[1])
 
         if "steps" not in saved:
             self.spin_steps.blockSignals(True)
@@ -1607,7 +1755,32 @@ class ImageGenTab(BaseWorkspaceTab):
         self._supports_strength = bool(caps.get("supports_strength", not is_hosted))
         self._supports_compare = bool(caps.get("supports_sculpt", not is_hosted))
         self._sync_capability_controls()
-        self._apply_device_defaults(status, force_gpu_restore=False)
+        if caps.get("sparse_cpu_compressed"):
+            rec_sz = int(caps.get("default_size", 256))
+            self._set_resolution_widgets(rec_sz, rec_sz)
+            self.spin_steps.blockSignals(True)
+            self.spin_steps.setValue(6)
+            self.spin_steps.blockSignals(False)
+            self.slider_steps.blockSignals(True)
+            self.slider_steps.setValue(6)
+            self.slider_steps.blockSignals(False)
+            self.lbl_steps_val.setText("Steps: 6")
+            self.chk_half_step.setChecked(False)
+            self.chk_crisp_stages.setChecked(False)
+            for combo in (self.combo_decoder, self.combo_fast_dec):
+                idx = combo.findData(PreviewDecoder.TINY_CPU)
+                if idx >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(idx)
+                    combo.blockSignals(False)
+        else:
+            self._apply_device_defaults(status, force_gpu_restore=False)
+
+    def _on_compress_cpu_clicked(self) -> None:
+        if self._busy:
+            return
+        sparsity = float(self.combo_sparse_level.currentData() or 0.0)
+        self.compress_cpu_requested.emit(sparsity)
 
     def on_device_changed(self, status: dict[str, Any]) -> None:
         """Sync Tiny CPU or GPU defaults immediately when switching execution device."""
@@ -1676,10 +1849,20 @@ class ImageGenTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def _build_req_kwargs(self, grid_override: int | None = None) -> dict[str, Any]:
-        w, h = self.combo_res.currentData() or (768, 768)
+        w, h = self._current_resolution()
         preset = self._preset_by_id.get(self.selected_model_id()) or {}
         is_class_only = preset.get("input_kind") == "class_labels"
         raw_txt = self.edit_prompt.text().strip()
+        extra_kwargs: dict[str, Any] = {}
+        if is_builtin_model_id(self.selected_model_id()):
+            extra_kwargs = {
+                "nano_archetype": str(self.combo_nano_archetype.currentData() or "auto"),
+                "nano_mood": str(self.combo_nano_mood.currentData() or "auto"),
+                "nano_shift": float(self.spin_nano_shift.value()),
+                "nano_prompt_strength": float(self.spin_nano_prompt_strength.value()),
+                "nano_detail_strength": float(self.spin_nano_detail.value()),
+                "nano_strict_decode": bool(self.chk_nano_raw_decode.isChecked()),
+            }
         return {
             "run_id": uuid.uuid4().hex[:10],
             "prompt": "" if is_class_only else raw_txt,
@@ -1708,6 +1891,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
             "allow_online": self.allow_online_download(),
+            "extra_kwargs": extra_kwargs,
         }
 
     def _on_load_clicked(self) -> None:
