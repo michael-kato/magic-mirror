@@ -15,8 +15,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 import torch
-from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtGui import QColor
+from PIL import Image
+from PySide6.QtCore import QEventLoop, QPointF, QTimer
+from PySide6.QtGui import QColor, QPolygonF
 from PySide6.QtWidgets import QApplication
 
 import brain3d
@@ -538,4 +539,248 @@ def test_embedding_scene_reuses_cached_float64_coords_and_updates_on_switch(
     canvas.set_view_mode("embedding")
     canvas._build_embedding_scene(800.0, 600.0)
     assert passed_arrays[-1] is canvas._atlas_coords_f64
+
+
+def _make_test_pil(rgb: tuple[int, int, int] = (80, 160, 220)) -> Image.Image:
+    return Image.new("RGB", (256, 256), rgb)
+
+
+def test_viewport_culling_culls_offscreen_keeps_partial_and_focus_word_fallback(
+    qapp: QApplication,
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(1000, 700)
+    atlas = _make_synthetic_atlas(600)
+    canvas.set_atlas(atlas)
+    canvas.set_view_mode("embedding")
+    canvas.distance = 1.15
+    canvas.yaw = 0.42
+    canvas.pitch = 0.26
+
+    # Resolve several billboards
+    for i in range(12):
+        canvas.set_snippet(atlas.words[i], "crisp", _make_test_pil((40 + i * 10, 120, 200)))
+
+    items, hits = canvas._build_embedding_scene(1000.0, 700.0)
+    star_or_bb = [it for it in items if it["kind"] in ("star", "billboard")]
+    assert 0 < len(star_or_bb) < 600
+    assert len(hits) == len(star_or_bb)
+    # _visible_word_nodes must still track all 600 words for get_visible_unresolved_nodes
+    assert len(canvas._visible_word_nodes) == 600
+
+    # Find an off-screen word and confirm focus_word falls back to cached base info
+    on_screen_keys = {t["info"]["key"] for t in hits}
+    off_screen_word = next(w for w in atlas.words if ("word", w.lower()) not in on_screen_keys)
+    canvas._hit_targets = hits
+    emitted: list[object] = []
+    canvas.selection_changed.connect(emitted.append)
+    canvas.focus_word(off_screen_word)
+    assert len(emitted) == 1
+    assert isinstance(emitted[0], dict)
+    assert emitted[0]["word"] == off_screen_word
+    assert emitted[0]["key"] == ("word", off_screen_word.lower())
+
+    # Partially visible billboard (center just outside left edge, within glow/card margin) must NOT be culled
+    single_atlas = _make_synthetic_atlas(2)
+    single_atlas.global_coords[0] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    single_atlas.global_coords[1] = np.array([10.0, 10.0, 0.0], dtype=np.float32)
+    canvas2 = Embedding3DCanvas()
+    canvas2.resize(600, 400)
+    canvas2.set_atlas(single_atlas)
+    canvas2.set_snippet("concept_000", "crisp", _make_test_pil())
+    canvas2.yaw = 0.0
+    canvas2.pitch = 0.0
+    canvas2.distance = 2.0
+    # Shift pan_x so origin projects to sx = -10.0 (card half-size > 10 px, so partially visible)
+    canvas2.pan_x = -310.0
+    canvas2.pan_y = 0.0
+    items2, _hits2 = canvas2._build_embedding_scene(600.0, 400.0)
+    bb_words = [it["info"]["word"] for it in items2 if it["kind"] == "billboard"]
+    star_words = [it["info"]["word"] for it in items2 if it["kind"] == "star"]
+    assert "concept_000" in bb_words
+    assert "concept_001" not in star_words
+
+    # Layers mode zoomed & panned off-screen culls off-screen rings, labels, edges, and orbs
+    dict_res = _make_synthetic_dict(n_layers=12, n_heads=8)
+    canvas2.set_scene_data(dict_res, None, None, {}, set())
+    canvas2.set_view_mode("layers")
+    canvas2.distance = 1.15
+    canvas2.pan_y = 700.0
+    l_items, l_hits = canvas2._build_layers_scene(600.0, 400.0)
+    l_rings = [it for it in l_items if it["kind"] == "ring"]
+    l_orbs = [it for it in l_items if it["kind"] == "orb"]
+    assert len(l_rings) < 12
+    assert len(l_orbs) < 12 * 8
+    assert len(l_hits) == len(l_orbs)
+
+
+def test_billboard_cache_reuses_bounds_invalidates_and_zero_clip_paths(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(800, 600)
+    atlas = _make_synthetic_atlas(40)
+    canvas.set_atlas(atlas)
+    canvas.set_view_mode("embedding")
+    canvas.set_auto_rotate(False)
+
+    canvas.set_snippet("concept_000", "glimpse", _make_test_pil((100, 140, 220)))
+    canvas.set_snippet("concept_001", "crisp", _make_test_pil((220, 120, 90)))
+    pix0 = canvas.snippets["concept_000"][1]
+
+    # Quantized size buckets reuse identical QPixmap instances
+    b1 = canvas._get_billboard_pixmap("concept_000", "glimpse", pix0, 48.0)
+    b2 = canvas._get_billboard_pixmap("concept_000", "glimpse", pix0, 50.0)
+    b3 = canvas._get_billboard_pixmap("concept_000", "glimpse", pix0, 64.0)
+    b4 = canvas._get_billboard_pixmap("concept_000", "crisp", pix0, 48.0)
+    assert b1 is b2
+    assert b3 is not b1
+    assert b4 is not b1
+
+    # set_snippet invalidates only that key's cached entries
+    pix1 = canvas.snippets["concept_001"][1]
+    other_cached = canvas._get_billboard_pixmap("concept_001", "crisp", pix1, 48.0)
+    canvas.set_snippet("concept_000", "crisp", _make_test_pil((40, 220, 160)))
+    assert not any(k[0] == "concept_000" for k in canvas._billboard_cache)
+    assert ("concept_001", "crisp", 48) in canvas._billboard_cache
+    assert canvas._billboard_cache[("concept_001", "crisp", 48)] is other_cached
+
+    # Cache stays strictly bounded at <= 256 entries
+    for idx in range(300):
+        canvas._get_billboard_pixmap(f"k_{idx}", "crisp", pix0, 48.0)
+    assert len(canvas._billboard_cache) <= 256
+
+    # clear_snippets clears _billboard_cache
+    canvas.clear_snippets()
+    assert len(canvas._billboard_cache) == 0
+
+    # Steady-state billboard repaints perform zero QPainterPath clipping allocations after warm-up
+    for i in range(8):
+        canvas.set_snippet(atlas.words[i], "crisp", _make_test_pil((50 + i * 20, 130, 210)))
+
+    canvas.show()
+    qapp.processEvents()
+    try:
+        # Warm up billboard cache
+        canvas.repaint()
+        assert len(canvas._billboard_cache) > 0
+
+        path_calls = 0
+        orig_path = brain3d.QPainterPath
+
+        def counting_path(*args, **kwargs):
+            nonlocal path_calls
+            path_calls += 1
+            return orig_path(*args, **kwargs)
+
+        monkeypatch.setattr(brain3d, "QPainterPath", counting_path)
+
+        # Repaint with identical camera / bucket sizes -> zero QPainterPath allocations
+        for _ in range(3):
+            canvas.repaint()
+        assert path_calls == 0
+    finally:
+        canvas.hide()
+
+
+def test_lazy_hit_target_sorting_skips_sorts_on_orbit_and_ticks(
+    qapp: QApplication,
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(800, 600)
+    atlas = _make_synthetic_atlas(80)
+    canvas.set_atlas(atlas)
+    canvas.set_view_mode("embedding")
+    canvas.set_auto_rotate(True)
+
+    canvas.show()
+    qapp.processEvents()
+    try:
+        # Orbiting, zooming, and _on_tick repaints leave _hit_targets unsorted (dirty=True)
+        canvas.repaint()
+        assert canvas._hit_targets_dirty is True
+        assert len(canvas._hit_targets) > 0
+
+        canvas.yaw += 0.12
+        canvas.repaint()
+        assert canvas._hit_targets_dirty is True
+
+        canvas.distance = 2.0
+        canvas.repaint()
+        assert canvas._hit_targets_dirty is True
+
+        canvas._on_tick()
+        canvas.repaint()
+        assert canvas._hit_targets_dirty is True
+
+        # Inject two overlapping targets with out-of-order z values to verify on-demand sort in _find_hit
+        far_info = {"kind": "word", "key": ("word", "far"), "word": "far"}
+        near_info = {"kind": "word", "key": ("word", "near"), "word": "near"}
+        canvas._hit_targets = [
+            {"pos": QPointF(200.0, 200.0), "r": 20.0, "z": 5.0, "info": far_info},
+            {"pos": QPointF(200.0, 200.0), "r": 20.0, "z": 1.5, "info": near_info},
+        ]
+        canvas._hit_targets_dirty = True
+
+        hit = canvas._find_hit(QPointF(200.0, 200.0))
+        assert hit is near_info
+        assert canvas._hit_targets_dirty is False
+        assert canvas._hit_targets[0]["z"] <= canvas._hit_targets[1]["z"]
+
+        # Subsequent _find_hit calls do not re-sort when clean
+        hit2 = canvas._find_hit(QPointF(200.0, 200.0))
+        assert hit2 is near_info
+        assert canvas._hit_targets_dirty is False
+    finally:
+        canvas.hide()
+
+
+def test_layers_reuses_head_infos_and_ring_polygons_with_zero_painter_paths(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(800, 600)
+    dict_res = _make_synthetic_dict(n_layers=6, n_heads=8)
+    canvas.set_scene_data(dict_res, None, None, {(0, 0): 0.8}, set())
+    canvas.set_view_mode("layers")
+
+    items1, _ = canvas._build_layers_scene(800.0, 600.0)
+    rings1 = [it["pts"] for it in items1 if it["kind"] == "ring"]
+    orbs1 = {it["info"]["key"]: it["info"] for it in items1 if it["kind"] == "orb"}
+    assert len(rings1) == 6
+    assert all(isinstance(poly, QPolygonF) for poly in rings1)
+    assert orbs1[("head", 0, 0)]["scale"] == pytest.approx(0.8)
+
+    # Rotate camera and update head_scales -> exact same QPolygonF and head info dicts reused in place
+    canvas.yaw += 0.25
+    canvas.head_scales = {(0, 0): 0.35}
+    items2, _ = canvas._build_layers_scene(800.0, 600.0)
+    rings2 = [it["pts"] for it in items2 if it["kind"] == "ring"]
+    orbs2 = {it["info"]["key"]: it["info"] for it in items2 if it["kind"] == "orb"}
+    for p1, p2 in zip(rings1, rings2, strict=True):
+        assert p1 is p2
+    for key, info1 in orbs1.items():
+        assert orbs2[key] is info1
+    assert orbs2[("head", 0, 0)]["scale"] == pytest.approx(0.35)
+
+    # Painting layers mode draws rings via drawPolyline with zero QPainterPath allocations
+    canvas.show()
+    qapp.processEvents()
+    try:
+        canvas.repaint()
+        path_calls = 0
+        orig_path = brain3d.QPainterPath
+
+        def counting_path(*args, **kwargs):
+            nonlocal path_calls
+            path_calls += 1
+            return orig_path(*args, **kwargs)
+
+        monkeypatch.setattr(brain3d, "QPainterPath", counting_path)
+        canvas.yaw += 0.1
+        canvas.repaint()
+        assert path_calls == 0
+    finally:
+        canvas.hide()
+
 
