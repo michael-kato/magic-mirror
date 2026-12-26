@@ -56,13 +56,11 @@ from .common import (
     PictureTile,
     WorkspaceTabId,
     blend_attention,
-    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
     submit_classify_local_model,
-    submit_open_image,
     submit_save_image,
     submit_save_images_batch,
 )
@@ -74,6 +72,7 @@ from .export_service import (
     get_export_dir,
     set_export_dir,
 )
+from .image_input_guard import ImageInputGuardController
 from .model_insights import ModelInsightsDrawer
 from .settings_store import AppSettingsStore, coerce_tab_settings_args
 from .widgets import MaskCanvasWidget
@@ -147,10 +146,16 @@ class ImageGenTab(BaseWorkspaceTab):
         self._step_pixmap_cache: OrderedDict[tuple[int, int, int, int | None], QPixmap] = OrderedDict()
         self._max_step_pixmap_cache = 256
         self._cache_generation = 0
-        self._input_pil: Image.Image | None = None
+        self._image_input = ImageInputGuardController(
+            self,
+            task_key="pick_input_image",
+            enabled_tooltip=self._IMG2IMG_TOOLTIP_ENABLED,
+            disabled_tooltip=self._IMG2IMG_TOOLTIP_DISABLED,
+            supports_image=True,
+            busy=False,
+        )
         self._is_hosted: bool = False
         self._supports_mask: bool = True
-        self._supports_image: bool = True
         self._supports_strength: bool = True
         self._supports_compare: bool = True
         self._pending_live_regen = False
@@ -167,6 +172,22 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self._build_ui()
         self._populate_models()
+
+    @property
+    def _input_pil(self) -> Image.Image | None:
+        return self._image_input.image
+
+    @_input_pil.setter
+    def _input_pil(self, value: Image.Image | None) -> None:
+        self._image_input.image = value
+
+    @property
+    def _supports_image(self) -> bool:
+        return self._image_input.supports_image
+
+    @_supports_image.setter
+    def _supports_image(self, value: bool) -> None:
+        self._image_input.set_supports_image(bool(value))
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -766,6 +787,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_pick_img.setObjectName("GhostBtn")
         self.btn_pick_img.setAccessibleName("Pick input image for img2img")
         self.btn_pick_img.clicked.connect(self._on_pick_input_image)
+        self._image_input.register_picker_buttons(self.btn_pick_img)
         self.lbl_input_img = QLabel("None")
         self.lbl_input_img.setObjectName("MutedText")
 
@@ -1095,10 +1117,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self.edit_prompt.setFocus()
 
     def set_input_image(self, pil_img: Image.Image, label: str = "Input image") -> None:
-        get_shared_ui_task_runner().invalidate(self, "pick_input_image")
-        self.btn_pick_img.setEnabled(True)
-        self._input_pil = pil_img.copy().convert("RGB")
-        self.mask_canvas.set_image(self._input_pil)
+        stored = self._image_input.set_image(pil_img)
+        self.mask_canvas.set_image(stored)
         self.lbl_input_img.setText(label)
 
     def get_current_pil(self) -> Image.Image | None:
@@ -1121,6 +1141,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_gen.style().polish(self.btn_gen)
         for b in (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_sparse_cpu):
             b.setEnabled(not busy)
+        self._image_input.set_busy(busy)
         self._sync_capability_controls()
         self.insights_drawer.set_busy(busy)
         if not busy and self._tab_active and self._pending_live_regen and self.btn_live_mode.isChecked():
@@ -1494,28 +1515,21 @@ class ImageGenTab(BaseWorkspaceTab):
             self._on_clear_input_image()
             return
         file_name = Path(path).name
-        self.btn_pick_img.setEnabled(False)
 
         def _apply_input_image(img: Image.Image) -> None:
-            self._input_pil = img
-            self.mask_canvas.set_image(self._input_pil)
+            self.mask_canvas.set_image(img)
             self.lbl_input_img.setText(file_name)
 
-        submit_open_image(
+        self._image_input.load_file(
             path,
-            owner=self,
-            key="pick_input_image",
             convert_rgb=True,
             open_fn=safe_open_image,
             on_success=_apply_input_image,
             on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_input_image),
-            on_finally=lambda: self.btn_pick_img.setEnabled(True),
         )
 
     def _on_clear_input_image(self) -> None:
-        get_shared_ui_task_runner().invalidate(self, "pick_input_image")
-        self.btn_pick_img.setEnabled(True)
-        self._input_pil = None
+        self._image_input.clear()
         self.mask_canvas.set_image(None)
         self.lbl_input_img.setText("None")
 
@@ -1531,14 +1545,10 @@ class ImageGenTab(BaseWorkspaceTab):
         self.lbl_mask_brush.setText(f"Mask Brush: {val}px")
 
     def _sync_capability_controls(self) -> None:
-        can_img = (not self._busy) and self._supports_image
         can_strength = (not self._busy) and self._supports_strength
         can_compare = (not self._busy) and self._supports_compare
 
-        self.btn_pick_img.setEnabled(can_img)
-        self.btn_pick_img.setToolTip(
-            self._IMG2IMG_TOOLTIP_ENABLED if self._supports_image else self._IMG2IMG_TOOLTIP_DISABLED
-        )
+        self._image_input.sync()
         self.slider_strength.setEnabled(can_strength)
         self.slider_strength.setToolTip(
             self._STRENGTH_TOOLTIP_ENABLED if self._supports_strength else self._STRENGTH_TOOLTIP_DISABLED
@@ -1888,7 +1898,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "model_id": self.selected_model_id(),
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
-            "input_image_pil": self.mask_canvas.get_image_pil() if self.mask_canvas.base_pil is not None else self._input_pil,
+            "input_image_pil": self._image_input.payload_image(override=self.mask_canvas.get_image_pil()),
             "mask_image_pil": self.mask_canvas.get_mask_pil() if self._supports_mask else None,
             "strength": self.slider_strength.value() / 100.0,
             "capture_spatial_attn": True,
@@ -1913,7 +1923,7 @@ class ImageGenTab(BaseWorkspaceTab):
         if self._busy:
             self.cancel_requested.emit()
             return
-        if not self.edit_prompt.text().strip() and self._input_pil is None:
+        if not self.edit_prompt.text().strip() and self._image_input.payload_image(override=self.mask_canvas.get_image_pil()) is None:
             self.edit_prompt.setFocus()
             return
         self._rebuild_tiles(self._grid, ab_mode=False)

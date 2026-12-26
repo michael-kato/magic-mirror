@@ -50,7 +50,6 @@ from .common import (
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
-    submit_open_image,
     submit_save_image,
 )
 from .export_service import (
@@ -59,6 +58,7 @@ from .export_service import (
     build_export_path,
     set_export_dir,
 )
+from .image_input_guard import ImageInputGuardController
 from .settings_store import AppSettingsStore, coerce_tab_settings_args
 
 
@@ -173,12 +173,25 @@ class ComicTab(BaseWorkspaceTab):
         self._tiles: list[PictureTile] = []
         self._final_pils: list[Image.Image] = []
         self._last_seeds: list[int] = []
-        self._ref_pil: Image.Image | None = None
+        self._image_input = ImageInputGuardController(
+            self,
+            task_key="pick_ref",
+            supports_image=True,
+            busy=False,
+        )
         self._selected_panel = 0
 
         self._build_ui()
         self._populate_models()
         self._apply_story_preset(STORY_PRESETS[1][0], STORY_PRESETS[1][1], silent=True)
+
+    @property
+    def _ref_pil(self) -> Image.Image | None:
+        return self._image_input.image
+
+    @_ref_pil.setter
+    def _ref_pil(self, value: Image.Image | None) -> None:
+        self._image_input.image = value
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -365,6 +378,7 @@ class ComicTab(BaseWorkspaceTab):
         self.btn_pick_ref.setObjectName("GhostBtn")
         self.btn_pick_ref.setAccessibleName("Pick reference character image")
         self.btn_pick_ref.clicked.connect(self._on_pick_ref)
+        self._image_input.register_picker_buttons(self.btn_pick_ref)
 
         self.btn_lock_sel = QPushButton("📌 Lock Selected Panel")
         self.btn_lock_sel.setObjectName("GhostBtn")
@@ -728,10 +742,8 @@ class ComicTab(BaseWorkspaceTab):
     # ------------------------------------------------------------------
 
     def set_reference_image(self, pil_img: Image.Image, label: str = "Locked character") -> None:
-        get_shared_ui_task_runner().invalidate(self, "pick_ref")
-        self.btn_pick_ref.setEnabled(True)
-        self._ref_pil = pil_img.copy().convert("RGB")
-        pix = pil_to_qpixmap(self._ref_pil).scaled(
+        stored = self._image_input.set_image(pil_img)
+        pix = pil_to_qpixmap(stored).scaled(
             38, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
         self.lbl_ref_thumb.setText("")
@@ -749,16 +761,12 @@ class ComicTab(BaseWorkspaceTab):
         if not path:
             return
         file_name = Path(path).name
-        self.btn_pick_ref.setEnabled(False)
-        submit_open_image(
+        self._image_input.load_file(
             path,
-            owner=self,
-            key="pick_ref",
             convert_rgb=True,
             open_fn=safe_open_image,
             on_success=lambda img, name=file_name: self.set_reference_image(img, name),
             on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_ref),
-            on_finally=lambda: self.btn_pick_ref.setEnabled(True),
         )
 
     def _on_lock_selected_panel(self) -> None:
@@ -767,9 +775,7 @@ class ComicTab(BaseWorkspaceTab):
             self.toast_requested.emit(f"Locked Panel {self._selected_panel + 1} as cross-page character reference")
 
     def _on_clear_ref(self) -> None:
-        get_shared_ui_task_runner().invalidate(self, "pick_ref")
-        self.btn_pick_ref.setEnabled(True)
-        self._ref_pil = None
+        self._image_input.clear()
         self.lbl_ref_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
         self.lbl_ref_thumb.setText("AUTO")
         self.lbl_ref_info.setText("Anchor: Panel 1 (self-anchored — lock any panel to carry character to Page 2+)")
@@ -838,7 +844,7 @@ class ComicTab(BaseWorkspaceTab):
             "consistency": float(self.slider_cons.value()) / 100.0,
             "style": str(self.combo_style.currentData() or "concat_rope"),
             "preview_decoder": str(self.combo_decoder.currentData() or PreviewDecoder.LATENT_RGB),
-            "reference_pil": self._ref_pil,
+            "reference_pil": self._image_input.payload_image(),
         }
         self._final_pils = []
         self._last_seeds = list(seeds)
@@ -863,10 +869,10 @@ class ComicTab(BaseWorkspaceTab):
             self.combo_count,
             self.combo_model,
             self.combo_res,
-            self.btn_pick_ref,
             self.btn_clear_ref,
         ):
             ctrl.setEnabled(not busy)
+        self._image_input.set_busy(busy)
         self._sync_hosted_capability_state()
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:

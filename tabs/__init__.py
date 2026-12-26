@@ -38,6 +38,7 @@ from .export_service import (
     set_export_dir,
 )
 from .guard_dialog import SystemGuardDialog
+from .image_input_guard import ImageInputGuardController
 from .image_tab import ImageGenTab
 from .model_hub_dialog import ModelHubDialog
 from .model_insights import ModelInsightsDrawer
@@ -86,6 +87,7 @@ __all__ = [
     "ModelViewerTab",
     "SculptTab",
     "SystemGuardDialog",
+    "ImageInputGuardController",
     "ModelHubDialog",
     "ModelInsightsDrawer",
     "EmptyStateOverlay",

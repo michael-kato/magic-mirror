@@ -46,16 +46,15 @@ from .common import (
     BaseWorkspaceTab,
     PictureTile,
     WorkspaceTabId,
-    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
     submit_classify_local_model,
-    submit_open_image,
     submit_save_image,
 )
 from .export_service import CATEGORY_VIDEOS, ExportNameSpec, build_export_path, set_export_dir
+from .image_input_guard import ImageInputGuardController
 from .model_insights import ModelInsightsDrawer
 from .settings_store import AppSettingsStore, coerce_tab_settings_args
 
@@ -102,7 +101,14 @@ class VideoGenTab(BaseWorkspaceTab):
         self._active_seeds: list[int] = []
         self._history: list[dict[str, Any]] = []
         self._step_idx = -1
-        self._input_pil: Image.Image | None = None
+        self._image_input = ImageInputGuardController(
+            self,
+            task_key="pick_start_frame",
+            enabled_tooltip="",
+            disabled_tooltip=self._I2V_TOOLTIP_DISABLED,
+            supports_image=True,
+            busy=False,
+        )
 
         self._vid_timer = QTimer(self)
         self._vid_timer.timeout.connect(self._on_vid_tick)
@@ -118,6 +124,22 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self._build_ui()
         self._populate_models()
+
+    @property
+    def _input_pil(self) -> Image.Image | None:
+        return self._image_input.image
+
+    @_input_pil.setter
+    def _input_pil(self, value: Image.Image | None) -> None:
+        self._image_input.image = value
+
+    @property
+    def _supports_image(self) -> bool:
+        return self._image_input.supports_image
+
+    @_supports_image.setter
+    def _supports_image(self, value: bool) -> None:
+        self._image_input.set_supports_image(bool(value))
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -338,6 +360,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_grab_img.setObjectName("GhostBtn")
         self.btn_grab_img.setAccessibleName("Grab start frame from Image Tab")
         self.btn_grab_img.clicked.connect(self.grab_from_image_requested.emit)
+        self._image_input.register_picker_buttons(self.btn_pick_i2v, self.btn_grab_img)
 
         self.btn_clear_i2v = QPushButton("Clear")
         self.btn_clear_i2v.setObjectName("GhostBtn")
@@ -563,10 +586,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self.spin_frames.blockSignals(False)
         self.spin_fps.setEnabled(is_video)
         self.spin_fps.setToolTip(self._FPS_TOOLTIP_ENABLED if is_video else self._FPS_TOOLTIP_DISABLED)
-        self.btn_pick_i2v.setEnabled(supports_image)
-        self.btn_pick_i2v.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
-        self.btn_grab_img.setEnabled(supports_image)
-        self.btn_grab_img.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
+        self._image_input.set_supports_image(supports_image)
 
     def _sync_hosted_capability_state(self) -> None:
         mid = self.selected_model_id()
@@ -882,10 +902,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self.compare_prompt_requested.emit(self.edit_prompt.text().strip())
 
     def set_start_frame(self, pil_img: Image.Image, label: str = "Image Tab frame") -> None:
-        get_shared_ui_task_runner().invalidate(self, "pick_start_frame")
-        self.btn_pick_i2v.setEnabled(True)
-        self._input_pil = pil_img.copy().convert("RGB")
-        pix = pil_to_qpixmap(self._input_pil).scaled(
+        stored = self._image_input.set_image(pil_img)
+        pix = pil_to_qpixmap(stored).scaled(
             44, 28, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
         self.lbl_i2v_thumb.setText("")
@@ -905,6 +923,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.btn_gen.style().polish(self.btn_gen)
         for b in (self.btn_load, self.btn_browse, self.btn_mp4, self.btn_gif):
             b.setEnabled(not busy)
+        self._image_input.set_busy(busy)
         self._sync_hosted_capability_state()
         self.insights_drawer.set_busy(busy)
 
@@ -1108,7 +1127,7 @@ class VideoGenTab(BaseWorkspaceTab):
         if self._busy:
             self.cancel_requested.emit()
             return
-        if not self.edit_prompt.text().strip() and self._input_pil is None:
+        if not self.edit_prompt.text().strip() and self._image_input.payload_image() is None:
             self.edit_prompt.setFocus()
             return
         w, h = self.combo_res.currentData() or (832, 480)
@@ -1133,7 +1152,7 @@ class VideoGenTab(BaseWorkspaceTab):
             "model_id": mid,
             "text_encoder_path": self.combo_te.currentData(),
             "vae_path": self.combo_vae.currentData(),
-            "input_image_pil": self._input_pil,
+            "input_image_pil": self._image_input.payload_image(),
             "capture_spatial_attn": False,
             "half_step_cfg": bool(self.chk_half_step.isChecked()),
             "teacache": False,
@@ -1182,22 +1201,16 @@ class VideoGenTab(BaseWorkspaceTab):
         if not path:
             return
         file_name = Path(path).name
-        self.btn_pick_i2v.setEnabled(False)
-        submit_open_image(
+        self._image_input.load_file(
             path,
-            owner=self,
-            key="pick_start_frame",
             convert_rgb=True,
             open_fn=safe_open_image,
             on_success=lambda img, name=file_name: self.set_start_frame(img, name),
             on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_start_frame),
-            on_finally=lambda: self.btn_pick_i2v.setEnabled(True),
         )
 
     def _on_clear_start_frame(self) -> None:
-        get_shared_ui_task_runner().invalidate(self, "pick_start_frame")
-        self.btn_pick_i2v.setEnabled(True)
-        self._input_pil = None
+        self._image_input.clear()
         self.lbl_i2v_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
         self.lbl_i2v_thumb.setText("T2V")
         self.lbl_i2v_info.setText("Start Frame (I2V): None — pure Text-to-Video")
