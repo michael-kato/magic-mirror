@@ -19,6 +19,7 @@ from model_atlas import (
     EmbeddingAtlas,
     SnippetResolver,
     build_or_load_embedding_atlas,
+    clear_snippet_cache,
     query_embedding_atlas,
 )
 from native_runtime.sampler import CancelledError
@@ -47,6 +48,7 @@ class MirrorWorker(QObject):
     xray_2d_done = Signal(object)                           # ConceptXRayResult
     dict_done = Signal(object)                              # ModelDictionaryResult
     snippet_ready = Signal(str, str, object, int)           # (key, tier, PIL, elapsed_ms)
+    snippets_cleared = Signal(int, str)                     # (removed_count, error_message)
     lora_rebuilt = Signal(object)
     lora_saved = Signal(str)
     lora_loaded = Signal(object)
@@ -318,6 +320,17 @@ class MirrorWorker(QObject):
             self._emit_error(RecoveryOperation.RESOLVE_SNIPPETS, exc)
         finally:
             self.busy_done.emit()
+
+    @Slot(str)
+    def clear_snippets(self, model_key: str) -> None:
+        key = model_key or None
+        try:
+            self.snippet_cancel.set()
+            self.resolver.clear_memory_cache(key)
+            removed = clear_snippet_cache(key)
+            self.snippets_cleared.emit(removed, "")
+        except Exception as exc:
+            self.snippets_cleared.emit(0, str(exc))
 
     @Slot()
     def unload_model(self) -> None:

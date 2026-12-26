@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -591,10 +592,26 @@ class SnippetResolver:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._mem_cache: dict[tuple[str, str], tuple[str, Image.Image]] = {}  # (model_key, key) -> (tier, PIL)
 
+    def clear_memory_cache(self, model_key: str | None = None) -> int:
+        with self._lock:
+            if not model_key:
+                removed = len(self._mem_cache)
+                self._mem_cache.clear()
+                return removed
+            target_hash = _safe_hash(model_key)
+            keys_to_drop = [
+                k for k in self._mem_cache if k[0] == model_key or _safe_hash(k[0] or "default") == target_hash
+            ]
+            for k in keys_to_drop:
+                del self._mem_cache[k]
+            return len(keys_to_drop)
+
     def get_cached(self, model_key: str, item_key: str, want_tier: str = "glimpse") -> tuple[str, Image.Image] | None:
-        hit = self._mem_cache.get((model_key, item_key))
+        with self._lock:
+            hit = self._mem_cache.get((model_key, item_key))
         if hit is not None:
             tier, img = hit
             if want_tier == "glimpse" or tier == "crisp":
@@ -606,7 +623,8 @@ class SnippetResolver:
             if p.is_file():
                 try:
                     im = Image.open(p).convert("RGB")
-                    self._mem_cache[(model_key, item_key)] = (check_tier, im)
+                    with self._lock:
+                        self._mem_cache[(model_key, item_key)] = (check_tier, im)
                     return check_tier, im
                 except Exception:
                     pass
@@ -621,7 +639,8 @@ class SnippetResolver:
         return found
 
     def _store(self, model_key: str, item_key: str, tier: str, img: Image.Image) -> None:
-        self._mem_cache[(model_key, item_key)] = (tier, img)
+        with self._lock:
+            self._mem_cache[(model_key, item_key)] = (tier, img)
         try:
             cdir = snippet_cache_dir_for_model(model_key)
             p = cdir / f"{_slug(item_key)}_{tier}.png"

@@ -133,6 +133,7 @@ class MagicMirrorWindow(QMainWindow):
     sig_scan_xray_2d = Signal(str, str)
     sig_decode_dictionary = Signal(str)
     sig_resolve_snippets = Signal(object, str)
+    sig_clear_snippets = Signal(str)
     sig_attach_sculptor = Signal()
     sig_rebuild_lora = Signal()
     sig_save_lora = Signal(str, str)
@@ -201,6 +202,7 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_scan_xray_2d.connect(self._worker.scan_xray_2d)
         self.sig_decode_dictionary.connect(self._worker.decode_dictionary)
         self.sig_resolve_snippets.connect(self._worker.resolve_snippets)
+        self.sig_clear_snippets.connect(self._worker.clear_snippets)
         self.sig_attach_sculptor.connect(self._worker.attach_sculptor)
         self.sig_rebuild_lora.connect(self._worker.rebuild_lora)
         self.sig_save_lora.connect(self._worker.save_lora)
@@ -222,6 +224,7 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.xray_2d_done.connect(self._on_xray_2d_done)
         self._worker.dict_done.connect(self._on_dict_done)
         self._worker.snippet_ready.connect(self._on_snippet_ready)
+        self._worker.snippets_cleared.connect(self._on_snippets_cleared)
         self._worker.lora_rebuilt.connect(self._on_lora_rebuilt)
         self._worker.lora_saved.connect(lambda p: QMessageBox.information(self, "Magic Mirror", f"Saved Negative LoRA:\n{p}"))
         self._worker.lora_loaded.connect(self._on_lora_loaded)
@@ -445,6 +448,7 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab.scan_xray_2d_requested.connect(self._start_scan_xray_2d)
         self.viewer_tab.decode_dictionary_requested.connect(self._start_decode_dictionary)
         self.viewer_tab.resolve_snippets_requested.connect(self._start_resolve_snippets)
+        self.viewer_tab.clear_snippets_requested.connect(self._start_clear_snippets)
         self.viewer_tab.send_to_image_requested.connect(self._handoff_prompt_to_image)
         self.viewer_tab.send_to_video_requested.connect(self._handoff_prompt_to_video)
         self.viewer_tab.erase_word_requested.connect(self._on_erase_word)
@@ -986,27 +990,85 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.snippet_cancel.set()
         self.engine.cancel()
 
+    @staticmethod
+    def _pipe_supports_local_inspection(pipe: Any) -> bool:
+        if pipe is None:
+            return False
+        if MirrorWorker._is_hosted_pipe(pipe) or getattr(pipe, "is_builtin", False) is True:
+            return False
+        caps_fn = getattr(pipe, "capabilities", None)
+        if callable(caps_fn):
+            try:
+                caps = caps_fn()
+                if getattr(caps, "is_hosted", False) or getattr(caps, "supports_weight_inspection", True) is False:
+                    return False
+            except Exception:
+                return False
+        return True
+
     def _run_background_auto_scan(self) -> None:
-        if self._busy or getattr(self.engine, "pipe", None) is None:
+        if self._busy or not self._pipe_supports_local_inspection(getattr(self.engine, "pipe", None)):
             return
         if self._preflight_or_notify(PreflightAction.SCAN_3D, is_background=True):
             self._set_busy(True)
             self.sig_scan_3d.emit()
+        else:
+            self.viewer_tab.on_scan_3d_error("paused by Safety Guard")
 
     def _ensure_model_loaded(self, operation: str, on_ready_cb: Callable[[], None]) -> bool:
-        """Ensure a model is loaded before running a Model Viewer action.
+        """Ensure a locally inspectable model is loaded before running a Model Viewer action.
 
-        Returns True when a model is already loaded. Otherwise auto-loads the selected
-        model from Image Gen / Video Gen and queues `on_ready_cb` as the single pending
-        post-load callback, or displays the inline RecoveryBanner if no model is selected.
+        Returns True when a locally inspectable model is already loaded. Otherwise auto-loads
+        the selected local model from Image Gen / Video Gen and queues `on_ready_cb` as the single
+        pending post-load callback, or displays the inline RecoveryBanner when no model is selected
+        or the active/selected model does not support local weight inspection.
         """
-        if getattr(self.engine, "pipe", None) is not None:
-            return True
+        pipe = getattr(self.engine, "pipe", None)
+        if pipe is not None:
+            if self._pipe_supports_local_inspection(pipe):
+                return True
+            self._pending_post_load_cb = None
+            if MirrorWorker._is_hosted_pipe(pipe):
+                msg = (
+                    "Model inspection requires a local model and cannot run on a remote hosted model. "
+                    "Download a free local model via '⬇ Get Models' to inspect its weights."
+                )
+            elif getattr(pipe, "is_builtin", False) is True:
+                msg = (
+                    "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
+                    "Built-in NanoFlow CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
+                )
+            else:
+                msg = (
+                    "Model inspection requires a local model with weight inspection support. "
+                    "Download a local model via '⬇ Get Models' to inspect its weights."
+                )
+            info = map_exception_to_recovery(msg, operation=operation)
+            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
+            return False
         mid = self.image_tab.selected_model_id() or self.video_tab.selected_model_id()
         if not mid:
             self._pending_post_load_cb = None
             info = map_exception_to_recovery("Load a model first.", operation=operation)
             self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
+            return False
+        if is_hosted_model_id(mid):
+            self._pending_post_load_cb = None
+            info = map_exception_to_recovery(
+                "Model inspection requires a local model and cannot run on a remote hosted model. "
+                "Download a free local model via '⬇ Get Models' to inspect its weights.",
+                operation=operation,
+            )
+            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
+            return False
+        if is_builtin_model_id(mid):
+            self._pending_post_load_cb = None
+            info = map_exception_to_recovery(
+                "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
+                "Built-in NanoFlow CPU preset. Download a local model via '⬇ Get Models' to inspect its weights.",
+                operation=operation,
+            )
+            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
             return False
         self._start_load_model(mid, "auto", None, None, post_load_cb=on_ready_cb)
         return False
@@ -1302,7 +1364,7 @@ class MagicMirrorWindow(QMainWindow):
         self._set_busy(False)
         cb = self._pending_post_load_cb
         self._pending_post_load_cb = None
-        if cb is not None and getattr(self.engine, "pipe", None) is not None:
+        if cb is not None and self._pipe_supports_local_inspection(getattr(self.engine, "pipe", None)):
             cb()
 
     @Slot(str, object)
@@ -1402,9 +1464,16 @@ class MagicMirrorWindow(QMainWindow):
         self._set_status_text(f"Decoded {len(dict_res.entries)} heads ({dict_res.mode})")
         self._show_toast(f"Decoded {len(dict_res.entries)} attention heads")
 
+    def _start_clear_snippets(self, model_key: str) -> None:
+        self.sig_clear_snippets.emit(model_key)
+
     @Slot(str, str, object, int)
     def _on_snippet_ready(self, key: str, tier: str, pil_img: Any, elapsed_ms: int) -> None:
         self.viewer_tab.on_snippet_resolved(key, tier, pil_img, elapsed_ms)
+
+    @Slot(int, str)
+    def _on_snippets_cleared(self, count: int, error: str) -> None:
+        self.viewer_tab.on_snippets_cleared(count, error)
 
     @Slot(object)
     def _on_lora_rebuilt(self, summary: dict[str, Any]) -> None:
@@ -1423,6 +1492,8 @@ class MagicMirrorWindow(QMainWindow):
             info = err
         else:
             info = map_exception_to_recovery(err, operation=self._last_operation)
+        if info.operation == RecoveryOperation.SCAN_3D:
+            self.viewer_tab.on_scan_3d_error(info.title)
         retry_cb = (
             (lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
             if info.category == "model_missing"

@@ -409,9 +409,24 @@ def test_sculpt_tab_requires_loaded_model(qapp: QApplication) -> None:
     tab.recovery_requested.connect(lambda info, _cb: recoveries.append(info))
     tab.rebuild_requested.connect(lambda: rebuilds.append(True))
 
+    # Gated controls are disabled when no model is loaded, with clear tooltips
+    for ctrl in (
+        tab.btn_add,
+        tab.btn_remove_rule,
+        tab.btn_clear_rules,
+        tab.btn_reset_heads,
+        tab.btn_rebuild,
+        tab.btn_save,
+        tab.btn_load,
+        tab.btn_compare,
+        tab.slider_scale,
+    ):
+        assert ctrl.isEnabled() is False
+        assert "Load a model" in ctrl.toolTip()
+
     tab.edit_erase.setText("watermark")
-    tab.btn_add.click()
-    tab.btn_rebuild.click()
+    tab._on_add_rule()
+    tab._on_rebuild_clicked()
 
     assert len(rebuilds) == 0
     assert len(recoveries) == 2
