@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import array
-import math
+from collections.abc import Callable
 import random
 import sys
 from typing import Any

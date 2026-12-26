@@ -7,7 +7,6 @@ import os
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +19,6 @@ from logging_utils import clear_diagnostic_entries, get_diagnostic_entries
 from resource_guard import GuardPolicy, ResourceGuard
 from tabs import (
     AppSettingsStore,
-    BaseWorkspaceTab,
     ComicTab,
     ImageGenTab,
     ModelHubDialog,
@@ -385,9 +383,6 @@ def test_model_hub_dialog_close_event_detaches_slow_download_thread(
     slow_dl.start()
     dlg._dl_thread = slow_dl  # type: ignore[assignment]
     try:
-        with patch("tabs.model_hub_dialog.shutdown_qthread", wraps=shutdown_qthread) as spy:
-            # Use short timeout via patched wrapper call? Test real shutdown_qthread with fast release after close
-            pass
         # Trigger real closeEvent with short timeout by patching shutdown_qthread timeout arg
         orig_shutdown = shutdown_qthread
         with patch(

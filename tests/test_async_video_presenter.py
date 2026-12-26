@@ -590,7 +590,7 @@ def test_run_wan22_video_stream_final_wanvae_output_bit_exact() -> None:
 
     assert done_steps == 2
     assert len(actual_videos) == len(baseline_videos)
-    for bv, av in zip(baseline_videos, actual_videos):
+    for bv, av in zip(baseline_videos, actual_videos, strict=True):
         assert len(bv) == len(av)
-        for bi, ai in zip(bv, av):
+        for bi, ai in zip(bv, av, strict=True):
             np.testing.assert_array_equal(np.asarray(bi), np.asarray(ai))

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -1247,7 +1246,7 @@ def test_model_insights_export_report_async_and_error_recovery(
                 write_threads.append(QThread.currentThread())
                 write_started.set()
                 assert write_release.wait(timeout=5.0)
-            return orig_write_text(self, data, encoding=encoding, *args, **kwargs)
+            return orig_write_text(self, data, encoding, *args, **kwargs)
 
         monkeypatch.setattr(Path, "write_text", _slow_write_text)
         monkeypatch.setattr(
@@ -1396,7 +1395,7 @@ def test_closing_or_destroying_migrated_tabs_mid_flight_does_not_crash(
             started_events[3].set()
             assert release_all.wait(timeout=5.0)
             return len(data)
-        return orig_write_text(self, data, encoding=encoding, *args, **kwargs)
+        return orig_write_text(self, data, encoding, *args, **kwargs)
 
     monkeypatch.setattr(Path, "write_text", _blocked_write)
 

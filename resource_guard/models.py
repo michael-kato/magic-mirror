@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 
 class MemorySafetyError(RuntimeError):
@@ -71,7 +70,7 @@ class ResourceSnapshot:
         return "  ·  ".join(parts)
 
 
-from stream_contracts import _UNSET, _UnsetType
+from stream_contracts import _UNSET as _UNSET, _UnsetType as _UnsetType
 
 
 @dataclass(frozen=True)

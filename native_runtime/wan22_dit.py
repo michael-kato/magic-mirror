@@ -894,15 +894,15 @@ def sample_wan22_video_streaming(
                     v_pos_b, v_neg_b = v_both.chunk(2, dim=0)
                     v_pred = v_neg_b + float(cfg) * (v_pos_b - v_neg_b)
                     did_batched = True
-                except (torch.cuda.OutOfMemoryError, MemorySafetyError):
+                except (torch.cuda.OutOfMemoryError, MemorySafetyError) as exc:
                     del x_cat, t_cat, cond_cat, v_both, v_pos_b, v_neg_b
                     gc.collect()
                     torch.cuda.empty_cache()
                     batched_cfg_disabled = True
                     if cancel_event.is_set():
                         if watchdog.abort_reason:
-                            raise RuntimeError(watchdog.abort_reason)
-                        raise CancelledError("Cancelled by user")
+                            raise RuntimeError(watchdog.abort_reason) from exc
+                        raise CancelledError("Cancelled by user") from exc
 
             if not did_batched:
                 with torch.inference_mode():

@@ -554,5 +554,5 @@ def test_real_taew21_async_preview_matches_decode_to_pils_and_preserves_final_ou
     assert emitted[0]["decoder"] == "latent_rgb"
     assert [ev["decoder"] for ev in emitted[1:]] == ["taew21", "taew21", "taew21"]
     assert len(pils_emit) == len(pils_no_emit) == 2
-    for im_a, im_b in zip(pils_emit, pils_no_emit):
+    for im_a, im_b in zip(pils_emit, pils_no_emit, strict=True):
         np.testing.assert_array_equal(np.asarray(im_a), np.asarray(im_b))

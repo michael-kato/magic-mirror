@@ -292,7 +292,7 @@ def extract_tokens_from_tokenizer(tokenizer: Any, text: str) -> tuple[list[str],
         raw_tokens = tokenizer.convert_ids_to_tokens(ids)
         clean_tokens: list[str] = []
         valid_mask: list[bool] = []
-        for tid, tok in zip(ids, raw_tokens):
+        for tid, tok in zip(ids, raw_tokens, strict=False):
             tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
             is_special = tid in special_ids or tok_str in (
                 "",
@@ -340,7 +340,7 @@ def extract_tokens_batch_from_tokenizer(
             raw_tokens = tokenizer.convert_ids_to_tokens(ids)
             clean_tokens: list[str] = []
             valid_mask: list[bool] = []
-            for tid, tok in zip(ids, raw_tokens):
+            for tid, tok in zip(ids, raw_tokens, strict=False):
                 tok_str = str(tok).replace("</w>", "").replace("▁", "").strip()
                 is_special = tid in special_ids or tok_str in (
                     "",
@@ -704,7 +704,7 @@ class DiffusersForensicsAdapter:
             return {}
         batch_results = self.encode_text_batch(unique_texts, device=device, max_batch_size=16)
         out: dict[str, torch.Tensor] = {}
-        for text, (emb, _toks, valid_mask) in zip(unique_texts, batch_results):
+        for text, (emb, _toks, valid_mask) in zip(unique_texts, batch_results, strict=True):
             ctx = emb.float().detach().cpu()[0]
             if valid_mask and len(valid_mask) == ctx.shape[0] and any(valid_mask):
                 idx = [i for i, ok in enumerate(valid_mask) if ok]

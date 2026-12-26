@@ -521,7 +521,7 @@ def test_run_consistent_cosmos_panels_batched_matches_split_parity(style: str, u
     ref_lats = _run_split_cfg_reference(facade_split, **kwargs)
 
     assert len(facade_batch.vae.decoded_latents) == len(ref_lats) == 4
-    for i, (batched_lat, split_lat) in enumerate(zip(facade_batch.vae.decoded_latents, ref_lats)):
+    for i, (batched_lat, split_lat) in enumerate(zip(facade_batch.vae.decoded_latents, ref_lats, strict=True)):
         torch.testing.assert_close(
             batched_lat,
             split_lat,
@@ -628,7 +628,7 @@ def test_step_b_cuda_oom_falls_back_cleanly_to_split_cfg() -> None:
 
     # Ensure split fallback outputs match the non-OOM batched run
     for i, (oom_lat, base_lat) in enumerate(
-        zip(facade_oom.vae.decoded_latents, facade_baseline.vae.decoded_latents)
+        zip(facade_oom.vae.decoded_latents, facade_baseline.vae.decoded_latents, strict=True)
     ):
         torch.testing.assert_close(
             oom_lat,

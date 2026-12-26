@@ -75,5 +75,4 @@ filterwarnings = [
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E9", "F"]
-ignore = ["F401", "F541", "F841"]
+select = ["F", "B", "UP"]

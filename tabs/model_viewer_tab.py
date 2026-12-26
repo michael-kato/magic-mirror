@@ -508,7 +508,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.btn_clear_snips,
             self.list_matches,
         )
-        for first, second in zip(tab_chain, tab_chain[1:]):
+        for first, second in zip(tab_chain, tab_chain[1:], strict=False):
             self.setTabOrder(first, second)
 
     def _switch_subview(self, idx: int) -> None:
@@ -699,7 +699,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self.btn_reset_regions,
             self.list_top_regions,
         )
-        for first, second in zip(xray_chain, xray_chain[1:]):
+        for first, second in zip(xray_chain, xray_chain[1:], strict=False):
             page.setTabOrder(first, second)
         return page
 

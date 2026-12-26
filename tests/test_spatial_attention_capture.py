@@ -124,7 +124,7 @@ def test_build_token_maps_matches_cpu_baseline() -> None:
         actual = cap.build_token_maps()
 
     assert len(actual) == len(expected) == len(prompt.split())
-    for act, exp in zip(actual, expected):
+    for act, exp in zip(actual, expected, strict=True):
         assert act["token"] == exp["token"]
         assert act["token_idx"] == exp["token_idx"]
         assert isinstance(act["maps"], np.ndarray)
@@ -222,7 +222,7 @@ def test_mixed_device_accumulation_aligns_to_accumulator_device(monkeypatch: pyt
         assert to_calls == [torch.device("cpu")]
         actual = cap.build_token_maps()
 
-    for act, exp in zip(actual, expected):
+    for act, exp in zip(actual, expected, strict=True):
         np.testing.assert_allclose(act["maps"], exp["maps"], atol=1e-5, rtol=0.0)
 
 

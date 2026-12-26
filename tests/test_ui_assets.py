@@ -70,7 +70,6 @@ _install_optional_ml_stubs()
 
 from PySide6.QtWidgets import QApplication, QTextBrowser
 
-import assets
 import help_guide
 import tabs
 import tabs.common

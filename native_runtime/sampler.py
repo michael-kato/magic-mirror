@@ -19,7 +19,7 @@ from domain_types import ModelFamily, PreviewDecoder
 from resource_guard import MemoryWatchdogContext, ResourceGuard, emergency_release_memory
 from stream_contracts import (
     _UNSET,
-    _UnsetType,
+    _UnsetType as _UnsetType,
     StreamDispatchRequest,  # noqa: F401
     _resolve_stream_dispatch_request,  # noqa: F401
 )

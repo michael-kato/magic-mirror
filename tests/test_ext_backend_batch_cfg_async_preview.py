@@ -92,7 +92,7 @@ class _FakePinnedBuffer(torch.Tensor):
             alloc_log.append(tuple(shape))
         return obj
 
-    def copy_(self, src: Any, non_blocking: bool = False) -> "_FakePinnedBuffer":  # type: ignore[override]
+    def copy_(self, src: Any, non_blocking: bool = False) -> _FakePinnedBuffer:  # type: ignore[override]
         self.copy_calls.append(non_blocking)  # type: ignore[attr-defined]
         if isinstance(src, _FakeCudaTensor):
             super().copy_(src._data, non_blocking=False)
@@ -129,7 +129,7 @@ def _make_stub_external_env(
             self.model = SimpleNamespace(latent_format=None)
             self.model_options: dict[str, Any] = {}
 
-        def clone(self) -> "_FakeModelPatcher":
+        def clone(self) -> _FakeModelPatcher:
             cloned = _FakeModelPatcher()
             cloned.model = self.model
             cloned.model_options = dict(self.model_options)

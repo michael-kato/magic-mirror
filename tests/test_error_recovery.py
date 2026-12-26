@@ -75,10 +75,9 @@ def _install_optional_ml_stubs() -> None:
 
 _install_optional_ml_stubs()
 
-from PySide6.QtCore import QtMsgType, qCritical
+from PySide6.QtCore import qCritical
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-import error_recovery
 import logging_utils
 from error_recovery import RecoveryInfo, map_exception_to_recovery
 from tabs.common import (
@@ -89,7 +88,6 @@ from tabs.common import (
     TILE_ACTION_INPUT,
     TILE_ACTION_SAVE,
     TILE_ACTION_SEND_VIDEO,
-    PictureTile,
     RecoveryBanner,
     get_shared_ui_task_runner,
     safe_open_image,

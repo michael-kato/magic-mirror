@@ -7,7 +7,7 @@ from typing import Any
 
 from domain_types import ModelFamily, PreviewDecoder
 from model_schema import ModelSpec
-from native_runtime.latent_tables import LATENT_RGB_SDXL
+from native_runtime.latent_tables import LATENT_RGB_SDXL as LATENT_RGB_SDXL
 
 CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(

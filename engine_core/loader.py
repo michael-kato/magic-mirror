@@ -14,7 +14,7 @@ from typing import Any
 import torch
 
 from backend_contracts import BackendCapabilities, build_backend_capabilities
-from domain_types import ModelFamily, StreamEventType
+from domain_types import ModelFamily
 from hosted_backend import HostedPipelineFacade
 from logging_utils import log_warning
 

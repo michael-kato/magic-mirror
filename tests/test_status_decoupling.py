@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import sys
 import time
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -18,7 +17,7 @@ from PySide6.QtWidgets import QApplication
 import engine
 from engine import DiffusionEngine
 import magic_mirror
-from resource_guard import GuardPolicy, ResourceGuard, ResourceSnapshot
+from resource_guard import ResourceSnapshot
 from tabs.guard_dialog import SystemGuardDialog
 
 

@@ -212,7 +212,7 @@ def _reference_scalar_sample(
         v_pos = _reference_scalar_predict_velocity(pipe.model, x_lat, sig, prior_pos, cond_pos)  # type: ignore[attr-defined]
         if eff_cfg > 1.001:
             v_neg = _reference_scalar_predict_velocity(pipe.model, x_lat, sig, prior_neg, cond_neg)  # type: ignore[attr-defined]
-            v_cfg = [vn + eff_cfg * (vp - vn) for vp, vn in zip(v_pos, v_neg)]
+            v_cfg = [vn + eff_cfg * (vp - vn) for vp, vn in zip(v_pos, v_neg, strict=True)]
         else:
             v_cfg = v_pos
 
@@ -251,7 +251,7 @@ def test_fused_pillow_plane_sampler_matches_scalar_reference() -> None:
     prior = _synthesize_prior_latent(cond, 16, 16, seed=11)
     got_vel = pipe.model.predict_velocity(x_lat, 0.72, prior, cond)
     ref_vel = _reference_scalar_predict_velocity(pipe.model, x_lat, 0.72, prior, cond)
-    max_vel_err = max(abs(a - b) for a, b in zip(got_vel.data, ref_vel))
+    max_vel_err = max(abs(a - b) for a, b in zip(got_vel.data, ref_vel, strict=True))
     assert max_vel_err <= 1e-4, f"predict_velocity max_abs_err={max_vel_err}"
 
     # Full denoising loop parity across heun, euler, dpmpp_2m with cfg=4.5 and cfg=1.0
@@ -278,7 +278,7 @@ def test_fused_pillow_plane_sampler_matches_scalar_reference() -> None:
                 seed=19,
                 sampler=sampler,
             )
-            max_abs_err = max(abs(a - b) for a, b in zip(res.latent.data, ref_latent))
+            max_abs_err = max(abs(a - b) for a, b in zip(res.latent.data, ref_latent, strict=True))
             assert max_abs_err <= 1e-4, (
                 f"sampler={sampler} cfg={cfg} exceeded float32 tolerance: max_abs_err={max_abs_err}"
             )
@@ -367,7 +367,7 @@ def test_imagemath_eval_fallback_for_pillow_10(monkeypatch: object) -> None:
         seed=5,
         sampler="heun",
     )
-    max_abs_err = max(abs(a - b) for a, b in zip(expected.latent.data, fallback.latent.data))
+    max_abs_err = max(abs(a - b) for a, b in zip(expected.latent.data, fallback.latent.data, strict=True))
     assert max_abs_err == 0.0
 
 

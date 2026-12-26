@@ -1,14 +1,11 @@
 """Flow-matching sigma schedule and Micro-DiT AdaLN-Zero velocity network."""
 from __future__ import annotations
 
-import array
 import math
 import random
-from typing import Any
 
-from PIL import Image, ImageFilter
+from PIL import Image
 
-from .noise import _synthesize_prior_latent
 from .prompt import NanoPromptConditioning
 from .tensor import NanoTensor, _eval_image_math, _f_planes_to_tensor_data, _tensor_to_f_planes
 
@@ -114,11 +111,11 @@ class NanoFlowModel:
             w_neg = 1.0 - w_pos
             x_coeffs = [
                 inv_sigma * (w_pos * s_pos + w_neg * s_neg)
-                for s_pos, s_neg in zip(scales_pos, scales_neg)
+                for s_pos, s_neg in zip(scales_pos, scales_neg, strict=True)
             ]
             gate_coeffs = [
                 w_pos * g_pos + w_neg * g_neg
-                for g_pos, g_neg in zip(gates_pos, gates_neg)
+                for g_pos, g_neg in zip(gates_pos, gates_neg, strict=True)
             ]
             pos_prior_coeffs = [-inv_sigma * w_pos * s_pos for s_pos in scales_pos]
             neg_prior_coeffs: list[float] | None = [-inv_sigma * w_neg * s_neg for s_neg in scales_neg]

@@ -348,7 +348,6 @@ def _fast_encode_phrases(pipe: Any, texts: list[str], device: torch.device) -> d
             raise
         return {text: _fast_encode_phrase(pipe, text, device) for text in unique_texts}
 
-
 @torch.inference_mode()
 def _score_embeddings_against_layers(
     phrase_vecs: dict[str, torch.Tensor],

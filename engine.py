@@ -48,17 +48,20 @@ try:
 except Exception:
     WanImageToVideoPipeline = None  # type: ignore[assignment,misc]
 
-from backend_contracts import BackendCapabilities, LocalPipelineFacade
+from backend_contracts import (
+    BackendCapabilities,
+    LocalPipelineFacade as LocalPipelineFacade,
+)
 from device_config import resolve_compute_device
 from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine_core.catalog import (
-    CATALOG_MODEL_PRESETS,
-    LATENT_RGB_FLUX,
-    LATENT_RGB_SD3,
-    LATENT_RGB_SD15,
-    LATENT_RGB_SDXL,
-    MODEL_PRESETS,
-    STYLE_LENSES,
+    CATALOG_MODEL_PRESETS as CATALOG_MODEL_PRESETS,
+    LATENT_RGB_FLUX as LATENT_RGB_FLUX,
+    LATENT_RGB_SD3 as LATENT_RGB_SD3,
+    LATENT_RGB_SD15 as LATENT_RGB_SD15,
+    LATENT_RGB_SDXL as LATENT_RGB_SDXL,
+    MODEL_PRESETS as MODEL_PRESETS,
+    STYLE_LENSES as STYLE_LENSES,
     GenerateRequest,
     StreamRunMetadata,
     StreamRunResult,
@@ -72,9 +75,9 @@ from engine_core.loader import (
     LoaderDeps,
     apply_scheduler as _apply_scheduler_impl,
     choose_dtype as _choose_dtype_impl,
-    estimate_pipe_vram_gb as _estimate_pipe_vram_gb,
+    estimate_pipe_vram_gb as _estimate_pipe_vram_gb,  # noqa: F401
     get_active_pipeline as _get_active_pipeline_impl,
-    get_call_params as _get_call_params,
+    get_call_params as _get_call_params,  # noqa: F401
     infer_family as _infer_family_impl,
     inspect_capabilities as _inspect_capabilities_impl,
     load_model_into_engine as _load_model_into_engine,
@@ -83,9 +86,9 @@ from engine_core.loader import (
     unload_model_from_engine as _unload_model_from_engine,
 )
 from engine_core.preview import (
-    _frame_to_pil,
-    _normalize_video_frames,
-    _tensor_to_pils,
+    _frame_to_pil as _frame_to_pil,
+    _normalize_video_frames as _normalize_video_frames,
+    _tensor_to_pils as _tensor_to_pils,
     decode_preview as _decode_preview_impl,
     decode_video_preview as _decode_video_preview_impl,
     export_video_frames as _export_video_frames,
@@ -94,14 +97,13 @@ from engine_core.preview import (
 )
 from engine_core.streaming import (
     StreamDeps,
-    _GenerationCancelled,
+    _GenerationCancelled as _GenerationCancelled,
     build_step_payload as _build_step_payload_impl,
     emit_run_start as _emit_run_start_impl,
     finalize_stream_run as _finalize_stream_run_impl,
     generate_stream_for_engine as _generate_stream_for_engine,
 )
 from hosted_backend import (
-    HOSTED_MODEL_PRESETS,
     HostedPipelineFacade,
     is_hosted_model_id,
     load_hosted_model,
@@ -116,8 +118,8 @@ from native_runtime import (
     run_native_stream,
 )
 from native_runtime.nano_flow import (
-    BUILTIN_MODEL_PRESETS,
-    NANOFLOW_MODEL_ID,
+    BUILTIN_MODEL_PRESETS as BUILTIN_MODEL_PRESETS,
+    NANOFLOW_MODEL_ID as NANOFLOW_MODEL_ID,
     NanoFlowPipelineFacade,
     is_builtin_model_id,
     load_builtin_model,

@@ -19,8 +19,8 @@ uv sync --extra cpu
 # Launch the desktop studio
 ./magic-mirror.sh          # or ./app.sh, or: uv run --no-sync python magic_mirror.py
 
-# Run linting
-uv run --no-sync ruff check .
+# Run Ruff lint checks (standalone, no ROCm/PyTorch environment required)
+uv run --no-sync ruff check .   # or: uvx ruff check .
 
 # Run the full test suite headlessly (tests/conftest.py sets QT_QPA_PLATFORM=offscreen)
 uv run --no-sync python -m pytest

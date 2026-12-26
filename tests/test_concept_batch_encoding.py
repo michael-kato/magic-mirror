@@ -120,7 +120,7 @@ def test_encode_concept_batch_preserves_unsorted_order_across_buckets() -> None:
         "retro synthwave neon grid",
     ]
     q_ids_list, t5_ids_list = facade.text_encoder.tokenize_cosmos_dual_batch(words)
-    bucket_keys = {(len(q), len(t)) for q, t in zip(q_ids_list, t5_ids_list)}
+    bucket_keys = {(len(q), len(t)) for q, t in zip(q_ids_list, t5_ids_list, strict=True)}
     assert len(bucket_keys) >= 4, "Test inputs should span multiple (qwen_len, t5_len) buckets"
 
     ref = _single_item_reference(facade, words)
@@ -137,7 +137,7 @@ def test_encode_concept_batch_calls_forward_once_per_bucket_chunk() -> None:
 
     q_ids_list, t5_ids_list = facade.text_encoder.tokenize_cosmos_dual_batch(words)
     qwen_bucket_counts = Counter(len(q) for q in q_ids_list)
-    adapter_bucket_counts = Counter((len(q), len(t)) for q, t in zip(q_ids_list, t5_ids_list))
+    adapter_bucket_counts = Counter((len(q), len(t)) for q, t in zip(q_ids_list, t5_ids_list, strict=True))
 
     expected_qwen_calls = sum(math.ceil(cnt / 32) for cnt in qwen_bucket_counts.values())
     expected_adapter_calls = sum(math.ceil(cnt / 32) for cnt in adapter_bucket_counts.values())

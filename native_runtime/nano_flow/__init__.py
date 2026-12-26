@@ -20,11 +20,11 @@ from typing import Any
 
 from .model import NanoFlowModel, build_flow_sigmas_pure
 from .noise import (
-    _fbm_2d,
-    _fbm_grid_2d,
-    _hash_grid_2d,
-    _synthesize_prior_latent,
-    _value_noise_2d,
+    _fbm_2d as _fbm_2d,
+    _fbm_grid_2d as _fbm_grid_2d,
+    _hash_grid_2d as _hash_grid_2d,
+    _synthesize_prior_latent as _synthesize_prior_latent,
+    _value_noise_2d as _value_noise_2d,
 )
 from .pipeline import (
     BUILTIN_MODEL_PREFIX,
@@ -34,9 +34,9 @@ from .pipeline import (
     NanoFlowPipelineFacade,
     NanoGenerationConfig,
     NanoGenerationResult,
-    _compute_image_fidelity_metrics,
-    _refine_pil_fidelity,
-    _resolve_nano_generation_config,
+    _compute_image_fidelity_metrics as _compute_image_fidelity_metrics,
+    _refine_pil_fidelity as _refine_pil_fidelity,
+    _resolve_nano_generation_config as _resolve_nano_generation_config,
     generate_nano_image,
     get_builtin_preset,
     is_builtin_model_id,
@@ -45,11 +45,11 @@ from .pipeline import (
 )
 from .prompt import NanoPromptConditioning, NanoPromptEncoder
 from .tensor import (
-    _HAS_IMAGEMATH_LAMBDA_EVAL,
+    _HAS_IMAGEMATH_LAMBDA_EVAL as _HAS_IMAGEMATH_LAMBDA_EVAL,
     NanoTensor,
-    _eval_image_math,
-    _f_planes_to_tensor_data,
-    _tensor_to_f_planes,
+    _eval_image_math as _eval_image_math,
+    _f_planes_to_tensor_data as _f_planes_to_tensor_data,
+    _tensor_to_f_planes as _tensor_to_f_planes,
     encode_rgb_field_to_wan21_latent,
 )
 

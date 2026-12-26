@@ -665,14 +665,22 @@ def download_hf_repo(
 
             base_done = downloaded_total
 
-            def _on_file_progress(file_done: int, _file_tot: int, _msg: str) -> None:
+            def _on_file_progress(
+                file_done: int,
+                _file_tot: int,
+                _msg: str,
+                *,
+                _base_done: int = base_done,
+                _idx: int = idx,
+                _rel_path: Path = rel_path,
+            ) -> None:
                 if progress_cb:
-                    cur = base_done + file_done
+                    cur = _base_done + file_done
                     pct = f" ({min(100.0, cur * 100.0 / total_bytes):.0f}%)" if total_bytes > 0 else ""
                     progress_cb(
                         cur,
                         total_bytes,
-                        f"[{idx}/{len(selected)}] {rel_path.name}{pct} · {cur / (1024**2):.1f} MB",
+                        f"[{_idx}/{len(selected)}] {_rel_path.name}{pct} · {cur / (1024**2):.1f} MB",
                     )
 
             saved = download_file_url(

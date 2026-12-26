@@ -1,8 +1,6 @@
 """Deterministic 2D value noise, cached fBm grids, and structured scene latent synthesis."""
 from __future__ import annotations
 
-import array
-from collections import OrderedDict
 import math
 import sys
 

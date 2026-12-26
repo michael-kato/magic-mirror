@@ -32,7 +32,7 @@ from reverse_lens import (
     VISUAL_CONCEPT_ATLAS,
     categorize_concept_word,
 )
-from xray import discover_cross_attn_layers, encode_concept_vectors_batch, encode_text_embeddings
+from xray import discover_cross_attn_layers
 
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 ATLAS_CACHE_DIR = CACHE_ROOT / "atlas"
@@ -253,7 +253,7 @@ class EmbeddingAtlas:
         nearest = np.argsort(dists)[:kk]
         inv = 1.0 / (dists[nearest] + 0.08)
         weights = inv / float(inv.sum())
-        return [(self.words[indices[int(j)]], float(w)) for j, w in zip(nearest, weights)]
+        return [(self.words[indices[int(j)]], float(w)) for j, w in zip(nearest, weights, strict=True)]
 
 
 @torch.inference_mode()
@@ -728,14 +728,14 @@ class SnippetResolver:
             seed = int(hashlib.sha1(key.encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
             last_img: list[Image.Image] = []
 
-            def _cap(ev: dict[str, Any]) -> None:
+            def _cap(ev: dict[str, Any], *, _last_img: list[Image.Image] = last_img) -> None:
                 if ev.get("type") == StreamEventType.STEP:
                     imgs = ev.get("pil_images") or []
                     if imgs:
-                        last_img[:] = [imgs[0]]
+                        _last_img[:] = [imgs[0]]
                     elif ev.get("pil_videos") and ev["pil_videos"][0]:
                         v0 = ev["pil_videos"][0]
-                        last_img[:] = [v0[0]]
+                        _last_img[:] = [v0[0]]
 
             try:
                 has_taesd = bool(engine.taesd)

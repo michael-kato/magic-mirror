@@ -27,9 +27,6 @@ os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
 from backend_contracts import (
     BackendCapabilities,
-    StreamDispatchRequest,
-    _UNSET,
-    _resolve_stream_dispatch_request,
     build_backend_capabilities,
 )
 from device_config import resolve_device_name
@@ -1011,7 +1008,7 @@ class NativeLocalPipelineFacade:
                     max_batch_size=32,
                 )
                 out: dict[str, torch.Tensor] = {}
-                for text, ctx_raw in zip(unique_texts, batch_ctx):
+                for text, ctx_raw in zip(unique_texts, batch_ctx, strict=False):
                     ctx = ctx_raw.float().detach().cpu()
                     if ctx.ndim == 3:
                         ctx = ctx[0]
@@ -1220,7 +1217,7 @@ class NativeLocalPipelineFacade:
                 pils = [Image.fromarray(u8[i]) for i in range(b)]
 
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            for (it, _), im in zip(chunk, pils):
+            for (it, _), im in zip(chunk, pils, strict=False):
                 key = str(it["key"]).lower()
                 out_all.append((key, tier, im))
                 if on_snippet:
@@ -1254,7 +1251,7 @@ class NativeLocalPipelineFacade:
                 pils = [Image.fromarray(arr[i]) for i in range(len(chunk))]
                 del z_out, dec
                 elapsed_ms = int((denoise_s + (time.perf_counter() - t_dec0)) * 1000)
-                for (it, _), im in zip(chunk, pils):
+                for (it, _), im in zip(chunk, pils, strict=False):
                     key = str(it["key"]).lower()
                     out_all.append((key, tier, im))
                     if on_snippet:
@@ -1408,7 +1405,7 @@ class NativeLocalPipelineFacade:
 
             if len(self._cond_cache) + len(missing) > 64:
                 self._cond_cache.clear()
-            for t, ctx in zip(missing, encoded_list):
+            for t, ctx in zip(missing, encoded_list, strict=True):
                 self._cond_cache[t] = ctx
                 resolved[t] = ctx
 
@@ -1493,7 +1490,7 @@ class NativeLocalPipelineFacade:
 
         self.dit.llm_adapter.to(self.device)
         adapter_buckets: dict[tuple[int, int], list[int]] = {}
-        for idx, (h, t5_ids) in enumerate(zip(hiddens, t5_ids_list)):
+        for idx, (h, t5_ids) in enumerate(zip(hiddens, t5_ids_list, strict=True)):
             adapter_buckets.setdefault((h.shape[0], len(t5_ids)), []).append(idx)
 
         out: torch.Tensor | None = None
@@ -2437,7 +2434,7 @@ def _run_wan22_video_stream(
         to_encode = list(distinct_prompts)
         if neg_prompt not in distinct_prompts:
             to_encode.append(neg_prompt)
-        encoded_map = dict(zip(to_encode, encode_batch(to_encode)))
+        encoded_map = dict(zip(to_encode, encode_batch(to_encode), strict=True))
         if len(distinct_prompts) == 1:
             pos_cpu = encoded_map[distinct_prompts[0]].repeat(batch_size, 1, 1)
         else:

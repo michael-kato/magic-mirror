@@ -328,7 +328,7 @@ class Wan22Encoder3d(nn.Module):
         dims = [dim * u for u in (1, *dim_mult)]
         self.conv1 = WanCausalConv3d(in_channels, dims[0], 3, padding=1)
         downs: list[nn.Module] = []
-        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
+        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:], strict=True)):
             t_flag = temporal_downsample[i] if i < len(temporal_downsample) else False
             downs.append(Wan22DownResidualBlock(in_d, out_d, num_res_blocks, t_flag, down_flag=(i != len(dim_mult) - 1)))
         self.downsamples = nn.Sequential(*downs)
@@ -388,7 +388,7 @@ class Wan22Decoder3d(nn.Module):
             Wan22ResidualBlock(dims[0], dims[0]),
         )
         ups: list[nn.Module] = []
-        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
+        for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:], strict=True)):
             t_flag = temporal_upsample[i] if i < len(temporal_upsample) else False
             ups.append(Wan22UpResidualBlock(in_d, out_d, num_res_blocks + 1, t_flag, up_flag=(i != len(dim_mult) - 1)))
         self.upsamples = nn.Sequential(*ups)

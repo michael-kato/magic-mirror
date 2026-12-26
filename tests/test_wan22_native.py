@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import struct
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -1543,7 +1542,7 @@ def test_native_facade_encode_prompts_cached_batches_misses_and_preserves_order(
     assert stack_batch_sizes == [2]
     assert len(first) == 3
     assert first[0] is first[2]
-    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts", "sunlit ocean reef"], first):
+    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts", "sunlit ocean reef"], first, strict=True):
         assert tensor.shape == (1, 512, 32)
         assert tensor.device.type == "cpu"
         assert tensor.dtype == torch.bfloat16
@@ -1552,7 +1551,7 @@ def test_native_facade_encode_prompts_cached_batches_misses_and_preserves_order(
 
     # Compare numerical equivalence with single-prompt encode_prompt
     enc.encoder.forward = orig_fwd  # type: ignore[method-assign]
-    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts"], first[:2]):
+    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts"], first[:2], strict=True):
         ref = enc.encode_prompt(text, max_len=512, device=torch.device("cpu"), dtype=torch.bfloat16)
         assert torch.allclose(tensor.float(), ref.float(), atol=2e-2, rtol=0.0)
 

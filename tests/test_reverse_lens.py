@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import math
-import sys
 import time
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -111,8 +109,8 @@ def _reference_decode_model_dictionary_svd(
                 pos_vals, pos_idx = torch.topk(sims, k=min(top_words, sims.shape[0]), largest=True)
                 neg_vals, neg_idx = torch.topk(sims, k=min(top_words, sims.shape[0]), largest=False)
 
-                pos_list = [(words[int(i)], float(val)) for i, val in zip(pos_idx, pos_vals)]
-                neg_list = [(words[int(i)], float(-val)) for i, val in zip(neg_idx, neg_vals)]
+                pos_list = [(words[int(i)], float(val)) for i, val in zip(pos_idx, pos_vals, strict=True)]
+                neg_list = [(words[int(i)], float(-val)) for i, val in zip(neg_idx, neg_vals, strict=True)]
 
                 axes.append(
                     AxisDecoding(
@@ -158,14 +156,14 @@ def _assert_dictionary_equivalent(
     assert actual.layer_heads == expected.layer_heads
     assert len(actual.entries) == len(expected.entries)
 
-    for act_e, exp_e in zip(actual.entries, expected.entries):
+    for act_e, exp_e in zip(actual.entries, expected.entries, strict=True):
         assert act_e.layer_idx == exp_e.layer_idx
         assert act_e.layer_name == exp_e.layer_name
         assert act_e.head_idx == exp_e.head_idx
         assert act_e.total_energy == pytest.approx(exp_e.total_energy, abs=atol, rel=atol)
         assert len(act_e.axes) == len(exp_e.axes)
 
-        for act_ax, exp_ax in zip(act_e.axes, exp_e.axes):
+        for act_ax, exp_ax in zip(act_e.axes, exp_e.axes, strict=True):
             assert act_ax.axis_idx == exp_ax.axis_idx
             assert act_ax.singular_value == pytest.approx(exp_ax.singular_value, abs=atol, rel=atol)
             assert act_ax.energy_fraction == pytest.approx(exp_ax.energy_fraction, abs=atol, rel=atol)

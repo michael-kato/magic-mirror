@@ -20,8 +20,6 @@ from PySide6.QtWidgets import (
 )
 
 import model_hub
-from error_recovery import map_exception_to_recovery
-from logging_utils import record_diagnostic
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
 from .common import get_shared_ui_task_runner, submit_save_text_report

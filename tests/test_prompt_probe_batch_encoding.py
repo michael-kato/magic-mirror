@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import inspect
-import sys
 import types
-from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -89,7 +87,7 @@ class _ToyDenoiser(nn.Module):
         self.blocks = nn.ModuleList(
             [types.SimpleNamespace() for _ in range(0)]  # unused; populate below
         )
-        for i in range(num_layers):
+        for _ in range(num_layers):
             blk = nn.Module()
             blk.attn2 = _ToyCrossAttnBlock(text_dim=text_dim, hidden_dim=hidden_dim)
             self.blocks.append(blk)
@@ -117,7 +115,7 @@ def test_umt5_encode_prompt_batch_matches_single_phrase(dtype: torch.dtype, atol
     batched = enc.encode_prompt_batch(phrases, max_len=64, device=torch.device("cpu"), dtype=dtype)
     assert len(batched) == len(phrases)
 
-    for text, batch_emb in zip(phrases, batched):
+    for text, batch_emb in zip(phrases, batched, strict=True):
         expected_len = len(enc.tokenizer.encode_ids(text, max_len=64))  # type: ignore[union-attr]
         single_padded = enc.encode_prompt(text, max_len=64, device=torch.device("cpu"), dtype=dtype)
         single_active = single_padded[0, :expected_len]
@@ -369,7 +367,7 @@ def test_encode_text_embeddings_batch_batched_and_signature_once() -> None:
     assert [len(c) for c in pipe.calls] == [4, 4, 2]
     assert len(batched) == len(phrases)
 
-    for text, (b_emb, b_toks, b_mask) in zip(phrases, batched):
+    for text, (b_emb, b_toks, b_mask) in zip(phrases, batched, strict=True):
         s_emb, s_toks, s_mask = xray.encode_text_embeddings(pipe, text, device="cpu")
         assert torch.equal(b_emb, s_emb)
         assert b_toks == s_toks
@@ -386,7 +384,7 @@ def test_encode_text_embeddings_batch_falls_back_on_list_rejection() -> None:
     assert all(isinstance(c, str) for c in pipe.calls)
     assert len(pipe.calls) == len(phrases)
 
-    for text, (b_emb, b_toks, b_mask) in zip(phrases, batched):
+    for text, (b_emb, b_toks, b_mask) in zip(phrases, batched, strict=True):
         s_emb, s_toks, s_mask = xray.encode_text_embeddings(pipe, text, device="cpu")
         assert torch.equal(b_emb, s_emb)
         assert b_toks == s_toks

@@ -351,7 +351,8 @@ class ModelHubDialog(QDialog):
             btn_open.setObjectName("GhostBtn")
             btn_open.setAccessibleName(f"Open model page for {entry['name']}")
             btn_open.setMinimumWidth(116)
-            btn_open.clicked.connect(lambda _c=False, u=str(entry.get("page_url", "")): self._open_url(u))
+            page_url = str(entry.get("page_url", ""))
+            btn_open.clicked.connect(lambda _c=False, u=page_url: self._open_url(u))
 
             btn_col.addWidget(btn_dl)
             btn_col.addWidget(btn_open)

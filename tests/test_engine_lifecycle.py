@@ -175,8 +175,8 @@ def test_cancellation_parity_across_native_and_diffusers_branches() -> None:
         # Diffusers branch
         diffusers_engine_ref: list[DiffusionEngine] = []
 
-        def _raise_diffusers(_pipe, _factory=exc_factory, **_kwargs):
-            raise _factory(diffusers_engine_ref[0])
+        def _raise_diffusers(_pipe, _factory=exc_factory, _engine_ref=diffusers_engine_ref, **_kwargs):
+            raise _factory(_engine_ref[0])
 
         diffusers_engine, _, scheduler = _make_diffusers_engine(_raise_diffusers, is_video=False)
         orig_step = scheduler.step

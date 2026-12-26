@@ -27,7 +27,6 @@ from logging_utils import (
 configure_logging_env()
 
 import dataclasses
-import json
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -57,12 +56,11 @@ from PySide6.QtWidgets import (
 
 from app_worker import MirrorWorker
 from device_config import parse_device_cli_args
-from domain_types import ModelFamily, PreflightAction, PreviewDecoder, StreamEventType
+from domain_types import PreflightAction, StreamEventType
 from engine import DiffusionEngine
 from error_recovery import RecoveryInfo, RecoveryOperation, map_exception_to_recovery
 from help_guide import HelpAboutDialog
-from hosted_backend import HostedPipelineFacade, is_hosted_model_id
-from model_atlas import EmbeddingAtlas
+from hosted_backend import is_hosted_model_id
 from native_runtime.nano_flow import is_builtin_model_id
 from resource_guard import (
     GuardPolicy,

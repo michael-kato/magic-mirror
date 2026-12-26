@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import os
-import sys
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -515,12 +513,12 @@ def test_run_native_stream_latent_rgb_cuda_non_blocking_async_presenter(
 
     class _FakePinnedBuffer(torch.Tensor):
         @staticmethod
-        def __new__(cls, shape: tuple[int, ...]) -> "_FakePinnedBuffer":
+        def __new__(cls, shape: tuple[int, ...]) -> _FakePinnedBuffer:
             obj = orig_torch_empty(shape, dtype=torch.uint8).as_subclass(cls)
             obj.copy_calls = []  # type: ignore[attr-defined]
             return obj
 
-        def copy_(self, src: Any, non_blocking: bool = False) -> "_FakePinnedBuffer":  # type: ignore[override]
+        def copy_(self, src: Any, non_blocking: bool = False) -> _FakePinnedBuffer:  # type: ignore[override]
             self.copy_calls.append(non_blocking)  # type: ignore[attr-defined]
             if isinstance(src, _FakeCudaTensor):
                 super().copy_(src._data, non_blocking=False)

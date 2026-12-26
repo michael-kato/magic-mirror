@@ -10,7 +10,6 @@ import torch
 
 import model_atlas
 from model_atlas import (
-    EmbeddingAtlas,
     _compute_weight_energies,
     build_or_load_embedding_atlas,
     query_embedding_atlas,

@@ -6,7 +6,6 @@ import os
 import re
 import sys
 import types
-from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
