@@ -467,6 +467,9 @@ class BaseWorkspaceTab(QWidget):
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Called when any model finishes loading into the shared engine."""
 
+    def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:
+        """Called when the active model is unloaded or cleared after a failed load."""
+
     def on_device_changed(self, status: dict[str, Any]) -> None:
         """Called when the shared execution device changes (e.g. GPU <-> CPU mode)."""
 

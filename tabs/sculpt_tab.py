@@ -301,6 +301,10 @@ class SculptTab(BaseWorkspaceTab):
         self._is_hosted = is_hosted_status(status)
         self._update_model_guard_state()
 
+    def on_model_unloaded(self, status: dict[str, Any] | None = None) -> None:
+        self._is_hosted = False
+        self.refresh_view()
+
     def on_busy_changed(self, busy: bool) -> None:
         self._busy = busy
         self._update_model_guard_state()

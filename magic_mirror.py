@@ -629,6 +629,7 @@ class MagicMirrorWindow(QMainWindow):
             self._cancel_active()
             if self._busy or getattr(self.engine, "generating", False) or getattr(self.engine, "loading", False):
                 raise RuntimeError("A generation or model load is still winding down. Wait a moment and try again.")
+        self._worker.clear_model_caches()
         return self.engine.unload_model()
 
     def _unload_current_model(self) -> None:
@@ -650,6 +651,8 @@ class MagicMirrorWindow(QMainWindow):
         self._refresh_hw_pill(status)
         if snap is not None:
             self._on_telemetry_snapshot(snap)
+        for spec in self._tab_specs:
+            spec.widget.on_model_unloaded(status)
         self.sculpt_tab.refresh_view()
         if self._guard_dialog is not None:
             self._guard_dialog.refresh_diagnostics()
@@ -668,6 +671,7 @@ class MagicMirrorWindow(QMainWindow):
             unload_model_cb=self._unload_model_for_guard_dialog,
             settings_store=self.settings_store,
         )
+        dlg.model_unloaded.connect(self._on_model_unloaded)
         dlg.vram_changed.connect(self._on_vram_evicted)
         self._guard_dialog = dlg
         try:
@@ -721,22 +725,25 @@ class MagicMirrorWindow(QMainWindow):
         )
         self._device_switch_had_hosted = False
         had_local_model = bool(had_model) and not had_hosted
+        unloaded_local = had_local_model and getattr(self.engine, "pipe", None) is None and not st.get("model_id")
         self._sync_device_selector()
-        if had_local_model:
+        if unloaded_local:
             self.lbl_active_model.setText("No model loaded yet")
         self._refresh_hw_pill(st)
         if snap is not None:
             self._on_telemetry_snapshot(snap)
         for spec in self._tab_specs:
+            if unloaded_local:
+                spec.widget.on_model_unloaded(st)
             spec.widget.on_device_changed(st)
         self.sculpt_tab.refresh_view()
 
-        if requested == "auto" and new_device == "cpu":
+        if requested in ("auto", "cuda") and new_device == "cpu":
             self._show_toast("No GPU detected — staying in CPU Mode", duration_ms=4000)
         elif new_device == "cpu":
             if had_hosted:
                 msg = "Switched local device to CPU Mode (Free Hosted model kept loaded)"
-            elif had_local_model:
+            elif unloaded_local:
                 msg = "Switched to CPU Mode (model unloaded · RAM-only safety guard)"
             else:
                 msg = "Switched to CPU Mode (RAM-only safety guard)"
@@ -745,7 +752,7 @@ class MagicMirrorWindow(QMainWindow):
             dev_name = str(st.get("device_name") or new_device.upper())
             if had_hosted:
                 msg = f"Switched local device to GPU Mode: {dev_name} (Free Hosted model kept loaded)"
-            elif had_local_model:
+            elif unloaded_local:
                 msg = f"Switched to GPU Mode: {dev_name} (model unloaded)"
             else:
                 msg = f"Switched to GPU Mode: {dev_name}"
