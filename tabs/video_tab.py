@@ -298,9 +298,10 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.chk_half_step = QCheckBox("½-Step")
         self.chk_half_step.setAccessibleName("Enable half-step live video preview")
-        self.chk_half_step.setChecked(True)
+        self.chk_half_step.setChecked(False)
         self.chk_half_step.setToolTip(
-            "Lossless live preview: shows the positive-pass preview halfway through each full CFG step."
+            "Show a mid-step positive-pass preview halfway through each CFG step. "
+            "Disabled by default: enabling ½-step previews disables batched CFG and doubles GGUF weight dequantization."
         )
 
         vrow.addWidget(lbl_fr)

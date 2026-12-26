@@ -78,7 +78,7 @@ PROMPT_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
             "width": 832,
             "height": 480,
             "teacache": False,
-            "half_step_cfg": True,
+            "half_step_cfg": False,
         },
         "negative_presets": [
             ("Wan Realistic Motion (Recommended)", WAN_MOTION_NEG),
