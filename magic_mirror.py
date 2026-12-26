@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app_worker import MirrorWorker, _AssetDiscoveryThread
+from app_worker import MirrorWorker
 from device_config import parse_device_cli_args
 from domain_types import ModelFamily, PreflightAction, PreviewDecoder, StreamEventType
 from engine import DiffusionEngine

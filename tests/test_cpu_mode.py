@@ -387,8 +387,13 @@ def test_window_cpu_mode_ui_toggle_pills_and_decoder_labels(
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda _i=0: "Mock GPU 16GB")
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
 
+    import app_worker
+
     vram_ceiling_mock = MagicMock(return_value=True)
-    with patch.object(magic_mirror, "apply_safe_vram_ceiling", vram_ceiling_mock):
+    with (
+        patch.object(magic_mirror, "apply_safe_vram_ceiling", vram_ceiling_mock),
+        patch.object(app_worker, "apply_safe_vram_ceiling", vram_ceiling_mock),
+    ):
         win = magic_mirror.MagicMirrorWindow(device="cpu")
         try:
             qapp.processEvents()
@@ -596,7 +601,12 @@ def test_device_selector_bidirectional_tab_defaults_tiny_presets_and_comic_prefl
     def _has_res(combo: Any, target: tuple[int, int]) -> bool:
         return any(combo.itemData(i) == target for i in range(combo.count()))
 
-    with patch.object(magic_mirror, "apply_safe_vram_ceiling", return_value=True):
+    import app_worker
+
+    with (
+        patch.object(magic_mirror, "apply_safe_vram_ceiling", return_value=True),
+        patch.object(app_worker, "apply_safe_vram_ceiling", return_value=True),
+    ):
         win = magic_mirror.MagicMirrorWindow(device="cuda")
         try:
             qapp.processEvents()

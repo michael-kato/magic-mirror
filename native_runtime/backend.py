@@ -93,7 +93,7 @@ from .wan22_vae import (
     latent_video_to_rgb_48ch_u8_gpu,
     load_wan22_vae,
 )
-from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_pils, latent_to_rgb_uint8_gpu, load_wan_vae
+from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_uint8_gpu, load_wan_vae
 
 # Model data folders (reads .safetensors weights directly; add extra roots via MAGIC_MIRROR_MODEL_ROOTS)
 _APP_DIR = Path(__file__).resolve().parent.parent
@@ -1216,7 +1216,8 @@ class NativeLocalPipelineFacade:
             elif latent_channels == 48:
                 pils = latent_to_rgb_48ch_pils(last_x0, side, side, max_preview_side=256)
             else:
-                pils = latent_to_rgb_pils(last_x0, side, side, max_preview_side=256)
+                u8 = latent_to_rgb_uint8_gpu(last_x0, side, side, max_preview_side=256).cpu().numpy()
+                pils = [Image.fromarray(u8[i]) for i in range(b)]
 
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             for (it, _), im in zip(chunk, pils):

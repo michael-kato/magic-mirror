@@ -39,7 +39,6 @@ def qapp() -> QApplication:
 
 def test_magic_mirror_facade_reexports_worker_without_defining_classes() -> None:
     assert magic_mirror.MirrorWorker is app_worker.MirrorWorker
-    assert magic_mirror._AssetDiscoveryThread is app_worker._AssetDiscoveryThread
 
     tree = ast.parse((REPO_ROOT / "magic_mirror.py").read_text(encoding="utf-8"))
     defined_classes = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
