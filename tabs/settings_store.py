@@ -176,10 +176,10 @@ def normalize_model_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
         if key in merged:
             val = merged[key]
             if val is None:
+                out[key] = None
                 continue
             if isinstance(val, str):
-                if val.strip():
-                    out[key] = val
+                out[key] = val if val.strip() else None
             else:
                 logger.warning("Ignoring invalid optional str setting %s=%r", key, val)
 

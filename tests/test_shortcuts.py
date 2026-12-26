@@ -464,14 +464,14 @@ def test_ctrl_f_scoped_to_viewer_tab(win: _ShortcutTestWindow, qapp: QApplicatio
 
 def test_alt_1_to_4_scoped_to_image_tab(win: _ShortcutTestWindow, qapp: QApplication) -> None:
     win.tabs.setCurrentWidget(win.image_tab)
-    for i in range(4):
+    for i in range(6):
         _trigger(win, f"Alt+{i + 1}", qapp)
-    assert [c.args[0] for c in win.image_tab.apply_preset_index.call_args_list] == [0, 1, 2, 3]
+    assert [c.args[0] for c in win.image_tab.apply_preset_index.call_args_list] == [0, 1, 2, 3, 4, 5]
 
     win.image_tab.apply_preset_index.reset_mock()
     for tab in (win.video_tab, win.comic_tab, win.viewer_tab, win.sculpt_tab, win.labs_tab):
         win.tabs.setCurrentWidget(tab)
-        for i in range(4):
+        for i in range(6):
             _trigger(win, f"Alt+{i + 1}", qapp)
             assert win.tabs.currentWidget() is tab
     win.image_tab.apply_preset_index.assert_not_called()
@@ -502,7 +502,7 @@ def test_global_shortcuts_remain_active_from_any_tab(
 
 
 # ---------------------------------------------------------------------------
-# 3. Shortcut help documentation
+# 3. Shortcut help documentation & preset menu hints
 # ---------------------------------------------------------------------------
 
 
@@ -513,4 +513,69 @@ def test_help_guide_shortcuts_rows_document_active_tab_and_text_focus() -> None:
     assert "Image" in rows["Ctrl + D"]
     assert "Video" in rows["Ctrl + S"] and "Comic" in rows["Ctrl + S"]
     assert "text" in rows["Ctrl + Z"].lower()
-    assert "Image" in rows["Alt + 1 .. 4"]
+    alt_row = rows["Alt + 1 .. 6"]
+    for expected in ("Draft", "Survey 3×3", "Balanced", "Detail", "Tiny CPU 64px", "Micro CPU 128px", "Image"):
+        assert expected in alt_row
+
+
+def test_help_html_documents_cpu_mode_tiny_presets_hosted_cloud_and_model_hub() -> None:
+    from assets import load_text_asset
+
+    about_html = load_text_asset("help/about.html")
+    assert "local-only" not in about_html.lower()
+    for expected in ("CPU Execution Mode", "tiny_cpu", "RAM-only", "Hosted Cloud Mode", "Model Hub"):
+        assert expected in about_html
+
+    cheat_html = load_text_asset("help/model_cheat_sheet.html")
+    for expected in (
+        "64×64",
+        "Tiny CPU 64px",
+        "Micro CPU 128px",
+        "Alt+5",
+        "Alt+6",
+        "tiny_cpu",
+        "1–5",
+        "128×128",
+        "256×256",
+        "Hosted Cloud",
+    ):
+        assert expected in cheat_html
+
+
+def test_image_tab_presets_menu_hints_and_cpu_preset_toasts(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMenu
+    import tabs.image_tab as image_tab_mod
+
+    from tabs.settings_store import AppSettingsStore
+
+    fake_engine = types.SimpleNamespace(capabilities={})
+    tab = image_tab_mod.ImageGenTab(
+        fake_engine, {"models": [], "text_encoders": [], "vaes": []}, AppSettingsStore.in_memory()
+    )
+    toasts: list[str] = []
+    tab.toast_requested.connect(toasts.append)
+
+    captured_actions: list[str] = []
+
+    class _CapturingMenu(QMenu):
+        def exec(self, *_args: Any, **_kwargs: Any) -> None:  # type: ignore[override]
+            captured_actions.extend(a.text() for a in self.actions())
+            return None
+
+    monkeypatch.setattr(image_tab_mod, "QMenu", _CapturingMenu)
+    tab._show_presets_menu()
+
+    assert len(captured_actions) == len(tab._WORKFLOW_PRESETS) == 6
+    for i, action_text in enumerate(captured_actions):
+        assert f"Alt+{i + 1}" in action_text
+
+    tab.apply_preset_index(4)
+    tab.apply_preset_index(5)
+    assert toasts == ["Preset: Tiny CPU 64px", "Preset: Micro CPU 128px"]
+    assert tab.combo_res.currentData() == (128, 128)
+    assert tab.spin_steps.value() == 6
+    assert tab.combo_decoder.currentData() == "tiny_cpu"
+    tab.deleteLater()
+    qapp.processEvents()
