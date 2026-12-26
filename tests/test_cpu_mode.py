@@ -600,10 +600,27 @@ def test_device_selector_bidirectional_tab_defaults_tiny_presets_and_comic_prefl
         return any(combo.itemData(i) == target for i in range(combo.count()))
 
     import app_worker
+    import engine as engine_mod
+
+    mock_assets = {
+        "models": [
+            {
+                "id": "mock_wan22_ti2v.gguf",
+                "name": "Mock Wan 2.2 TI2V",
+                "family": "wan",
+                "arch": "Video DiT",
+                "modality": "video",
+                "input_kind": "video",
+            }
+        ],
+        "text_encoders": [],
+        "vaes": [],
+    }
 
     with (
         patch.object(magic_mirror, "apply_safe_vram_ceiling", return_value=True),
         patch.object(app_worker, "apply_safe_vram_ceiling", return_value=True),
+        patch.object(engine_mod, "discover_local_models", return_value=mock_assets),
     ):
         win = magic_mirror.MagicMirrorWindow(device="cuda")
         try:

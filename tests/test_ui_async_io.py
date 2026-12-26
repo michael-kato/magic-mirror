@@ -702,14 +702,22 @@ def test_guard_dialog_unload_button_gated_solely_on_loaded_model(
         # Clicking Unload Mirror Model clears model and disables the button again
         dlg.btn_unload_mirror.click()
         assert not dlg.btn_unload_mirror.isEnabled()
-        _wait_until(qapp, lambda: dlg.btn_refresh_vram.isEnabled() and dlg.btn_refresh_stats.isEnabled())
+        _wait_until(
+            qapp,
+            lambda: (
+                not dlg._unload_busy
+                and fake_engine.model_id is None
+                and dlg.btn_refresh_vram.isEnabled()
+                and dlg.btn_refresh_stats.isEnabled()
+            ),
+        )
         assert not dlg.btn_unload_mirror.isEnabled()
 
         # Also enables when only model_id is truthy
         fake_engine.pipe = None
         fake_engine.model_id = "hosted:pollinations:flux"
         dlg.refresh_vram_processes()
-        _wait_until(qapp, lambda: dlg.btn_refresh_vram.isEnabled())
+        _wait_until(qapp, lambda: not dlg._vram_scan_busy and dlg.btn_refresh_vram.isEnabled())
         assert dlg.btn_unload_mirror.isEnabled()
     finally:
         scan_release.set()
