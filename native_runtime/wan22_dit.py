@@ -10,12 +10,13 @@ Supports:
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import math
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -406,6 +407,64 @@ class Wan22TI2VDiT(nn.Module):
 
         self._rope_cache: dict[tuple[int, int, int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
+    def enable_weight_cache(
+        self,
+        max_bytes: int,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> tuple[int, int]:
+        """
+        Enable run-scoped dense weight caching on quantized GGUFLinear layers up to
+        `max_bytes`, prioritizing high-parameter layers (e.g. WanFFN.fc1 / WanFFN.fc2).
+        Returns `(cached_layer_count, budgeted_bytes)`.
+        """
+        self.clear_weight_cache(disable=True)
+        budget = max(0, int(max_bytes))
+        if budget <= 0:
+            return 0, 0
+
+        candidates: list[tuple[int, int, int, GGUFLinear]] = []
+        for idx, (name, mod) in enumerate(self.named_modules()):
+            if isinstance(mod, GGUFLinear) and mod.is_quantized:
+                nbytes = mod.dequantized_nbytes(dtype=dtype)
+                if nbytes <= 0:
+                    continue
+                is_ffn = 1 if (".ffn.fc1" in name or ".ffn.fc2" in name or name.endswith(("fc1", "fc2"))) else 0
+                candidates.append((nbytes, is_ffn, -idx, mod))
+
+        candidates.sort(reverse=True)
+        remaining = budget
+        cached_layers = 0
+        cached_bytes = 0
+        for nbytes, _is_ffn, _neg_idx, mod in candidates:
+            if nbytes <= remaining:
+                mod.enable_weight_cache(True)
+                remaining -= nbytes
+                cached_layers += 1
+                cached_bytes += nbytes
+        return cached_layers, cached_bytes
+
+    def clear_weight_cache(self, *, disable: bool = True) -> None:
+        """Clear all cached dense weights on GGUFLinear submodules."""
+        for mod in self.modules():
+            if isinstance(mod, GGUFLinear):
+                if disable:
+                    mod.enable_weight_cache(False)
+                else:
+                    mod.clear_weight_cache()
+
+    @contextlib.contextmanager
+    def weight_cache_scope(
+        self,
+        max_bytes: int,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> Iterator[tuple[int, int]]:
+        """Run-scoped weight cache context manager that always releases cached weights on exit."""
+        stats = self.enable_weight_cache(max_bytes, dtype=dtype)
+        try:
+            yield stats
+        finally:
+            self.clear_weight_cache(disable=True)
+
     def _get_rope_3d(
         self,
         ppf: int,
@@ -729,6 +788,51 @@ def _conds_compatible_for_batch_cfg(
     )
 
 
+def _estimate_batched_cfg_extra_vram_gb(n_tokens: int, limit: int) -> float:
+    """Estimate extra activation VRAM (GB) required for batched CFG."""
+    return max(0.5, 1.5 * ((2 * n_tokens) / max(1.0, float(limit))))
+
+
+def compute_wan22_weight_cache_budget_bytes(
+    *,
+    device: torch.device,
+    active_guard: ResourceGuard,
+    n_tokens: int,
+    max_tokens: int | None = None,
+    use_full_vae_preview: bool = False,
+) -> int:
+    """
+    Compute a safe byte budget for run-scoped BF16 weight caching on Wan22TI2VDiT.
+    Reserves policy.min_vram_free_gb, policy.emergency_vram_free_gb, batched-CFG
+    activation headroom, and a small allocator safety margin; returns 0 when GTT spill
+    approaches emergency thresholds, when free VRAM is tight, or during full-VAE preview.
+    """
+    if device.type != "cuda" or use_full_vae_preview:
+        return 0
+    policy = active_guard.policy
+    if not policy.enabled:
+        return 0
+    snap = active_guard.sample_now()
+    if snap.gtt_used_gb is not None and snap.gtt_used_gb >= policy.emergency_gtt_spill_gb * 0.75:
+        return 0
+    if snap.vram_free_gb is None:
+        return 0
+    limit = (
+        max_tokens
+        if max_tokens is not None
+        else get_safe_video_token_limit(default_16g=policy.max_safe_video_tokens_16g)
+    )
+    est_extra_vram_gb = _estimate_batched_cfg_extra_vram_gb(n_tokens, limit)
+    reserved_gb = max(
+        float(policy.min_vram_free_gb),
+        float(policy.emergency_vram_free_gb),
+    ) + est_extra_vram_gb + 0.5
+    avail_gb = float(snap.vram_free_gb) - reserved_gb
+    if avail_gb <= 0.0:
+        return 0
+    return int(avail_gb * (1024**3))
+
+
 def _batched_cfg_within_memory_budget(
     *,
     device: torch.device,
@@ -751,7 +855,7 @@ def _batched_cfg_within_memory_budget(
     if snap.gtt_used_gb is not None and snap.gtt_used_gb >= policy.emergency_gtt_spill_gb * 0.75:
         return False
     if snap.vram_free_gb is not None:
-        est_extra_vram_gb = max(0.5, 1.5 * ((2 * n_tokens) / max(1.0, float(limit))))
+        est_extra_vram_gb = _estimate_batched_cfg_extra_vram_gb(n_tokens, limit)
         min_required_free_gb = max(
             float(policy.min_vram_free_gb),
             float(policy.emergency_vram_free_gb) + est_extra_vram_gb,
@@ -965,6 +1069,9 @@ def sample_wan22_video_streaming(
                     did_batched = True
                 except (torch.cuda.OutOfMemoryError, MemorySafetyError) as exc:
                     del x_cat, t_cat, cond_cat, v_both, v_pos_b, v_neg_b
+                    clear_cache = getattr(dit, "clear_weight_cache", None)
+                    if callable(clear_cache):
+                        clear_cache(disable=True)
                     gc.collect()
                     torch.cuda.empty_cache()
                     batched_cfg_disabled = True
