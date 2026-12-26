@@ -50,11 +50,35 @@ from .tiny_cpu_decode import (
 from .umt5 import UMT5XXLEncoder, find_umt5_path, load_umt5_xxl
 from .wan22_dit import Wan22TI2VDiT, detect_wan22_ti2v_arch, load_wan22_ti2v_dit, sample_wan22_video_streaming
 from .wan22_vae import Wan22LatentFormat, Wan22VAE, find_wan22_vae_path, latent_video_to_rgb_48ch_u8_gpu, load_wan22_vae
-from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_pils, load_wan_vae
+from .wan_vae import Wan21LatentFormat, WanVAE, latent_to_rgb_uint8_gpu, load_wan_vae
 
 # Model data folders (reads .safetensors weights directly; add extra roots via MAGIC_MIRROR_MODEL_ROOTS)
 _APP_DIR = Path(__file__).resolve().parent.parent
 _USER_MODELS_ROOT = Path.home() / "models"
+_MODEL_ROOTS_PATH: Path | None = None
+
+
+def _model_roots_config_path() -> Path:
+    return _MODEL_ROOTS_PATH if _MODEL_ROOTS_PATH is not None else (_APP_DIR / "model_roots.json")
+
+
+def _norm_root(path: Path | str) -> Path:
+    return Path(path).expanduser().resolve(strict=False)
+
+
+def _append_unique_path(target: list[Path], candidate: Path) -> bool:
+    cand_norm = _norm_root(candidate)
+    if any(_norm_root(existing) == cand_norm for existing in target):
+        return False
+    target.append(candidate)
+    return True
+
+
+def _dedup_paths(paths: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    for p in paths:
+        _append_unique_path(out, p)
+    return out
 
 
 def _extra_model_roots() -> list[Path]:
@@ -63,7 +87,7 @@ def _extra_model_roots() -> list[Path]:
     for raw in env_val.split(":"):
         if raw.strip():
             roots.append(Path(raw.strip()).expanduser())
-    cfg = _APP_DIR / "model_roots.json"
+    cfg = _model_roots_config_path()
     if cfg.is_file():
         try:
             data = json.loads(cfg.read_text(encoding="utf-8"))
@@ -71,24 +95,67 @@ def _extra_model_roots() -> list[Path]:
                 roots.extend(Path(str(p)).expanduser() for p in data if str(p).strip())
         except Exception:
             pass
-    return roots
+    return _dedup_paths(roots)
 
 
-_BASE_ROOTS = [_USER_MODELS_ROOT, _APP_DIR / "models", *_extra_model_roots()]
+_BASE_ROOTS = _dedup_paths([_USER_MODELS_ROOT, _APP_DIR / "models", *_extra_model_roots()])
 
-LOCAL_MODEL_DIRS = [
-    _USER_MODELS_ROOT,
-    _APP_DIR / "models",
+LOCAL_MODEL_DIRS = _dedup_paths([
+    *_BASE_ROOTS,
     *[r / "diffusion_models" for r in _BASE_ROOTS],
     *[r / "checkpoints" for r in _BASE_ROOTS],
-]
-LOCAL_TEXT_ENCODER_DIRS = [
+])
+LOCAL_TEXT_ENCODER_DIRS = _dedup_paths([
     *[r / "text_encoders" for r in _BASE_ROOTS],
     *[r / "clip" for r in _BASE_ROOTS],
-]
-LOCAL_VAE_DIRS = [
+])
+LOCAL_VAE_DIRS = _dedup_paths([
     *[r / "vae" for r in _BASE_ROOTS],
-]
+])
+
+
+def register_model_root(root: Path | str, *, persist: bool = True) -> Path:
+    """
+    Register a custom model root folder at runtime.
+
+    Updates ``_BASE_ROOTS``, ``LOCAL_MODEL_DIRS``, ``LOCAL_TEXT_ENCODER_DIRS``,
+    and ``LOCAL_VAE_DIRS`` in place so newly downloaded models are immediately
+    discoverable, and persists non-default roots to ``model_roots.json``
+    (deduplicated) so they survive app restarts.
+    """
+    norm = _norm_root(root)
+    _append_unique_path(_BASE_ROOTS, norm)
+    for d in (norm, norm / "diffusion_models", norm / "checkpoints"):
+        _append_unique_path(LOCAL_MODEL_DIRS, d)
+    for d in (norm / "text_encoders", norm / "clip"):
+        _append_unique_path(LOCAL_TEXT_ENCODER_DIRS, d)
+    _append_unique_path(LOCAL_VAE_DIRS, norm / "vae")
+
+    default_roots = {_norm_root(_USER_MODELS_ROOT), _norm_root(_APP_DIR / "models")}
+    if persist and norm not in default_roots:
+        cfg = _model_roots_config_path()
+        existing: list[str] = []
+        if cfg.is_file():
+            try:
+                raw_data = json.loads(cfg.read_text(encoding="utf-8"))
+                if isinstance(raw_data, list):
+                    existing = [str(p) for p in raw_data if str(p).strip()]
+            except Exception:
+                existing = []
+        deduped: list[str] = []
+        seen: set[Path] = set()
+        for entry in [*existing, str(norm)]:
+            entry_norm = _norm_root(entry)
+            if entry_norm in default_roots or entry_norm in seen:
+                continue
+            seen.add(entry_norm)
+            deduped.append(str(entry_norm))
+        try:
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(json.dumps(deduped, indent=2) + "\n", encoding="utf-8")
+        except Exception as exc:
+            log_warning("model_roots", f"Could not persist custom model root {norm}: {exc}")
+    return norm
 
 
 _ASSET_FILE_EXTS: tuple[str, ...] = (".safetensors", ".pt", ".ckpt", ".bin", ".gguf")
@@ -646,14 +713,14 @@ def _classify_local_diffusers_dir(path: Path) -> dict[str, Any]:
 def discover_local_models() -> dict[str, Any]:
     te_files = _scan_asset_files(LOCAL_TEXT_ENCODER_DIRS, _ASSET_FILE_EXTS)
     vae_files = _scan_asset_files(LOCAL_VAE_DIRS, _ASSET_FILE_EXTS)
-    flat_roots = {_USER_MODELS_ROOT, _APP_DIR / "models"}
+    flat_roots = {_norm_root(r) for r in (_USER_MODELS_ROOT, _APP_DIR / "models", *_BASE_ROOTS)}
     seen_names: set[str] = set()
     candidate_models: list[Path] = []
     candidate_diffusers_dirs: list[Path] = []
     for d in LOCAL_MODEL_DIRS:
         if not d.is_dir():
             continue
-        is_flat_root = d in flat_roots
+        is_flat_root = _norm_root(d) in flat_roots
         for f in sorted(d.iterdir()):
             if f.is_dir() and not f.name.startswith(".") and (f / "model_index.json").is_file():
                 dir_key = f"dir:{f.name}"
@@ -893,16 +960,111 @@ class NativeLocalPipelineFacade:
         self._cond_cache[text] = ctx
         return ctx
 
+    @torch.inference_mode()
+    def encode_prompts_cached(self, texts: list[str]) -> list[torch.Tensor]:
+        """Batch-encode uncached prompts on CPU RAM (UMT5-XXL) and return cached tensors in request order."""
+        if not texts:
+            return []
+        if not self.is_video_model:
+            return [self.encode_prompt_cached(t) for t in texts]
+
+        resolved: dict[str, torch.Tensor] = {}
+        missing: list[str] = []
+        seen_missing: set[str] = set()
+        for t in texts:
+            if t in resolved or t in seen_missing:
+                continue
+            cached = self._cond_cache.get(t)
+            if cached is not None:
+                resolved[t] = cached
+            else:
+                seen_missing.add(t)
+                missing.append(t)
+
+        if missing:
+            if isinstance(self.text_encoder, UMT5XXLEncoder):
+                active_list = self.text_encoder.encode_prompt_batch(
+                    missing,
+                    max_len=512,
+                    device=torch.device("cpu"),
+                    dtype=self.dtype,
+                )
+                encoded_list: list[torch.Tensor] = []
+                for active in active_list:
+                    ctx = active.unsqueeze(0)
+                    if ctx.shape[1] < 512:
+                        ctx = torch.nn.functional.pad(ctx, (0, 0, 0, 512 - ctx.shape[1]))
+                    encoded_list.append(ctx.detach().cpu())
+            else:
+                encoded_list = [torch.zeros((1, 512, 4096), dtype=self.dtype) for _ in missing]
+
+            if len(self._cond_cache) + len(missing) > 64:
+                self._cond_cache.clear()
+            for t, ctx in zip(missing, encoded_list, strict=True):
+                self._cond_cache[t] = ctx
+                resolved[t] = ctx
+
+        return [resolved[t] for t in texts]
+
     def tokenize_words(self, text: str) -> list[str]:
         toks = self.text_encoder.t5_tokenizer.tokenize(text)
         out = [t.replace("▁", "").strip() for t in toks]
         return [t for t in out if t]
 
     _CONCEPT_MAX_BATCH_SIZE = 64
+    _WAN_CONCEPT_MAX_BATCH_SIZE = 32
+    _WAN_CONCEPT_MAX_LEN = 64
 
     @torch.inference_mode()
     def encode_concept_batch(self, words: list[str], device: torch.device | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode short concept words for xray.py / reverse_lens.py (3D Brain & Negative LoRA)."""
+        if self.is_video_model:
+            te = self.text_encoder
+            out_dim = int(getattr(getattr(te, "shared", None), "embedding_dim", 4096))
+            if not words:
+                mat = torch.empty((0, out_dim), dtype=torch.float32)
+                return mat, mat.unsqueeze(1)
+
+            def _pool_umt5_active(ctx_raw: torch.Tensor) -> torch.Tensor:
+                ctx = ctx_raw.float().detach().cpu()
+                if ctx.ndim == 3:
+                    ctx = ctx[0]
+                if ctx.shape[0] == 0:
+                    return torch.zeros((out_dim,), dtype=torch.float32)
+                norms = ctx.norm(dim=-1)
+                valid = norms > 1e-4
+                active = ctx[valid] if valid.any() else ctx[:1]
+                return active.mean(dim=0)
+
+            if te is not None and hasattr(te, "encode_prompt_batch"):
+                batch_ctx = te.encode_prompt_batch(
+                    words,
+                    max_len=self._WAN_CONCEPT_MAX_LEN,
+                    device=torch.device("cpu"),
+                    dtype=self.dtype,
+                    max_batch_size=self._WAN_CONCEPT_MAX_BATCH_SIZE,
+                )
+                mat = torch.stack([_pool_umt5_active(ctx_raw) for ctx_raw in batch_ctx], dim=0)
+                return mat, mat.unsqueeze(1)
+
+            if te is not None and hasattr(te, "encode_prompt"):
+                pooled_vecs = [
+                    _pool_umt5_active(
+                        te.encode_prompt(
+                            w,
+                            max_len=self._WAN_CONCEPT_MAX_LEN,
+                            device=torch.device("cpu"),
+                            dtype=self.dtype,
+                        )
+                    )
+                    for w in words
+                ]
+                mat = torch.stack(pooled_vecs, dim=0)
+                return mat, mat.unsqueeze(1)
+
+            mat = torch.zeros((len(words), out_dim), dtype=torch.float32)
+            return mat, mat.unsqueeze(1)
+
         if not words:
             out_proj = getattr(getattr(self.dit, "llm_adapter", None), "out_proj", None)
             out_dim = out_proj.out_features if out_proj is not None and hasattr(out_proj, "out_features") else 1024
@@ -1771,7 +1933,7 @@ def run_native_stream(
                 return
 
         # "latent_rgb" or fallback when "taesd" has no facade.tae
-        pils = latent_to_rgb_pils(lat_tensor, cw, ch, max_preview_side=256)
+        u8_gpu = latent_to_rgb_uint8_gpu(lat_tensor, cw, ch, max_preview_side=256)
         now = time.perf_counter()
         step_ms = int((now - last_emit_t) * 1000)
         last_emit_t = now
@@ -1786,7 +1948,7 @@ def run_native_stream(
             "step_ms": step_ms,
             "is_video": False,
         }
-        presenter.submit_pils(pils, ev_rgb)
+        presenter.submit_gpu_uint8(u8_gpu, ev_rgb)
 
     def _emit_preview(lat_tensor: torch.Tensor, step_num: float, stage_label: str, cw: int, ch: int) -> None:
         _decode_and_emit(lat_tensor, step_num, stage_label, cw, ch, crisp=False)
@@ -1947,11 +2109,25 @@ def _run_wan22_video_stream(
     last_emit_t = t_start
 
     # 1) Encode prompts via UMT5-XXL on CPU RAM (0 GB VRAM!)
-    if len(set(prompts)) == 1:
-        pos_cpu = facade.encode_prompt_cached(prompts[0]).repeat(batch_size, 1, 1)
+    neg_prompt = req.negative_prompt.strip()
+    distinct_prompts = list(dict.fromkeys(prompts))
+    encode_batch = getattr(facade, "encode_prompts_cached", None)
+    if callable(encode_batch):
+        to_encode = list(distinct_prompts)
+        if neg_prompt not in distinct_prompts:
+            to_encode.append(neg_prompt)
+        encoded_map = dict(zip(to_encode, encode_batch(to_encode), strict=True))
+        if len(distinct_prompts) == 1:
+            pos_cpu = encoded_map[distinct_prompts[0]].repeat(batch_size, 1, 1)
+        else:
+            pos_cpu = torch.cat([encoded_map[p] for p in prompts], dim=0)
+        neg_cpu = encoded_map[neg_prompt].repeat(batch_size, 1, 1)
     else:
-        pos_cpu = torch.cat([facade.encode_prompt_cached(p) for p in prompts], dim=0)
-    neg_cpu = facade.encode_prompt_cached(req.negative_prompt.strip()).repeat(batch_size, 1, 1)
+        if len(distinct_prompts) == 1:
+            pos_cpu = facade.encode_prompt_cached(distinct_prompts[0]).repeat(batch_size, 1, 1)
+        else:
+            pos_cpu = torch.cat([facade.encode_prompt_cached(p) for p in prompts], dim=0)
+        neg_cpu = facade.encode_prompt_cached(neg_prompt).repeat(batch_size, 1, 1)
 
     # 2) Optional I2V frame-0 encoding via 48-ch Wan22VAE
     cond_frame0_lat_in: torch.Tensor | None = None

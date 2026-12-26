@@ -179,11 +179,17 @@ def _concise_excepthook(exc_type: type[BaseException], exc_val: BaseException, _
         _notify_ui_error(exc_type.__name__, entry.message)
 
 
-def configure_logging() -> None:
-    """Configure quiet application and library logging with no file handlers."""
-    configure_logging_env()
-    sys.dont_write_bytecode = True
+_THIRD_PARTY_USER_WARNING_MODULES: tuple[str, ...] = (
+    r"^diffusers(\.|$)",
+    r"^transformers(\.|$)",
+    r"^huggingface_hub(\.|$)",
+    r"^torch(\.|$)",
+    r"^accelerate(\.|$)",
+)
 
+
+def silence_third_party_loggers() -> None:
+    """Silence stdlib and third-party ML library loggers without altering Python warning filters."""
     root = logging.getLogger()
     for handler in list(root.handlers):
         root.removeHandler(handler)
@@ -207,8 +213,6 @@ def configure_logging() -> None:
             logger_obj.setLevel(logging.CRITICAL + 1)
             logger_obj.propagate = False
 
-    warnings.filterwarnings("ignore")
-
     for mod_name in ("diffusers.utils.logging", "transformers.utils.logging"):
         mod = sys.modules.get(mod_name)
         if mod is None:
@@ -226,6 +230,27 @@ def configure_logging() -> None:
                 set_verb(logging.CRITICAL + 1)
             except Exception:
                 pass
+
+
+def _configure_warning_filters() -> None:
+    """Install targeted third-party UserWarning filters unless PYTHONWARNINGS or -W is active."""
+    if os.environ.get("PYTHONWARNINGS", "").strip() or sys.warnoptions:
+        return
+    for module_pattern in _THIRD_PARTY_USER_WARNING_MODULES:
+        warnings.filterwarnings(
+            "ignore",
+            category=UserWarning,
+            module=module_pattern,
+        )
+
+
+def configure_logging() -> None:
+    """Configure quiet application and library logging with no file handlers."""
+    configure_logging_env()
+    sys.dont_write_bytecode = True
+
+    silence_third_party_loggers()
+    _configure_warning_filters()
 
     sys.excepthook = _concise_excepthook
 

@@ -33,7 +33,12 @@ from model_hub import (
     execute_download,
     normalize_download_target,
 )
+from native_runtime.backend import register_model_root
 from tabs.common import MAGIC_MIRROR_STYLE
+
+# Keep strong Python references to detached QThreads until Qt's finished signal fires
+# so Python GC never destroys a QThread wrapper while its OS thread is still exiting.
+_DETACHED_DOWNLOAD_THREADS: set[QThread] = set()
 
 
 class _ModelDownloadThread(QThread):
@@ -372,12 +377,17 @@ class ModelHubDialog(QDialog):
         dest_row.setSpacing(8)
         lbl_sub = QLabel("Destination Subfolder")
         lbl_sub.setObjectName("MutedText")
+        self._url_subdir_specs: tuple[tuple[str, str], ...] = (
+            ("", "(Diffusers repos & general models)"),
+            ("checkpoints", "(SD 1.5 / SDXL checkpoints)"),
+            ("diffusion_models", "(Cosmos / Wan / Flux DiTs)"),
+            ("text_encoders", "(Qwen / UMT5 / CLIP)"),
+            ("vae", "(VAE files)"),
+        )
         self.combo_url_subdir = QComboBox()
-        self.combo_url_subdir.addItem("~/models  (Diffusers repos & general models)", "")
-        self.combo_url_subdir.addItem("~/models/checkpoints  (SD 1.5 / SDXL checkpoints)", "checkpoints")
-        self.combo_url_subdir.addItem("~/models/diffusion_models  (Cosmos / Wan / Flux DiTs)", "diffusion_models")
-        self.combo_url_subdir.addItem("~/models/text_encoders  (Qwen / UMT5 / CLIP)", "text_encoders")
-        self.combo_url_subdir.addItem("~/models/vae  (VAE files)", "vae")
+        for subdir, _desc in self._url_subdir_specs:
+            self.combo_url_subdir.addItem("", subdir)
+        self._refresh_url_subdir_labels()
         dest_row.addWidget(lbl_sub)
         dest_row.addWidget(self.combo_url_subdir, 1)
 
@@ -404,10 +414,31 @@ class ModelHubDialog(QDialog):
         lay.addStretch(1)
         return page
 
+    def _display_dest_root(self) -> str:
+        try:
+            rel = self._dest_root.resolve(strict=False).relative_to(Path.home().resolve(strict=False))
+            return f"~/{rel.as_posix()}" if str(rel) != "." else "~"
+        except ValueError:
+            return str(self._dest_root)
+
+    def _refresh_url_subdir_labels(self) -> None:
+        if not hasattr(self, "combo_url_subdir"):
+            return
+        base_lbl = self._display_dest_root().rstrip("/\\")
+        for idx, (subdir, desc) in enumerate(self._url_subdir_specs):
+            path_lbl = f"{base_lbl}/{subdir}" if subdir else base_lbl
+            self.combo_url_subdir.setItemText(idx, f"{path_lbl}  {desc}")
+
+    def _is_downloading(self) -> bool:
+        return self._dl_thread is not None and self._dl_thread.isRunning()
+
     def _update_url_preview(self) -> None:
         raw = self.edit_url_input.text().strip()
+        busy = self._is_downloading()
         if not raw:
             self.lbl_url_preview.setText("Paste a URL or repo ID above to preview the resolved download target.")
+            if hasattr(self, "btn_url_download"):
+                self.btn_url_download.setEnabled(not busy)
             return
         try:
             target = normalize_download_target(raw, self.edit_url_filename.text())
@@ -415,8 +446,12 @@ class ModelHubDialog(QDialog):
             self.lbl_url_preview.setText(
                 f"✓ {target.host} · {kind_lbl} → saves as '{target.suggested_name}'"
             )
+            if hasattr(self, "btn_url_download"):
+                self.btn_url_download.setEnabled(not busy)
         except ValueError as exc:
             self.lbl_url_preview.setText(f"⚠ {exc}")
+            if hasattr(self, "btn_url_download"):
+                self.btn_url_download.setEnabled(False)
 
     # ------------------------------------------------------------------
     # Tab 3: Free Model Hosting Sites Directory (External Links)
@@ -501,6 +536,8 @@ class ModelHubDialog(QDialog):
         self.progress_bar.setVisible(active)
         if active:
             self.progress_bar.setRange(0, 0)  # indeterminate until bytes arrive
+        elif hasattr(self, "edit_url_input"):
+            self._update_url_preview()
 
     def _start_curated_download(self, entry: dict[str, Any]) -> None:
         if self._dl_thread is not None and self._dl_thread.isRunning():
@@ -542,6 +579,7 @@ class ModelHubDialog(QDialog):
         *,
         allow_patterns: list[str] | None = None,
     ) -> None:
+        register_model_root(self._dest_root)
         self._set_downloading(True)
         self.lbl_dl_status.setText(f"Starting download from {target.host} (no sign-up)…")
         th = _ModelDownloadThread(target, dest_dir, allow_patterns=allow_patterns, parent=self)
@@ -584,7 +622,9 @@ class ModelHubDialog(QDialog):
         chosen = QFileDialog.getExistingDirectory(self, "Choose Models Folder", str(self._dest_root))
         if chosen:
             self._dest_root = Path(chosen)
+            register_model_root(self._dest_root)
             self.edit_dest_dir.setText(str(self._dest_root))
+            self._refresh_url_subdir_labels()
             self.lbl_dl_status.setText(f"Models folder: {self._dest_root}")
 
     def _on_open_models_folder(self) -> None:
@@ -608,8 +648,36 @@ class ModelHubDialog(QDialog):
             QApplication.clipboard().setText(url)
             self.lbl_dl_status.setText(f"Copied link: {url}")
 
+    def _teardown_download_thread(self, wait_ms: int = 500) -> None:
+        th = self._dl_thread
+        if th is None:
+            return
+        self._dl_thread = None
+        for sig, slot in (
+            (th.progress, self._on_dl_progress),
+            (th.finished_ok, self._on_dl_finished),
+            (th.failed, self._on_dl_failed),
+            (th.cancelled, self._on_dl_cancelled),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        if th.isRunning():
+            th.cancel()
+            if not th.wait(wait_ms):
+                th.setParent(None)
+                _DETACHED_DOWNLOAD_THREADS.add(th)
+                th.finished.connect(th.deleteLater)
+                th.finished.connect(lambda t=th: _DETACHED_DOWNLOAD_THREADS.discard(t))
+                if not th.isRunning():
+                    _DETACHED_DOWNLOAD_THREADS.discard(th)
+                    th.deleteLater()
+
+    def done(self, result: int) -> None:
+        self._teardown_download_thread()
+        super().done(result)
+
     def closeEvent(self, event: Any) -> None:
-        if self._dl_thread is not None and self._dl_thread.isRunning():
-            self._dl_thread.cancel()
-            self._dl_thread.wait(2000)
+        self._teardown_download_thread()
         super().closeEvent(event)

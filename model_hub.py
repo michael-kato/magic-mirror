@@ -366,6 +366,10 @@ def normalize_download_target(raw_input: str, filename: str = "") -> DownloadTar
                 suggested_name=sanitize_filename(repo, fallback="hf_model"),
                 host="Hugging Face",
             )
+        raise ValueError(
+            "Enter a Hugging Face model repo URL (e.g. https://huggingface.co/owner/repo) "
+            "or a direct /blob/ or /resolve/ file link."
+        )
 
     # ModelScope URLs
     if "modelscope." in host_l:
@@ -387,8 +391,13 @@ def normalize_download_target(raw_input: str, filename: str = "") -> DownloadTar
                 suggested_name=sanitize_filename(fname),
                 host="ModelScope",
             )
+        raise ValueError(
+            "ModelScope repository URLs require a file path in the Optional File Path field "
+            "(e.g. model.safetensors) or a direct /resolve/ file URL."
+        )
 
     # Generic direct HTTP(S) file download (Civitai, OpenModelDB, GitHub Releases, etc.)
+    _validate_generic_file_url(parsed, host_l, parts, fname)
     inferred = fname or (parts[-1] if parts else "downloaded_model.safetensors")
     if "." not in inferred:
         inferred = f"{inferred}.safetensors"
@@ -398,6 +407,47 @@ def normalize_download_target(raw_input: str, filename: str = "") -> DownloadTar
         suggested_name=sanitize_filename(inferred),
         host=host_label,
     )
+
+
+_WEBPAGE_EXTS: tuple[str, ...] = (".html", ".htm", ".xhtml", ".php", ".asp", ".aspx", ".jsp")
+
+
+def _validate_generic_file_url(parsed: Any, host_l: str, parts: list[str], fname: str) -> None:
+    """Reject generic URLs whose path clearly points to an HTML web page rather than a model file."""
+    if not parts:
+        raise ValueError(
+            "This URL points to a website home page, not a model file. "
+            "Paste a direct file download URL or a Hugging Face repo ID."
+        )
+    last_l = parts[-1].lower()
+    if any(last_l.endswith(ext) for ext in _WEBPAGE_EXTS):
+        raise ValueError(
+            "This URL points to an HTML web page rather than a direct model file. "
+            "Paste a direct download link (.safetensors, .ckpt, .gguf, etc.)."
+        )
+    if parsed.path.endswith("/") and not fname:
+        raise ValueError(
+            "This URL points to a web page or folder rather than a direct model file. "
+            "Paste a direct download link (.safetensors, .ckpt, .gguf, etc.)."
+        )
+    if "civitai.com" in host_l and parts[0].lower() == "models":
+        raise ValueError(
+            "This is a Civitai model web page, not a direct download link. "
+            "Copy the direct download URL (e.g. https://civitai.com/api/download/models/...)."
+        )
+    if "tensor.art" in host_l and parts[0].lower() == "models":
+        raise ValueError(
+            "This is a Tensor.Art model web page, not a direct download link. "
+            "Paste a direct model file download URL."
+        )
+    if host_l in ("github.com", "www.github.com"):
+        is_direct_release = len(parts) >= 6 and parts[2] == "releases" and parts[3] == "download"
+        is_raw_file = len(parts) >= 5 and parts[2] == "raw"
+        if not (is_direct_release or is_raw_file):
+            raise ValueError(
+                "This GitHub URL points to a web page rather than a direct file download. "
+                "Use a /releases/download/... or /raw/... file link."
+            )
 
 
 def _filename_from_content_disposition(header_val: str | None) -> str | None:
