@@ -396,9 +396,7 @@ class MirrorWorker(QObject):
     @Slot(str)
     def load_lora(self, path: str) -> None:
         try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is None:
-                raise RuntimeError("Load a model first.")
+            pipe = self._require_local_pipe("Negative Sculpt")
             info = self.engine.sculptor.load_lora(path, pipe)
             self.lora_loaded.emit(info)
         except Exception as exc:
