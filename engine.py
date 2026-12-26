@@ -287,10 +287,10 @@ class DiffusionEngine:
         self._cancel_event.clear()
         pipe = getattr(self, "pipe", None)
         if pipe is None:
-            raise RuntimeError("Load a native Cosmos Image or Built-in NanoFlow CPU model first.")
+            raise RuntimeError("Load a local model or Built-in CPU model first.")
         if getattr(pipe, "is_hosted", False):
             raise RuntimeError(
-                "Comic & Sheet requires a local native Cosmos Image model and cannot run on a remote hosted model. "
+                "Comic & Sheet requires a local model or Built-in CPU model and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
             )
         if getattr(pipe, "is_builtin", False):
@@ -299,10 +299,10 @@ class DiffusionEngine:
             panel_prompts = tuple(kw["panel_prompts"])
             seeds = tuple(kw["seeds"])
             run_id = str(kw.get("run_id", "comic"))
-            w = max(64, min(256, (int(kw.get("width", 128)) // 8) * 8))
-            h = max(64, min(256, (int(kw.get("height", 128)) // 8) * 8))
-            steps = max(1, int(kw.get("steps", 6)))
-            cfg = float(kw.get("cfg", 3.5))
+            w = max(64, min(1024, (int(kw.get("width", 512)) // 8) * 8))
+            h = max(64, min(1024, (int(kw.get("height", 512)) // 8) * 8))
+            steps = max(1, int(kw.get("steps", 8)))
+            cfg = float(kw.get("cfg", 4.0))
             neg = str(kw.get("negative_prompt", "") or "")
             n_panels = len(panel_prompts)
             total_steps = steps * max(1, n_panels)
@@ -316,7 +316,7 @@ class DiffusionEngine:
                     if emit is not None:
                         emit({
                             "type": StreamEventType.STATUS,
-                            "message": f"NanoFlow CPU: generating panel {p_idx + 1}/{n_panels} offline…",
+                            "message": f"CPU: generating panel {p_idx + 1}/{n_panels} offline…",
                         })
                     step_t0 = time.perf_counter()
 
@@ -375,6 +375,66 @@ class DiffusionEngine:
                         "step_ms": 0,
                         "pil_images": panel_pils,
                     })
+                return panel_pils
+            finally:
+                self.generating = False
+
+        if not isinstance(pipe, NativeLocalPipelineFacade):
+            # Support non-Anima diffusers pipelines (SDXL, SD 1.5, Flux, etc.) cleanly panel-by-panel
+            from native_runtime.sampler import CancelledError
+
+            panel_prompts = tuple(kw["panel_prompts"])
+            char_prompt = str(kw.get("character_prompt", "") or "").strip()
+            seeds = tuple(kw["seeds"])
+            run_id = str(kw.get("run_id", "comic"))
+            w = max(256, min(1024, (int(kw.get("width", 512)) // 8) * 8))
+            h = max(256, min(1024, (int(kw.get("height", 512)) // 8) * 8))
+            steps = max(1, int(kw.get("steps", 16)))
+            cfg = float(kw.get("cfg", 5.5))
+            neg = str(kw.get("negative_prompt", "") or "")
+            n_panels = len(panel_prompts)
+            placeholder = Image.new("RGB", (w, h), (14, 18, 30))
+            panel_pils = [placeholder.copy() for _ in range(n_panels)]
+            self.generating = True
+            try:
+                for p_idx, p_prompt in enumerate(panel_prompts):
+                    if self._cancel_event.is_set():
+                        raise CancelledError("Comic panel run cancelled")
+                    full_prompt = f"{char_prompt}, {p_prompt}" if char_prompt else p_prompt
+                    if emit is not None:
+                        emit({
+                            "type": StreamEventType.STATUS,
+                            "message": f"Generating comic panel {p_idx + 1}/{n_panels}…",
+                        })
+                    gen = torch.Generator(device="cpu").manual_seed(
+                        int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101)
+                    )
+                    call_kw: dict[str, Any] = {
+                        "prompt": full_prompt,
+                        "width": w,
+                        "height": h,
+                        "num_inference_steps": steps,
+                        "guidance_scale": cfg,
+                        "generator": gen,
+                    }
+                    if neg:
+                        call_kw["negative_prompt"] = neg
+                    with torch.inference_mode():
+                        out = pipe(**call_kw)
+                    imgs = getattr(out, "images", None) or []
+                    if imgs:
+                        panel_pils[p_idx] = imgs[0].convert("RGB")
+                    if emit is not None:
+                        emit({
+                            "type": StreamEventType.STEP,
+                            "run_id": run_id,
+                            "step": p_idx + 1,
+                            "total_steps": n_panels,
+                            "stage": "preview" if p_idx + 1 < n_panels else "final",
+                            "decoder": PreviewDecoder.VAE,
+                            "step_ms": 0,
+                            "pil_images": list(panel_pils),
+                        })
                 return panel_pils
             finally:
                 self.generating = False
@@ -449,6 +509,28 @@ class DiffusionEngine:
     def set_device(self, device: str | None) -> dict[str, Any]:
         """Switch compute device cleanly while idle, unloading any active local model first."""
         return _set_engine_device(self, device, detect_device=_detect_device)
+
+    def compress_loaded_for_cpu(
+        self,
+        sparsity: float = 0.0,
+        quantize_int8: bool = True,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Override the currently loaded image model in RAM with a Sparse CPU INT8 build."""
+        from engine_core.sparse_cpu import compress_loaded_model_for_cpu
+
+        if self.loading or self.generating:
+            raise RuntimeError("Cannot compress model while a load or generation is active.")
+        with self._lock:
+            report = compress_loaded_model_for_cpu(
+                self,
+                sparsity=sparsity,
+                quantize_int8=quantize_int8,
+                emit=emit,
+            )
+            st = self.get_status(query_cuda=False)
+            st["compression_report"] = report
+            return st
 
     def load_model(
         self,

@@ -155,7 +155,7 @@ class ModelHubDialog(QDialog):
         self.btn_try_builtin = QPushButton("⚡ Use Built-in CPU (Offline)")
         self.btn_try_builtin.setObjectName("PrimaryBtn")
         self.btn_try_builtin.setToolTip(
-            "Start generating immediately on CPU with Built-in NanoFlow (64–128px, 100% offline, zero downloads)"
+            "Start generating immediately on CPU (64–1024px, 100% offline, zero downloads)"
         )
         self.btn_try_builtin.clicked.connect(self._on_use_builtin_clicked)
 

@@ -435,6 +435,7 @@ def _load_local_checkpoint_into_engine(
     offload_mode: str,
     text_encoder_path: str | None,
     vae_path: str | None,
+    allow_online: bool,
     deps: LoaderDeps,
 ) -> dict[str, Any]:
     if deps.is_native_supported(model_id):
@@ -447,7 +448,66 @@ def _load_local_checkpoint_into_engine(
         )
         offload_tag = "cpu" if engine.device == "cpu" else "native_auto"
     else:
-        # Optional fallback for non-native quantized checkpoints (e.g. Krea2 convrot_w4a4, Wan FP8, SDXL)
+        from engine_core.single_file_loader import (
+            detect_single_file_arch,
+            load_single_file_diffusers_pipeline,
+        )
+
+        sf_arch = detect_single_file_arch(model_path)
+        if sf_arch is not None and deps.diffusion_pipeline_cls is not None:
+            if emit:
+                emit(
+                    {
+                        "type": "status",
+                        "message": f"Loading {sf_arch.upper()} checkpoint {model_path.name}…",
+                        "status": engine.get_status(),
+                    }
+                )
+            target_dtype = engine._choose_dtype(model_id)
+            engine.dtype = target_dtype
+            pipe = load_single_file_diffusers_pipeline(
+                model_path,
+                sf_arch,
+                target_dtype=target_dtype,
+                allow_online=allow_online,
+            )
+            if hasattr(pipe, "safety_checker"):
+                pipe.safety_checker = None
+            if hasattr(pipe, "config") and "requires_safety_checker" in pipe.config:
+                pipe.register_to_config(requires_safety_checker=False)
+            family, taesd_id, is_dit = engine._infer_family(pipe, model_id)
+            if sf_arch == "sdxl":
+                family = "sdxl"
+            pipe, chosen_offload = _place_diffusers_pipeline(engine, pipe, offload_mode)
+            _configure_diffusers_optimizations(engine, pipe, family, is_dit, target_dtype, deps)
+
+            engine.pipe = pipe
+            engine.model_id = model_id
+            engine.family = family
+            engine.offload_mode = offload_mode
+            engine.active_offload = chosen_offload
+            engine.text_encoder_path = text_encoder_path
+            engine.vae_path = vae_path
+            engine.capabilities = engine._inspect_capabilities(pipe, family, is_dit)
+
+            engine.sculptor.clear_hooks()
+            engine.sculptor.clear_lora_weights()
+            engine.sculptor.reset_head_scales()
+            engine.sculptor.attach(engine.pipe)
+            if getattr(pipe, "scheduler", None) is not None:
+                engine.default_scheduler_cls = pipe.scheduler.__class__
+                engine.default_scheduler_config = copy.deepcopy(dict(pipe.scheduler.config))
+            else:
+                engine.default_scheduler_cls = None
+                engine.default_scheduler_config = None
+
+            _load_optional_taesd(engine, taesd_id, target_dtype, emit, deps)
+            engine.loading = False
+            offload_note = f" [{chosen_offload}]" if chosen_offload != "gpu" else ""
+            engine.status_message = f"Ready — {model_path.name} ({engine.capabilities['arch']}{offload_note})"
+            return engine.get_status(query_cuda=(engine.device == "cuda"))
+
+        # Optional fallback for non-native quantized checkpoints (e.g. Krea2 convrot_w4a4, Wan FP8)
         from ext_backend import load_external_local_model
 
         facade, caps = load_external_local_model(
@@ -788,7 +848,7 @@ def load_model_into_engine(
                 return _load_hosted_into_engine(engine, model_id, emit, offload_mode, allow_online, deps)
 
             model_path = Path(model_id)
-            if model_path.is_file() and model_path.suffix.lower() in (".safetensors", ".ckpt"):
+            if model_path.is_file() and model_path.suffix.lower() in (".safetensors", ".ckpt", ".gguf"):
                 return _load_local_checkpoint_into_engine(
                     engine,
                     model_id,
@@ -797,6 +857,7 @@ def load_model_into_engine(
                     offload_mode,
                     text_encoder_path,
                     vae_path,
+                    allow_online,
                     deps,
                 )
 

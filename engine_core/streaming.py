@@ -437,43 +437,46 @@ def _run_builtin_generation(
     deps: StreamDeps,
 ) -> None:
     assert deps.run_builtin_stream is not None
+    is_video = bool(getattr(req, "is_video", False))
     grid, batch_size, steps, width, height, seeds = prepare_grid_and_seeds(
         engine,
         req,
-        default_size=int(engine.capabilities.get("default_size", 128)),
+        default_size=int(engine.capabilities.get("default_size", 512)),
         align=8,
         min_dim=64,
-        max_dim=256,
+        max_dim=1024,
     )
     base_prompt = req.prompt.strip()
+    has_image = req.input_image_pil is not None
     try:
-        if not base_prompt:
-            raise ValueError("Enter a prompt to generate with Built-in NanoFlow CPU.")
+        if not base_prompt and not has_image:
+            raise ValueError("Enter a prompt to generate on CPU.")
         prompts, labels = _build_prompt_variations(base_prompt, batch_size, req.variation_mode, seeds)
     except Exception as exc:
         abort_setup_error(engine, emit, req.run_id, exc)
         return
 
-    engine.status_message = f"{engine.pipe.short_name}: generating offline on CPU…"
+    engine.status_message = f"{engine.pipe.short_name}: generating {'video ' if is_video else ''}offline…"
     t_start = time.perf_counter()
     emit_run_start(
         engine,
         emit,
         req,
         StreamRunMetadata(
-            display_prompt=base_prompt,
+            display_prompt=base_prompt or "(image input)",
             grid=grid,
             batch_size=batch_size,
             total_steps=steps * batch_size,
             width=width,
             height=height,
-            is_video=False,
+            is_video=is_video,
             seeds=seeds,
             labels=labels,
+            num_frames=int(getattr(req, "num_frames", 16) or 16) if is_video else None,
         ),
     )
     try:
-        final_pils, total_actual = deps.run_builtin_stream(
+        final_media, total_actual = deps.run_builtin_stream(
             engine.pipe,
             engine.capabilities,
             req,
@@ -496,14 +499,14 @@ def _run_builtin_generation(
             emit,
             req,
             StreamRunResult(
-                is_video=False,
-                media=final_pils,
+                is_video=is_video,
+                media=final_media,
                 total_steps=total_actual,
                 elapsed_ms=elapsed_ms,
                 step_ms=step_ms,
                 seeds=seeds,
                 labels=labels,
-                stage="nanoflow",
+                stage="cpu",
                 token_maps=None,
                 decoder=PreviewDecoder.TINY_CPU,
             ),
@@ -513,7 +516,7 @@ def _run_builtin_generation(
     except Exception as exc:
         handle_stream_exception(engine, emit, req.run_id, exc, t_start)
     finally:
-        finish_stream_status(engine, emit, f"Ready — {engine.pipe.short_name} (Offline CPU)")
+        finish_stream_status(engine, emit, f"Ready — {engine.pipe.short_name} (Offline)")
 
 
 def _run_hosted_generation(
