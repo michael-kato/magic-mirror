@@ -8,10 +8,9 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 
 configure_gpu_env()
 
-from logging_utils import configure_logging, configure_logging_env, log_warning
+from logging_utils import configure_logging_env, log_warning
 
 configure_logging_env()
-configure_logging()
 
 import copy
 import gc
@@ -77,9 +76,6 @@ from native_runtime import (
     run_native_stream,
 )
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
-
-# Re-apply quiet logging after importing diffusers/transformers so their loggers & progress bars stay silent
-configure_logging()
 
 
 class _GenerationCancelled(Exception):

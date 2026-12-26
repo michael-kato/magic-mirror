@@ -25,7 +25,6 @@ from logging_utils import (
 )
 
 configure_logging_env()
-configure_logging()
 
 import dataclasses
 import json
