@@ -96,6 +96,19 @@ def _f_planes_to_tensor_data(planes: list[Image.Image]) -> array.array:
     return out
 
 
+def _tensor_to_f_strip(tensor: NanoTensor) -> Image.Image:
+    """Pack a (1, C, H, W) float32 NanoTensor into one (W, C * H) Pillow 'F'-mode strip."""
+    _, channels, lat_h, lat_w = tensor.shape
+    return Image.frombytes("F", (lat_w, channels * lat_h), tensor.data.tobytes())
+
+
+def _f_strip_to_tensor_data(strip: Image.Image) -> array.array:
+    """Unpack a (W, C * H) Pillow 'F'-mode strip into a contiguous float32 array('f')."""
+    out = array.array("f")
+    out.frombytes(strip.tobytes())
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Exact Moore-Penrose Pseudo-Inverse for Wan 2.1 / Cosmos 16-ch Latent Space
 # ---------------------------------------------------------------------------

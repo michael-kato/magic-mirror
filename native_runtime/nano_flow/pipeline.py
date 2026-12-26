@@ -28,8 +28,8 @@ from .prompt import NanoPromptConditioning, NanoPromptEncoder
 from .tensor import (
     NanoTensor,
     _eval_image_math,
-    _f_planes_to_tensor_data,
-    _tensor_to_f_planes,
+    _f_strip_to_tensor_data,
+    _tensor_to_f_strip,
 )
 
 
@@ -320,33 +320,35 @@ class NanoFlowPipeline:
             prior_neg = _synth_prior(cond_neg, lat_h, lat_w, seed=seed + 1337)
         encode_ms = (time.perf_counter() - t_enc_start) * 1000.0
 
-        # 2) Flow-matching denoising loop (fused CFG + Heun on Pillow 'F' planes)
+        # 2) Flow-matching denoising loop (fused CFG + Heun on stacked Pillow 'F' strip)
         t_samp_start = time.perf_counter()
         schedule = "karras" if sampler_key == "dpmpp_2m" else "simple"
         sigmas = build_flow_sigmas_pure(num_steps, shift=shift, schedule=schedule)
         x_lat = NanoTensor.randn((1, 16, lat_h, lat_w), seed=seed)
 
-        x_planes = _tensor_to_f_planes(x_lat)
-        prior_pos_planes = _tensor_to_f_planes(prior_pos)
-        prior_neg_planes = (
-            _tensor_to_f_planes(prior_neg) if (use_cfg and prior_neg is not None) else None
+        channels = x_lat.shape[1]
+        strip_h = channels * lat_h
+        x_strip = _tensor_to_f_strip(x_lat)
+        prior_pos_strip = _tensor_to_f_strip(prior_pos)
+        prior_neg_strip = (
+            _tensor_to_f_strip(prior_neg) if (use_cfg and prior_neg is not None) else None
         )
         cond_neg_arg = cond_neg if (use_cfg and cond_neg is not None) else None
-        channels = len(x_planes)
-        padded_scratch = Image.new("F", (lat_w + 2, lat_h + 2))
+        padded_scratch = (
+            Image.new("F", (lat_w + 2, strip_h)),
+            Image.new("F", (lat_w, strip_h)),
+            Image.new("F", (lat_w, strip_h)),
+        )
 
         # Anchor initial latent at sigma[0] noise level
         sigma0 = sigmas[0]
         if sigma0 < 0.999:
-            x_planes = [
-                _eval_image_math(
-                    lambda a: a["x"] * a["s"],
-                    "x * s",
-                    x=plane,
-                    s=sigma0,
-                )
-                for plane in x_planes
-            ]
+            x_strip = _eval_image_math(
+                lambda a: a["x"] * a["s"],
+                "x * s",
+                x=x_strip,
+                s=sigma0,
+            )
 
         for step_idx in range(num_steps):
             if cancel_event is not None and cancel_event.is_set():
@@ -356,14 +358,15 @@ class NanoFlowPipeline:
             dt = sig_next - sig
 
             v_cfg = self.model.predict_velocity_planes(
-                x_planes,
+                x_strip,
                 sig,
-                prior_pos_planes,
+                prior_pos_strip,
                 cond_pos,
-                prior_neg_planes=prior_neg_planes,
+                prior_neg_planes=prior_neg_strip,
                 cond_neg=cond_neg_arg,
                 eff_cfg=eff_cfg,
                 padded_scratch=padded_scratch,
+                channels=channels,
             )
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("NanoFlow generation cancelled.")
@@ -372,61 +375,53 @@ class NanoFlowPipeline:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("NanoFlow generation cancelled.")
                 # 2nd-order Heun predictor-corrector step
-                x_pred = [
-                    _eval_image_math(
-                        lambda a: a["x"] + a["dt"] * a["v"],
-                        "x + dt * v",
-                        x=x_planes[ch],
-                        v=v_cfg[ch],
-                        dt=dt,
-                    )
-                    for ch in range(channels)
-                ]
+                x_pred = _eval_image_math(
+                    lambda a: a["x"] + a["dt"] * a["v"],
+                    "x + dt * v",
+                    x=x_strip,
+                    v=v_cfg,
+                    dt=dt,
+                )
                 v_next = self.model.predict_velocity_planes(
                     x_pred,
                     sig_next,
-                    prior_pos_planes,
+                    prior_pos_strip,
                     cond_pos,
-                    prior_neg_planes=prior_neg_planes,
+                    prior_neg_planes=prior_neg_strip,
                     cond_neg=cond_neg_arg,
                     eff_cfg=eff_cfg,
                     padded_scratch=padded_scratch,
+                    channels=channels,
                 )
                 half_dt = 0.5 * dt
-                x_planes = [
-                    _eval_image_math(
-                        lambda a: a["x"] + a["hdt"] * (a["v1"] + a["v2"]),
-                        "x + hdt * (v1 + v2)",
-                        x=x_planes[ch],
-                        v1=v_cfg[ch],
-                        v2=v_next[ch],
-                        hdt=half_dt,
-                    )
-                    for ch in range(channels)
-                ]
+                x_strip = _eval_image_math(
+                    lambda a: a["x"] + a["hdt"] * (a["v1"] + a["v2"]),
+                    "x + hdt * (v1 + v2)",
+                    x=x_strip,
+                    v1=v_cfg,
+                    v2=v_next,
+                    hdt=half_dt,
+                )
             else:
-                x_planes = [
-                    _eval_image_math(
-                        lambda a: a["x"] + a["dt"] * a["v"],
-                        "x + dt * v",
-                        x=x_planes[ch],
-                        v=v_cfg[ch],
-                        dt=dt,
-                    )
-                    for ch in range(channels)
-                ]
+                x_strip = _eval_image_math(
+                    lambda a: a["x"] + a["dt"] * a["v"],
+                    "x + dt * v",
+                    x=x_strip,
+                    v=v_cfg,
+                    dt=dt,
+                )
 
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("NanoFlow generation cancelled.")
             if on_step is not None:
-                x_lat.data = _f_planes_to_tensor_data(x_planes)
+                x_lat.data = _f_strip_to_tensor_data(x_strip)
                 prev_pils, _ = self.decoder.decode_preview(x_lat, width=out_w, height=out_h)
                 on_step(step_idx + 1, num_steps, sig_next, x_lat, prev_pils[0] if prev_pils else None)
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("NanoFlow generation cancelled.")
 
         if on_step is None:
-            x_lat.data = _f_planes_to_tensor_data(x_planes)
+            x_lat.data = _f_strip_to_tensor_data(x_strip)
 
         sample_ms = (time.perf_counter() - t_samp_start) * 1000.0
 

@@ -619,3 +619,111 @@ def test_encode_ms_512_improves_over_baseline() -> None:
     assert res.image.size == (512, 512)
     assert res.timings_ms["encode_ms"] < 200.0
 
+
+def test_channel_strip_reduces_imagemath_dispatches_and_prevents_bleed(monkeypatch: object) -> None:
+    """8-step 512x512 CFG Heun must invoke _eval_image_math <= 45 times with zero cross-channel bleed."""
+    import array
+    import native_runtime.nano_flow as nf
+    import native_runtime.nano_flow.model as nf_model
+    import native_runtime.nano_flow.pipeline as nf_pipeline
+    import native_runtime.nano_flow.tensor as nf_tensor
+
+    pipe = nf.NanoFlowPipeline()
+    eval_calls = 0
+    orig_eval = nf_tensor._eval_image_math
+
+    def counted_eval(*args: object, **kwargs: object) -> object:
+        nonlocal eval_calls
+        eval_calls += 1
+        return orig_eval(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(nf_tensor, "_eval_image_math", counted_eval)  # type: ignore[attr-defined]
+    monkeypatch.setattr(nf_model, "_eval_image_math", counted_eval)  # type: ignore[attr-defined]
+    monkeypatch.setattr(nf_pipeline, "_eval_image_math", counted_eval)  # type: ignore[attr-defined]
+    monkeypatch.setattr(nf, "_eval_image_math", counted_eval)  # type: ignore[attr-defined]
+
+    res = pipe.generate(
+        "golden sunset over alpine mountains and calm lake",
+        negative_prompt="dark monochrome blur",
+        width=512,
+        height=512,
+        steps=8,
+        cfg=4.5,
+        seed=42,
+        sampler="heun",
+    )
+    assert res.image.size == (512, 512)
+    assert res.metrics["non_degenerate"] is True
+    assert eval_calls <= 45, f"Expected <= 45 _eval_image_math calls for 8-step 512x512 CFG Heun, got {eval_calls}"
+    assert eval_calls == 45, f"Expected exactly 45 _eval_image_math calls, got {eval_calls}"
+
+    # Zero cross-channel bleed: channel-constant tensor with large jumps across seams must have Laplacian == 0
+    lat_h, lat_w = 8, 8
+    const_vals = array.array("f")
+    for ch in range(16):
+        const_vals.extend([float((ch + 1) * 100.0)] * (lat_h * lat_w))
+    const_tensor = nf.NanoTensor((1, 16, lat_h, lat_w), const_vals)
+    const_strip = nf._tensor_to_f_strip(const_tensor)
+    assert const_strip.size == (lat_w, 16 * lat_h)
+    const_lap = pipe.model._spatial_laplacian_planes(const_strip, channels=16)
+    assert isinstance(const_lap, Image.Image)
+    const_lap_data = nf._f_strip_to_tensor_data(const_lap)
+    max_bleed = max(abs(v) for v in const_lap_data)
+    assert max_bleed == 0.0, f"Detected cross-channel bleed in strip Laplacian: max_abs={max_bleed}"
+
+    # Spatially varying + channel-varying parity vs legacy list-of-planes (including lat_h=1 edge case)
+    for test_h, test_w in ((6, 5), (1, 5)):
+        var_tensor = nf.NanoTensor.randn((1, 16, test_h, test_w), seed=31)
+        # Offset each channel distinctly to amplify any seam error
+        for ch in range(16):
+            off = ch * test_h * test_w
+            for idx in range(test_h * test_w):
+                var_tensor.data[off + idx] += float(ch * 10.0)
+        strip_lap = pipe.model._spatial_laplacian_planes(nf._tensor_to_f_strip(var_tensor), channels=16)
+        assert isinstance(strip_lap, Image.Image)
+        strip_vals = nf._f_strip_to_tensor_data(strip_lap)
+
+        plane_laps = pipe.model._spatial_laplacian_planes(nf._tensor_to_f_planes(var_tensor))
+        assert isinstance(plane_laps, list)
+        plane_vals = nf._f_planes_to_tensor_data(plane_laps)
+        max_err = max(abs(a - b) for a, b in zip(strip_vals, plane_vals, strict=True))
+        assert max_err <= 1e-6, f"Strip vs plane Laplacian mismatch for ({test_h}, {test_w}): {max_err}"
+
+    # Legacy list-of-planes predict_velocity_planes compatibility vs strip path
+    cond_pos = pipe.encoder.encode("golden sunset over alpine mountains", is_negative=False)
+    cond_neg = pipe.encoder.encode("dark monochrome", is_negative=True)
+    x_small = nf.NanoTensor.randn((1, 16, 8, 8), seed=9)
+    p_pos = nf._synthesize_prior_latent(cond_pos, 8, 8, seed=9)
+    p_neg = nf._synthesize_prior_latent(cond_neg, 8, 8, seed=1346)
+
+    vel_strip = pipe.model.predict_velocity_planes(
+        nf._tensor_to_f_strip(x_small),
+        0.65,
+        nf._tensor_to_f_strip(p_pos),
+        cond_pos,
+        prior_neg_planes=nf._tensor_to_f_strip(p_neg),
+        cond_neg=cond_neg,
+        eff_cfg=1.875,
+        channels=16,
+    )
+    assert isinstance(vel_strip, Image.Image)
+    vel_planes = pipe.model.predict_velocity_planes(
+        nf._tensor_to_f_planes(x_small),
+        0.65,
+        nf._tensor_to_f_planes(p_pos),
+        cond_pos,
+        prior_neg_planes=nf._tensor_to_f_planes(p_neg),
+        cond_neg=cond_neg,
+        eff_cfg=1.875,
+    )
+    assert isinstance(vel_planes, list)
+    max_vel_diff = max(
+        abs(a - b)
+        for a, b in zip(
+            nf._f_strip_to_tensor_data(vel_strip),
+            nf._f_planes_to_tensor_data(vel_planes),
+            strict=True,
+        )
+    )
+    assert max_vel_diff <= 1e-5, f"Strip vs plane velocity mismatch: {max_vel_diff}"
+

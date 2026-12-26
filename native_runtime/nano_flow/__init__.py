@@ -49,7 +49,9 @@ from .tensor import (
     NanoTensor,
     _eval_image_math as _eval_image_math,
     _f_planes_to_tensor_data as _f_planes_to_tensor_data,
+    _f_strip_to_tensor_data as _f_strip_to_tensor_data,
     _tensor_to_f_planes as _tensor_to_f_planes,
+    _tensor_to_f_strip as _tensor_to_f_strip,
     encode_rgb_field_to_wan21_latent,
 )
 
