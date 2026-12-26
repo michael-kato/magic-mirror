@@ -42,8 +42,27 @@ class FP8Linear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.weight.to(device=x.device, dtype=x.dtype)
-        if self.scale_weight is not None:
-            w = w * self.scale_weight.to(device=x.device, dtype=x.dtype)
+        if self.scale_weight is None:
+            return F.linear(x, w)
+
+        scale = self.scale_weight.to(device=x.device, dtype=x.dtype)
+        # For high-dynamic-range dtypes (bf16/fp32/fp64), applying scalar or per-output-channel
+        # scale_weight to the small linear output avoids a second full weight allocation and pass.
+        # For fp16, scale the weight first to prevent overflow from unscaled FP8 weights (up to 448).
+        if x.dtype in (torch.bfloat16, torch.float32, torch.float64):
+            if scale.numel() == 1:
+                return F.linear(x, w) * scale.reshape(())
+            if scale.ndim == 2 and scale.shape == (self.out_features, 1):
+                return F.linear(x, w) * scale.squeeze(1)
+
+        if (
+            w is self.weight
+            or w.data_ptr() == self.weight.data_ptr()
+            or w.shape != torch.broadcast_shapes(w.shape, scale.shape)
+        ):
+            w = w * scale
+        else:
+            w.mul_(scale)
         return F.linear(x, w)
 
 
@@ -116,19 +135,31 @@ class UMT5Attention(nn.Module):
         large = torch.clamp(large, max=half - 1)
         return buckets + torch.where(is_small, rp, large)
 
-    def compute_bias(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        pos = torch.arange(seq_len, dtype=torch.long, device=device)
-        rel = pos[None, :] - pos[:, None]
-        buckets = self._relative_position_bucket(rel)
-        vals = self.relative_attention_bias(buckets).to(dtype=dtype)  # (S, S, H)
+    def compute_bias(
+        self,
+        seq_len: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        position_buckets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if position_buckets is None:
+            pos = torch.arange(seq_len, dtype=torch.long, device=device)
+            rel = pos[None, :] - pos[:, None]
+            position_buckets = self._relative_position_bucket(rel)
+        vals = self.relative_attention_bias(position_buckets).to(dtype=dtype)  # (S, S, H)
         return vals.permute(2, 0, 1).unsqueeze(0).contiguous()  # (1, H, S, S)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        position_buckets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         b, s, _ = x.shape
         q = self.q(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
-        attn_bias = self.compute_bias(s, x.device, x.dtype)
+        attn_bias = self.compute_bias(s, x.device, x.dtype, position_buckets=position_buckets)
         if mask is not None:
             attn_bias = attn_bias + mask
         # UMT5 does NOT divide QK by sqrt(head_dim); compensate for SDPA's 1/sqrt(head_dim)
@@ -144,8 +175,13 @@ class UMT5LayerSelfAttention(nn.Module):
         self.SelfAttention = UMT5Attention(d_model, inner_dim, num_heads)
         self.layer_norm = T5LayerNorm(d_model)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        return x + self.SelfAttention(self.layer_norm(x), mask=mask)
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        position_buckets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return x + self.SelfAttention(self.layer_norm(x), mask=mask, position_buckets=position_buckets)
 
 
 class UMT5Block(nn.Module):
@@ -158,8 +194,13 @@ class UMT5Block(nn.Module):
             ]
         )
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        x = self.layer[0](x, mask=mask)
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        position_buckets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = self.layer[0](x, mask=mask, position_buckets=position_buckets)
         x = self.layer[1](x)
         return x
 
@@ -177,8 +218,13 @@ class UMT5Stack(nn.Module):
             mask = torch.zeros((b, 1, 1, s), device=x.device, dtype=x.dtype)
             mask_val = torch.finfo(x.dtype).min if x.dtype.is_floating_point else -1e9
             mask.masked_fill_(~attention_mask.to(device=x.device, dtype=torch.bool).view(b, 1, 1, s), mask_val)
+        position_buckets: torch.Tensor | None = None
+        if len(self.block) > 0:
+            pos = torch.arange(x.shape[1], dtype=torch.long, device=x.device)
+            rel = pos[None, :] - pos[:, None]
+            position_buckets = UMT5Attention._relative_position_bucket(rel)
         for blk in self.block:
-            x = blk(x, mask=mask)
+            x = blk(x, mask=mask, position_buckets=position_buckets)
         return self.final_layer_norm(x)
 
 

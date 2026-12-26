@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QRunnable,
     QSize,
     Qt,
+    QThread,
     QThreadPool,
     QTimer,
     Signal,
@@ -59,12 +60,14 @@ BUTTON_ID_SELECTORS: tuple[str, ...] = (
     "#TealBtn",
     "#StopBtn",
     "#EraseBtn",
+    "#DangerBtn",
     "#GhostBtn",
     "#SegBtn",
     "#ChipBtn",
     "#PresetPill",
     "#GuardPillBtn",
     "#BoosterChip",
+    "#DemoPillActionBtn",
     "#ErrorRetryBtn",
     "#ErrorCopyBtn",
 )
@@ -87,6 +90,8 @@ THEME_TOKENS: dict[str, str] = {
     "surface_tab_selected": "#171e32",
     "surface_menu_hover": "#1d2742",
     "surface_list_selected": "#242e4f",
+    "surface_table_alt": "#0f1422",
+    "surface_table_header": "#13192b",
     "surface_disabled": "#141926",
     "surface_checkbox_disabled": "#121622",
     "surface_checkbox_checked_disabled": "#2b2847",
@@ -122,6 +127,7 @@ THEME_TOKENS: dict[str, str] = {
     "text_card_sub": "#93a0bd",
     "text_tab_idle": "#8f9dbd",
     "text_muted": "#8492b0",
+    "text_hint": "#7583a3",
     "text_disabled": "#8d99b5",
     # Accents & Focus
     "accent_purple": "#5d4ce6",
@@ -164,6 +170,12 @@ THEME_TOKENS: dict[str, str] = {
     "erase_fg": "#fff2f4",
     "erase_hover_bg": "#be3750",
     "erase_hover_border": "#f07288",
+    # #DangerBtn (WCAG AA >= 4.5:1)
+    "danger_bg": "#a62639",
+    "danger_border": "#e05368",
+    "danger_fg": "#ffffff",
+    "danger_hover_bg": "#be2e45",
+    "danger_hover_border": "#f27488",
     # #GhostBtn
     "ghost_bg": "#121727",
     "ghost_border": "#242e48",
@@ -198,6 +210,25 @@ THEME_TOKENS: dict[str, str] = {
     "guard_hover_bg": "#1a263e",
     "guard_hover_border": "#46e0cd",
     "guard_hover_fg": "#e9fffb",
+    # Severity variants (warn & critical for #GuardPillBtn and #GhostBtn, WCAG AA >= 4.5:1)
+    "severity_warn_bg": "#2f2414",
+    "severity_warn_border": "#e6a84c",
+    "severity_warn_fg": "#ffe2a8",
+    "severity_warn_hover_bg": "#3d2f1a",
+    "severity_warn_hover_border": "#f2be6b",
+    "severity_warn_hover_fg": "#fff2d1",
+    "severity_critical_bg": "#381620",
+    "severity_critical_border": "#ef5369",
+    "severity_critical_fg": "#ffd0d7",
+    "severity_critical_hover_bg": "#4a1d2a",
+    "severity_critical_hover_border": "#f77487",
+    "severity_critical_hover_fg": "#ffe8ec",
+    # Demo & #DemoPillActionBtn (WCAG AA >= 4.5:1)
+    "demo_fg": "#ffb95f",
+    "demo_action_bg": "#14b8a6",
+    "demo_action_fg": "#042420",
+    "demo_action_hover_border": "#71f8e4",
+    "demo_action_hover_fg": "#031e1a",
     # #BoosterChip
     "booster_bg": "#141a2b",
     "booster_border": "#25304d",
@@ -242,10 +273,24 @@ THEME_TOKENS: dict[str, str] = {
     "splitter_handle": "#192033",
 }
 
+THEME_ALPHA_TOKENS: dict[str, str] = {
+    "overlay_inspector_bg": "rgba(14, 18, 30, 235)",
+    "overlay_demo_bg": "rgba(255, 185, 95, 32)",
+    "overlay_demo_border": "rgba(255, 185, 95, 96)",
+    "overlay_demo_pill_bg": "rgba(16, 20, 32, 232)",
+    "overlay_demo_pill_border": "rgba(70, 224, 205, 115)",
+    "overlay_empty_badge_bg": "rgba(70, 224, 205, 24)",
+    "overlay_empty_badge_border": "rgba(70, 224, 205, 90)",
+    "overlay_toast_bg": "rgba(20, 26, 44, 240)",
+}
 
-def build_magic_mirror_style(tokens: dict[str, str] | None = None) -> str:
-    """Build the dark-studio Qt Style Sheet from centralized color tokens."""
-    t = {**THEME_TOKENS, **(tokens or {})}
+
+def build_magic_mirror_style(
+    tokens: dict[str, str] | None = None,
+    alpha_tokens: dict[str, str] | None = None,
+) -> str:
+    """Build the dark-studio Qt Style Sheet from centralized color and alpha tokens."""
+    t = {**THEME_ALPHA_TOKENS, **THEME_TOKENS, **(alpha_tokens or {}), **(tokens or {})}
     disabled_btn_selectors = ",\n".join(
         [
             "QPushButton:disabled",
@@ -581,6 +626,49 @@ def get_shared_ui_task_runner() -> UiTaskRunner:
     return _SHARED_UI_TASK_RUNNER
 
 
+def _is_qt_object_valid(obj: object) -> bool:
+    try:
+        return bool(isValid(obj))
+    except TypeError:
+        return True
+
+
+def shutdown_qthread(
+    thread: QThread | None,
+    timeout_ms: int,
+    cancel_fn: Callable[[], None] | None = None,
+) -> bool:
+    """Gracefully stop a QThread, detaching it on timeout to avoid Qt destruction aborts.
+
+    Returns ``True`` if the thread is already stopped or exited cleanly within ``timeout_ms``,
+    and ``False`` if it timed out and was detached with ``setParent(None)`` and ``deleteLater``.
+    """
+    if cancel_fn is not None:
+        try:
+            cancel_fn()
+        except Exception as exc:
+            record_diagnostic("thread_shutdown", type(exc).__name__, str(exc), level="warning")
+
+    if thread is None or not _is_qt_object_valid(thread):
+        return True
+    if not thread.isRunning():
+        return True
+
+    thread.quit()
+    if thread.wait(max(0, int(timeout_ms))):
+        return True
+
+    record_diagnostic(
+        "thread_shutdown",
+        "ThreadShutdownTimeout",
+        f"Detaching {type(thread).__name__} after {timeout_ms}ms timeout",
+        level="warning",
+    )
+    thread.setParent(None)
+    thread.finished.connect(thread.deleteLater)
+    return False
+
+
 def safe_open_image(
     path: str | Path,
     *,
@@ -617,6 +705,245 @@ def safe_save_image(
     except Exception as exc:
         record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
         return map_exception_to_recovery(exc, operation="save_image", context={"path": str(path)})
+
+
+@dataclass
+class BatchSaveResult:
+    """Summary returned by ``submit_save_images_batch`` after saving a snapshot of tiles."""
+
+    saved_count: int
+    failed_count: int
+    total_count: int
+    first_error: RecoveryInfo | None = None
+
+
+def submit_open_image(
+    path: str | Path,
+    *,
+    owner: QObject | None = None,
+    key: str | None = None,
+    convert_rgb: bool = True,
+    open_fn: Callable[..., tuple[Image.Image | None, RecoveryInfo | None]] | None = None,
+    on_success: Callable[[Image.Image], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Decode an image file on the shared UI thread pool and deliver callbacks on the GUI thread."""
+    target_path = Path(path)
+    loader = open_fn or safe_open_image
+    task_runner = runner or get_shared_ui_task_runner()
+
+    def _work() -> tuple[Image.Image | None, RecoveryInfo | None]:
+        return loader(target_path, convert_rgb=convert_rgb)
+
+    def _on_done(result: tuple[Image.Image | None, RecoveryInfo | None]) -> None:
+        img, err = result
+        if err is not None or img is None:
+            if err is not None and on_error is not None:
+                on_error(err)
+            return
+        if on_success is not None:
+            on_success(img)
+
+    def _on_exc(exc: Exception) -> None:
+        record_diagnostic("file_open", type(exc).__name__, str(exc), level="error")
+        info = map_exception_to_recovery(exc, operation="open_image", context={"path": str(target_path)})
+        if on_error is not None:
+            on_error(info)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=_on_done,
+        on_error=_on_exc,
+        on_finally=on_finally,
+    )
+
+
+def submit_save_image(
+    img: Image.Image,
+    path: str | Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    owner: QObject | None = None,
+    key: str | None = None,
+    save_fn: Callable[..., RecoveryInfo | None] | None = None,
+    on_success: Callable[[Path], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Encode and write a PIL image on the shared UI thread pool and deliver callbacks on the GUI thread."""
+    dest = Path(path)
+    meta_snapshot = dict(metadata) if metadata is not None else None
+    saver = save_fn or safe_save_image
+    task_runner = runner or get_shared_ui_task_runner()
+
+    def _work() -> RecoveryInfo | None:
+        return saver(img, dest, metadata=meta_snapshot)
+
+    def _on_done(err: RecoveryInfo | None) -> None:
+        if err is not None:
+            if on_error is not None:
+                on_error(err)
+            return
+        if on_success is not None:
+            on_success(dest)
+
+    def _on_exc(exc: Exception) -> None:
+        record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+        info = map_exception_to_recovery(exc, operation="save_image", context={"path": str(dest)})
+        if on_error is not None:
+            on_error(info)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=_on_done,
+        on_error=_on_exc,
+        on_finally=on_finally,
+    )
+
+
+def submit_save_images_batch(
+    items: Sequence[tuple[Image.Image, str | Path, dict[str, Any] | None]],
+    *,
+    owner: QObject | None = None,
+    key: str | None = None,
+    save_fn: Callable[..., RecoveryInfo | None] | None = None,
+    on_complete: Callable[[BatchSaveResult], None] | None = None,
+    on_error: Callable[[Exception], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Save a pre-snapshotted sequence of ``(image, path, metadata)`` items on the shared UI thread pool."""
+    work_items = [
+        (im, Path(dest), dict(meta) if meta is not None else None)
+        for im, dest, meta in items
+    ]
+    saver = save_fn or safe_save_image
+    task_runner = runner or get_shared_ui_task_runner()
+
+    def _work() -> BatchSaveResult:
+        saved_count = 0
+        failed_count = 0
+        first_error: RecoveryInfo | None = None
+        for im, dest, meta in work_items:
+            try:
+                err = saver(im, dest, metadata=meta)
+            except Exception as exc:
+                record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+                err = map_exception_to_recovery(exc, operation="save_image", context={"path": str(dest)})
+            if err is not None:
+                failed_count += 1
+                if first_error is None:
+                    first_error = err
+            else:
+                saved_count += 1
+        return BatchSaveResult(
+            saved_count=saved_count,
+            failed_count=failed_count,
+            total_count=len(work_items),
+            first_error=first_error,
+        )
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=on_complete,
+        on_error=on_error,
+        on_finally=on_finally,
+    )
+
+
+def submit_save_text_report(
+    path: str | Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    owner: QObject | None = None,
+    key: str | None = None,
+    write_fn: Callable[[Path, str, str], Any] | None = None,
+    on_success: Callable[[Path], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Write a text or Markdown report to disk on the shared UI thread pool."""
+    dest = Path(path)
+    task_runner = runner or get_shared_ui_task_runner()
+
+    def _work() -> RecoveryInfo | None:
+        try:
+            if write_fn is not None:
+                write_fn(dest, text, encoding)
+            else:
+                dest.write_text(text, encoding=encoding)
+            return None
+        except Exception as exc:
+            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
+            return map_exception_to_recovery(exc, operation="save_report", context={"path": str(dest)})
+
+    def _on_done(err: RecoveryInfo | None) -> None:
+        if err is not None:
+            if on_error is not None:
+                on_error(err)
+            return
+        if on_success is not None:
+            on_success(dest)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=_on_done,
+        on_finally=on_finally,
+    )
+
+
+def submit_classify_local_model(
+    path: str | Path,
+    *,
+    text_encoder_files: Sequence[Path] | None = None,
+    vae_files: Sequence[Path] | None = None,
+    owner: QObject | None = None,
+    key: str | None = None,
+    classify_fn: Callable[..., dict[str, Any]] | None = None,
+    on_success: Callable[[dict[str, Any]], None] | None = None,
+    on_error: Callable[[RecoveryInfo], None] | None = None,
+    on_finally: Callable[[], None] | None = None,
+    runner: UiTaskRunner | None = None,
+) -> int:
+    """Classify a local model checkpoint header on the shared UI thread pool."""
+    model_path = Path(path)
+    te_snapshot = [Path(p) for p in text_encoder_files] if text_encoder_files is not None else None
+    vae_snapshot = [Path(p) for p in vae_files] if vae_files is not None else None
+    task_runner = runner or get_shared_ui_task_runner()
+
+    def _work() -> dict[str, Any]:
+        fn = classify_fn
+        if fn is None:
+            from native_runtime.backend import classify_local_model as fn
+        return fn(model_path, text_encoder_files=te_snapshot, vae_files=vae_snapshot)
+
+    def _on_exc(exc: Exception) -> None:
+        record_diagnostic("file_open", type(exc).__name__, str(exc), level="error")
+        info = map_exception_to_recovery(exc, operation="open_model", context={"path": str(model_path)})
+        if on_error is not None:
+            on_error(info)
+
+    return task_runner.submit(
+        _work,
+        owner=owner,
+        key=key,
+        on_success=on_success,
+        on_error=_on_exc,
+        on_finally=on_finally,
+    )
 
 
 class RecoveryBanner(QFrame):
@@ -1026,5 +1353,22 @@ class BaseWorkspaceTab(QWidget):
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         """Called when any model finishes loading into the shared engine."""
 
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Called when the shared execution device changes (e.g. GPU <-> CPU mode)."""
+
     def on_busy_changed(self, busy: bool) -> None:
         """Called when the shared GPU worker transitions busy <-> idle."""
+
+    def stop_timers(self) -> None:
+        """Stop any active Qt timers owned by this tab."""
+        for tile in self.findChildren(PictureTile):
+            tile.pause_morph()
+
+    def on_shutdown(self) -> None:
+        """Stop tab timers and invalidate pending UiTaskRunner callbacks on window shutdown."""
+        self.stop_timers()
+        get_shared_ui_task_runner().invalidate_owner(self)
+
+    def closeEvent(self, event: Any) -> None:
+        self.on_shutdown()
+        super().closeEvent(event)

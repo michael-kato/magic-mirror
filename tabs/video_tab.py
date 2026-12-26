@@ -31,7 +31,9 @@ from PySide6.QtWidgets import (
 )
 
 from engine import CATALOG_MODEL_PRESETS
+from hosted_backend import is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
+from native_runtime.nano_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -42,13 +44,18 @@ from .common import (
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
     PictureTile,
+    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    submit_classify_local_model,
+    submit_open_image,
+    submit_save_image,
 )
 from .export_service import CATEGORY_VIDEOS, build_export_path, set_export_dir
 from .model_insights import ModelInsightsDrawer
+from .settings_store import AppSettingsStore, coerce_tab_settings_args
 
 
 class VideoGenTab(BaseWorkspaceTab):
@@ -71,23 +78,24 @@ class VideoGenTab(BaseWorkspaceTab):
         self,
         engine: Any,
         local_assets: dict[str, Any],
-        model_settings: dict[str, dict[str, Any]],
-        save_settings_cb: Any,
+        settings_store: AppSettingsStore | dict[str, Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        resolved_store, resolved_parent = coerce_tab_settings_args(settings_store, parent)
+        super().__init__(resolved_parent)
         self.engine = engine
         self._local_assets = local_assets
         self._assets_loaded: bool = bool(
             local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
         )
         self._manual_models: dict[str, dict[str, Any]] = {}
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
+        self._settings_store: AppSettingsStore = resolved_store
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
+        self._cpu_decode_default: bool = False
 
         self._busy = False
+        self._is_hosted = False
         self._active_run_id = ""
         self._active_seeds: list[int] = []
         self._history: list[dict[str, Any]] = []
@@ -242,6 +250,8 @@ class VideoGenTab(BaseWorkspaceTab):
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Video resolution")
         for w, h in (
+            (64, 64),
+            (96, 96),
             (128, 128),
             (128, 192),
             (192, 128),
@@ -439,6 +449,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        self.spin_seed.valueChanged.connect(self._on_seed_spin_changed)
 
         self.edit_neg = QLineEdit()
         self.edit_neg.setAccessibleName("Video negative prompt")
@@ -534,16 +545,71 @@ class VideoGenTab(BaseWorkspaceTab):
     # Public Helpers & Lifecycle
     # ------------------------------------------------------------------
 
-    def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Auto-select Tiny CPU decode and tiny video defaults on GPU-less devices unless saved overrides exist."""
-        if not status.get("cpu_decode_default"):
+    _HOSTED_VIDEO_TOOLTIP = (
+        "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) — "
+        "select one above or download one via '⬇ Get Models'."
+    )
+    _FRAMES_TOOLTIP_ENABLED = "Number of video frames to synthesize"
+    _FRAMES_TOOLTIP_DISABLED = "Built-in NanoFlow CPU renders a single 1-frame preview (multi-frame video is not supported)"
+    _FPS_TOOLTIP_ENABLED = "Playback frame rate (FPS)"
+    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame CPU presets"
+    _I2V_TOOLTIP_DISABLED = "The active model does not support start-frame image conditioning (I2V)"
+
+    def _set_video_capabilities(self, *, is_video: bool, supports_image: bool) -> None:
+        self.spin_frames.setEnabled(is_video)
+        self.spin_frames.setToolTip(self._FRAMES_TOOLTIP_ENABLED if is_video else self._FRAMES_TOOLTIP_DISABLED)
+        if not is_video:
+            self.spin_frames.blockSignals(True)
+            self.spin_frames.setValue(1)
+            self.spin_frames.blockSignals(False)
+        self.spin_fps.setEnabled(is_video)
+        self.spin_fps.setToolTip(self._FPS_TOOLTIP_ENABLED if is_video else self._FPS_TOOLTIP_DISABLED)
+        self.btn_pick_i2v.setEnabled(supports_image)
+        self.btn_pick_i2v.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
+        self.btn_grab_img.setEnabled(supports_image)
+        self.btn_grab_img.setToolTip("" if supports_image else self._I2V_TOOLTIP_DISABLED)
+
+    def _sync_hosted_capability_state(self) -> None:
+        mid = self.selected_model_id()
+        blocked = self._is_hosted and (not mid or is_hosted_model_id(mid))
+        if self._busy:
+            self.btn_gen.setEnabled(True)
+            self.btn_gen.setToolTip("Stop current video generation")
+            self.btn_next.setEnabled(False)
+            self.btn_next.setToolTip("")
             return
+        self.btn_gen.setEnabled(not blocked)
+        self.btn_next.setEnabled(not blocked)
+        tip = self._HOSTED_VIDEO_TOOLTIP if blocked else ""
+        self.btn_gen.setToolTip(tip)
+        self.btn_next.setToolTip(tip)
+
+    def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
+        """Apply tiny CPU video defaults when entering CPU mode or restore GPU defaults on GPU mode."""
+        is_cpu_default = bool(
+            status.get(
+                "cpu_decode_default",
+                str(status.get("device") or "").strip().lower() == "cpu" and not is_hosted_status(status),
+            )
+        )
+        was_cpu_default = self._cpu_decode_default
+        self._cpu_decode_default = is_cpu_default
+
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
+            return
+
         mid = str(status.get("model_id") or self.selected_model_id() or "")
-        saved_raw = self._model_settings.get(mid) if mid else None
-        saved = saved_raw if isinstance(saved_raw, dict) else {}
+        saved = self._settings_store.get_model_settings(mid) if mid else {}
+        caps = status.get("capabilities") or {}
+        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(mid)
+
+        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_res = ((128, 128) if is_builtin else (128, 192)) if is_cpu_default else (832, 480)
+        target_frames = 1 if is_cpu_default else 25
+        target_steps = 6 if is_cpu_default else 24
 
         if "decoder" not in saved:
-            idx = self.combo_decoder.findData("tiny_cpu")
+            idx = self.combo_decoder.findData(target_dec)
             if idx >= 0:
                 self.combo_decoder.blockSignals(True)
                 self.combo_decoder.setCurrentIndex(idx)
@@ -551,28 +617,46 @@ class VideoGenTab(BaseWorkspaceTab):
 
         if "width" not in saved and "height" not in saved:
             for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (128, 192):
+                if self.combo_res.itemData(i) == target_res:
                     self.combo_res.blockSignals(True)
                     self.combo_res.setCurrentIndex(i)
                     self.combo_res.blockSignals(False)
                     break
 
-        if "num_frames" not in saved and "frames" not in saved:
+        if "num_frames" not in saved:
             self.spin_frames.blockSignals(True)
-            self.spin_frames.setValue(1)
+            self.spin_frames.setValue(target_frames)
             self.spin_frames.blockSignals(False)
 
         if "steps" not in saved:
             self.spin_steps.blockSignals(True)
-            self.spin_steps.setValue(6)
+            self.spin_steps.setValue(target_steps)
             self.spin_steps.blockSignals(False)
 
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Gate unsupported video controls, hosted capability state, and Tiny CPU or GPU defaults."""
+        caps = status.get("capabilities") or {}
+        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
+        is_video = bool(caps.get("is_video", True)) and not is_builtin
+        supports_image = bool(caps.get("supports_image", True)) and not is_builtin
+        self._set_video_capabilities(is_video=is_video, supports_image=supports_image)
+        self._is_hosted = is_hosted_status(status)
+        self._sync_hosted_capability_state()
+        self._apply_device_defaults(status, force_gpu_restore=False)
+
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Sync Tiny CPU or GPU video defaults immediately when switching execution device."""
+        self._apply_device_defaults(status, force_gpu_restore=True)
+
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
+        was_loaded = self._assets_loaded
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
         self._local_assets = local_assets
         self._assets_loaded = True
+        if not was_loaded and is_builtin_model_id(prev_mid) and (local_assets.get("models") or []):
+            prev_mid = ""
 
         self.combo_te.blockSignals(True)
         self.combo_te.clear()
@@ -612,6 +696,12 @@ class VideoGenTab(BaseWorkspaceTab):
             prefix = "" if (is_video_model_meta(m) or m["id"] in self._manual_models) else "[Other] "
             self.combo_model.addItem(f"{prefix}{m['name']}", m["id"])
             self._preset_by_id[m["id"]] = m
+        if self._assets_loaded or self.chk_online_presets.isChecked():
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for bpreset in BUILTIN_MODEL_PRESETS:
+                self._preset_by_id[bpreset["id"]] = bpreset
+                self.combo_model.addItem(bpreset["name"], bpreset["id"])
         if self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
@@ -706,11 +796,15 @@ class VideoGenTab(BaseWorkspaceTab):
         )
         if not path:
             return
-        err = safe_save_image(im, path)
-        if err is not None:
-            self.recovery_requested.emit(err, self.save_frame_png)
-            return
-        self.toast_requested.emit(f"Saved {Path(path).name}")
+        submit_save_image(
+            im,
+            path,
+            owner=self,
+            key="save_frame_png",
+            save_fn=safe_save_image,
+            on_success=lambda dest: self.toast_requested.emit(f"Saved {dest.name}"),
+            on_error=lambda info: self.recovery_requested.emit(info, self.save_frame_png),
+        )
 
     def _on_tile_context_action(self, _idx: int, action: str) -> None:
         im = self.get_current_frame_pil()
@@ -731,6 +825,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self.compare_prompt_requested.emit(self.edit_prompt.text().strip())
 
     def set_start_frame(self, pil_img: Image.Image, label: str = "Image Tab frame") -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_start_frame")
+        self.btn_pick_i2v.setEnabled(True)
         self._input_pil = pil_img.copy().convert("RGB")
         pix = pil_to_qpixmap(self._input_pil).scaled(
             44, 28, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -750,8 +846,9 @@ class VideoGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next, self.btn_mp4, self.btn_gif):
+        for b in (self.btn_load, self.btn_browse, self.btn_mp4, self.btn_gif):
             b.setEnabled(not busy)
+        self._sync_hosted_capability_state()
         self.insights_drawer.set_busy(busy)
 
     def on_deactivated(self) -> None:
@@ -799,6 +896,12 @@ class VideoGenTab(BaseWorkspaceTab):
         self._stop_vid()
         self._stop_replay()
 
+    def on_shutdown(self) -> None:
+        self.stop_timers()
+        if hasattr(self, "insights_drawer"):
+            self.insights_drawer.on_shutdown()
+        super().on_shutdown()
+
     # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
@@ -821,6 +924,8 @@ class VideoGenTab(BaseWorkspaceTab):
                 if self.combo_res.itemData(i) == (dw, dh):
                     self.combo_res.setCurrentIndex(i)
                     break
+            if self._cpu_decode_default:
+                self._apply_device_defaults({"cpu_decode_default": True, "model_id": mid})
 
         # Refresh negative preset dropdown for this model family
         self.combo_neg_preset.blockSignals(True)
@@ -836,6 +941,7 @@ class VideoGenTab(BaseWorkspaceTab):
         if rec_neg and (not cur_neg or cur_neg == self._last_auto_neg):
             self.edit_neg.setText(rec_neg)
             self._last_auto_neg = rec_neg
+        self._sync_hosted_capability_state()
 
     def _on_neg_preset_selected(self, idx: int) -> None:
         txt = self.combo_neg_preset.itemData(idx)
@@ -887,15 +993,29 @@ class VideoGenTab(BaseWorkspaceTab):
             if self._assets_loaded
             else None
         )
-        meta = classify_local_model(Path(path), text_encoder_files=te_files, vae_files=vae_files)
-        self._manual_models[meta["id"]] = meta
-        self._preset_by_id[meta["id"]] = meta
-        existing = self.combo_model.findData(meta["id"])
-        if existing >= 0:
-            self.combo_model.setCurrentIndex(existing)
-        else:
-            self.combo_model.insertItem(0, meta["name"], meta["id"])
-            self.combo_model.setCurrentIndex(0)
+        self.btn_browse.setEnabled(False)
+
+        def _apply_model(meta: dict[str, Any]) -> None:
+            self._manual_models[meta["id"]] = meta
+            self._preset_by_id[meta["id"]] = meta
+            existing = self.combo_model.findData(meta["id"])
+            if existing >= 0:
+                self.combo_model.setCurrentIndex(existing)
+            else:
+                self.combo_model.insertItem(0, meta["name"], meta["id"])
+                self.combo_model.setCurrentIndex(0)
+
+        submit_classify_local_model(
+            path,
+            text_encoder_files=te_files,
+            vae_files=vae_files,
+            owner=self,
+            key="browse_model",
+            classify_fn=classify_local_model,
+            on_success=_apply_model,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_browse_model),
+            on_finally=lambda: self.btn_browse.setEnabled(not self._busy),
+        )
 
     def _on_load_clicked(self) -> None:
         if self._busy:
@@ -927,6 +1047,7 @@ class VideoGenTab(BaseWorkspaceTab):
             "height": int(h),
             "num_frames": int(self.spin_frames.value()),
             "fps": int(self.spin_fps.value()),
+            "is_video": True,
             "seed": int(self.spin_seed.value()),
             "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
             "preview_stage": "x0",
@@ -940,25 +1061,41 @@ class VideoGenTab(BaseWorkspaceTab):
             "teacache": False,
             "liteca_mode": "off",
             "crisp_stages": True,
+            "allow_online": self.allow_online_download(),
         }
         self.generate_requested.emit(kw)
+
+    def _on_seed_spin_changed(self, value: int) -> None:
+        locked = int(value) >= 0
+        self.btn_lock_seed.blockSignals(True)
+        self.btn_lock_seed.setChecked(locked)
+        self.btn_lock_seed.setText("🔒 Seed" if locked else "🔓 Seed")
+        self.btn_lock_seed.blockSignals(False)
 
     def _on_lock_seed_toggled(self, checked: bool) -> None:
         if checked:
             sv = int(self.spin_seed.value())
             if sv < 0:
                 sv = self._active_seeds[0] if self._active_seeds else random.SystemRandom().randint(0, 2**31 - 1)
+                self.spin_seed.blockSignals(True)
                 self.spin_seed.setValue(sv)
+                self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔒 Seed")
             self.toast_requested.emit(f"Locked video seed {sv}")
         else:
+            self.spin_seed.blockSignals(True)
             self.spin_seed.setValue(-1)
+            self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔓 Seed")
 
     def _on_next_seed(self) -> None:
         if self._busy:
             return
-        self.btn_lock_seed.setChecked(False)
+        if self.btn_lock_seed.isChecked():
+            self.btn_lock_seed.blockSignals(True)
+            self.btn_lock_seed.setChecked(False)
+            self.btn_lock_seed.setText("🔓 Seed")
+            self.btn_lock_seed.blockSignals(False)
         self.spin_seed.setValue(-1)
         self._on_generate_clicked()
 
@@ -966,14 +1103,22 @@ class VideoGenTab(BaseWorkspaceTab):
         path, _ = QFileDialog.getOpenFileName(self, "Pick Video Start Frame", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
             return
-        img, err = safe_open_image(path, convert_rgb=True)
-        if err is not None or img is None:
-            if err is not None:
-                self.recovery_requested.emit(err, self._on_pick_start_frame)
-            return
-        self.set_start_frame(img, Path(path).name)
+        file_name = Path(path).name
+        self.btn_pick_i2v.setEnabled(False)
+        submit_open_image(
+            path,
+            owner=self,
+            key="pick_start_frame",
+            convert_rgb=True,
+            open_fn=safe_open_image,
+            on_success=lambda img, name=file_name: self.set_start_frame(img, name),
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_start_frame),
+            on_finally=lambda: self.btn_pick_i2v.setEnabled(True),
+        )
 
     def _on_clear_start_frame(self) -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_start_frame")
+        self.btn_pick_i2v.setEnabled(True)
         self._input_pil = None
         self.lbl_i2v_thumb.setPixmap(pil_to_qpixmap(Image.new("RGB", (1, 1), (11, 14, 24))))
         self.lbl_i2v_thumb.setText("T2V")

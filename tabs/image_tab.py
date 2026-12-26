@@ -34,8 +34,14 @@ from PySide6.QtWidgets import (
 )
 
 from engine import CATALOG_MODEL_PRESETS
-from hosted_backend import HOSTED_MODEL_PRESETS, is_hosted_model_id
+from hosted_backend import HOSTED_MODEL_PRESETS, get_hosted_preset, is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
+from native_runtime.nano_flow import (
+    BUILTIN_MODEL_PRESETS,
+    NANOFLOW_MODEL_ID,
+    get_builtin_preset,
+    is_builtin_model_id,
+)
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -45,12 +51,18 @@ from .common import (
     TILE_ACTION_SAVE,
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
+    BatchSaveResult,
     PictureTile,
     blend_attention,
+    get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
     safe_open_image,
     safe_save_image,
+    submit_classify_local_model,
+    submit_open_image,
+    submit_save_image,
+    submit_save_images_batch,
 )
 from .export_service import (
     CATEGORY_IMAGES,
@@ -60,6 +72,7 @@ from .export_service import (
     set_export_dir,
 )
 from .model_insights import ModelInsightsDrawer
+from .settings_store import AppSettingsStore, coerce_tab_settings_args
 from .widgets import MaskCanvasWidget
 
 
@@ -80,7 +93,13 @@ class ImageGenTab(BaseWorkspaceTab):
 
     _SIZE_STEPS = (64, 96, 128, 192, 256, 512, 640, 768, 1024)
     _MASK_TOOLTIP_ENABLED = "Toggle interactive inpainting mask painter"
-    _MASK_TOOLTIP_DISABLED = "The active model does not support inpainting masks"
+    _MASK_TOOLTIP_DISABLED = "The active model does not support inpainting masks — download a local model via '⬇ Get Models'."
+    _IMG2IMG_TOOLTIP_ENABLED = "Pick an input image for image-to-image generation"
+    _IMG2IMG_TOOLTIP_DISABLED = "Input image (img2img) requires a local model — download one via '⬇ Get Models'."
+    _STRENGTH_TOOLTIP_ENABLED = "Controls how strongly img2img and inpainting alter the input image"
+    _STRENGTH_TOOLTIP_DISABLED = "Denoise strength requires a local model with img2img support — download one via '⬇ Get Models'."
+    _COMPARE_TOOLTIP_ENABLED = "Side-by-side: Original vs Sculpted, same random seed (Ctrl+D)"
+    _COMPARE_TOOLTIP_DISABLED = "A/B Compare requires a local model with Negative Sculpt support — download one via '⬇ Get Models'."
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
         ("Draft  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 3.5, "width": 512, "height": 512, "grid": 1, "decoder": "latent_rgb"}),
         ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": "latent_rgb"}),
@@ -94,19 +113,18 @@ class ImageGenTab(BaseWorkspaceTab):
         self,
         engine: Any,
         local_assets: dict[str, Any],
-        model_settings: dict[str, dict[str, Any]],
-        save_settings_cb: Any,
+        settings_store: AppSettingsStore | dict[str, Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        resolved_store, resolved_parent = coerce_tab_settings_args(settings_store, parent)
+        super().__init__(resolved_parent)
         self.engine = engine
         self._local_assets = local_assets
         self._assets_loaded: bool = bool(
             local_assets.get("models") or local_assets.get("text_encoders") or local_assets.get("vaes")
         )
         self._manual_models: dict[str, dict[str, Any]] = {}
-        self._model_settings = model_settings
-        self._save_settings_cb = save_settings_cb
+        self._settings_store: AppSettingsStore = resolved_store
         self._preset_by_id: dict[str, dict[str, Any]] = {}
         self._last_auto_neg: str = ""
         self._cpu_decode_default: bool = False
@@ -126,7 +144,11 @@ class ImageGenTab(BaseWorkspaceTab):
         self._max_step_pixmap_cache = 256
         self._cache_generation = 0
         self._input_pil: Image.Image | None = None
+        self._is_hosted: bool = False
         self._supports_mask: bool = True
+        self._supports_image: bool = True
+        self._supports_strength: bool = True
+        self._supports_compare: bool = True
         self._pending_live_regen = False
         self._no_local_banner_dismissed = False
 
@@ -393,18 +415,25 @@ class ImageGenTab(BaseWorkspaceTab):
         nl_lay.setSpacing(8)
 
         lbl_nl = QLabel(
-            "☁ No local models found in ~/models — generate right away with a Free Hosted model "
-            "(no sign-up), or download free local models from Hugging Face, ModelScope, Civitai & more."
+            "⚡ No local models found in ~/models — generate offline right away with Built-in · NanoFlow CPU "
+            "(64–128px, Offline), use a Free Hosted model (no sign-up), or download local weights."
         )
         lbl_nl.setObjectName("CardSub")
         lbl_nl.setWordWrap(True)
+
+        self.btn_banner_use_builtin = QPushButton("⚡ Use Built-in CPU (Offline)")
+        self.btn_banner_use_builtin.setObjectName("PrimaryBtn")
+        self.btn_banner_use_builtin.setToolTip(
+            "Generate 64–128px images locally on CPU with Built-in NanoFlow (100% offline, zero downloads)"
+        )
+        self.btn_banner_use_builtin.clicked.connect(self._on_use_builtin_cpu_clicked)
 
         self.btn_banner_use_hosted = QPushButton("☁ Use Free Hosted")
         self.btn_banner_use_hosted.setObjectName("TealBtn")
         self.btn_banner_use_hosted.clicked.connect(self._on_use_default_hosted_clicked)
 
         self.btn_banner_get_models = QPushButton("⬇ Get Models & Links…")
-        self.btn_banner_get_models.setObjectName("PrimaryBtn")
+        self.btn_banner_get_models.setObjectName("GhostBtn")
         self.btn_banner_get_models.clicked.connect(self.get_models_requested.emit)
 
         self.btn_banner_dismiss = QPushButton("✕")
@@ -413,6 +442,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.btn_banner_dismiss.clicked.connect(self._on_dismiss_no_local_banner)
 
         nl_lay.addWidget(lbl_nl, 1)
+        nl_lay.addWidget(self.btn_banner_use_builtin)
         nl_lay.addWidget(self.btn_banner_use_hosted)
         nl_lay.addWidget(self.btn_banner_get_models)
         nl_lay.addWidget(self.btn_banner_dismiss)
@@ -530,6 +560,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.spin_seed.setRange(-1, 2147483647)
         self.spin_seed.setValue(-1)
         self.spin_seed.setSpecialValueText("Random")
+        self.spin_seed.valueChanged.connect(self._on_seed_spin_changed)
 
         self.combo_res = QComboBox()
         self.combo_res.setAccessibleName("Exact image resolution")
@@ -788,7 +819,11 @@ class ImageGenTab(BaseWorkspaceTab):
         prev_vae = self.combo_vae.currentData()
         self._local_assets = local_assets
         self._assets_loaded = True
-        if not was_loaded and is_hosted_model_id(prev_mid) and (local_assets.get("models") or []):
+        if (
+            not was_loaded
+            and (is_hosted_model_id(prev_mid) or is_builtin_model_id(prev_mid))
+            and (local_assets.get("models") or [])
+        ):
             prev_mid = ""
 
         self.combo_te.blockSignals(True)
@@ -829,8 +864,16 @@ class ImageGenTab(BaseWorkspaceTab):
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
 
+        # Built-in offline CPU presets (listed below local models and above hosted presets)
+        if self._assets_loaded or self.chk_online_presets.isChecked():
+            if self.combo_model.count() > 0:
+                self.combo_model.insertSeparator(self.combo_model.count())
+            for bpreset in BUILTIN_MODEL_PRESETS:
+                self._preset_by_id[bpreset["id"]] = bpreset
+                self.combo_model.addItem(bpreset["name"], bpreset["id"])
+
         # Free no-sign-up hosted models (added once local discovery finishes so startup stays empty until ready,
-        # and listed below local models so local models always remain the default when present)
+        # and listed below local models and built-in CPU presets)
         if self._assets_loaded or self.chk_online_presets.isChecked():
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
@@ -873,12 +916,22 @@ class ImageGenTab(BaseWorkspaceTab):
         self._no_local_banner_dismissed = True
         self.no_local_banner.setVisible(False)
 
+    def _on_use_builtin_cpu_clicked(self) -> None:
+        if self.select_model_by_id(NANOFLOW_MODEL_ID):
+            self._on_load_clicked()
+
     def _on_use_default_hosted_clicked(self) -> None:
         if self.select_model_by_id("hosted:pollinations:flux"):
             self._on_load_clicked()
 
     def select_model_by_id(self, model_id: str) -> bool:
         idx = self.combo_model.findData(model_id)
+        if idx < 0 and is_builtin_model_id(model_id):
+            preset = get_builtin_preset(model_id)
+            if preset is not None:
+                self._preset_by_id[preset["id"]] = preset
+                self.combo_model.addItem(preset["name"], preset["id"])
+                idx = self.combo_model.findData(model_id)
         if idx >= 0:
             self.combo_model.setCurrentIndex(idx)
             return True
@@ -910,6 +963,8 @@ class ImageGenTab(BaseWorkspaceTab):
         self.edit_prompt.setFocus()
 
     def set_input_image(self, pil_img: Image.Image, label: str = "Input image") -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_input_image")
+        self.btn_pick_img.setEnabled(True)
         self._input_pil = pil_img.copy().convert("RGB")
         self.mask_canvas.set_image(self._input_pil)
         self.lbl_input_img.setText(label)
@@ -932,8 +987,9 @@ class ImageGenTab(BaseWorkspaceTab):
             self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.style().unpolish(self.btn_gen)
         self.btn_gen.style().polish(self.btn_gen)
-        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds, self.btn_compare):
+        for b in (self.btn_load, self.btn_browse, self.btn_next_seeds):
             b.setEnabled(not busy)
+        self._sync_capability_controls()
         self.insights_drawer.set_busy(busy)
         if not busy and self._pending_live_regen and self.btn_live_mode.isChecked():
             self._pending_live_regen = False
@@ -969,13 +1025,27 @@ class ImageGenTab(BaseWorkspaceTab):
             self._rebuild_word_strip()
 
     def handle_ab_event(self, side: str, ev: dict[str, Any]) -> None:
-        if ev.get("type") != "step":
-            return
+        ev_type = ev.get("type")
         idx = 0 if side == "base" else 1
         cap = "Original" if side == "base" else "Sculpted"
-        imgs = ev.get("pil_images") or []
-        if imgs and idx < len(self.tiles):
-            self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
+        if ev_type == "step":
+            imgs = ev.get("pil_images") or []
+            if imgs and idx < len(self.tiles):
+                self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
+        elif ev_type == "error":
+            if idx < len(self.tiles):
+                self.tiles[idx].set_content(None)
+                self.tiles[idx].set_placeholder(f"{cap} — failed")
+            if side == "base" and len(self.tiles) > 1:
+                self.tiles[1].set_content(None)
+                self.tiles[1].set_placeholder("Sculpted — skipped (Original failed)")
+        elif ev_type == "cancelled":
+            if idx < len(self.tiles):
+                self.tiles[idx].set_content(None)
+                self.tiles[idx].set_placeholder(f"{cap} — cancelled")
+            if side == "base" and len(self.tiles) > 1:
+                self.tiles[1].set_content(None)
+                self.tiles[1].set_placeholder("Sculpted — cancelled")
 
     def trigger_generate(self) -> None:
         self._on_generate_clicked()
@@ -989,7 +1059,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def apply_preset_index(self, idx: int) -> None:
         if 0 <= idx < len(self._WORKFLOW_PRESETS):
             label, cfg = self._WORKFLOW_PRESETS[idx]
-            self._apply_preset(label.split()[0], cfg)
+            self._apply_preset(label.split("  ")[0], cfg)
 
     def step_delta(self, delta: int) -> None:
         if not self._history:
@@ -1004,6 +1074,12 @@ class ImageGenTab(BaseWorkspaceTab):
         self._stop_replay()
         self._live_timer.stop()
 
+    def on_shutdown(self) -> None:
+        self.stop_timers()
+        if hasattr(self, "insights_drawer"):
+            self.insights_drawer.on_shutdown()
+        super().on_shutdown()
+
     # ------------------------------------------------------------------
     # Settings & Presets
     # ------------------------------------------------------------------
@@ -1017,7 +1093,7 @@ class ImageGenTab(BaseWorkspaceTab):
     def _show_presets_menu(self) -> None:
         menu = QMenu(self)
         for i, (label, cfg) in enumerate(self._WORKFLOW_PRESETS):
-            shortcut_hint = f"   Alt+{i + 1}" if i < 4 else ""
+            shortcut_hint = f"   Alt+{i + 1}"
             act = menu.addAction(f"{label}{shortcut_hint}")
             act.triggered.connect(lambda _c=False, name=label.split("  ")[0], d=cfg: self._apply_preset(name, d))
         menu.exec(self.btn_presets.mapToGlobal(self.btn_presets.rect().bottomLeft()))
@@ -1073,6 +1149,22 @@ class ImageGenTab(BaseWorkspaceTab):
             if self.combo_stage.itemData(i) == stage:
                 self.combo_stage.setCurrentIndex(i)
                 break
+        if "text_encoder_path" in cfg_dict:
+            saved_te = cfg_dict["text_encoder_path"]
+            matched_te = 0
+            for i in range(self.combo_te.count()):
+                if self.combo_te.itemData(i) == saved_te:
+                    matched_te = i
+                    break
+            self.combo_te.setCurrentIndex(matched_te)
+        if "vae_path" in cfg_dict:
+            saved_vae = cfg_dict["vae_path"]
+            matched_vae = 0
+            for i in range(self.combo_vae.count()):
+                if self.combo_vae.itemData(i) == saved_vae:
+                    matched_vae = i
+                    break
+            self.combo_vae.setCurrentIndex(matched_vae)
         if "negative_prompt" in cfg_dict:
             self.edit_neg.setText(str(cfg_dict["negative_prompt"]))
         if "half_step_cfg" in cfg_dict:
@@ -1100,35 +1192,41 @@ class ImageGenTab(BaseWorkspaceTab):
         if not mid:
             return
         w, h = self.combo_res.currentData() or (768, 768)
-        self._model_settings[mid] = {
-            "steps": int(self.spin_steps.value()),
-            "cfg": float(self.spin_cfg.value()),
-            "grid": int(self.spin_grid.value()),
-            "width": int(w),
-            "height": int(h),
-            "decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
-            "stage": str(self.combo_stage.currentData() or "x0"),
-            "text_encoder_path": self.combo_te.currentData(),
-            "vae_path": self.combo_vae.currentData(),
-            "negative_prompt": self.edit_neg.text(),
-            "half_step_cfg": bool(self.chk_half_step.isChecked()),
-            "teacache": bool(self.chk_teacache.isChecked()),
-            "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
-            "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
-            "scheduler": str(self.combo_sampler.currentData() or "euler"),
-        }
-        self._save_settings_cb()
+        ok = self._settings_store.set_model_settings(
+            mid,
+            {
+                "steps": int(self.spin_steps.value()),
+                "cfg": float(self.spin_cfg.value()),
+                "grid": int(self.spin_grid.value()),
+                "width": int(w),
+                "height": int(h),
+                "decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
+                "stage": str(self.combo_stage.currentData() or "x0"),
+                "text_encoder_path": self.combo_te.currentData(),
+                "vae_path": self.combo_vae.currentData(),
+                "negative_prompt": self.edit_neg.text(),
+                "half_step_cfg": bool(self.chk_half_step.isChecked()),
+                "teacache": bool(self.chk_teacache.isChecked()),
+                "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
+                "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
+                "scheduler": str(self.combo_sampler.currentData() or "euler"),
+            },
+        )
         self._refresh_model_cfg_buttons()
-        self.toast_requested.emit(f"Saved settings for {Path(mid).name}")
+        if ok:
+            self.toast_requested.emit(f"Saved settings for {Path(mid).name}")
+        else:
+            err = self._settings_store.last_error or "Could not write settings file"
+            self.toast_requested.emit(f"Failed to save settings: {err}")
 
     def _on_load_saved_model_cfg_clicked(self) -> None:
         mid = self.selected_model_id()
-        if mid in self._model_settings:
-            self._apply_settings_dict(self._model_settings[mid])
+        if self._settings_store.has_model_settings(mid):
+            self._apply_settings_dict(self._settings_store.get_model_settings(mid))
             self.toast_requested.emit(f"Loaded saved settings for {Path(mid).name}")
 
     def _refresh_model_cfg_buttons(self) -> None:
-        has_saved = self.selected_model_id() in self._model_settings
+        has_saved = self._settings_store.has_model_settings(self.selected_model_id())
         self.btn_load_model_cfg.setEnabled(has_saved)
         self.btn_load_model_cfg.setText("Load Saved" if has_saved else "No Saved")
 
@@ -1138,10 +1236,12 @@ class ImageGenTab(BaseWorkspaceTab):
         self._refresh_model_cfg_buttons()
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
-        if mid in self._model_settings:
-            self._apply_settings_dict(self._model_settings[mid])
+        if self._settings_store.has_model_settings(mid):
+            self._apply_settings_dict(self._settings_store.get_model_settings(mid))
         elif preset:
             self._apply_settings_dict(preset)
+            if self._cpu_decode_default:
+                self._apply_device_defaults({"cpu_decode_default": True, "model_id": mid})
         fam_presets = get_family_presets(str(preset.get("family", "custom")))
 
         self.combo_neg_preset.blockSignals(True)
@@ -1188,31 +1288,57 @@ class ImageGenTab(BaseWorkspaceTab):
             if self._assets_loaded
             else None
         )
-        meta = classify_local_model(Path(path), text_encoder_files=te_files, vae_files=vae_files)
-        self._manual_models[meta["id"]] = meta
-        self._preset_by_id[meta["id"]] = meta
-        existing = self.combo_model.findData(meta["id"])
-        if existing >= 0:
-            self.combo_model.setCurrentIndex(existing)
-        else:
-            self.combo_model.insertItem(0, meta["name"], meta["id"])
-            self.combo_model.setCurrentIndex(0)
+        self.btn_browse.setEnabled(False)
+
+        def _apply_model(meta: dict[str, Any]) -> None:
+            self._manual_models[meta["id"]] = meta
+            self._preset_by_id[meta["id"]] = meta
+            existing = self.combo_model.findData(meta["id"])
+            if existing >= 0:
+                self.combo_model.setCurrentIndex(existing)
+            else:
+                self.combo_model.insertItem(0, meta["name"], meta["id"])
+                self.combo_model.setCurrentIndex(0)
+
+        submit_classify_local_model(
+            path,
+            text_encoder_files=te_files,
+            vae_files=vae_files,
+            owner=self,
+            key="browse_model",
+            classify_fn=classify_local_model,
+            on_success=_apply_model,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_browse_model),
+            on_finally=lambda: self.btn_browse.setEnabled(not self._busy),
+        )
 
     def _on_pick_input_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Pick Input Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
             self._on_clear_input_image()
             return
-        img, err = safe_open_image(path, convert_rgb=True)
-        if err is not None or img is None:
-            if err is not None:
-                self.recovery_requested.emit(err, self._on_pick_input_image)
-            return
-        self._input_pil = img
-        self.mask_canvas.set_image(self._input_pil)
-        self.lbl_input_img.setText(Path(path).name)
+        file_name = Path(path).name
+        self.btn_pick_img.setEnabled(False)
+
+        def _apply_input_image(img: Image.Image) -> None:
+            self._input_pil = img
+            self.mask_canvas.set_image(self._input_pil)
+            self.lbl_input_img.setText(file_name)
+
+        submit_open_image(
+            path,
+            owner=self,
+            key="pick_input_image",
+            convert_rgb=True,
+            open_fn=safe_open_image,
+            on_success=_apply_input_image,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_pick_input_image),
+            on_finally=lambda: self.btn_pick_img.setEnabled(True),
+        )
 
     def _on_clear_input_image(self) -> None:
+        get_shared_ui_task_runner().invalidate(self, "pick_input_image")
+        self.btn_pick_img.setEnabled(True)
         self._input_pil = None
         self.mask_canvas.set_image(None)
         self.lbl_input_img.setText("None")
@@ -1227,6 +1353,24 @@ class ImageGenTab(BaseWorkspaceTab):
     def _on_mask_brush_changed(self, val: int) -> None:
         self.mask_canvas.brush_radius = int(val)
         self.lbl_mask_brush.setText(f"Mask Brush: {val}px")
+
+    def _sync_capability_controls(self) -> None:
+        can_img = (not self._busy) and self._supports_image
+        can_strength = (not self._busy) and self._supports_strength
+        can_compare = (not self._busy) and self._supports_compare
+
+        self.btn_pick_img.setEnabled(can_img)
+        self.btn_pick_img.setToolTip(
+            self._IMG2IMG_TOOLTIP_ENABLED if self._supports_image else self._IMG2IMG_TOOLTIP_DISABLED
+        )
+        self.slider_strength.setEnabled(can_strength)
+        self.slider_strength.setToolTip(
+            self._STRENGTH_TOOLTIP_ENABLED if self._supports_strength else self._STRENGTH_TOOLTIP_DISABLED
+        )
+        self.btn_compare.setEnabled(can_compare)
+        self.btn_compare.setToolTip(
+            self._COMPARE_TOOLTIP_ENABLED if self._supports_compare else self._COMPARE_TOOLTIP_DISABLED
+        )
 
     def _set_mask_supported(self, supported: bool) -> None:
         self._supports_mask = bool(supported)
@@ -1350,22 +1494,57 @@ class ImageGenTab(BaseWorkspaceTab):
                 self.combo_fast_dec.blockSignals(False)
                 break
 
-    def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Sync mask capability gating and auto-select Tiny CPU decode/defaults on GPU-less devices."""
-        caps = status.get("capabilities") or {}
-        self._set_mask_supported(bool(caps.get("supports_mask", True)))
-
-        is_cpu_default = bool(status.get("cpu_decode_default"))
+    def _apply_device_defaults(self, status: dict[str, Any], *, force_gpu_restore: bool = False) -> None:
+        """Apply tiny CPU defaults when entering CPU mode or restore GPU defaults when returning to GPU mode."""
+        is_hosted = is_hosted_status(status)
+        is_cpu_default = bool(
+            status.get(
+                "cpu_decode_default",
+                str(status.get("device") or "").strip().lower() == "cpu" and not is_hosted,
+            )
+        )
+        was_cpu_default = self._cpu_decode_default
         self._cpu_decode_default = is_cpu_default
-        if not is_cpu_default:
-            return
+
         mid = str(status.get("model_id") or self.selected_model_id() or "")
-        saved_raw = self._model_settings.get(mid) if mid else None
-        saved = saved_raw if isinstance(saved_raw, dict) else {}
+        saved = self._settings_store.get_model_settings(mid) if mid else {}
+
+        if not is_cpu_default and is_hosted:
+            caps = status.get("capabilities") or {}
+            if "width" not in saved and "height" not in saved:
+                preset = self._preset_by_id.get(mid) or get_hosted_preset(mid) or {}
+                default_size = int(preset.get("default_size", caps.get("default_size", 768)))
+                default_w = int(preset.get("default_width", default_size))
+                default_h = int(preset.get("default_height", default_size))
+                for i in range(self.combo_res.count()):
+                    if self.combo_res.itemData(i) == (default_w, default_h):
+                        self.combo_res.blockSignals(True)
+                        self.combo_res.setCurrentIndex(i)
+                        self.combo_res.blockSignals(False)
+                        break
+                nearest = min(
+                    range(len(self._SIZE_STEPS)),
+                    key=lambda i: abs(self._SIZE_STEPS[i] - max(default_w, default_h)),
+                )
+                self.slider_size.blockSignals(True)
+                self.slider_size.setValue(nearest)
+                self.slider_size.blockSignals(False)
+                self.lbl_size_val.setText(
+                    f"Size: {default_w}" if default_w == default_h else f"Size: {default_w}×{default_h}"
+                )
+            return
+
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
+            return
+
+        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_res = (128, 128) if is_cpu_default else (768, 768)
+        target_size = target_res[0]
+        target_steps = 6 if is_cpu_default else 24
 
         if "decoder" not in saved:
             for combo in (self.combo_decoder, self.combo_fast_dec):
-                idx = combo.findData("tiny_cpu")
+                idx = combo.findData(target_dec)
                 if idx >= 0:
                     combo.blockSignals(True)
                     combo.setCurrentIndex(idx)
@@ -1373,25 +1552,41 @@ class ImageGenTab(BaseWorkspaceTab):
 
         if "width" not in saved and "height" not in saved:
             for i in range(self.combo_res.count()):
-                if self.combo_res.itemData(i) == (128, 128):
+                if self.combo_res.itemData(i) == target_res:
                     self.combo_res.blockSignals(True)
                     self.combo_res.setCurrentIndex(i)
                     self.combo_res.blockSignals(False)
                     break
-            if 128 in self._SIZE_STEPS:
+            if target_size in self._SIZE_STEPS:
                 self.slider_size.blockSignals(True)
-                self.slider_size.setValue(self._SIZE_STEPS.index(128))
+                self.slider_size.setValue(self._SIZE_STEPS.index(target_size))
                 self.slider_size.blockSignals(False)
-                self.lbl_size_val.setText("Size: 128")
+                self.lbl_size_val.setText(f"Size: {target_size}")
 
         if "steps" not in saved:
             self.spin_steps.blockSignals(True)
-            self.spin_steps.setValue(6)
+            self.spin_steps.setValue(target_steps)
             self.spin_steps.blockSignals(False)
             self.slider_steps.blockSignals(True)
-            self.slider_steps.setValue(6)
+            self.slider_steps.setValue(target_steps)
             self.slider_steps.blockSignals(False)
-            self.lbl_steps_val.setText("Steps: 6")
+            self.lbl_steps_val.setText(f"Steps: {target_steps}")
+
+    def on_model_loaded(self, status: dict[str, Any]) -> None:
+        """Sync capability gating, hosted defaults, and Tiny CPU or GPU defaults."""
+        caps = status.get("capabilities") or {}
+        is_hosted = is_hosted_status(status)
+        self._is_hosted = is_hosted
+        self._set_mask_supported(bool(caps.get("supports_mask", not is_hosted)))
+        self._supports_image = bool(caps.get("supports_image", not is_hosted))
+        self._supports_strength = bool(caps.get("supports_strength", not is_hosted))
+        self._supports_compare = bool(caps.get("supports_sculpt", not is_hosted))
+        self._sync_capability_controls()
+        self._apply_device_defaults(status, force_gpu_restore=False)
+
+    def on_device_changed(self, status: dict[str, Any]) -> None:
+        """Sync Tiny CPU or GPU defaults immediately when switching execution device."""
+        self._apply_device_defaults(status, force_gpu_restore=True)
 
     def _rebuild_tiles(self, grid: int, ab_mode: bool = False) -> None:
         self._clear_step_pixmap_cache()
@@ -1487,6 +1682,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "teacache": bool(self.chk_teacache.isChecked()),
             "liteca_mode": str(self.combo_liteca_mode.currentData() or "balanced"),
             "crisp_stages": bool(self.chk_crisp_stages.isChecked()),
+            "allow_online": self.allow_online_download(),
         }
 
     def _on_load_clicked(self) -> None:
@@ -1509,7 +1705,7 @@ class ImageGenTab(BaseWorkspaceTab):
         self.generate_requested.emit(self._build_req_kwargs())
 
     def _on_compare_clicked(self) -> None:
-        if self._busy:
+        if self._busy or not self._supports_compare:
             return
         if not self.edit_prompt.text().strip():
             self.edit_prompt.setFocus()
@@ -1538,6 +1734,13 @@ class ImageGenTab(BaseWorkspaceTab):
             return
         self._on_generate_clicked()
 
+    def _on_seed_spin_changed(self, value: int) -> None:
+        locked = int(value) >= 0
+        self.btn_lock_seed.blockSignals(True)
+        self.btn_lock_seed.setChecked(locked)
+        self.btn_lock_seed.setText("🔒 Seed" if locked else "🔓 Seed")
+        self.btn_lock_seed.blockSignals(False)
+
     def _on_lock_seed_toggled(self, checked: bool) -> None:
         if checked:
             sv = int(self.spin_seed.value())
@@ -1548,11 +1751,15 @@ class ImageGenTab(BaseWorkspaceTab):
                     sv = int(self._active_seeds[0])
                 else:
                     sv = random.SystemRandom().randint(0, 2**31 - 1)
+                self.spin_seed.blockSignals(True)
                 self.spin_seed.setValue(sv)
+                self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔒 Seed")
             self.toast_requested.emit(f"Locked seed {sv}")
         else:
+            self.spin_seed.blockSignals(True)
             self.spin_seed.setValue(-1)
+            self.spin_seed.blockSignals(False)
             self.btn_lock_seed.setText("🔓 Seed")
 
     def _on_next_seeds(self) -> None:
@@ -1747,13 +1954,25 @@ class ImageGenTab(BaseWorkspaceTab):
             fallback="magic_mirror",
         )
         path, _ = QFileDialog.getSaveFileName(self, "Save Picture", default_path, "PNG Image (*.png)")
-        if path:
-            err = safe_save_image(im, path, metadata=meta)
-            if err is not None:
-                self.recovery_requested.emit(err, self.save_png)
-                return
-            set_export_dir(CATEGORY_IMAGES, path)
-            self.toast_requested.emit(f"Saved {Path(path).name}")
+        if not path:
+            return
+        self.btn_save_img.setEnabled(False)
+
+        def _on_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_IMAGES, dest)
+            self.toast_requested.emit(f"Saved {dest.name}")
+
+        submit_save_image(
+            im,
+            path,
+            metadata=meta,
+            owner=self,
+            key="save_png",
+            save_fn=safe_save_image,
+            on_success=_on_saved,
+            on_error=lambda info: self.recovery_requested.emit(info, self.save_png),
+            on_finally=lambda: self.btn_save_img.setEnabled(True),
+        )
 
     def save_all_pngs(self) -> None:
         imgs = self._get_current_step_pils()
@@ -1765,11 +1984,8 @@ class ImageGenTab(BaseWorkspaceTab):
         if not folder:
             return
         dest_dir = Path(folder)
-        set_export_dir(CATEGORY_IMAGES, dest_dir)
         batch_ts = datetime.now()
-        saved_count = 0
-        failed_count = 0
-        first_err = None
+        items: list[tuple[Image.Image, Path, dict[str, Any]]] = []
         for idx, im in enumerate(imgs):
             meta = self._build_export_metadata(im, idx)
             slug_src = meta["prompt"] or Path(meta["model_id"]).stem or "magic_mirror"
@@ -1781,19 +1997,28 @@ class ImageGenTab(BaseWorkspaceTab):
                 timestamp=batch_ts,
                 fallback="magic_mirror",
             )
-            err = safe_save_image(im, dest_dir / filename, metadata=meta)
-            if err is not None:
-                failed_count += 1
-                if first_err is None:
-                    first_err = err
-            else:
-                saved_count += 1
-        if first_err is not None:
-            self.recovery_requested.emit(first_err, self.save_all_pngs)
-            if saved_count > 0:
-                self.toast_requested.emit(
-                    f"Saved {saved_count}/{len(imgs)} tiles to {dest_dir.name} ({failed_count} failed)"
-                )
-            return
-        label = "tile" if saved_count == 1 else "tiles"
-        self.toast_requested.emit(f"Saved {saved_count} {label} to {dest_dir.name}")
+            items.append((im, dest_dir / filename, meta))
+
+        self.btn_save_all.setEnabled(False)
+
+        def _on_batch_complete(result: BatchSaveResult) -> None:
+            if result.saved_count > 0:
+                set_export_dir(CATEGORY_IMAGES, dest_dir)
+            if result.first_error is not None:
+                self.recovery_requested.emit(result.first_error, self.save_all_pngs)
+                if result.saved_count > 0:
+                    self.toast_requested.emit(
+                        f"Saved {result.saved_count}/{result.total_count} tiles to {dest_dir.name} ({result.failed_count} failed)"
+                    )
+                return
+            label = "tile" if result.saved_count == 1 else "tiles"
+            self.toast_requested.emit(f"Saved {result.saved_count} {label} to {dest_dir.name}")
+
+        submit_save_images_batch(
+            items,
+            owner=self,
+            key="save_all_pngs",
+            save_fn=safe_save_image,
+            on_complete=_on_batch_complete,
+            on_finally=lambda: self.btn_save_all.setEnabled(True),
+        )

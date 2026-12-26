@@ -173,9 +173,10 @@ def _probe_gpu_metrics(
         return vt, vu, vf, gt, gu, busy, temp, "sysfs"
 
     source = "win32" if sys.platform == "win32" else "proc"
-    t_total, t_used, t_free = _read_torch_vram_gb()
-    if t_total is not None:
-        return t_total, t_used, t_free, None, None, None, None, f"{source}+torch"
+    if not cpu_mode:
+        t_total, t_used, t_free = _read_torch_vram_gb()
+        if t_total is not None:
+            return t_total, t_used, t_free, None, None, None, None, f"{source}+torch"
     return None, None, None, None, None, None, None, source
 
 

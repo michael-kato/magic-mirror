@@ -64,17 +64,44 @@ def protect_host_from_oom(oom_score_adj: int = 500) -> bool:
     return False
 
 
-def emergency_release_memory() -> None:
+def _is_cpu_release_mode(cpu_mode: bool | None, execution_device: str | None) -> bool:
+    if cpu_mode is not None:
+        return bool(cpu_mode)
+    if execution_device is not None:
+        return ResourceGuard._normalize_execution_device(execution_device) == "cpu"
+    pkg = sys.modules.get("resource_guard")
+    shared = getattr(pkg, "_SHARED_GUARD", _SHARED_GUARD) if pkg is not None else _SHARED_GUARD
+    return shared.is_cpu_mode() if shared is not None else False
+
+
+def _release_torch_cuda_cache() -> None:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is None:
+        return
+    is_init = getattr(cuda_mod, "is_initialized", None)
+    if callable(is_init) and not is_init():
+        return
+    if cuda_mod.is_available():
+        cuda_mod.empty_cache()
+
+
+def emergency_release_memory(
+    cpu_mode: bool | None = None,
+    *,
+    execution_device: str | None = None,
+) -> None:
     """Best-effort immediate release of Python & GPU caching allocator memory."""
     try:
         gc.collect()
     except Exception:
         pass
+    if _is_cpu_release_mode(cpu_mode, execution_device):
+        return
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _release_torch_cuda_cache()
     except Exception:
         pass
 
@@ -107,7 +134,7 @@ def assert_memory_safe(
         ram_floor = max(ram_floor, 4.0)
 
     if snap.ram_total_gb > 0 and snap.ram_avail_gb < ram_floor:
-        emergency_release_memory()
+        emergency_release_memory(execution_device=g.execution_device)
         raise MemorySafetyError(
             f"OOM safeguard aborted{ctx}: System RAM critically low "
             f"({snap.ram_avail_gb:.2f} GB available < {ram_floor:.1f} GB floor; swap={snap.swap_total_gb:.1f} GB)."
@@ -117,7 +144,7 @@ def assert_memory_safe(
         vram_floor = float(min_vram_free_gb if min_vram_free_gb is not None else p.emergency_vram_free_gb)
         gtt_cap = float(max_gtt_used_gb if max_gtt_used_gb is not None else p.emergency_gtt_spill_gb)
         if snap.vram_free_gb is not None and snap.vram_free_gb < vram_floor:
-            emergency_release_memory()
+            emergency_release_memory(execution_device=g.execution_device)
             raise MemorySafetyError(
                 f"OOM safeguard aborted{ctx}: GPU VRAM critically low "
                 f"({snap.vram_free_gb:.2f} GB free < {vram_floor:.2f} GB reserve; used={snap.vram_used_gb:.2f} GB)."
@@ -125,7 +152,7 @@ def assert_memory_safe(
         if snap.gtt_used_gb is not None and snap.gtt_used_gb >= gtt_cap:
             # GTT spillover >= cap means AMD ROCm is spilling VRAM into System RAM
             if snap.vram_free_gb is None or snap.vram_free_gb < (p.min_vram_free_gb + 0.5):
-                emergency_release_memory()
+                emergency_release_memory(execution_device=g.execution_device)
                 raise MemorySafetyError(
                     f"OOM safeguard aborted{ctx}: Heavy AMD GTT GPU→RAM spillover "
                     f"({snap.gtt_used_gb:.2f} GB >= {gtt_cap:.1f} GB cap, VRAM free={snap.vram_free_gb or 0.0:.2f} GB)."
@@ -271,5 +298,5 @@ class MemoryWatchdogContext:
             self._thread.join(timeout=1.0)
             self._thread = None
         if exc_type is not None:
-            emergency_release_memory()
+            emergency_release_memory(execution_device=self._resolve_guard().execution_device)
         return False

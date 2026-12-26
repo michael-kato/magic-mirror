@@ -140,6 +140,23 @@ def map_exception_to_recovery(
             operation=op,
         )
 
+    # 2.5) Local-only feature invoked with a remote hosted model
+    if (
+        "cannot run on a remote hosted model" in lower
+        or "cannot run on a free hosted" in lower
+        or "requires a local video model" in lower
+        or "inspects local model weights" in lower
+    ):
+        return RecoveryInfo(
+            title="Local model required",
+            guidance=raw_msg or "This feature requires a local model. Download a free local model via '⬇ Get Models'.",
+            category="hosted_unsupported",
+            retry_label="Open Image Tab",
+            help_tab=HELP_TAB_CHEAT_SHEET,
+            details=sanitized_details,
+            operation=op,
+        )
+
     # 3) Permission denied / read-only folder
     if (
         isinstance(exc_or_msg, PermissionError)

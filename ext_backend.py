@@ -20,7 +20,8 @@ import numpy as np
 import torch
 from PIL import Image
 
-from logging_utils import configure_logging, log_warning, suppress_stdio
+from device_config import resolve_device_name
+from logging_utils import log_warning, silence_third_party_loggers, suppress_stdio
 from native_runtime.backend import (
     StreamDispatchRequest,
     _AsyncFramePresenter,
@@ -75,7 +76,7 @@ def _ensure_external_imported() -> tuple[Any, Any, Any, Any, Any, Path]:
         samplers = importlib.import_module(f"{pkg}.samplers")
         sd = importlib.import_module(f"{pkg}.sd")
         utils = importlib.import_module(f"{pkg}.utils")
-    configure_logging()
+    silence_third_party_loggers()
 
     headroom_gb = float(os.environ.get("MAGIC_MIRROR_VRAM_HEADROOM_GB", "2.0"))
     if hasattr(mm, "EXTRA_RESERVED_VRAM"):
@@ -205,6 +206,7 @@ class ExternalPipelineFacade:
         meta: dict[str, Any],
         text_encoder_path: str | None,
         vae_path: str | None,
+        device: str | torch.device | None = None,
     ) -> None:
         self.model_patcher = model_patcher
         self.clip = clip
@@ -212,6 +214,9 @@ class ExternalPipelineFacade:
         self.meta = meta
         self.text_encoder_path = text_encoder_path
         self.vae_path = vae_path
+        self.device: torch.device | None = (
+            device if isinstance(device, torch.device) else (torch.device(device) if device else None)
+        )
 
         dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
         self.transformer = dm if meta["family"] != "sdxl" else None
@@ -257,8 +262,33 @@ class ExternalPipelineFacade:
         self.transformer = None
         self.unet = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if getattr(self, "device", None) != torch.device("cpu"):
+            cuda_mod = getattr(torch, "cuda", None)
+            if cuda_mod is not None:
+                is_init = getattr(cuda_mod, "is_initialized", None)
+                if (not callable(is_init) or is_init()) and cuda_mod.is_available():
+                    cuda_mod.empty_cache()
+
+
+def _configure_external_runtime_device(mm: Any, target_device: str) -> None:
+    """Apply CPU or GPU execution mode to the optional external model_management module."""
+    cpu_state_enum = getattr(mm, "CPUState", None)
+    vram_state_enum = getattr(mm, "VRAMState", None)
+    if target_device == "cpu":
+        if cpu_state_enum is not None and hasattr(cpu_state_enum, "CPU"):
+            mm.cpu_state = cpu_state_enum.CPU
+        if vram_state_enum is not None and hasattr(vram_state_enum, "DISABLED"):
+            mm.vram_state = vram_state_enum.DISABLED
+        if hasattr(mm, "directml_enabled"):
+            mm.directml_enabled = False
+    else:
+        if (
+            cpu_state_enum is not None
+            and hasattr(cpu_state_enum, "CPU")
+            and hasattr(cpu_state_enum, "GPU")
+            and getattr(mm, "cpu_state", None) == cpu_state_enum.CPU
+        ):
+            mm.cpu_state = cpu_state_enum.GPU
 
 
 def load_external_local_model(
@@ -266,70 +296,83 @@ def load_external_local_model(
     text_encoder_path: str | None = None,
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
+    device: str | None = None,
 ) -> tuple[ExternalPipelineFacade, dict[str, Any]]:
     """Load a local .safetensors / .ckpt checkpoint through the optional external backend."""
+    target_device = resolve_device_name(device)
     sd, _sample, _cs, mm, utils, root = _ensure_external_imported()
     path = Path(model_path)
     if not path.is_file():
         raise FileNotFoundError(f"Local model not found: {model_path}")
 
     meta = classify_local_model(path)
+    _configure_external_runtime_device(mm, target_device)
     mm.unload_all_models()
     mm.soft_empty_cache()
 
-    if meta["local_kind"] == "checkpoint":
-        if emit:
-            emit({"type": "status", "message": f"Loading local checkpoint {path.name}..."})
-        with suppress_stdio():
-            out = sd.load_checkpoint_guess_config(
-                str(path),
-                output_vae=True,
-                output_clip=True,
-                embedding_directory=str(root / "models" / "embeddings"),
-            )
-        model_patcher, clip, vae = out[0], out[1], out[2]
-        # Match Illustrious / Pony checkpoint training (CLIPSetLastLayer = -2)
-        if clip is not None and meta.get("family") == "sdxl" and any(
-            tok in path.name.lower() for tok in ("illustrious", "pony", "noobai", "wai")
-        ):
-            if hasattr(clip, "clone") and hasattr(clip, "clip_layer"):
-                clip = clip.clone()
-                clip.clip_layer(-2)
-        te_used = "(built-in checkpoint CLIP)"
-        vae_used = "(built-in checkpoint VAE)"
-    else:
-        te_path = text_encoder_path or meta.get("default_text_encoder")
-        v_path = vae_path or meta.get("default_vae")
-        if not te_path or not Path(te_path).is_file():
-            raise FileNotFoundError(f"Text encoder required for {path.name} not found.")
-        if not v_path or not Path(v_path).is_file():
-            raise FileNotFoundError(f"VAE required for {path.name} not found.")
+    try:
+        if meta["local_kind"] == "checkpoint":
+            if emit:
+                emit({"type": "status", "message": f"Loading local checkpoint {path.name}..."})
+            with suppress_stdio():
+                out = sd.load_checkpoint_guess_config(
+                    str(path),
+                    output_vae=True,
+                    output_clip=True,
+                    embedding_directory=str(root / "models" / "embeddings"),
+                )
+            model_patcher, clip, vae = out[0], out[1], out[2]
+            # Match Illustrious / Pony checkpoint training (CLIPSetLastLayer = -2)
+            if clip is not None and meta.get("family") == "sdxl" and any(
+                tok in path.name.lower() for tok in ("illustrious", "pony", "noobai", "wai")
+            ):
+                if hasattr(clip, "clone") and hasattr(clip, "clip_layer"):
+                    clip = clip.clone()
+                    clip.clip_layer(-2)
+            te_used = "(built-in checkpoint CLIP)"
+            vae_used = "(built-in checkpoint VAE)"
+        else:
+            te_path = text_encoder_path or meta.get("default_text_encoder")
+            v_path = vae_path or meta.get("default_vae")
+            if not te_path or not Path(te_path).is_file():
+                raise FileNotFoundError(f"Text encoder required for {path.name} not found.")
+            if not v_path or not Path(v_path).is_file():
+                raise FileNotFoundError(f"VAE required for {path.name} not found.")
 
-        if emit:
-            emit({"type": "status", "message": f"Loading diffusion model {path.name}..."})
-        with suppress_stdio():
-            model_patcher = sd.load_diffusion_model(str(path))
+            if emit:
+                emit({"type": "status", "message": f"Loading diffusion model {path.name}..."})
+            with suppress_stdio():
+                model_patcher = sd.load_diffusion_model(str(path))
 
-        if emit:
-            emit({"type": "status", "message": f"Loading text encoder {Path(te_path).name}..."})
-        clip_type_name = meta.get("clip_type", "STABLE_DIFFUSION")
-        clip_type_enum = getattr(sd.CLIPType, clip_type_name, sd.CLIPType.STABLE_DIFFUSION)
-        with suppress_stdio():
-            clip = sd.load_clip(
-                ckpt_paths=[str(te_path)],
-                embedding_directory=str(root / "models" / "embeddings"),
-                clip_type=clip_type_enum,
-            )
+            if emit:
+                emit({"type": "status", "message": f"Loading text encoder {Path(te_path).name}..."})
+            clip_type_name = meta.get("clip_type", "STABLE_DIFFUSION")
+            clip_type_enum = getattr(sd.CLIPType, clip_type_name, sd.CLIPType.STABLE_DIFFUSION)
+            with suppress_stdio():
+                clip = sd.load_clip(
+                    ckpt_paths=[str(te_path)],
+                    embedding_directory=str(root / "models" / "embeddings"),
+                    clip_type=clip_type_enum,
+                )
 
-        if emit:
-            emit({"type": "status", "message": f"Loading VAE {Path(v_path).name}..."})
-        with suppress_stdio():
-            vae_sd = utils.load_torch_file(str(v_path))
-            vae = sd.VAE(sd=vae_sd)
-        te_used = str(te_path)
-        vae_used = str(v_path)
+            if emit:
+                emit({"type": "status", "message": f"Loading VAE {Path(v_path).name}..."})
+            with suppress_stdio():
+                vae_sd = utils.load_torch_file(str(v_path))
+                vae = sd.VAE(sd=vae_sd)
+            te_used = str(te_path)
+            vae_used = str(v_path)
+    except (RuntimeError, AssertionError, NotImplementedError) as exc:
+        if target_device == "cpu":
+            msg_low = str(exc).lower()
+            if any(tok in msg_low for tok in ("cuda", "gpu", "rocm", "hip", "fp8", "int4", "triton", "bnb")):
+                raise RuntimeError(
+                    f"Checkpoint '{path.name}' requires a GPU and cannot be loaded in CPU mode. "
+                    f"Switch to GPU mode or choose a CPU-compatible checkpoint. ({exc})"
+                ) from exc
+        raise
 
-    facade = ExternalPipelineFacade(model_patcher, clip, vae, meta, te_used, vae_used)
+    facade = ExternalPipelineFacade(model_patcher, clip, vae, meta, te_used, vae_used, device=target_device)
 
     latent_fmt = getattr(model_patcher.model, "latent_format", None)
     latent_ch = int(getattr(latent_fmt, "latent_channels", 16 if meta["family"] in ("cosmos_image", "krea2", "wan") else 4))
@@ -340,6 +383,7 @@ def load_external_local_model(
         "is_dit": meta["family"] != "sdxl",
         "is_video": meta["family"] == "wan",
         "is_local": True,
+        "cpu_decode_default": target_device == "cpu",
         "is_5d_latent": is_5d_latent,
         "arch": meta.get("arch", meta["family"]),
         "family": meta["family"],

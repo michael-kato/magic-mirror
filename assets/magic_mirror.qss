@@ -51,6 +51,28 @@ QGroupBox::title {
     border-color: ${guard_hover_border};
     color: ${guard_hover_fg};
 }
+#GuardPillBtn[severity="warn"] {
+    background-color: ${severity_warn_bg};
+    border: 1px solid ${severity_warn_border};
+    color: ${severity_warn_fg};
+    font-weight: 600;
+}
+#GuardPillBtn[severity="warn"]:hover:enabled {
+    background-color: ${severity_warn_hover_bg};
+    border-color: ${severity_warn_hover_border};
+    color: ${severity_warn_hover_fg};
+}
+#GuardPillBtn[severity="critical"] {
+    background-color: ${severity_critical_bg};
+    border: 1px solid ${severity_critical_border};
+    color: ${severity_critical_fg};
+    font-weight: 700;
+}
+#GuardPillBtn[severity="critical"]:hover:enabled {
+    background-color: ${severity_critical_hover_bg};
+    border-color: ${severity_critical_hover_border};
+    color: ${severity_critical_hover_fg};
+}
 #DeviceSelector {
     background-color: ${guard_bg};
     border: 1px solid ${border_menu};
@@ -93,7 +115,7 @@ QGroupBox::title {
     border-radius: 14px;
 }
 #InspectorCard {
-    background-color: rgba(14, 18, 30, 235);
+    background-color: ${overlay_inspector_bg};
     border-top: 1px solid ${border_card};
     border-bottom-left-radius: 13px;
     border-bottom-right-radius: 13px;
@@ -138,25 +160,25 @@ QGroupBox::title {
     font-weight: 600;
 }
 #StatusPill[demo="true"] {
-    background-color: rgba(255, 185, 95, 32);
-    border: 1px solid rgba(255, 185, 95, 96);
-    color: #ffb95f;
+    background-color: ${overlay_demo_bg};
+    border: 1px solid ${overlay_demo_border};
+    color: ${demo_fg};
     font-weight: 600;
 }
 #DemoPreviewPill {
-    background-color: rgba(16, 20, 32, 232);
-    border: 1px solid rgba(70, 224, 205, 115);
+    background-color: ${overlay_demo_pill_bg};
+    border: 1px solid ${overlay_demo_pill_border};
     border-radius: 18px;
 }
 #DemoBadge {
-    background-color: rgba(255, 185, 95, 32);
-    border: 1px solid rgba(255, 185, 95, 96);
+    background-color: ${overlay_demo_bg};
+    border: 1px solid ${overlay_demo_border};
     border-radius: 9px;
     padding: 2px 8px;
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.6px;
-    color: #ffb95f;
+    color: ${demo_fg};
 }
 #DemoPillText {
     font-size: 12px;
@@ -164,26 +186,18 @@ QGroupBox::title {
     background: transparent;
 }
 #DemoPillActionBtn {
-    background-color: #14b8a6;
+    background-color: ${demo_action_bg};
     border: 1px solid ${accent_teal};
     border-radius: 12px;
     padding: 4px 13px;
     font-size: 11px;
     font-weight: 700;
-    color: #042420;
+    color: ${demo_action_fg};
 }
 #DemoPillActionBtn:hover:enabled {
     background-color: ${accent_teal};
-    border-color: #71f8e4;
-    color: #031e1a;
-}
-#DemoPillActionBtn:focus {
-    border: 2px solid ${focus_ring_bright};
-}
-#DemoPillActionBtn:disabled {
-    background-color: #163033;
-    border-color: #24484d;
-    color: #6b8b89;
+    border-color: ${demo_action_hover_border};
+    color: ${demo_action_hover_fg};
 }
 #EmptyStateOverlay {
     background-color: ${surface_input};
@@ -196,8 +210,8 @@ QGroupBox::title {
     border-radius: 14px;
 }
 #EmptyStateBadge {
-    background-color: rgba(70, 224, 205, 24);
-    border: 1px solid rgba(70, 224, 205, 90);
+    background-color: ${overlay_empty_badge_bg};
+    border: 1px solid ${overlay_empty_badge_border};
     border-radius: 9px;
     padding: 2px 10px;
     font-size: 10px;
@@ -218,7 +232,7 @@ QGroupBox::title {
 }
 #EmptyStateHint {
     font-size: 11px;
-    color: #7583a3;
+    color: ${text_hint};
     background: transparent;
 }
 #ErrorBanner {
@@ -412,6 +426,17 @@ QPushButton:hover:enabled {
     background-color: ${erase_hover_bg};
     border-color: ${erase_hover_border};
 }
+#DangerBtn {
+    background-color: ${danger_bg};
+    border: 1px solid ${danger_border};
+    color: ${danger_fg};
+    font-weight: 600;
+    padding: 5px 12px;
+}
+#DangerBtn:hover:enabled {
+    background-color: ${danger_hover_bg};
+    border-color: ${danger_hover_border};
+}
 #GhostBtn {
     background-color: ${ghost_bg};
     border: 1px solid ${ghost_border};
@@ -422,6 +447,28 @@ QPushButton:hover:enabled {
 #GhostBtn:hover:enabled {
     background-color: ${ghost_hover_bg};
     border-color: ${ghost_hover_border};
+}
+#GhostBtn[severity="warn"] {
+    background-color: ${severity_warn_bg};
+    border: 1px solid ${severity_warn_border};
+    color: ${severity_warn_fg};
+    font-weight: 600;
+}
+#GhostBtn[severity="warn"]:hover:enabled {
+    background-color: ${severity_warn_hover_bg};
+    border-color: ${severity_warn_hover_border};
+    color: ${severity_warn_hover_fg};
+}
+#GhostBtn[severity="critical"] {
+    background-color: ${severity_critical_bg};
+    border: 1px solid ${severity_critical_border};
+    color: ${severity_critical_fg};
+    font-weight: 700;
+}
+#GhostBtn[severity="critical"]:hover:enabled {
+    background-color: ${severity_critical_hover_bg};
+    border-color: ${severity_critical_hover_border};
+    color: ${severity_critical_hover_fg};
 }
 #SegBtn {
     background-color: ${seg_bg};
@@ -462,7 +509,7 @@ QPushButton:hover:enabled {
     border-color: ${removed_hover_border};
 }
 #ToastPill {
-    background-color: rgba(20, 26, 44, 240);
+    background-color: ${overlay_toast_bg};
     border: 1px solid ${accent_teal};
     border-radius: 14px;
     padding: 6px 16px;
@@ -491,6 +538,9 @@ ${disabled_btn_selectors} {
 }
 ${focus_btn_selectors} {
     border: 2px solid ${focus_ring};
+}
+#DemoPillActionBtn:focus {
+    border: 2px solid ${focus_ring_bright};
 }
 QCheckBox {
     spacing: 6px;
@@ -547,6 +597,46 @@ QListWidget::item:selected {
 }
 QListWidget::item:hover:!selected {
     background-color: ${surface_list_hover};
+}
+QTableWidget {
+    background-color: ${surface_input};
+    alternate-background-color: ${surface_table_alt};
+    border: 1px solid ${border_list};
+    border-radius: 9px;
+    gridline-color: ${border_subtle};
+    color: ${text_primary};
+    selection-background-color: ${surface_list_selected};
+    selection-color: ${text_bright};
+}
+QTableWidget:focus {
+    border: 2px solid ${focus_ring};
+}
+QTableWidget::item {
+    padding: 4px 8px;
+    color: ${text_primary};
+}
+QTableWidget::item:selected {
+    background-color: ${surface_list_selected};
+    color: ${text_bright};
+}
+QTableWidget::item:hover:!selected {
+    background-color: ${surface_list_hover};
+}
+QHeaderView::section {
+    background-color: ${surface_table_header};
+    color: ${text_section};
+    border: none;
+    border-right: 1px solid ${border_subtle};
+    border-bottom: 1px solid ${border_list};
+    padding: 6px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QTableCornerButton::section {
+    background-color: ${surface_table_header};
+    border: none;
+    border-right: 1px solid ${border_subtle};
+    border-bottom: 1px solid ${border_list};
 }
 QProgressBar {
     background-color: ${surface_input};

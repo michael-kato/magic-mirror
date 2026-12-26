@@ -1,10 +1,13 @@
 <h2>About Magic Mirror</h2>
 <p>
-  <b>Magic Mirror</b> is a local-only Diffusion Studio, 3D Concept &amp; Attention Explorer, and Checkpoint Forensics toolkit.
-  It supports native DiT/MMDiT/UNet execution with driver-agnostic lossless GPU acceleration:
+  <b>Magic Mirror</b> is a Diffusion Studio, 3D Concept &amp; Attention Explorer, and Checkpoint Forensics toolkit.
+  It runs across local GPU acceleration, CPU Execution Mode, and zero-signup Hosted Cloud Mode, with built-in Model Hub downloads:
 </p>
 <ul>
   <li><b>AMD ROCm:</b> <code>hipBLASLt</code> BF16/FP16 GEMMs, <code>AOTriton</code> FlashAttention, MIOpen FAST autotuning, and <code>torch.compile</code> Inductor caching.</li>
   <li><b>NVIDIA CUDA:</b> TF32 Tensor Cores, cuDNN benchmark autotuning, and Flash / cuDNN SDPA.</li>
-  <li><b>Safety Guard:</b> Live VRAM/GTT/RAM watchdog preventing system freezes and OOM crashes.</li>
+  <li><b>CPU Execution Mode:</b> Full CPU inference with lightweight <code>tiny_cpu</code> decoding and a RAM-only safety guard for GPU-less machines.</li>
+  <li><b>Hosted Cloud Mode:</b> Free, zero-signup hosted image generation for instant previews or generating without a local GPU.</li>
+  <li><b>Model Hub:</b> Built-in anonymous model downloads from Hugging Face, ModelScope, Civitai, and OpenModelDB for offline use.</li>
+  <li><b>Safety Guard:</b> Live VRAM/GTT/RAM watchdog (and RAM-only guard in CPU mode) preventing system freezes and OOM crashes.</li>
 </ul>
