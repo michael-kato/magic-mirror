@@ -8,6 +8,7 @@ Top-level workspace tabs (extensible via `tabs/`):
   3) Comic & Sheet     — Consistent multi-panel character sheets & storyboards
   4) Model Viewer 3D   — 3D Atlas word-search heatmap, 2D Brain X-Ray, and Reverse Model Dictionary
   5) Negative Sculpt   — Closed-form Negative Concept LoRA & attention-head dampening
+  6) Prompt Generator  — Weight-derived style presets, character/wardrobe/environment/camera/lighting builder
 """
 
 from __future__ import annotations
@@ -80,6 +81,7 @@ from tabs import (
     ImageGenTab,
     ModelHubDialog,
     ModelViewerTab,
+    PromptGeneratorTab,
     RecoveryBanner,
     SculptTab,
     SystemGuardDialog,
@@ -143,6 +145,7 @@ class MagicMirrorWindow(QMainWindow):
     sig_generate_comic = Signal(object)
     sig_probe_activations = Signal()
     sig_probe_activations_cached = Signal(bool)
+    sig_build_prompt_bank = Signal(bool)
     sig_telemetry = Signal(object)       # ResourceSnapshot from background poller
     sig_guard_abort = Signal(str, object)  # (reason, ResourceSnapshot)
     sig_ui_exception = Signal(str, str)    # (exc_type, sanitized_message)
@@ -214,6 +217,7 @@ class MagicMirrorWindow(QMainWindow):
         self.sig_generate_comic.connect(self._worker.generate_comic)
         self.sig_probe_activations.connect(self._worker.probe_activations)
         self.sig_probe_activations_cached.connect(self._worker.probe_activations)
+        self.sig_build_prompt_bank.connect(self._worker.build_prompt_bank)
 
         self._worker.status_msg.connect(self._set_status_text)
         self._worker.model_loaded.connect(self._on_model_loaded)
@@ -235,6 +239,7 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.video_exported.connect(lambda p: self._show_toast(f"Saved video: {Path(p).name}"))
         self._worker.comic_ev.connect(self._on_comic_ev)
         self._worker.probe_done.connect(self._on_probe_done)
+        self._worker.prompt_bank_done.connect(self._on_prompt_bank_done)
         self._worker.error.connect(self._on_error)
         self._worker.busy_done.connect(self._on_busy_done)
         self._thread.start()
@@ -390,12 +395,14 @@ class MagicMirrorWindow(QMainWindow):
         self.comic_tab = ComicTab(self.engine, self._local_assets, self.settings_store)
         self.viewer_tab = ModelViewerTab(self.engine)
         self.sculpt_tab = SculptTab(self.engine)
+        self.prompt_tab = PromptGeneratorTab(self.engine)
 
         self.register_tab(TabSpec(WorkspaceTabId.IMAGE_GEN, "🖼 Image Generation", self.image_tab))
         self.register_tab(TabSpec(WorkspaceTabId.VIDEO_GEN, "🎬 Video Generation", self.video_tab))
         self.register_tab(TabSpec(WorkspaceTabId.COMIC_SHEET, "📖 Comic && Sheet", self.comic_tab))
         self.register_tab(TabSpec(WorkspaceTabId.MODEL_VIEWER, "🧠 Model Viewer 3D", self.viewer_tab))
         self.register_tab(TabSpec(WorkspaceTabId.SCULPT, "✂ Negative Sculpt", self.sculpt_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.PROMPT_GEN, "✨ Prompt Generator", self.prompt_tab))
 
         self._wire_tab_signals()
         root.addWidget(self.tabs, 1)
@@ -479,6 +486,12 @@ class MagicMirrorWindow(QMainWindow):
         self.sculpt_tab.reset_heads_requested.connect(self._on_reset_sculpt_heads)
         self.sculpt_tab.global_scale_changed.connect(self._on_global_lora_scale_changed)
         self.sculpt_tab.sculpt_changed.connect(self._sync_sculpt_across_tabs)
+
+        # Prompt Generator tab
+        self.prompt_tab.scan_weights_requested.connect(self._start_build_prompt_bank)
+        self.prompt_tab.send_to_image_requested.connect(self._handoff_generated_prompt_to_image)
+        self.prompt_tab.send_to_video_requested.connect(self._handoff_generated_prompt_to_video)
+        self.prompt_tab.toast_requested.connect(self._show_toast)
 
     # ------------------------------------------------------------------
     # Toast & Shortcuts
@@ -1383,6 +1396,32 @@ class MagicMirrorWindow(QMainWindow):
         self._set_status_text(f"Probed {Path(str(report.model_id)).name} · Best: {report.best_style}")
         self._show_toast(f"Activation probe complete — best style: {report.best_style}")
 
+    def _start_build_prompt_bank(self, use_cache: bool = True) -> None:
+        if self._busy:
+            return
+        if getattr(self.engine, "pipe", None) is None:
+            info = map_exception_to_recovery(
+                "Load an image or video model first.",
+                operation=RecoveryOperation.PROBE_ACTIVATIONS,
+            )
+            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
+            return
+        if not self._require_capability_or_notify("weight_inspection", RecoveryOperation.PROBE_ACTIVATIONS):
+            return
+        self._last_operation = RecoveryOperation.PROBE_ACTIVATIONS
+        self._last_retry_cb = lambda: self._start_build_prompt_bank(use_cache)
+        self._dismiss_recovery_banner()
+        self._set_busy(True)
+        self.sig_build_prompt_bank.emit(bool(use_cache))
+
+    @Slot(object)
+    def _on_prompt_bank_done(self, bank: Any) -> None:
+        self.prompt_tab.set_weight_bank(bank)
+        model_name = Path(str(getattr(bank, "model_id", "model"))).name
+        n_layers = int(getattr(bank, "num_layers_probed", 0))
+        self._set_status_text(f"Prompt weights scanned for {model_name} ({n_layers} layers)")
+        self._show_toast(f"Weight Prompt Generator ready — {n_layers} cross-attn layers scanned")
+
     # ------------------------------------------------------------------
     # Worker Result Handlers
     # ------------------------------------------------------------------
@@ -1559,6 +1598,20 @@ class MagicMirrorWindow(QMainWindow):
         self.video_tab.set_prompt(prompt)
         self.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
         self._show_toast(f"Sent “{prompt[:28]}” → Video Generation")
+
+    def _handoff_generated_prompt_to_image(self, positive: str, negative: str) -> None:
+        self.image_tab.set_prompt(positive)
+        if negative.strip():
+            self.image_tab.set_negative_prompt(negative.strip())
+        self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
+        self._show_toast(f"Sent prompt + negative → Image Generation")
+
+    def _handoff_generated_prompt_to_video(self, positive: str, negative: str) -> None:
+        self.video_tab.set_prompt(positive)
+        if negative.strip():
+            self.video_tab.set_negative_prompt(negative.strip())
+        self.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
+        self._show_toast(f"Sent prompt + negative → Video Generation")
 
     def _handoff_image_to_video(self, pil_img: Any, label: str) -> None:
         self.video_tab.set_start_frame(pil_img, label)

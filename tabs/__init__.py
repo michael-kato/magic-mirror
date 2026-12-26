@@ -43,6 +43,7 @@ from .image_tab import ImageGenTab
 from .model_hub_dialog import ModelHubDialog
 from .model_insights import ModelInsightsDrawer
 from .model_viewer_tab import ModelViewerTab
+from .prompt_generator_tab import PromptGeneratorTab
 from .sculpt_tab import SculptTab
 from .settings_store import (
     AppSettingsStore,
@@ -85,6 +86,7 @@ __all__ = [
     "VideoGenTab",
     "ComicTab",
     "ModelViewerTab",
+    "PromptGeneratorTab",
     "SculptTab",
     "SystemGuardDialog",
     "ImageInputGuardController",

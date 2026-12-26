@@ -62,6 +62,7 @@ class WorkspaceTabId(StrEnum):
     COMIC_SHEET = "comic_sheet"
     MODEL_VIEWER = "model_viewer"
     SCULPT = "sculpt"
+    PROMPT_GEN = "prompt_gen"
 
 
 def _build_inferno_lut() -> np.ndarray:

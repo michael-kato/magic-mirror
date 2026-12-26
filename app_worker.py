@@ -23,6 +23,7 @@ from model_atlas import (
     query_embedding_atlas,
 )
 from native_runtime.sampler import CancelledError
+from prompt_generator import clear_prompt_bank_cache, extract_weight_prompt_bank
 from prompt_probe import probe_model_text_activations
 from resource_guard import ResourceGuard, apply_safe_vram_ceiling
 from reverse_lens import (
@@ -55,6 +56,7 @@ class MirrorWorker(QObject):
     video_exported = Signal(str)
     comic_ev = Signal(object)
     probe_done = Signal(object)
+    prompt_bank_done = Signal(object)
     error = Signal(object)
     busy_done = Signal()
 
@@ -74,6 +76,7 @@ class MirrorWorker(QObject):
         """Cancel pending 3D snippet jobs and drop cached 3D atlas state."""
         self.snippet_cancel.set()
         self.active_atlas = None
+        clear_prompt_bank_cache()
 
     @Slot(str, str, object, object, bool)
     def load_model(
@@ -521,6 +524,26 @@ class MirrorWorker(QObject):
                 device=self.engine.device,
             )
             self.probe_done.emit(rep)
+        except Exception as exc:
+            self._emit_error(RecoveryOperation.PROBE_ACTIVATIONS, exc)
+        finally:
+            self.busy_done.emit()
+
+    @Slot()
+    @Slot(bool)
+    def build_prompt_bank(self, use_cache: bool = True) -> None:
+        try:
+            pipe = self._require_local_pipe("Weight Prompt Generator")
+            st = self.engine.get_status()
+            bank = extract_weight_prompt_bank(
+                pipe,
+                model_id=str(st.get("model_id") or ""),
+                family=str(st.get("family") or ModelFamily.CUSTOM),
+                use_cache=bool(use_cache),
+                status_cb=lambda m: self.status_msg.emit(m),
+                device=self.engine.device,
+            )
+            self.prompt_bank_done.emit(bank)
         except Exception as exc:
             self._emit_error(RecoveryOperation.PROBE_ACTIVATIONS, exc)
         finally:
