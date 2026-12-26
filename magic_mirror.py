@@ -124,6 +124,7 @@ def _discover_local_assets_safe(discover_fn: Callable[[], Any]) -> dict[str, Any
 
 class MagicMirrorWindow(QMainWindow):
     sig_load = Signal(str, str, object, object, bool)
+    sig_compress_cpu = Signal(float)
     sig_unload_model = Signal()
     sig_set_device = Signal(str, bool)
     sig_generate = Signal(str, object)
@@ -192,6 +193,7 @@ class MagicMirrorWindow(QMainWindow):
         self._worker.moveToThread(self._thread)
 
         self.sig_load.connect(self._worker.load_model)
+        self.sig_compress_cpu.connect(self._worker.compress_model_for_cpu)
         self.sig_unload_model.connect(self._worker.unload_model)
         self.sig_set_device.connect(self._worker.set_device)
         self.sig_generate.connect(self._worker.generate)
@@ -386,7 +388,7 @@ class MagicMirrorWindow(QMainWindow):
 
         self.register_tab(TabSpec(WorkspaceTabId.IMAGE_GEN, "🖼 Image Generation", self.image_tab))
         self.register_tab(TabSpec(WorkspaceTabId.VIDEO_GEN, "🎬 Video Generation", self.video_tab))
-        self.register_tab(TabSpec(WorkspaceTabId.COMIC_SHEET, "📖 Comic & Sheet", self.comic_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.COMIC_SHEET, "📖 Comic && Sheet", self.comic_tab))
         self.register_tab(TabSpec(WorkspaceTabId.MODEL_VIEWER, "🧠 Model Viewer 3D", self.viewer_tab))
         self.register_tab(TabSpec(WorkspaceTabId.SCULPT, "✂ Negative Sculpt", self.sculpt_tab))
 
@@ -410,6 +412,7 @@ class MagicMirrorWindow(QMainWindow):
     def _wire_tab_signals(self) -> None:
         # Image Generation tab
         self.image_tab.load_model_requested.connect(self._start_load_model)
+        self.image_tab.compress_cpu_requested.connect(self._start_compress_cpu)
         self.image_tab.generate_requested.connect(lambda kw: self._start_generate(WorkspaceTabId.IMAGE_GEN, kw))
         self.image_tab.compare_requested.connect(self._start_compare)
         self.image_tab.cancel_requested.connect(self._cancel_active)
@@ -941,10 +944,10 @@ class MagicMirrorWindow(QMainWindow):
             else:
                 self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
         else:
-            self.lbl_active_model.setText("No model loaded yet — pick Built-in NanoFlow CPU, a local or Free Hosted model, or click Get Models")
+            self.lbl_active_model.setText("No model loaded — pick CPU, a local model, or Get Models")
         if mid and (caps.get("is_builtin") or is_builtin_model_id(str(mid))):
-            short = str(caps.get("short_name") or "NanoFlow CPU")[:24]
-            self.pill_status.setText(f"● {short}  ·  Offline CPU")
+            short = str(caps.get("short_name") or "CPU")[:24]
+            self.pill_status.setText(f"● {short}  ·  Offline")
             return True
         if mid and (caps.get("is_hosted") or is_hosted_model_id(str(mid))):
             short = str(caps.get("short_name") or "Hosted")[:24]
@@ -1043,10 +1046,37 @@ class MagicMirrorWindow(QMainWindow):
             return
         if post_load_cb is not None:
             self._pending_post_load_cb = post_load_cb
-        elif not hosted and not builtin:
+        elif not hosted and not builtin and getattr(self.engine, "device", "cpu") != "cpu":
             self._pending_post_load_cb = self._run_background_auto_scan
         self._set_busy(True)
         self.sig_load.emit(mid, offload, te, vae, effective_online)
+
+    def _start_compress_cpu(self, sparsity: float) -> None:
+        if self._busy:
+            return
+        self._dismiss_recovery_banner()
+        self._last_operation = RecoveryOperation.LOAD_MODEL
+        self._last_retry_cb = lambda sp=sparsity: self._start_compress_cpu(sp)
+        if getattr(self.engine, "pipe", None) is None:
+            mid = self.image_tab.selected_model_id()
+            if not mid or is_builtin_model_id(mid) or is_hosted_model_id(mid):
+                info = map_exception_to_recovery(
+                    "Select and load a local image model (e.g. Anima or SDXL) before running Sparse CPU compression.",
+                    operation=RecoveryOperation.LOAD_MODEL,
+                )
+                self._show_recovery_banner(info)
+                return
+            self._start_load_model(
+                mid,
+                "auto",
+                self.image_tab.combo_te.currentData(),
+                self.image_tab.combo_vae.currentData(),
+                allow_online=self.image_tab.allow_online_download(),
+                post_load_cb=lambda sp=sparsity: self._start_compress_cpu(sp),
+            )
+            return
+        self._set_busy(True)
+        self.sig_compress_cpu.emit(float(sparsity))
 
     def _start_generate(self, tab_id: str, kw: dict[str, Any]) -> None:
         if self._busy:
@@ -1292,10 +1322,14 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(object)
     def _on_model_loaded(self, status: dict[str, Any]) -> None:
+        self._sync_device_selector()
         self._refresh_hw_pill(status)
         for spec in self._tab_specs:
             spec.widget.on_model_loaded(status)
         self.sculpt_tab.refresh_view()
+        report = status.get("compression_report")
+        if report is not None and hasattr(report, "summary"):
+            self._show_toast(report.summary, duration_ms=6500)
 
     @Slot()
     def _on_busy_done(self) -> None:
