@@ -41,7 +41,10 @@ from resource_guard import (
 )
 
 from .common import MAGIC_MIRROR_STYLE, get_shared_ui_task_runner
-from .settings_store import AppSettingsStore, get_shared_settings_store
+from .settings_store import MIN_VRAM_THRESHOLD_GAP_GB, AppSettingsStore, get_shared_settings_store
+
+_EMERG_VRAM_MIN_GB = 0.3
+_EMERG_VRAM_MAX_GB = 4.0
 
 
 def _fmt_vram_bytes(nbytes: int) -> str:
@@ -249,7 +252,6 @@ class SystemGuardDialog(QDialog):
         self.spin_min_vram.setSingleStep(0.5)
         self.spin_min_vram.setSuffix(" GB")
         self.spin_min_vram.setValue(self.guard.policy.min_vram_free_gb)
-        self.spin_min_vram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_min_ram = QDoubleSpinBox()
         self.spin_min_ram.setAccessibleName("Minimum free system RAM reserve in gigabytes")
@@ -261,10 +263,12 @@ class SystemGuardDialog(QDialog):
 
         self.spin_emerg_vram = QDoubleSpinBox()
         self.spin_emerg_vram.setAccessibleName("Emergency abort VRAM threshold in gigabytes")
-        self.spin_emerg_vram.setRange(0.3, 4.0)
+        self.spin_emerg_vram.setRange(_EMERG_VRAM_MIN_GB, _EMERG_VRAM_MAX_GB)
         self.spin_emerg_vram.setSingleStep(0.15)
         self.spin_emerg_vram.setSuffix(" GB")
         self.spin_emerg_vram.setValue(self.guard.policy.emergency_vram_free_gb)
+        self._sync_emerg_vram_bounds()
+        self.spin_min_vram.valueChanged.connect(self._on_policy_changed)
         self.spin_emerg_vram.valueChanged.connect(self._on_policy_changed)
 
         self.spin_max_other_gpu = QSpinBox()
@@ -377,14 +381,18 @@ class SystemGuardDialog(QDialog):
     def _update_evict_buttons(self) -> None:
         has_evictable = any(p.can_signal for p in self._vram_procs)
         busy = self._evict_busy or self._unload_busy
+        has_loaded_model = self._has_loaded_model()
         enabled = has_evictable and not busy
         self.btn_evict_selected.setEnabled(enabled)
         self.btn_evict_all.setEnabled(enabled)
-        self.btn_unload_mirror.setEnabled(self._has_loaded_model() and not busy)
+        self.btn_unload_mirror.setEnabled(has_loaded_model and not busy)
         for row in range(self.tbl_vram_procs.rowCount()):
             w = self.tbl_vram_procs.cellWidget(row, 5)
-            if isinstance(w, QPushButton) and w.text() in ("Evict", "Unload"):
-                w.setEnabled(not busy)
+            if isinstance(w, QPushButton):
+                if w.text() == "Evict":
+                    w.setEnabled(not busy)
+                elif w.text() == "Unload":
+                    w.setEnabled(has_loaded_model and not busy)
 
     def refresh_vram_processes(self) -> None:
         self._vram_scan_busy = True
@@ -503,7 +511,6 @@ class SystemGuardDialog(QDialog):
                 self.tbl_vram_procs.setCellWidget(row_idx, 5, lbl)
 
         self._update_evict_buttons()
-        self.btn_unload_mirror.setEnabled(self._has_loaded_model())
 
     def _selected_evictable_procs(self) -> list[VramProcess]:
         by_pid = {p.pid: p for p in self._vram_procs if p.can_signal}
@@ -663,7 +670,19 @@ class SystemGuardDialog(QDialog):
     # Policy & Diagnostics
     # ------------------------------------------------------------------
 
+    def _sync_emerg_vram_bounds(self) -> None:
+        min_vram = float(self.spin_min_vram.value())
+        max_emerg = min(_EMERG_VRAM_MAX_GB, max(_EMERG_VRAM_MIN_GB, round(min_vram - MIN_VRAM_THRESHOLD_GAP_GB, 2)))
+        self.spin_emerg_vram.blockSignals(True)
+        try:
+            self.spin_emerg_vram.setMaximum(max_emerg)
+            if self.spin_emerg_vram.value() > max_emerg:
+                self.spin_emerg_vram.setValue(max_emerg)
+        finally:
+            self.spin_emerg_vram.blockSignals(False)
+
     def _on_policy_changed(self) -> None:
+        self._sync_emerg_vram_bounds()
         p = self.guard.policy
         p.enabled = bool(self.chk_guard_enabled.isChecked())
         p.min_vram_free_gb = float(self.spin_min_vram.value())
@@ -703,6 +722,14 @@ class SystemGuardDialog(QDialog):
         self._copy_reset_timer.start(1500)
 
     def update_telemetry(self, snap: ResourceSnapshot) -> None:
+        if getattr(snap, "execution_device", "auto") == "cpu":
+            ram = (
+                f"RAM {snap.ram_avail_gb:.1f}/{snap.ram_total_gb:.0f} GB free"
+                if snap.ram_total_gb > 0
+                else f"RAM {snap.ram_avail_gb:.1f} GB free"
+            )
+            self.lbl_live_telemetry.setText(f"[{snap.health.upper()}] CPU Mode · {ram}")
+            return
         gtt = f" · GTT {snap.gtt_used_gb:.2f} GB" if snap.gtt_used_gb is not None else ""
         vram = (
             f"VRAM {snap.vram_used_gb:.2f}/{snap.vram_total_gb:.1f} GB ({snap.vram_free_gb:.2f} free)"

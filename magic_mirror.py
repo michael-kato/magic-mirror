@@ -788,6 +788,7 @@ class MagicMirrorWindow(QMainWindow):
         severity = snap.health if snap.health in ("warn", "critical") else ""
         self._set_widget_severity(self.pill_health, severity)
         self._set_widget_severity(self.btn_evict_vram, "" if is_cpu else severity)
+        self.btn_evict_vram.setVisible(not is_cpu)
         if self._guard_dialog is not None:
             self._guard_dialog.update_telemetry(snap)
 
