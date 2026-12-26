@@ -612,6 +612,170 @@ class DiffusionEngine:
             except Exception:
                 pass
 
+    def resolve_spatial_stride(self, model_id: str | None = None, *, is_video: bool = False) -> int:
+        """Return the latent spatial stride (16 or 32) for preflight token/memory checks."""
+        caps = getattr(self, "capabilities", None) or {}
+        stride = int(caps.get("spatial_stride", 16))
+        if is_video and stride == 16:
+            mid = str(model_id or self.model_id or "").lower()
+            if "wan2.2" in mid or "ti2v" in mid:
+                return 32
+        return stride
+
+    def generate_comic(
+        self,
+        kw: dict[str, Any],
+        *,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[Image.Image]:
+        """Generate consistent multi-panel comic sheets with engine-owned cancellation and final decoder selection."""
+        from types import SimpleNamespace
+
+        from native_runtime.backend import _get_facade_cpu_decoder, _resolve_native_cpu_decode
+        from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
+
+        self._cancel_event.clear()
+        pipe = getattr(self, "pipe", None)
+        if pipe is None:
+            raise RuntimeError("Load a native Cosmos Image or Built-in NanoFlow CPU model first.")
+        if getattr(pipe, "is_hosted", False):
+            raise RuntimeError(
+                "Comic & Sheet requires a local native Cosmos Image model and cannot run on a remote hosted model. "
+                "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
+            )
+        if getattr(pipe, "is_builtin", False):
+            from native_runtime.sampler import CancelledError
+
+            panel_prompts = tuple(kw["panel_prompts"])
+            seeds = tuple(kw["seeds"])
+            run_id = str(kw.get("run_id", "comic"))
+            w = max(64, min(256, (int(kw.get("width", 128)) // 8) * 8))
+            h = max(64, min(256, (int(kw.get("height", 128)) // 8) * 8))
+            steps = max(1, int(kw.get("steps", 6)))
+            cfg = float(kw.get("cfg", 3.5))
+            neg = str(kw.get("negative_prompt", "") or "")
+            n_panels = len(panel_prompts)
+            total_steps = steps * max(1, n_panels)
+            placeholder = Image.new("RGB", (w, h), (14, 18, 30))
+            panel_pils = [placeholder.copy() for _ in range(n_panels)]
+            self.generating = True
+            try:
+                for p_idx, p_prompt in enumerate(panel_prompts):
+                    if self._cancel_event.is_set():
+                        raise CancelledError("Comic panel run cancelled")
+                    if emit is not None:
+                        emit({
+                            "type": "status",
+                            "message": f"NanoFlow CPU: generating panel {p_idx + 1}/{n_panels} offline…",
+                        })
+                    step_t0 = time.perf_counter()
+
+                    def _on_panel_step(
+                        step_i: int,
+                        _panel_steps: int,
+                        _sigma: float,
+                        _latent: Any,
+                        prev_img: Any,
+                        *,
+                        _p_idx: int = p_idx,
+                    ) -> None:
+                        nonlocal step_t0
+                        if self._cancel_event.is_set():
+                            raise CancelledError("Comic panel run cancelled")
+                        now = time.perf_counter()
+                        step_ms = int((now - step_t0) * 1000)
+                        step_t0 = now
+                        if prev_img is not None:
+                            panel_pils[_p_idx] = prev_img
+                        if emit is not None:
+                            emit({
+                                "type": "step",
+                                "run_id": run_id,
+                                "step": _p_idx * steps + step_i,
+                                "total_steps": total_steps,
+                                "stage": "preview",
+                                "decoder": "tiny_cpu",
+                                "step_ms": step_ms,
+                                "pil_images": list(panel_pils),
+                            })
+
+                    res = pipe.pipeline.generate(
+                        p_prompt,
+                        negative_prompt=neg,
+                        width=w,
+                        height=h,
+                        steps=steps,
+                        cfg=cfg,
+                        seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
+                        on_step=_on_panel_step,
+                        cancel_event=self._cancel_event,
+                    )
+                    if self._cancel_event.is_set():
+                        raise CancelledError("Comic panel run cancelled")
+                    panel_pils[p_idx] = res.image
+
+                if panel_pils and not self._cancel_event.is_set() and emit is not None:
+                    emit({
+                        "type": "step",
+                        "run_id": run_id,
+                        "step": total_steps,
+                        "total_steps": total_steps,
+                        "stage": "final",
+                        "decoder": "tiny_cpu",
+                        "step_ms": 0,
+                        "pil_images": panel_pils,
+                    })
+                return panel_pils
+            finally:
+                self.generating = False
+
+        preview_decoder = kw.get("preview_decoder")
+        run_meta: dict[str, Any] = {}
+        self.generating = True
+        try:
+            final_pils = run_consistent_cosmos_panels(
+                pipe,
+                config=ConsistentPanelConfig(
+                    panel_prompts=tuple(kw["panel_prompts"]),
+                    character_prompt=str(kw.get("character_prompt", "")),
+                    negative_prompt=str(kw.get("negative_prompt", "")),
+                    seeds=tuple(kw["seeds"]),
+                    width=int(kw.get("width", 512)),
+                    height=int(kw.get("height", 512)),
+                    steps=int(kw.get("steps", 16)),
+                    cfg=float(kw.get("cfg", 4.5)),
+                    consistency=float(kw.get("consistency", 0.65)),
+                    style=str(kw.get("style", "concat_rope")),
+                    chunk_size=2,
+                    run_id=str(kw.get("run_id", "comic")),
+                ),
+                reference_pil=kw.get("reference_pil"),
+                preview_decoder=preview_decoder,
+                result_meta=run_meta,
+                cancel_event=self._cancel_event,
+                emit=emit,
+            )
+            if final_pils and not self._cancel_event.is_set() and emit is not None:
+                if "decoder" in run_meta:
+                    final_decoder = str(run_meta["decoder"])
+                elif _resolve_native_cpu_decode(pipe, SimpleNamespace(preview_decoder=preview_decoder)):
+                    final_decoder = _get_facade_cpu_decoder(pipe, family="wan21").active_tier_name
+                else:
+                    final_decoder = "vae"
+                emit({
+                    "type": "step",
+                    "run_id": str(kw.get("run_id", "comic")),
+                    "step": int(kw.get("steps", 16)),
+                    "total_steps": int(kw.get("steps", 16)),
+                    "stage": "final",
+                    "decoder": final_decoder,
+                    "step_ms": 0,
+                    "pil_images": final_pils,
+                })
+            return final_pils
+        finally:
+            self.generating = False
+
     def _infer_family(self, pipe: Any, model_id: str) -> tuple[str, str | None, bool]:
         cls_name = pipe.__class__.__name__.lower()
         mid = model_id.lower()

@@ -784,6 +784,23 @@ class ComicTab(BaseWorkspaceTab):
             return
         self.load_model_requested.emit(mid, "auto", None, None)
 
+    def trigger_primary_action(self) -> bool:
+        self._on_generate_clicked()
+        return True
+
+    def trigger_save(self) -> bool:
+        self._on_save_page()
+        return True
+
+    def prompt_redaction_texts(self) -> list[str]:
+        texts: list[str] = []
+        for widget in (getattr(self, "edit_char", None), getattr(self, "edit_neg", None), *getattr(self, "_panel_edits", ())):
+            if widget is not None and hasattr(widget, "text"):
+                txt = str(widget.text() or "").strip()
+                if len(txt) >= 3:
+                    texts.append(txt)
+        return texts
+
     def _on_generate_clicked(self) -> None:
         if self._busy:
             self.cancel_requested.emit()

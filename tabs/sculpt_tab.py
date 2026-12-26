@@ -440,6 +440,10 @@ class SculptTab(BaseWorkspaceTab):
             return True
         return False
 
+    def trigger_save(self) -> bool:
+        self._on_save_clicked()
+        return True
+
     def _on_save_clicked(self) -> None:
         if not self._has_loaded_model():
             self._emit_model_required("save_lora")

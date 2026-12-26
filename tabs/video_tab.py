@@ -1026,6 +1026,27 @@ class VideoGenTab(BaseWorkspaceTab):
                 mid, "auto", self.combo_te.currentData(), self.combo_vae.currentData(), self.allow_online_download()
             )
 
+    def trigger_primary_action(self) -> bool:
+        self._on_generate_clicked()
+        return True
+
+    def trigger_next_seed(self) -> bool:
+        self._on_next_seed()
+        return True
+
+    def trigger_save(self) -> bool:
+        self._export_video("mp4")
+        return True
+
+    def prompt_redaction_texts(self) -> list[str]:
+        texts: list[str] = []
+        for widget in (getattr(self, "edit_prompt", None), getattr(self, "edit_neg", None)):
+            if widget is not None and hasattr(widget, "text"):
+                txt = str(widget.text() or "").strip()
+                if len(txt) >= 3:
+                    texts.append(txt)
+        return texts
+
     def _on_generate_clicked(self) -> None:
         if self._busy:
             self.cancel_requested.emit()

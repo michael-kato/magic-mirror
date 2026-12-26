@@ -1055,10 +1055,10 @@ class ModelViewerTab(BaseWorkspaceTab):
         self._sync_inspection_controls()
         self._sync_action_button_states()
 
-    def trigger_primary_action(self) -> None:
+    def trigger_primary_action(self) -> bool:
         """Dispatch Ctrl+Enter to the primary action of the active Model Viewer sub-view."""
         if self._busy:
-            return
+            return True
         idx = self.subview_stack.currentIndex()
         if idx == 1:
             self._on_scan_xray_clicked()
@@ -1066,6 +1066,7 @@ class ModelViewerTab(BaseWorkspaceTab):
             self._on_decode_dict_clicked()
         else:
             self._on_search_submit()
+        return True
 
     def _sculptor_snapshot(self) -> dict[str, Any]:
         sc = getattr(self.engine, "sculptor", None)
@@ -1298,6 +1299,11 @@ class ModelViewerTab(BaseWorkspaceTab):
 
     def _on_search_typed(self, text: str) -> None:
         self.canvas.set_search_text(text)
+
+    def focus_search(self) -> bool:
+        self.edit_search.setFocus()
+        self.edit_search.selectAll()
+        return True
 
     def _on_search_submit(self) -> None:
         if self._busy:

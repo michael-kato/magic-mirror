@@ -28,17 +28,12 @@ configure_logging_env()
 
 import dataclasses
 import json
-import random
 import sys
-import threading
-import time
-import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -60,17 +55,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app_worker import MirrorWorker, _AssetDiscoveryThread
 from device_config import parse_device_cli_args
-from engine import DiffusionEngine, GenerateRequest
+from engine import DiffusionEngine
 from error_recovery import RecoveryInfo, map_exception_to_recovery
+from help_guide import HelpAboutDialog
 from hosted_backend import HostedPipelineFacade, is_hosted_model_id
+from model_atlas import EmbeddingAtlas
 from native_runtime.nano_flow import is_builtin_model_id
-from model_atlas import (
-    EmbeddingAtlas,
-    SnippetResolver,
-    build_or_load_embedding_atlas,
-    query_embedding_atlas,
-)
 from resource_guard import (
     GuardPolicy,
     PreflightParams,
@@ -80,15 +72,7 @@ from resource_guard import (
     protect_host_from_oom,
     set_shared_guard,
 )
-from reverse_lens import (
-    ConceptGalaxyLayout,
-    ModelDictionaryResult,
-    compute_3d_galaxy_layout,
-    decode_model_dictionary,
-)
-from native_runtime.backend import _get_facade_cpu_decoder, _resolve_native_cpu_decode
-from native_runtime.consistent_char import ConsistentPanelConfig, run_consistent_cosmos_panels
-from native_runtime.sampler import CancelledError
+from reverse_lens import ModelDictionaryResult
 from tabs import (
     MAGIC_MIRROR_STYLE,
     AppSettingsStore,
@@ -106,582 +90,9 @@ from tabs import (
     set_shared_settings_store,
     shutdown_qthread,
 )
-from xray import ConceptXRayResult, SuppressionRule, scan_concept_xray
-from prompt_probe import probe_model_text_activations
-from help_guide import HelpAboutDialog
+from xray import ConceptXRayResult, SuppressionRule
 
 SETTINGS_PATH = Path(__file__).resolve().parent / "model_settings.json"
-
-
-# ---------------------------------------------------------------------------
-# Background GPU Worker (shared cleanly across all tabs)
-# ---------------------------------------------------------------------------
-
-class MirrorWorker(QObject):
-    status_msg = Signal(str)
-    model_loaded = Signal(object)
-    model_unloaded = Signal(object, object)                 # (status, ResourceSnapshot | None)
-    device_switched = Signal(object, str, bool, object)     # (status, requested, had_model, ResourceSnapshot | None)
-    device_switch_failed = Signal(str)
-    stream_ev = Signal(str, object)                         # (target_tab_id, ev)
-    ab_ev = Signal(str, object)                             # (side, ev)
-    ab_done = Signal(object)                                # {"status": "ok"|"error"|"cancelled", "side": str|None, "message": str}
-    scan_3d_done = Signal(object, object, object, object)   # (atlas, dict_res, galaxy, cached_snippets)
-    heatmap_done = Signal(object, object)                   # (heat_res, xray_res)
-    xray_2d_done = Signal(object)                           # ConceptXRayResult
-    dict_done = Signal(object)                              # ModelDictionaryResult
-    snippet_ready = Signal(str, str, object, int)           # (key, tier, PIL, elapsed_ms)
-    lora_rebuilt = Signal(object)
-    lora_saved = Signal(str)
-    lora_loaded = Signal(object)
-    video_exported = Signal(str)
-    comic_ev = Signal(object)
-    probe_done = Signal(object)
-    error = Signal(object)
-    busy_done = Signal()
-
-    def __init__(self, engine: DiffusionEngine, guard: ResourceGuard) -> None:
-        super().__init__()
-        self.engine = engine
-        self.guard = guard
-        self.resolver = SnippetResolver()
-        self.active_atlas: EmbeddingAtlas | None = None
-        self.snippet_cancel = threading.Event()
-
-    def _emit_error(self, operation: str, exc: BaseException) -> None:
-        record_diagnostic(f"worker:{operation}", type(exc).__name__, str(exc), level="error")
-        self.error.emit(map_exception_to_recovery(exc, operation=operation))
-
-    @Slot(str, str, object, object, bool)
-    def load_model(
-        self,
-        model_id: str,
-        offload: str,
-        te_path: str | None,
-        vae_path: str | None,
-        allow_online: bool = False,
-    ) -> None:
-        try:
-            self.snippet_cancel.set()
-            self.active_atlas = None
-            self.status_msg.emit(f"Loading {Path(model_id).name}…")
-            st = self.engine.load_model(
-                model_id,
-                emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
-                offload_mode=offload,
-                text_encoder_path=te_path,
-                vae_path=vae_path,
-                allow_online=allow_online,
-            )
-            self.model_loaded.emit(st)
-        except Exception as exc:
-            self._emit_error("load_model", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str, object)
-    def generate(self, target_tab: str, kw: dict[str, Any]) -> None:
-        try:
-            self.snippet_cancel.set()
-            req = GenerateRequest(**kw)
-            self.engine.generate_stream(req, emit=lambda ev: self.stream_ev.emit(target_tab, ev))
-        except Exception as exc:
-            self._emit_error("generate", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(object)
-    def compare_ab(self, kw: dict[str, Any]) -> None:
-        current_side = "base"
-        cancelled = False
-        cancelled_side: str | None = None
-        error_msg: str | None = None
-        error_side: str | None = None
-        error_reported = False
-        done_emitted = False
-
-        def _emit_ab_done(status: str, side: str | None = None, message: str = "") -> None:
-            nonlocal done_emitted
-            if not done_emitted:
-                done_emitted = True
-                self.ab_done.emit({"status": status, "side": side, "message": message})
-
-        def _report_stream_error(side: str, msg: str) -> None:
-            nonlocal error_msg, error_side, error_reported
-            if error_msg is None:
-                error_msg = msg
-                error_side = side
-            if not error_reported:
-                error_reported = True
-                record_diagnostic("worker:compare_ab", "StreamError", msg, level="error")
-                self.error.emit(map_exception_to_recovery(msg, operation="compare_ab"))
-
-        try:
-            self.snippet_cancel.set()
-            req_mid = str(kw.get("model_id") or "")
-            pipe = getattr(self.engine, "pipe", None)
-            if is_hosted_model_id(req_mid) or (not req_mid and self._is_hosted_pipe(pipe)):
-                raise RuntimeError(
-                    "A/B Compare requires a local model with Negative Sculpt support and cannot run on a remote hosted model. "
-                    "Download a free local model via '⬇ Get Models' to compare sculpted edits."
-                )
-            base_id = uuid.uuid4().hex[:8]
-            seed = int(kw.get("seed", -1))
-            if seed < 0:
-                seed = random.randint(0, 999999)
-
-            b_kw = dict(kw, run_id=f"{base_id}_a", seed=seed, grid=1, bypass_sculptor=True)
-
-            def _emit_a(ev: dict[str, Any]) -> None:
-                nonlocal cancelled, cancelled_side
-                ev_type = ev.get("type")
-                if ev_type == "cancelled":
-                    cancelled = True
-                    cancelled_side = "base"
-                elif ev_type == "error":
-                    msg = str(ev.get("message") or "Unknown error")
-                    _report_stream_error("base", msg)
-                self.ab_ev.emit("base", ev)
-
-            self.engine.generate_stream(GenerateRequest(**b_kw), emit=_emit_a)
-            if error_msg is not None:
-                _emit_ab_done("error", side=error_side, message=error_msg)
-                return
-            if cancelled:
-                _emit_ab_done("cancelled", side=cancelled_side)
-                return
-
-            current_side = "edited"
-            s_kw = dict(kw, run_id=f"{base_id}_b", seed=seed, grid=1, bypass_sculptor=False)
-
-            def _emit_b(ev: dict[str, Any]) -> None:
-                nonlocal cancelled, cancelled_side
-                ev_type = ev.get("type")
-                if ev_type == "cancelled":
-                    cancelled = True
-                    cancelled_side = "edited"
-                elif ev_type == "error":
-                    msg = str(ev.get("message") or "Unknown error")
-                    _report_stream_error("edited", msg)
-                self.ab_ev.emit("edited", ev)
-
-            self.engine.generate_stream(GenerateRequest(**s_kw), emit=_emit_b)
-            if error_msg is not None:
-                _emit_ab_done("error", side=error_side, message=error_msg)
-            elif cancelled:
-                _emit_ab_done("cancelled", side=cancelled_side)
-            else:
-                _emit_ab_done("ok")
-        except Exception as exc:
-            if not error_reported:
-                error_reported = True
-                self._emit_error("compare_ab", exc)
-                self.ab_ev.emit(current_side, {"type": "error", "message": str(exc)})
-            _emit_ab_done("error", side=error_side or current_side, message=error_msg or str(exc))
-        finally:
-            self.busy_done.emit()
-
-    @staticmethod
-    def _is_hosted_pipe(pipe: Any) -> bool:
-        return isinstance(pipe, HostedPipelineFacade) or getattr(pipe, "is_hosted", False) is True
-
-    def _require_local_pipe(self, feature: str) -> Any:
-        pipe = getattr(self.engine, "pipe", None)
-        if pipe is None:
-            raise RuntimeError("Load a model first.")
-        if self._is_hosted_pipe(pipe):
-            raise RuntimeError(
-                f"{feature} inspects local model weights and cannot run on a remote hosted model. "
-                "Download a free local model via '⬇ Get Models' to inspect its weights."
-            )
-        if getattr(pipe, "is_builtin", False):
-            raise RuntimeError(
-                f"{feature} inspects local PyTorch checkpoint weights and is not available for the "
-                "Built-in NanoFlow CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
-            )
-        return pipe
-
-    @Slot()
-    def scan_3d(self) -> None:
-        try:
-            pipe = self._require_local_pipe("3D Model Viewer")
-            key = str(self.engine.model_id or "model")
-
-            # 1) Build or load dense 3D Embedding Atlas + weight energies
-            self.status_msg.emit("Building 3D embedding & weight heatmap atlas…")
-            atlas = build_or_load_embedding_atlas(
-                pipe,
-                model_key=key,
-                device=self.engine.device,
-                status_cb=lambda m: self.status_msg.emit(m),
-            )
-            self.active_atlas = atlas
-
-            # 2) Decode attention-head dictionary for 3D Layers mode (best-effort)
-            dict_res: ModelDictionaryResult | None = None
-            galaxy: ConceptGalaxyLayout | None = None
-            try:
-                self.status_msg.emit("Mapping cross-attention layers & heads…")
-                precomputed = (
-                    (atlas.words, atlas.raw_embeddings)
-                    if atlas.raw_embeddings is not None and atlas.model_key == key
-                    else None
-                )
-                dict_res = decode_model_dictionary(
-                    pipe,
-                    model_key=key,
-                    mode="concept_atlas",
-                    top_axes=3,
-                    top_words=5,
-                    device=self.engine.device,
-                    precomputed_embeddings=precomputed,
-                )
-                galaxy = compute_3d_galaxy_layout(pipe, dict_res, model_key=key, device=self.engine.device)
-            except Exception:
-                dict_res = None
-                galaxy = None
-
-            # 3) Load any previously disk-cached 3D image snippets for instant 60 FPS recall!
-            cached = self.resolver.load_all_cached_for_model(key, atlas.words)
-            self.scan_3d_done.emit(atlas, dict_res, galaxy, cached)
-        except Exception as exc:
-            self._emit_error("scan_3d", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str, str)
-    def search_heatmap(self, query: str, heat_mode: str) -> None:
-        try:
-            pipe = self._require_local_pipe("3D Heatmap Search")
-            key = str(self.engine.model_id or "model")
-            if self.active_atlas is None:
-                self.active_atlas = build_or_load_embedding_atlas(pipe, model_key=key, device=self.engine.device)
-
-            self.status_msg.emit(f"Searching 3D heatmap for “{query}”…" if query else "Refreshing weight heatmap…")
-            heat_res = query_embedding_atlas(
-                pipe,
-                self.active_atlas,
-                query=query,
-                mode=heat_mode,
-                device=self.engine.device,
-            )
-            xray_res: ConceptXRayResult | None = None
-            if query.strip():
-                try:
-                    xray_res = scan_concept_xray(pipe, search_word=query, baseline_word="", device=self.engine.device)
-                except Exception:
-                    xray_res = None
-            self.heatmap_done.emit(heat_res, xray_res)
-        except Exception as exc:
-            self._emit_error("search_heatmap", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(object, str)
-    def resolve_snippets(self, items: list[dict[str, Any]], tier: str) -> None:
-        try:
-            if not items:
-                return
-            self._require_local_pipe("3D Image Snippets")
-            self.snippet_cancel.clear()
-            self.status_msg.emit(f"Resolving {len(items)} 3D image snippet(s) ({tier})…")
-            self.resolver.resolve_items(
-                self.engine,
-                items=items,
-                tier=tier,
-                cancel_event=self.snippet_cancel,
-                on_snippet=lambda k, t, im, ms: self.snippet_ready.emit(k, t, im, ms),
-                guard=self.guard,
-            )
-        except Exception as exc:
-            self._emit_error("resolve_snippets", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot()
-    def unload_model(self) -> None:
-        try:
-            self.snippet_cancel.set()
-            self.active_atlas = None
-            self.status_msg.emit("Unloading model…")
-            st = self.engine.unload_model(
-                emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
-            )
-            snap = self.guard.sample_now() if self.guard is not None else None
-            self.model_unloaded.emit(st, snap)
-        except Exception as exc:
-            self._emit_error("unload_model", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str, bool)
-    def set_device(self, requested: str, had_model: bool) -> None:
-        try:
-            self.snippet_cancel.set()
-            self.active_atlas = None
-            self.status_msg.emit(f"Switching device to {requested}…")
-            st = self.engine.set_device(requested)
-            new_device = str(st.get("device") or self.engine.device)
-            if self.guard is not None:
-                self.guard.set_execution_device(new_device)
-            if new_device == "cuda" and self.guard is not None:
-                apply_safe_vram_ceiling(self.guard.policy.process_vram_fraction)
-            snap = self.guard.sample_now() if self.guard is not None else None
-            self.device_switched.emit(st, requested, had_model, snap)
-        except Exception as exc:
-            record_diagnostic("worker:set_device", type(exc).__name__, str(exc), level="error")
-            self.device_switch_failed.emit(str(exc))
-        finally:
-            self.busy_done.emit()
-
-    @Slot()
-    def attach_sculptor(self) -> None:
-        try:
-            pipe = getattr(self.engine, "pipe", None)
-            if pipe is not None:
-                self.engine.sculptor.attach(pipe)
-        except Exception as exc:
-            self._emit_error("attach_sculptor", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot()
-    def rebuild_lora(self) -> None:
-        try:
-            pipe = self._require_local_pipe("Negative Sculpt")
-            summary = self.engine.sculptor.rebuild_negative_lora(pipe, device=self.engine.device)
-            self.lora_rebuilt.emit(summary)
-        except Exception as exc:
-            self._emit_error("rebuild_lora", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str, str)
-    def save_lora(self, path: str, model_id: str) -> None:
-        try:
-            saved = self.engine.sculptor.save_lora(path, model_id=model_id, bake_head_dampening=True)
-            self.lora_saved.emit(str(saved))
-        except Exception as exc:
-            self._emit_error("save_lora", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str)
-    def load_lora(self, path: str) -> None:
-        try:
-            pipe = self._require_local_pipe("Load Negative LoRA")
-            info = self.engine.sculptor.load_lora(path, pipe)
-            self.lora_loaded.emit(info)
-        except Exception as exc:
-            self._emit_error("load_lora", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str, int, str, int)
-    def export_video(self, run_id: str, tile_idx: int, path: str, fps: int) -> None:
-        try:
-            out = self.engine.export_video(run_id, tile_idx, path, fps=fps)
-            self.video_exported.emit(out)
-        except Exception as exc:
-            self._emit_error("export_video", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(object)
-    def generate_comic(self, kw: dict[str, Any]) -> None:
-        try:
-            self.snippet_cancel.set()
-            self.engine._cancel_event.clear()
-            mid = str(kw.get("model_id") or "")
-            if is_hosted_model_id(mid):
-                raise RuntimeError(
-                    "Comic & Sheet requires a local Cosmos Image model and cannot run on a remote hosted model. "
-                    "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
-                )
-            if mid and (getattr(self.engine, "pipe", None) is None or str(self.engine.model_id or "") != mid):
-                self.status_msg.emit(f"Loading {Path(mid).name}…")
-                st = self.engine.load_model(
-                    mid,
-                    emit=lambda ev: self.status_msg.emit(ev.get("message", "")),
-                    offload_mode="auto",
-                )
-                self.model_loaded.emit(st)
-                self.engine._cancel_event.clear()
-            pipe = getattr(self.engine, "pipe", None)
-            if getattr(pipe, "is_builtin", False):
-                from PIL import Image as _PILImage
-
-                panel_prompts = tuple(kw["panel_prompts"])
-                seeds = tuple(kw["seeds"])
-                run_id = str(kw.get("run_id", "comic"))
-                w = max(64, min(256, (int(kw.get("width", 128)) // 8) * 8))
-                h = max(64, min(256, (int(kw.get("height", 128)) // 8) * 8))
-                steps = max(1, int(kw.get("steps", 6)))
-                cfg = float(kw.get("cfg", 3.5))
-                neg = str(kw.get("negative_prompt", "") or "")
-                n_panels = len(panel_prompts)
-                total_steps = steps * max(1, n_panels)
-                placeholder = _PILImage.new("RGB", (w, h), (14, 18, 30))
-                panel_pils = [placeholder.copy() for _ in range(n_panels)]
-
-                for p_idx, p_prompt in enumerate(panel_prompts):
-                    if self.engine._cancel_event.is_set():
-                        raise CancelledError("Comic panel run cancelled")
-                    self.comic_ev.emit({
-                        "type": "status",
-                        "message": f"NanoFlow CPU: generating panel {p_idx + 1}/{n_panels} offline…",
-                    })
-                    step_t0 = time.perf_counter()
-
-                    def _on_panel_step(
-                        step_i: int,
-                        _panel_steps: int,
-                        _sigma: float,
-                        _latent: Any,
-                        prev_img: Any,
-                        *,
-                        _p_idx: int = p_idx,
-                    ) -> None:
-                        nonlocal step_t0
-                        if self.engine._cancel_event.is_set():
-                            raise CancelledError("Comic panel run cancelled")
-                        now = time.perf_counter()
-                        step_ms = int((now - step_t0) * 1000)
-                        step_t0 = now
-                        if prev_img is not None:
-                            panel_pils[_p_idx] = prev_img
-                        self.comic_ev.emit({
-                            "type": "step",
-                            "run_id": run_id,
-                            "step": _p_idx * steps + step_i,
-                            "total_steps": total_steps,
-                            "stage": "preview",
-                            "decoder": "tiny_cpu",
-                            "step_ms": step_ms,
-                            "pil_images": list(panel_pils),
-                        })
-
-                    res = pipe.pipeline.generate(
-                        p_prompt,
-                        negative_prompt=neg,
-                        width=w,
-                        height=h,
-                        steps=steps,
-                        cfg=cfg,
-                        seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
-                        on_step=_on_panel_step,
-                        cancel_event=self.engine._cancel_event,
-                    )
-                    if self.engine._cancel_event.is_set():
-                        raise CancelledError("Comic panel run cancelled")
-                    panel_pils[p_idx] = res.image
-
-                if panel_pils and not self.engine._cancel_event.is_set():
-                    self.comic_ev.emit({
-                        "type": "step",
-                        "run_id": run_id,
-                        "step": total_steps,
-                        "total_steps": total_steps,
-                        "stage": "final",
-                        "decoder": "tiny_cpu",
-                        "step_ms": 0,
-                        "pil_images": panel_pils,
-                    })
-                return
-            pipe = self._require_local_pipe("Comic & Sheet")
-            preview_decoder = kw.get("preview_decoder")
-            run_meta: dict[str, Any] = {}
-            final_pils = run_consistent_cosmos_panels(
-                pipe,
-                config=ConsistentPanelConfig(
-                    panel_prompts=tuple(kw["panel_prompts"]),
-                    character_prompt=str(kw.get("character_prompt", "")),
-                    negative_prompt=str(kw.get("negative_prompt", "")),
-                    seeds=tuple(kw["seeds"]),
-                    width=int(kw.get("width", 512)),
-                    height=int(kw.get("height", 512)),
-                    steps=int(kw.get("steps", 16)),
-                    cfg=float(kw.get("cfg", 4.5)),
-                    consistency=float(kw.get("consistency", 0.65)),
-                    style=str(kw.get("style", "concat_rope")),
-                    chunk_size=2,
-                    run_id=str(kw.get("run_id", "comic")),
-                ),
-                reference_pil=kw.get("reference_pil"),
-                preview_decoder=preview_decoder,
-                result_meta=run_meta,
-                cancel_event=self.engine._cancel_event,
-                emit=lambda ev: self.comic_ev.emit(ev),
-            )
-            if final_pils and not self.engine._cancel_event.is_set():
-                if "decoder" in run_meta:
-                    final_decoder = str(run_meta["decoder"])
-                elif _resolve_native_cpu_decode(pipe, SimpleNamespace(preview_decoder=preview_decoder)):
-                    final_decoder = _get_facade_cpu_decoder(pipe, family="wan21").active_tier_name
-                else:
-                    final_decoder = "vae"
-                self.comic_ev.emit({
-                    "type": "step",
-                    "run_id": str(kw.get("run_id", "comic")),
-                    "step": int(kw.get("steps", 16)),
-                    "total_steps": int(kw.get("steps", 16)),
-                    "stage": "final",
-                    "decoder": final_decoder,
-                    "step_ms": 0,
-                    "pil_images": final_pils,
-                })
-        except (CancelledError, InterruptedError):
-            self.status_msg.emit("Comic panel run cancelled")
-        except Exception as exc:
-            self._emit_error("generate_comic", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str, str)
-    def scan_xray_2d(self, word: str, baseline: str) -> None:
-        try:
-            pipe = self._require_local_pipe("2D Brain X-Ray")
-            self.status_msg.emit(f"Running 2D Brain X-Ray for “{word}”…")
-            res = scan_concept_xray(pipe, search_word=word, baseline_word=baseline, device=self.engine.device)
-            self.xray_2d_done.emit(res)
-        except Exception as exc:
-            self._emit_error("scan_xray_2d", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot(str)
-    def decode_dictionary(self, mode: str) -> None:
-        try:
-            pipe = self._require_local_pipe("Model Dictionary")
-            key = str(self.engine.model_id or "model")
-            self.status_msg.emit(f"Decoding Model Dictionary ({mode})…")
-            res = decode_model_dictionary(
-                pipe, model_key=key, mode=mode, top_axes=3, top_words=5, device=self.engine.device
-            )
-            self.dict_done.emit(res)
-        except Exception as exc:
-            self._emit_error("decode_dictionary", exc)
-        finally:
-            self.busy_done.emit()
-
-    @Slot()
-    def probe_activations(self) -> None:
-        try:
-            pipe = self._require_local_pipe("Prompt Activation Probe")
-            st = self.engine.get_status()
-            rep = probe_model_text_activations(
-                pipe,
-                model_id=str(st.get("model_id") or ""),
-                family=str(st.get("family") or "custom"),
-                use_cache=False,
-                status_cb=lambda m: self.status_msg.emit(m),
-                device=self.engine.device,
-            )
-            self.probe_done.emit(rep)
-        except Exception as exc:
-            self._emit_error("probe_activations", exc)
-        finally:
-            self.busy_done.emit()
 
 
 # ---------------------------------------------------------------------------
@@ -710,7 +121,6 @@ def _discover_local_assets_safe(discover_fn: Callable[[], Any]) -> dict[str, Any
         "vaes": [],
         "native_runtime": True,
     }
-
 
 class MagicMirrorWindow(QMainWindow):
     sig_load = Signal(str, str, object, object, bool)
@@ -1138,21 +548,16 @@ class MagicMirrorWindow(QMainWindow):
 
     def _shortcut_generate(self) -> None:
         cur = self.tabs.currentWidget()
-        if cur is self.video_tab:
-            self.video_tab._on_generate_clicked()
-        elif cur is self.comic_tab:
-            self.comic_tab._on_generate_clicked()
-        elif cur is self.viewer_tab:
-            self.viewer_tab.trigger_primary_action()
-        else:
-            self.image_tab.trigger_generate()
+        action = getattr(cur, "trigger_primary_action", None)
+        if callable(action) and action():
+            return
+        self.image_tab.trigger_primary_action()
 
     def _shortcut_next_seed(self) -> None:
         cur = self.tabs.currentWidget()
-        if cur is self.image_tab:
-            self.image_tab.trigger_next_seeds()
-        elif cur is self.video_tab:
-            self.video_tab._on_next_seed()
+        action = getattr(cur, "trigger_next_seed", None)
+        if callable(action):
+            action()
 
     def _shortcut_compare(self) -> None:
         if self.tabs.currentWidget() is self.image_tab:
@@ -1160,19 +565,15 @@ class MagicMirrorWindow(QMainWindow):
 
     def _shortcut_save(self) -> None:
         cur = self.tabs.currentWidget()
-        if cur is self.image_tab:
-            self.image_tab.save_png()
-        elif cur is self.video_tab:
-            self.video_tab._export_video("mp4")
-        elif cur is self.comic_tab:
-            self.comic_tab._on_save_page()
-        elif cur is self.sculpt_tab:
-            self.sculpt_tab._on_save_clicked()
+        action = getattr(cur, "trigger_save", None)
+        if callable(action):
+            action()
 
     def _shortcut_find(self) -> None:
-        if self.tabs.currentWidget() is self.viewer_tab:
-            self.viewer_tab.edit_search.setFocus()
-            self.viewer_tab.edit_search.selectAll()
+        cur = self.tabs.currentWidget()
+        action = getattr(cur, "focus_search", None)
+        if callable(action):
+            action()
 
     def _shortcut_preset(self, idx: int) -> None:
         if self.tabs.currentWidget() is self.image_tab:
@@ -1474,17 +875,8 @@ class MagicMirrorWindow(QMainWindow):
 
     def _active_prompt_redactions(self) -> list[str]:
         prompts: list[str] = []
-        for widget_name in ("edit_prompt", "edit_neg", "edit_char"):
-            for tab in (self.image_tab, self.video_tab, self.comic_tab):
-                w = getattr(tab, widget_name, None)
-                if w is not None and hasattr(w, "text"):
-                    txt = str(w.text() or "").strip()
-                    if len(txt) >= 3:
-                        prompts.append(txt)
-        for ed in getattr(self.comic_tab, "_panel_edits", ()):
-            txt = str(ed.text() or "").strip()
-            if len(txt) >= 3:
-                prompts.append(txt)
+        for spec in self._tab_specs:
+            prompts.extend(spec.widget.prompt_redaction_texts())
         return prompts
 
     def _show_recovery_banner(
@@ -1662,7 +1054,7 @@ class MagicMirrorWindow(QMainWindow):
             return
         self._last_operation = "generate"
         self._last_retry_cb = (
-            self.video_tab._on_generate_clicked if tab_id == "video_gen" else self.image_tab.trigger_generate
+            self.video_tab.trigger_primary_action if tab_id == "video_gen" else self.image_tab.trigger_primary_action
         )
         self._dismiss_recovery_banner()
         req_mid = str(kw.get("model_id") or "")
@@ -1685,12 +1077,9 @@ class MagicMirrorWindow(QMainWindow):
             not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
         )
         action = "video_gen" if tab_id == "video_gen" else "image_gen"
-        caps = getattr(self.engine, "capabilities", None) or {}
-        spatial_stride = int(caps.get("spatial_stride", 16))
-        if tab_id == "video_gen" and spatial_stride == 16:
-            sel_mid = self.video_tab.selected_model_id().lower()
-            if "wan2.2" in sel_mid or "ti2v" in sel_mid:
-                spatial_stride = 32
+        sel_mid = self.video_tab.selected_model_id() if tab_id == "video_gen" else req_mid
+        stride_val = self.engine.resolve_spatial_stride(sel_mid, is_video=(tab_id == "video_gen"))
+        spatial_stride = stride_val if isinstance(stride_val, int) else 16
         if not is_hosted and not is_builtin and not self._preflight_or_notify(
             action,
             width=int(req_kw.get("width", 512)),
@@ -1857,7 +1246,7 @@ class MagicMirrorWindow(QMainWindow):
             self._cancel_active()
             return
         self._last_operation = "generate_comic"
-        self._last_retry_cb = self.comic_tab._on_generate_clicked
+        self._last_retry_cb = self.comic_tab.trigger_primary_action
         self._dismiss_recovery_banner()
         req_mid = str(kw.get("model_id") or "")
         is_builtin = is_builtin_model_id(req_mid) or (

@@ -427,6 +427,7 @@ def test_sculpt_tab_requires_loaded_model(qapp: QApplication) -> None:
 
 
 def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> None:
+    import app_worker
     import magic_mirror
 
     eng = _make_mock_engine(pipe=object())
@@ -436,8 +437,7 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
     eng.sculptor.save_lora.side_effect = PermissionError("Permission denied")
     eng.sculptor.load_lora.side_effect = RuntimeError("invalid header safetensors")
     eng.export_video.side_effect = RuntimeError("ffmpeg failed")
-    eng._cancel_event = MagicMock()
-    eng._cancel_event.is_set.return_value = False
+    eng.generate_comic.side_effect = RuntimeError("CUDA out of memory")
 
     guard = MagicMock()
     worker = magic_mirror.MirrorWorker(eng, guard)
@@ -448,11 +448,11 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
     worker.generate("image_gen", {"prompt": "test"})
     worker.compare_ab({"prompt": "test"})
 
-    with patch.object(magic_mirror, "build_or_load_embedding_atlas", side_effect=RuntimeError("scan boom")):
+    with patch.object(app_worker, "build_or_load_embedding_atlas", side_effect=RuntimeError("scan boom")):
         worker.scan_3d()
 
     worker.active_atlas = MagicMock()
-    with patch.object(magic_mirror, "query_embedding_atlas", side_effect=RuntimeError("heat boom")):
+    with patch.object(app_worker, "query_embedding_atlas", side_effect=RuntimeError("heat boom")):
         worker.search_heatmap("cat", "concept")
 
     with patch.object(worker.resolver, "resolve_items", side_effect=RuntimeError("snippet boom")):
@@ -463,18 +463,20 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
     worker.load_lora("/missing/x.safetensors")
     worker.export_video("run1", 0, "/tmp/out.mp4", 16)
 
-    with patch.object(
-        magic_mirror, "run_consistent_cosmos_panels", side_effect=RuntimeError("CUDA out of memory")
-    ) as mock_panels:
-        worker.generate_comic({"panel_prompts": ["a"], "seeds": [1]})
-        assert mock_panels.call_args.args == (worker.engine.pipe,)
-        assert isinstance(mock_panels.call_args.kwargs.get("config"), magic_mirror.ConsistentPanelConfig)
-        assert tuple(mock_panels.call_args.kwargs["config"].panel_prompts) == ("a",)
+    worker.generate_comic({"panel_prompts": ["a"], "seeds": [1]})
+    assert eng.generate_comic.call_count == 1
+    assert eng.generate_comic.call_args.args == ({"panel_prompts": ["a"], "seeds": [1]},)
 
-    with patch.object(magic_mirror, "probe_model_text_activations", side_effect=RuntimeError("probe boom")):
+    with patch.object(app_worker, "scan_concept_xray", side_effect=RuntimeError("xray boom")):
+        worker.scan_xray_2d("cat", "")
+
+    with patch.object(app_worker, "decode_model_dictionary", side_effect=RuntimeError("dict boom")):
+        worker.decode_dictionary("concept_atlas")
+
+    with patch.object(app_worker, "probe_model_text_activations", side_effect=RuntimeError("probe boom")):
         worker.probe_activations()
 
-    assert len(emitted) == 12
+    assert len(emitted) == 14
     assert all(isinstance(item, RecoveryInfo) for item in emitted)
     ops = [item.operation for item in emitted]
     assert ops == [
@@ -489,6 +491,8 @@ def test_all_12_mirror_worker_slots_emit_recovery_info(qapp: QApplication) -> No
         "load_lora",
         "export_video",
         "generate_comic",
+        "scan_xray_2d",
+        "decode_dictionary",
         "probe_activations",
     ]
 
