@@ -37,7 +37,6 @@ from backend_contracts import resolve_weight_inspection_capability
 from brain3d import CAT_LABELS, Embedding3DCanvas, friendly_layer_label
 from hosted_backend import is_hosted_status
 from model_atlas import EmbeddingAtlas, clear_snippet_cache
-from native_runtime.cpu_flow import is_builtin_model_id
 from reverse_lens import ConceptGalaxyLayout, HeadDictionaryEntry, ModelDictionaryResult
 from xray import ConceptXRayResult, NegativeLoRASculptor
 
@@ -86,7 +85,6 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.engine = engine
         self._busy = False
         self._is_hosted = False
-        self._is_builtin = False
         self._supports_weight_inspection = True
         self._weight_inspection_reason = ""
         self._selected_info: dict[str, Any] | None = None
@@ -1129,14 +1127,8 @@ class ModelViewerTab(BaseWorkspaceTab):
         self.list_dict_heads.clear()
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         pipe = getattr(self.engine, "pipe", None)
-        caps = status.get("capabilities") or {}
         mid = str(status.get("model_id") or "")
         self._is_hosted = is_hosted_status(status) or bool(getattr(pipe, "is_hosted", False))
-        self._is_builtin = (
-            bool(caps.get("is_builtin", False))
-            or is_builtin_model_id(mid)
-            or bool(getattr(pipe, "is_builtin", False))
-        )
         self._supports_weight_inspection, self._weight_inspection_reason = resolve_weight_inspection_capability(
             status,
             pipe=pipe,
@@ -1154,13 +1146,6 @@ class ModelViewerTab(BaseWorkspaceTab):
                 )
                 self.lbl_atlas_stats.setText(
                     "Hosted model — local model required (Get Models)"
-                )
-            elif self._is_builtin:
-                self.lbl_dict_meta.setText(
-                    "Built-in CPU active — download a local PyTorch model via '⬇ Get Models' to decode weights."
-                )
-                self.lbl_atlas_stats.setText(
-                    "Built-in CPU — local PyTorch model required"
                 )
             else:
                 self.lbl_dict_meta.setText(
