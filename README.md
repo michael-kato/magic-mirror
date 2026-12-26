@@ -37,11 +37,12 @@ Live streaming diffusion & **Diffusion Transformer (DiT)** studio, **Wan 2.x** v
 
 ### Core Python Dependencies
 Defined in `pyproject.toml`:
-- **Compute**: `torch>=2.8.0`, `torchvision>=0.23.0`
-- **Diffusion & Models**: `diffusers>=0.32.0`, `transformers>=4.46.0`, `accelerate>=1.0.0`, `safetensors>=0.4.5`, `huggingface-hub>=0.26.0`
-- **Desktop UI**: `PySide6>=6.7.0`
-- **Tokenizers**: `ftfy>=6.2.0`, `sentencepiece>=0.2.0`, `protobuf>=5.0.0`
-- **Image & Video I/O**: `pillow>=10.0.0`, `numpy>=1.26.0`, `imageio>=2.35.0`, `imageio-ffmpeg>=0.5.1`
+- **Compute**: `torch>=2.8.0,<3.0.0`
+- **Diffusion & Models**: `diffusers>=0.36.0,<1.0.0`, `transformers>=4.46.0,<6.0.0`, `accelerate>=1.0.0,<2.0.0`, `safetensors>=0.4.5,<1.0.0`, `huggingface-hub>=0.26.0,<3.0.0`
+- **Desktop UI**: `PySide6>=6.7.0,<7.0.0`
+- **Networking**: `requests>=2.31.0,<3.0.0`
+- **Tokenizers**: `ftfy>=6.2.0,<7.0.0`, `sentencepiece>=0.2.0,<1.0.0`, `protobuf>=5.0.0,<8.0.0`
+- **Image & Video I/O**: `pillow>=10.0.0,<14.0.0`, `numpy>=1.26.0,<3.0.0`, `imageio>=2.35.0,<3.0.0`, `imageio-ffmpeg>=0.5.1,<1.0.0`
 
 ## Quick Start
 

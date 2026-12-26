@@ -4,21 +4,22 @@ version = "0.1.0"
 description = "Magic Mirror — Live streaming diffusion & Cosmos studio, 3D model viewer, and consistent comic/video workbench"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "torch>=2.8.0",
-    "torchvision>=0.23.0",
-    "diffusers>=0.32.0",
-    "transformers>=4.46.0",
-    "accelerate>=1.0.0",
-    "safetensors>=0.4.5",
-    "huggingface-hub>=0.26.0",
-    "pillow>=10.0.0",
-    "numpy>=1.26.0",
-    "PySide6>=6.7.0",
-    "ftfy>=6.2.0",
-    "sentencepiece>=0.2.0",
-    "protobuf>=5.0.0",
-    "imageio>=2.35.0",
-    "imageio-ffmpeg>=0.5.1",
+    "torch>=2.8.0,<3.0.0",
+    "pytorch-triton-rocm>=3.4.0,<4.0.0; sys_platform == 'linux'",
+    "diffusers>=0.36.0,<1.0.0",
+    "transformers>=4.46.0,<6.0.0",
+    "accelerate>=1.0.0,<2.0.0",
+    "safetensors>=0.4.5,<1.0.0",
+    "huggingface-hub>=0.26.0,<3.0.0",
+    "pillow>=10.0.0,<14.0.0",
+    "numpy>=1.26.0,<3.0.0",
+    "PySide6>=6.7.0,<7.0.0",
+    "ftfy>=6.2.0,<7.0.0",
+    "sentencepiece>=0.2.0,<1.0.0",
+    "protobuf>=5.0.0,<8.0.0",
+    "imageio>=2.35.0,<3.0.0",
+    "imageio-ffmpeg>=0.5.1,<1.0.0",
+    "requests>=2.31.0,<3.0.0",
 ]
 
 [tool.uv]
@@ -29,11 +30,12 @@ environments = [
 
 [tool.uv.sources]
 torch = { index = "pytorch-rocm", marker = "sys_platform == 'linux'" }
-torchvision = { index = "pytorch-rocm", marker = "sys_platform == 'linux'" }
+pytorch-triton-rocm = { index = "pytorch-rocm", marker = "sys_platform == 'linux'" }
 
 [[tool.uv.index]]
 name = "pytorch-rocm"
 url = "https://download.pytorch.org/whl/rocm6.4"
+explicit = true
 
 [tool.pytest.ini_options]
 filterwarnings = [
