@@ -154,6 +154,19 @@ def _read_proc_identity(pid: int, *, proc_root: Path = Path("/proc")) -> tuple[s
     return name, cmdline or name, uid
 
 
+def _scan_pid_kfd_vram_bytes(pid_dir: Path) -> int:
+    """Read AMD ROCm KFD compute VRAM allocations for a single PID sysfs directory."""
+    total = 0
+    try:
+        for vf in pid_dir.glob("vram_*"):
+            val = _read_int_file(vf)
+            if val is not None and val > 0:
+                total += val
+    except OSError:
+        return 0
+    return total
+
+
 def _scan_kfd_vram_bytes(kfd_root: Path = Path("/sys/class/kfd/kfd/proc")) -> dict[int, int]:
     """Read per-process AMD ROCm KFD compute VRAM allocations directly from kernel sysfs."""
     out: dict[int, int] = {}
@@ -166,17 +179,9 @@ def _scan_kfd_vram_bytes(kfd_root: Path = Path("/sys/class/kfd/kfd/proc")) -> di
     for entry in entries:
         if not entry.name.isdigit():
             continue
-        pid = int(entry.name)
-        total = 0
-        try:
-            for vf in entry.glob("vram_*"):
-                val = _read_int_file(vf)
-                if val is not None and val > 0:
-                    total += val
-        except OSError:
-            continue
+        total = _scan_pid_kfd_vram_bytes(entry)
         if total > 0:
-            out[pid] = total
+            out[int(entry.name)] = total
     return out
 
 
@@ -193,15 +198,36 @@ def _parse_fdinfo_vram_entry(text: str) -> tuple[str, int]:
 
 
 def _scan_pid_fdinfo_vram_bytes(pid_dir: Path) -> int:
-    """Sum deduplicated DRM VRAM bytes across all fdinfo files for a single PID directory."""
+    """Sum deduplicated DRM VRAM bytes across DRM fdinfo files for a single PID directory."""
+    fd_dir = pid_dir / "fd"
     fdinfo_dir = pid_dir / "fdinfo"
+    fdinfo_files: list[Path] = []
     try:
-        fd_files = list(fdinfo_dir.iterdir())
+        with os.scandir(fd_dir) as it:
+            for entry in it:
+                try:
+                    target = os.readlink(entry.path)
+                except OSError:
+                    continue
+                if target.startswith("/dev/dri/"):
+                    fdinfo_files.append(fdinfo_dir / entry.name)
+    except PermissionError:
+        return 0
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            with os.scandir(fdinfo_dir) as it:
+                fdinfo_files = [Path(entry.path) for entry in it]
+        except OSError:
+            return 0
     except OSError:
         return 0
+
+    if not fdinfo_files:
+        return 0
+
     client_vram: dict[str, int] = {}
     anon_idx = 0
-    for fd_file in fd_files:
+    for fd_file in fdinfo_files:
         try:
             text = fd_file.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -220,18 +246,17 @@ def _scan_pid_fdinfo_vram_bytes(pid_dir: Path) -> int:
 def _scan_drm_fdinfo_vram_bytes(proc_root: Path = Path("/proc")) -> dict[int, int]:
     """Read per-process DRM VRAM allocations from /proc/<pid>/fdinfo/* (deduped by drm-client-id)."""
     out: dict[int, int] = {}
-    if not proc_root.is_dir():
-        return out
     try:
-        entries = list(proc_root.iterdir())
+        with os.scandir(proc_root) as it:
+            for entry in it:
+                name = entry.name
+                if not name.isdigit():
+                    continue
+                vram_total = _scan_pid_fdinfo_vram_bytes(Path(entry.path))
+                if vram_total > 0:
+                    out[int(name)] = vram_total
     except OSError:
         return out
-    for pid_dir in entries:
-        if not pid_dir.name.isdigit():
-            continue
-        vram_total = _scan_pid_fdinfo_vram_bytes(pid_dir)
-        if vram_total > 0:
-            out[int(pid_dir.name)] = vram_total
     return out
 
 
@@ -414,15 +439,16 @@ def _pid_is_alive(pid: int) -> bool:
 
 def _resolve_eviction_target(
     pid: int,
-    known: dict[int, VramProcess],
     ancestors: set[int],
     proc_root: Path,
+    kfd_root: Path = Path("/sys/class/kfd/kfd/proc"),
 ) -> tuple[str, int, bool]:
-    info = known.get(pid)
-    if info is not None:
-        return info.name, info.vram_bytes, info.is_protected
+    """Resolve (name, vram_bytes, is_protected) for a single target PID without scanning /proc."""
     name, _, _ = _read_proc_identity(pid, proc_root=proc_root)
-    return name, 0, _is_protected_process(pid, name, ancestors)
+    kfd_b = _scan_pid_kfd_vram_bytes(kfd_root / str(pid))
+    drm_b = _scan_pid_fdinfo_vram_bytes(proc_root / str(pid))
+    vram_b = max(kfd_b, drm_b)
+    return name, vram_b, _is_protected_process(pid, name, ancestors)
 
 
 def _send_sigterm_or_skip(
@@ -539,6 +565,7 @@ def evict_vram_processes(
     wait_s: float = 2.0,
     allow_protected: bool = False,
     proc_root: Path = Path("/proc"),
+    kfd_root: Path = Path("/sys/class/kfd/kfd/proc"),
 ) -> list[EvictResult]:
     """
     Safely terminate selected GPU processes to free VRAM:
@@ -547,16 +574,18 @@ def evict_vram_processes(
       - Sends graceful `SIGTERM` to all eligible PIDs, waits collectively up to `wait_s`,
         and escalates to `SIGKILL` only when `force=True` and the process is still alive.
     """
+    unique_pids = list(dict.fromkeys(int(p) for p in pids))
+    if not unique_pids:
+        return []
+
     my_pid = os.getpid()
     ancestors = _ancestor_pids(my_pid, proc_root=proc_root)
-    known = {p.pid: p for p in list_vram_processes(min_mb=0.0, proc_root=proc_root, include_nvidia=False)}
 
     results: dict[int, EvictResult] = {}
     signaled: list[tuple[int, str, int]] = []
 
-    unique_pids = list(dict.fromkeys(int(p) for p in pids))
     for pid in unique_pids:
-        name, vram_b, is_prot = _resolve_eviction_target(pid, known, ancestors, proc_root)
+        name, vram_b, is_prot = _resolve_eviction_target(pid, ancestors, proc_root, kfd_root=kfd_root)
         immediate, queued = _send_sigterm_or_skip(
             pid,
             name,
@@ -591,6 +620,7 @@ def evict_vram_process(
     wait_s: float = 2.0,
     allow_protected: bool = False,
     proc_root: Path = Path("/proc"),
+    kfd_root: Path = Path("/sys/class/kfd/kfd/proc"),
 ) -> EvictResult:
     """Safely evict a single process from VRAM by PID."""
     res = evict_vram_processes(
@@ -599,5 +629,6 @@ def evict_vram_process(
         wait_s=wait_s,
         allow_protected=allow_protected,
         proc_root=proc_root,
+        kfd_root=kfd_root,
     )
     return res[0]

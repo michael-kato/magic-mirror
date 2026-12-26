@@ -334,3 +334,160 @@ def test_guard_dialog_and_topbar_evict_button_headless() -> None:
         assert unloaded_mirror["called"] is True
     finally:
         dlg.close()
+
+
+def test_scan_drm_fdinfo_prefilters_dev_dri_symlinks_and_skips_non_gpu_fdinfo(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import resource_guard.eviction as eviction_mod
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    # Non-numeric /proc entries should be ignored before Path construction
+    (proc_root / "cpuinfo").write_text("processor: 0\n", encoding="utf-8")
+
+    # PID 101: has /proc/101/fd with 2 /dev/dri/ symlinks (duplicate client-id) + 1 /dev/dri/ card + non-GPU fds
+    pid_gpu = proc_root / "101"
+    (pid_gpu / "fd").mkdir(parents=True)
+    (pid_gpu / "fdinfo").mkdir(parents=True)
+    fd_specs = {
+        "3": ("/dev/dri/renderD128", "drm-client-id:\t42\ndrm-memory-vram:\t512 MiB\n"),
+        "4": ("/dev/dri/renderD128", "drm-client-id:\t42\ndrm-memory-vram:\t512 MiB\n"),
+        "5": ("/dev/dri/card0", "drm-client-id:\t43\ndrm-memory-vram:\t256 MiB\n"),
+        # Non-GPU descriptors with sentinel VRAM strings that must NEVER be opened or parsed
+        "6": ("socket:[12345]", "drm-client-id:\t99\ndrm-memory-vram:\t999 MiB\n"),
+        "7": ("pipe:[67890]", "drm-client-id:\t98\ndrm-memory-vram:\t888 MiB\n"),
+        "8": ("/tmp/regular_file.txt", "drm-client-id:\t97\ndrm-memory-vram:\t777 MiB\n"),
+        "9": ("/dev/dri_fake/renderD128", "drm-client-id:\t96\ndrm-memory-vram:\t666 MiB\n"),
+    }
+    for fd_name, (target, body) in fd_specs.items():
+        os.symlink(target, pid_gpu / "fd" / fd_name)
+        (pid_gpu / "fdinfo" / fd_name).write_text(body, encoding="utf-8")
+
+    # PID 102: has /proc/102/fd with only non-GPU fds -> zero fdinfo opens
+    pid_non_gpu = proc_root / "102"
+    (pid_non_gpu / "fd").mkdir(parents=True)
+    (pid_non_gpu / "fdinfo").mkdir(parents=True)
+    for fd_name in ("0", "1", "2"):
+        os.symlink(f"anon_inode:[eventfd:{fd_name}]", pid_non_gpu / "fd" / fd_name)
+        (pid_non_gpu / "fdinfo" / fd_name).write_text(
+            "drm-client-id:\t77\ndrm-memory-vram:\t123 MiB\n", encoding="utf-8"
+        )
+
+    # PID 103: missing fd/ directory -> falls back to scanning fdinfo/ directly
+    pid_fallback = proc_root / "103"
+    (pid_fallback / "fdinfo").mkdir(parents=True)
+    (pid_fallback / "fdinfo" / "3").write_text(
+        "drm-client-id:\t55\ndrm-memory-vram:\t128 MiB\n", encoding="utf-8"
+    )
+
+    # PID 104: PermissionError on scandir(fd) -> returns 0 immediately without touching fdinfo/
+    pid_denied = proc_root / "104"
+    (pid_denied / "fd").mkdir(parents=True)
+    (pid_denied / "fdinfo").mkdir(parents=True)
+    (pid_denied / "fdinfo" / "3").write_text(
+        "drm-client-id:\t66\ndrm-memory-vram:\t512 MiB\n", encoding="utf-8"
+    )
+
+    real_scandir = os.scandir
+
+    def _spy_scandir(path: Any) -> Any:
+        if Path(path) == pid_denied / "fd":
+            raise PermissionError("Permission denied")
+        return real_scandir(path)
+
+    opened_fdinfo: list[tuple[str, str]] = []
+    real_read_text = Path.read_text
+
+    def _spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.parent.name == "fdinfo":
+            opened_fdinfo.append((self.parent.parent.name, self.name))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(eviction_mod.os, "scandir", _spy_scandir)
+    monkeypatch.setattr(Path, "read_text", _spy_read_text)
+
+    vram_map = eviction_mod._scan_drm_fdinfo_vram_bytes(proc_root)
+
+    # Exact deduplicated totals: PID 101 = 512 + 256 MiB, PID 103 = 128 MiB; PID 102 & 104 absent
+    assert vram_map == {
+        101: (512 + 256) * 1024**2,
+        103: 128 * 1024**2,
+    }
+    # Only the 3 /dev/dri/ descriptors on PID 101 and the 1 fallback descriptor on PID 103 were opened
+    assert sorted(opened_fdinfo) == [
+        ("101", "3"),
+        ("101", "4"),
+        ("101", "5"),
+        ("103", "3"),
+    ]
+
+
+def test_evict_vram_processes_scopes_lookup_without_full_proc_scan(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import resource_guard.eviction as eviction_mod
+
+    proc_root = tmp_path / "proc"
+    kfd_root = tmp_path / "kfd"
+    proc_root.mkdir()
+    kfd_root.mkdir()
+
+    my_uid = getattr(os, "getuid", lambda: 1000)()
+
+    # Target PID 88001: protected compositor with both KFD (2 GiB) and DRM (512 MiB) -> max = 2 GiB
+    target_pid = 88001
+    _write_fake_proc(
+        proc_root,
+        target_pid,
+        comm="kwin_wayland",
+        cmdline="/usr/bin/kwin_wayland",
+        uid=my_uid,
+        ppid=1,
+        fdinfo_entries=["drm-client-id:\t1\ndrm-memory-vram:\t512 MiB\n"],
+    )
+    (kfd_root / str(target_pid)).mkdir()
+    (kfd_root / str(target_pid) / "vram_0").write_text(str(2 * 1024**3), encoding="ascii")
+
+    # Unrelated PID 88002: must never be scanned during eviction of target_pid
+    unrelated_pid = 88002
+    _write_fake_proc(
+        proc_root,
+        unrelated_pid,
+        comm="blender",
+        cmdline="/usr/bin/blender",
+        uid=my_uid,
+        ppid=1,
+        fdinfo_entries=["drm-client-id:\t2\ndrm-memory-vram:\t4096 MiB\n"],
+    )
+
+    def _fail_list_vram_processes(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("evict_vram_processes must not call list_vram_processes")
+
+    def _fail_scan_drm_all(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("evict_vram_processes must not scan all of /proc")
+
+    scanned_pids: list[str] = []
+    real_scan_pid_fdinfo = eviction_mod._scan_pid_fdinfo_vram_bytes
+
+    def _spy_scan_pid_fdinfo(pid_dir: Path) -> int:
+        scanned_pids.append(pid_dir.name)
+        return real_scan_pid_fdinfo(pid_dir)
+
+    monkeypatch.setattr(eviction_mod, "list_vram_processes", _fail_list_vram_processes)
+    monkeypatch.setattr(eviction_mod, "_scan_drm_fdinfo_vram_bytes", _fail_scan_drm_all)
+    monkeypatch.setattr(eviction_mod, "_scan_pid_fdinfo_vram_bytes", _spy_scan_pid_fdinfo)
+
+    results = eviction_mod.evict_vram_processes(
+        [target_pid],
+        proc_root=proc_root,
+        kfd_root=kfd_root,
+    )
+
+    assert len(results) == 1
+    assert results[0].pid == target_pid
+    assert results[0].name == "kwin_wayland"
+    assert results[0].vram_bytes == 2 * 1024**3
+    assert results[0].status == "skipped_protected"
+    assert scanned_pids == [str(target_pid)]
+
