@@ -976,7 +976,7 @@ class MagicMirrorWindow(QMainWindow):
         elif cur is self.comic_tab:
             self.comic_tab._on_generate_clicked()
         elif cur is self.viewer_tab:
-            self.viewer_tab._on_search_submit()
+            self.viewer_tab.trigger_primary_action()
         else:
             self.image_tab.trigger_generate()
 
@@ -1835,10 +1835,14 @@ class MagicMirrorWindow(QMainWindow):
         self._start_rebuild_lora()
 
     def _on_shrink_head(self, li: int, hi: int, scale: float) -> None:
+        if self._busy:
+            return
         self.engine.sculptor.set_head_scale(li, hi, scale)
         self._sync_sculpt_across_tabs()
 
     def _on_restore_head(self, li: int, hi: int) -> None:
+        if self._busy:
+            return
         self.engine.sculptor.set_head_scale(li, hi, 1.0)
         self._sync_sculpt_across_tabs()
 

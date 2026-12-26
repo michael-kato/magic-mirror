@@ -201,6 +201,7 @@ class _ShortcutTestWindow(MagicMirrorWindow):
         self.comic_tab._on_save_page = MagicMock()
 
         self.viewer_tab._on_search_submit = MagicMock()
+        self.viewer_tab.trigger_primary_action = MagicMock()
 
         self.sculpt_tab._on_save_clicked = MagicMock()
 
@@ -485,10 +486,15 @@ def test_global_shortcuts_remain_active_from_any_tab(
         _trigger(win, f"Ctrl+{idx + 1}", qapp)
         assert win.tabs.currentIndex() == idx
 
-    # Ctrl+Return dispatches generate from video_tab
+    # Ctrl+Return dispatches generate from video_tab and primary action from viewer_tab
     win.tabs.setCurrentWidget(win.video_tab)
     _trigger(win, "Ctrl+Return", qapp)
     win.video_tab._on_generate_clicked.assert_called_once()
+
+    win.tabs.setCurrentWidget(win.viewer_tab)
+    _trigger(win, "Ctrl+Return", qapp)
+    win.viewer_tab.trigger_primary_action.assert_called_once()
+    win.viewer_tab._on_search_submit.assert_not_called()
 
     # Escape cancels active busy job from any tab
     win.tabs.setCurrentWidget(win.labs_tab)
