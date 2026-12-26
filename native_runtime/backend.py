@@ -945,10 +945,59 @@ class NativeLocalPipelineFacade:
         return [t for t in out if t]
 
     _CONCEPT_MAX_BATCH_SIZE = 64
+    _WAN_CONCEPT_MAX_BATCH_SIZE = 32
+    _WAN_CONCEPT_MAX_LEN = 64
 
     @torch.inference_mode()
     def encode_concept_batch(self, words: list[str], device: torch.device | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode short concept words for xray.py / reverse_lens.py (3D Brain & Negative LoRA)."""
+        if self.is_video_model:
+            te = self.text_encoder
+            out_dim = int(getattr(getattr(te, "shared", None), "embedding_dim", 4096))
+            if not words:
+                mat = torch.empty((0, out_dim), dtype=torch.float32)
+                return mat, mat.unsqueeze(1)
+
+            def _pool_umt5_active(ctx_raw: torch.Tensor) -> torch.Tensor:
+                ctx = ctx_raw.float().detach().cpu()
+                if ctx.ndim == 3:
+                    ctx = ctx[0]
+                if ctx.shape[0] == 0:
+                    return torch.zeros((out_dim,), dtype=torch.float32)
+                norms = ctx.norm(dim=-1)
+                valid = norms > 1e-4
+                active = ctx[valid] if valid.any() else ctx[:1]
+                return active.mean(dim=0)
+
+            if te is not None and hasattr(te, "encode_prompt_batch"):
+                batch_ctx = te.encode_prompt_batch(
+                    words,
+                    max_len=self._WAN_CONCEPT_MAX_LEN,
+                    device=torch.device("cpu"),
+                    dtype=self.dtype,
+                    max_batch_size=self._WAN_CONCEPT_MAX_BATCH_SIZE,
+                )
+                mat = torch.stack([_pool_umt5_active(ctx_raw) for ctx_raw in batch_ctx], dim=0)
+                return mat, mat.unsqueeze(1)
+
+            if te is not None and hasattr(te, "encode_prompt"):
+                pooled_vecs = [
+                    _pool_umt5_active(
+                        te.encode_prompt(
+                            w,
+                            max_len=self._WAN_CONCEPT_MAX_LEN,
+                            device=torch.device("cpu"),
+                            dtype=self.dtype,
+                        )
+                    )
+                    for w in words
+                ]
+                mat = torch.stack(pooled_vecs, dim=0)
+                return mat, mat.unsqueeze(1)
+
+            mat = torch.zeros((len(words), out_dim), dtype=torch.float32)
+            return mat, mat.unsqueeze(1)
+
         if not words:
             out_proj = getattr(getattr(self.dit, "llm_adapter", None), "out_proj", None)
             out_dim = out_proj.out_features if out_proj is not None and hasattr(out_proj, "out_features") else 1024
