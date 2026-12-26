@@ -59,6 +59,11 @@ try:
 except Exception:
     WanImageToVideoPipeline = None  # type: ignore[assignment,misc]
 
+from backend_contracts import (
+    BackendCapabilities,
+    LocalPipelineFacade,
+    build_backend_capabilities,
+)
 from device_config import resolve_compute_device
 from model_schema import ModelSpec
 from hosted_backend import (
@@ -645,7 +650,7 @@ class DiffusionEngine:
             return "sd15", "madebyollin/taesd", False
         return "other", None, has_transformer
 
-    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> dict[str, Any]:
+    def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> BackendCapabilities:
         params = _get_call_params(pipe)
         vae = getattr(pipe, "vae", None)
         vae_cfg = getattr(vae, "config", None)
@@ -703,33 +708,33 @@ class DiffusionEngine:
             if 128 <= inferred <= 1024:
                 default_size = inferred
 
-        return {
-            "pipeline_class": pipe.__class__.__name__,
-            "is_dit": is_dit,
-            "is_video": is_video,
-            "arch": "Video DiT" if is_video else ("DiT" if is_dit else "UNet"),
-            "family": family,
-            "latent_channels": int(latent_ch) if isinstance(latent_ch, int) else 4,
-            "scheduler_class": sched_name,
-            "is_flow_match": is_flow_match,
-            "supports_prompt": "prompt" in params,
-            "supports_negative_prompt": "negative_prompt" in params,
-            "supports_class_labels": "class_labels" in params,
-            "supports_image": native_img2img or can_auto_img2img,
-            "native_image": native_img2img,
-            "supports_mask": native_inpaint or can_auto_inpaint,
-            "native_mask": native_inpaint,
-            "supports_control_image": native_control,
-            "supports_strength": "strength" in params or can_auto_img2img,
-            "supports_guidance_scale": "guidance_scale" in params,
-            "supports_size": "width" in params and "height" in params,
-            "default_size": default_size,
-            "default_frames": 17,
-            "default_fps": 16,
-            "class_count": class_count,
-            "class_examples": class_examples,
-            "call_params": sorted(params),
-        }
+        return build_backend_capabilities(
+            pipeline_class=pipe.__class__.__name__,
+            is_dit=is_dit,
+            is_video=is_video,
+            arch="Video DiT" if is_video else ("DiT" if is_dit else "UNet"),
+            family=family,
+            latent_channels=int(latent_ch) if isinstance(latent_ch, int) else 4,
+            scheduler_class=sched_name,
+            is_flow_match=is_flow_match,
+            supports_prompt="prompt" in params,
+            supports_negative_prompt="negative_prompt" in params,
+            supports_class_labels="class_labels" in params,
+            supports_image=native_img2img or can_auto_img2img,
+            native_image=native_img2img,
+            supports_mask=native_inpaint or can_auto_inpaint,
+            native_mask=native_inpaint,
+            supports_control_image=native_control,
+            supports_strength="strength" in params or can_auto_img2img,
+            supports_guidance_scale="guidance_scale" in params,
+            supports_size="width" in params and "height" in params,
+            default_size=default_size,
+            default_frames=17,
+            default_fps=16,
+            class_count=class_count,
+            class_examples=class_examples,
+            call_params=sorted(params),
+        )
 
     def _choose_dtype(self, model_id: str) -> torch.dtype:
         if self.device != "cuda":
@@ -1812,18 +1817,21 @@ class DiffusionEngine:
                     labels=labels,
                 )
                 try:
-                    final_pils, total_actual = run_hosted_stream(
-                        self.pipe,
-                        self.capabilities,
-                        req,
-                        prompts,
-                        labels,
-                        seeds,
-                        width,
-                        height,
-                        self._cancel_event,
-                        emit,
+                    hosted_dispatch = StreamDispatchRequest(
+                        facade=self.pipe,
+                        caps=self.capabilities,
+                        req=req,
+                        prompts=prompts,
+                        labels=labels,
+                        seeds=seeds,
+                        width=width,
+                        height=height,
+                        input_pil=None,
+                        mask_pil=None,
+                        cancel_event=self._cancel_event,
+                        emit=emit,
                     )
+                    final_pils, total_actual = run_hosted_stream(hosted_dispatch)
                     if self._cancel_event.is_set():
                         self._emit_cancelled(emit, req.run_id, t_start)
                         return
@@ -1852,7 +1860,7 @@ class DiffusionEngine:
                     )
                 return
 
-            if isinstance(self.pipe, NativeLocalPipelineFacade) or type(self.pipe).__name__ == "ExternalPipelineFacade":
+            if isinstance(self.pipe, NativeLocalPipelineFacade) or isinstance(self.pipe, LocalPipelineFacade):
                 is_native_video = bool(getattr(self.pipe, "is_video_model", False))
                 native_align = 32 if is_native_video else 16
                 grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(

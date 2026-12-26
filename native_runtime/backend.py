@@ -15,7 +15,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +25,13 @@ from PIL import Image
 # Ensure AMD MIOpen never launches exhaustive 3D-conv autotuning that can wedge RDNA3 MES queues
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
+from backend_contracts import (
+    BackendCapabilities,
+    StreamDispatchRequest,
+    _UNSET,
+    _resolve_stream_dispatch_request,
+    build_backend_capabilities,
+)
 from device_config import resolve_device_name
 from logging_utils import log_warning
 from model_schema import ModelSpec
@@ -41,7 +47,7 @@ from resource_guard import (
 
 from .cosmos_dit import CosmosImageDiT, load_cosmos_image_dit
 from .qwen3 import Qwen3TextEncoder, load_qwen3_encoder
-from .sampler import CancelledError, FlowSamplingConfig, VideoSamplingConfig, _UNSET, sample_flow_streaming
+from .sampler import CancelledError, FlowSamplingConfig, VideoSamplingConfig, sample_flow_streaming
 from .taew21 import TAEW21Decoder, find_taew21_path, load_taew21
 from .tiny_cpu_decode import (
     TieredTinyCPUDecoder,
@@ -1152,7 +1158,7 @@ def load_native_local_model(
     vae_path: str | None = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
     device: str | torch.device | None = None,
-) -> tuple[NativeLocalPipelineFacade, dict[str, Any]]:
+) -> tuple[NativeLocalPipelineFacade, BackendCapabilities]:
     protect_host_from_oom()
     assert_memory_safe("load_native_local_model", min_ram_avail_gb=6.0, check_gpu=False)
     path = Path(model_path)
@@ -1274,45 +1280,53 @@ def load_native_local_model(
         else "Cosmos Image DiT (Native PyTorch)"
     )
     sched_label = "Wan22FlowMatch" if is_wan22_vid else "NativeFlowEuler"
-    caps = {
-        "model_id": str(path),
-        "family": meta["family"],
-        "arch": arch_label,
-        "input_kind": "video" if is_vid else "text",
-        "modality": "video" if is_vid else "image",
-        "backend": "native_pytorch",
-        "local_kind": "diffusion_model",
-        "scheduler_class": sched_label,
-        "latent_channels": 48 if is_wan22_vid else 16,
-        "spatial_stride": 32 if is_wan22_vid else 16,
-        "is_5d_latent": True,
-        "supports_prompt": True,
-        "supports_negative_prompt": True,
-        "supports_image": True,
-        "supports_mask": not is_wan22_vid,
-        "supports_strength": True,
-        "supports_guidance_scale": True,
-        "supports_size": True,
-        "default_size": meta.get("default_size", 768),
-        "default_width": meta.get("default_width", meta.get("default_size", 768)),
-        "default_height": meta.get("default_height", meta.get("default_size", 768)),
-        "default_frames": meta.get("default_frames", 17),
-        "default_fps": meta.get("default_fps", 16),
-        "text_encoder_path": str(te_path) if te_path else None,
-        "vae_path": str(v_path) if has_vae_file and v_path else None,
-        "tae_path": tae_path,
-        "vae_loaded": vae is not None,
-        "cpu_decode_default": use_cpu_decode,
-        "cpu_decode_tier": cpu_decoder.active_tier_name,
-        "cpu_decode_summary": cpu_decoder.summary,
-        "class_count": 0,
-        "class_examples": [],
-        "call_params": (
+    caps: BackendCapabilities = build_backend_capabilities(
+        pipeline_class=facade.__class__.__name__,
+        is_dit=True,
+        is_video=bool(is_vid),
+        is_flow_match=True,
+        model_id=str(path),
+        family=meta["family"],
+        arch=arch_label,
+        input_kind="video" if is_vid else "text",
+        modality="video" if is_vid else "image",
+        backend="native_pytorch",
+        local_kind="diffusion_model",
+        scheduler_class=sched_label,
+        latent_channels=48 if is_wan22_vid else 16,
+        spatial_stride=32 if is_wan22_vid else 16,
+        is_5d_latent=True,
+        supports_prompt=True,
+        supports_negative_prompt=True,
+        supports_class_labels=False,
+        supports_image=True,
+        native_image=True,
+        supports_mask=not is_wan22_vid,
+        native_mask=not is_wan22_vid,
+        supports_control_image=False,
+        supports_strength=True,
+        supports_guidance_scale=True,
+        supports_size=True,
+        default_size=meta.get("default_size", 768),
+        default_width=meta.get("default_width", meta.get("default_size", 768)),
+        default_height=meta.get("default_height", meta.get("default_size", 768)),
+        default_frames=meta.get("default_frames", 17),
+        default_fps=meta.get("default_fps", 16),
+        text_encoder_path=str(te_path) if te_path else None,
+        vae_path=str(v_path) if has_vae_file and v_path else None,
+        tae_path=tae_path,
+        vae_loaded=vae is not None,
+        cpu_decode_default=use_cpu_decode,
+        cpu_decode_tier=cpu_decoder.active_tier_name,
+        cpu_decode_summary=cpu_decoder.summary,
+        class_count=0,
+        class_examples=[],
+        call_params=(
             ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image"]
             if is_wan22_vid
             else ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "strength", "image", "mask"]
         ),
-    }
+    )
     return facade, caps
 
 
@@ -1644,107 +1658,6 @@ def _ensure_facade_vae(facade: Any, emit: Callable[[dict[str, Any]], None] | Non
     if callable(ensure_fn):
         return ensure_fn(emit=emit)
     return facade.vae
-
-
-@dataclass(frozen=True)
-class StreamDispatchRequest:
-    """Immutable bundle of the 12 shared stream dispatch arguments for native and external backends."""
-
-    facade: Any
-    caps: dict[str, Any]
-    req: Any
-    prompts: list[str]
-    labels: list[str]
-    seeds: list[int]
-    width: int
-    height: int
-    input_pil: Image.Image | None
-    mask_pil: Image.Image | None
-    cancel_event: Any
-    emit: Callable[[dict[str, Any]], None]
-    guard: ResourceGuard | None = None
-
-
-def _resolve_stream_dispatch_request(
-    fn_name: str,
-    facade: Any,
-    caps: Any,
-    req: Any,
-    prompts: Any,
-    labels: Any,
-    seeds: Any,
-    width: Any,
-    height: Any,
-    input_pil: Any,
-    mask_pil: Any,
-    cancel_event: Any,
-    emit: Any,
-    request: StreamDispatchRequest | None,
-    *,
-    include_mask: bool = True,
-    guard: ResourceGuard | None = None,
-) -> StreamDispatchRequest:
-    legacy_tail: dict[str, Any] = {
-        "caps": caps,
-        "req": req,
-        "prompts": prompts,
-        "labels": labels,
-        "seeds": seeds,
-        "width": width,
-        "height": height,
-        "input_pil": input_pil,
-        "cancel_event": cancel_event,
-        "emit": emit,
-    }
-    if include_mask:
-        legacy_tail["mask_pil"] = mask_pil
-
-    if isinstance(facade, StreamDispatchRequest):
-        if request is not None:
-            raise TypeError(
-                f"{fn_name}() received StreamDispatchRequest both positionally and via 'request'"
-            )
-        provided = [k for k, v in legacy_tail.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both StreamDispatchRequest and legacy stream argument(s): {', '.join(provided)}"
-            )
-        if guard is not None and facade.guard is None:
-            return replace(facade, guard=guard)
-        return facade
-
-    if request is not None:
-        if not isinstance(request, StreamDispatchRequest):
-            raise TypeError(f"request must be a StreamDispatchRequest instance, got {type(request).__name__}")
-        all_legacy = {"facade": facade, **legacy_tail}
-        provided = [k for k, v in all_legacy.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both 'request' and legacy stream argument(s): {', '.join(provided)}"
-            )
-        if guard is not None and request.guard is None:
-            return replace(request, guard=guard)
-        return request
-
-    all_legacy = {"facade": facade, **legacy_tail}
-    missing = [k for k, v in all_legacy.items() if v is _UNSET]
-    if missing:
-        raise TypeError(f"{fn_name}() missing required argument(s): {', '.join(missing)}")
-    return StreamDispatchRequest(
-        facade=facade,
-        caps=caps,
-        req=req,
-        prompts=prompts,
-        labels=labels,
-        seeds=seeds,
-        width=width,
-        height=height,
-        input_pil=input_pil,
-        mask_pil=(mask_pil if include_mask else None),
-        cancel_event=cancel_event,
-        emit=emit,
-        guard=guard,
-    )
 
 
 def run_native_stream(

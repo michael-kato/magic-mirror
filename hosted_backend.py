@@ -22,6 +22,13 @@ from urllib.parse import quote, urlencode
 import requests
 from PIL import Image
 
+from backend_contracts import (
+    BackendCapabilities,
+    StreamDispatchRequest,
+    _UNSET,
+    _resolve_stream_dispatch_request,
+    build_backend_capabilities,
+)
 from logging_utils import log_warning
 from model_schema import ModelSpec
 
@@ -155,7 +162,7 @@ class HostedPipelineFacade:
 def load_hosted_model(
     model_id: str,
     emit: Callable[[dict[str, Any]], None] | None = None,
-) -> tuple[HostedPipelineFacade, dict[str, Any]]:
+) -> tuple[HostedPipelineFacade, BackendCapabilities]:
     """Initialize a HostedPipelineFacade without making network requests until generation."""
     preset = get_hosted_preset(model_id)
     if preset is None:
@@ -164,38 +171,43 @@ def load_hosted_model(
 
     facade = HostedPipelineFacade(preset)
     is_horde = facade.provider == "aihorde"
-    caps: dict[str, Any] = {
-        "pipeline_class": "HostedPipelineFacade",
-        "is_dit": False,
-        "is_video": False,
-        "is_hosted": True,
-        "provider": facade.provider,
-        "remote_model": facade.remote_model,
-        "short_name": facade.short_name,
-        "arch": preset.get("arch", "Free Hosted"),
-        "family": "hosted",
-        "latent_channels": 0,
-        "scheduler_class": "Remote",
-        "is_flow_match": False,
-        "supports_prompt": True,
-        "supports_negative_prompt": is_horde,
-        "supports_class_labels": False,
-        "supports_image": False,
-        "native_image": False,
-        "supports_mask": False,
-        "native_mask": False,
-        "supports_control_image": False,
-        "supports_strength": False,
-        "supports_sculpt": False,
-        "supports_guidance_scale": is_horde,
-        "supports_size": True,
-        "default_size": int(preset.get("default_size", 768)),
-        "default_frames": 1,
-        "default_fps": 16,
-        "class_count": 0,
-        "class_examples": [],
-        "cpu_decode_default": False,
-    }
+    caps: BackendCapabilities = build_backend_capabilities(
+        pipeline_class="HostedPipelineFacade",
+        is_dit=False,
+        is_video=False,
+        is_hosted=True,
+        provider=facade.provider,
+        remote_model=facade.remote_model,
+        short_name=facade.short_name,
+        arch=preset.get("arch", "Free Hosted"),
+        family="hosted",
+        latent_channels=0,
+        scheduler_class="Remote",
+        is_flow_match=False,
+        supports_prompt=True,
+        supports_negative_prompt=is_horde,
+        supports_class_labels=False,
+        supports_image=False,
+        native_image=False,
+        supports_mask=False,
+        native_mask=False,
+        supports_control_image=False,
+        supports_strength=False,
+        supports_sculpt=False,
+        supports_guidance_scale=is_horde,
+        supports_size=True,
+        default_size=int(preset.get("default_size", 768)),
+        default_frames=1,
+        default_fps=16,
+        class_count=0,
+        class_examples=[],
+        call_params=(
+            ["prompt", "negative_prompt", "width", "height", "steps", "guidance_scale"]
+            if is_horde
+            else ["prompt", "width", "height"]
+        ),
+        cpu_decode_default=False,
+    )
     if emit:
         emit({"type": "status", "message": f"Ready — {facade.short_name} (Free Hosted · No Sign-Up)"})
     return facade, caps
@@ -409,18 +421,47 @@ def _generate_aihorde_tile(
 
 
 def run_hosted_stream(
-    facade: HostedPipelineFacade,
-    _capabilities: dict[str, Any],
-    req: Any,
-    prompts: list[str],
-    _labels: list[str],
-    seeds: list[int],
-    width: int,
-    height: int,
-    cancel_event: Any,
-    emit: Callable[[dict[str, Any]], None],
+    facade: HostedPipelineFacade | StreamDispatchRequest = _UNSET,
+    _capabilities: dict[str, Any] = _UNSET,
+    req: Any = _UNSET,
+    prompts: list[str] = _UNSET,
+    _labels: list[str] = _UNSET,
+    seeds: list[int] = _UNSET,
+    width: int = _UNSET,
+    height: int = _UNSET,
+    cancel_event: Any = _UNSET,
+    emit: Callable[[dict[str, Any]], None] = _UNSET,
+    *,
+    request: StreamDispatchRequest | None = None,
 ) -> tuple[list[Image.Image], int]:
     """Generate 1..N grid images via a free no-signup hosted provider and stream tile progress."""
+    dispatch = _resolve_stream_dispatch_request(
+        "run_hosted_stream",
+        facade,
+        _capabilities,
+        req,
+        prompts,
+        _labels,
+        seeds,
+        width,
+        height,
+        _UNSET,
+        _UNSET,
+        cancel_event,
+        emit,
+        request,
+        include_input=False,
+        include_mask=False,
+    )
+    hosted_facade: HostedPipelineFacade = dispatch.facade
+    req = dispatch.req
+    prompts = dispatch.prompts
+    seeds = dispatch.seeds
+    width = dispatch.width
+    height = dispatch.height
+    cancel_event = dispatch.cancel_event
+    emit = dispatch.emit
+
     batch_size = len(prompts)
     placeholder = Image.new("RGB", (width, height), (14, 18, 30))
     images: list[Image.Image] = [placeholder.copy() for _ in range(batch_size)]
@@ -438,22 +479,22 @@ def run_hosted_stream(
             {
                 "type": "status",
                 "message": (
-                    f"{facade.short_name}: requesting image {idx + 1}/{batch_size}…"
+                    f"{hosted_facade.short_name}: requesting image {idx + 1}/{batch_size}…"
                     if batch_size > 1
-                    else f"{facade.short_name}: generating remotely…"
+                    else f"{hosted_facade.short_name}: generating remotely…"
                 ),
             }
         )
 
-        if facade.provider == "pollinations":
+        if hosted_facade.provider == "pollinations":
             img = _generate_pollinations_tile(
                 tile_prompt,
-                model=facade.remote_model,
+                model=hosted_facade.remote_model,
                 width=width,
                 height=height,
                 seed=tile_seed,
             )
-        elif facade.provider == "aihorde":
+        elif hosted_facade.provider == "aihorde":
             img = _generate_aihorde_tile(
                 tile_prompt,
                 negative_prompt=str(getattr(req, "negative_prompt", "") or ""),
@@ -468,7 +509,7 @@ def run_hosted_stream(
                 batch_size=batch_size,
             )
         else:
-            raise ValueError(f"Unsupported hosted provider: {facade.provider}")
+            raise ValueError(f"Unsupported hosted provider: {hosted_facade.provider}")
 
         if cancel_event is not None and cancel_event.is_set():
             break
