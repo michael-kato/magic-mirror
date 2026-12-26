@@ -25,7 +25,6 @@ from PySide6.QtWidgets import (
 from backend_contracts import resolve_sculpt_capability
 from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_status
-from native_runtime.cpu_flow import is_builtin_model_id
 from xray import NegativeLoRASculptor, SuppressionRule
 
 from .common import BaseWorkspaceTab, WorkspaceTabId
@@ -59,7 +58,6 @@ class SculptTab(BaseWorkspaceTab):
         self.engine = engine
         self._busy = False
         self._is_hosted = False
-        self._is_builtin = False
         self._has_status_caps = False
         self._supports_sculpt = True
         self._sculpt_reason = ""
@@ -334,14 +332,8 @@ class SculptTab(BaseWorkspaceTab):
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
         pipe = getattr(self.engine, "pipe", None)
-        caps = status.get("capabilities") or {}
         mid = str(status.get("model_id") or "")
         self._is_hosted = is_hosted_status(status) or bool(getattr(pipe, "is_hosted", False))
-        self._is_builtin = (
-            bool(caps.get("is_builtin", False))
-            or is_builtin_model_id(mid)
-            or bool(getattr(pipe, "is_builtin", False))
-        )
         self._has_status_caps = True
         self._supports_sculpt, self._sculpt_reason = resolve_sculpt_capability(
             status,

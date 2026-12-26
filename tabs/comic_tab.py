@@ -34,7 +34,6 @@ from error_recovery import RecoveryInfo, map_exception_to_recovery
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from logging_utils import record_diagnostic
 from native_runtime.consistent_char import compose_comic_page
-from native_runtime.cpu_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import get_family_presets
 
 from .common import (
@@ -167,8 +166,7 @@ class ComicTab(BaseWorkspaceTab):
         "Free Pose: zero spatial bias (best for extreme angles & cross-page locked reference images)."
     )
     _CONSISTENCY_TOOLTIP_DISABLED = (
-        "Cross-panel character consistency, style mode, and reference locking require a local Cosmos Image model — "
-        "Built-in CPU renders each panel independently."
+        "Cross-panel character consistency, style mode, and reference locking require a local Cosmos Image model."
     )
 
     def __init__(
@@ -191,7 +189,6 @@ class ComicTab(BaseWorkspaceTab):
         self._busy = False
         self._cpu_decode_default: bool = False
         self._is_hosted = False
-        self._is_builtin = False
         self._supports_consistency = True
         self._min_size: int | None = None
         self._max_size: int | None = None
@@ -484,7 +481,7 @@ class ComicTab(BaseWorkspaceTab):
         exp_row.addWidget(self.btn_to_vid, 1)
         ll.addLayout(exp_row)
 
-        self.lbl_status = QLabel("Pick a local model or Built-in CPU and click Generate Panels.")
+        self.lbl_status = QLabel("Pick a local model and click Generate Panels.")
         self.lbl_status.setObjectName("CardSub")
         self.lbl_status.setWordWrap(True)
         ll.addWidget(self.lbl_status)
@@ -610,21 +607,19 @@ class ComicTab(BaseWorkspaceTab):
             lo = self._min_size if self._min_size is not None else min(min(w, h) for w, h in allowed)
             hi = self._max_size if self._max_size is not None else max(max(w, h) for w, h in allowed)
             self.combo_res.setToolTip(
-                f"Panel resolution is limited to {lo}–{hi}px for Built-in CPU — load a local Cosmos Image model for higher resolutions."
+                f"Panel resolution is limited to {lo}–{hi}px for the active model."
             )
         else:
             self.combo_res.setToolTip("")
 
     def on_model_loaded(self, status: dict[str, Any]) -> None:
-        """Sync hosted/builtin capability gating and auto-select CPU or GPU comic defaults."""
+        """Sync hosted capability gating and auto-select CPU or GPU comic defaults."""
         caps = status.get("capabilities") or {}
         is_hosted = is_hosted_status(status)
-        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
         self._is_hosted = is_hosted
-        self._is_builtin = is_builtin
-        self._supports_consistency = bool(caps.get("supports_consistency", not (is_hosted or is_builtin)))
-        min_size = caps.get("min_size", 64 if is_builtin else None)
-        max_size = caps.get("max_size", 256 if is_builtin else None)
+        self._supports_consistency = bool(caps.get("supports_consistency", not is_hosted))
+        min_size = caps.get("min_size")
+        max_size = caps.get("max_size")
         self._apply_size_bounds(min_size, max_size)
         self._sync_consistency_controls()
         self._sync_hosted_capability_state()
@@ -632,11 +627,6 @@ class ComicTab(BaseWorkspaceTab):
             self.lbl_status.setText(
                 "Free Hosted model active — Comic & Sheet requires a local Cosmos Image model. "
                 "Download one via '⬇ Get Models'."
-            )
-        elif self._is_builtin:
-            self.lbl_status.setText(
-                "Built-in CPU active (offline, up to 256×256) — "
-                "panels render independently without Cosmos character consistency."
             )
         elif not self._is_hosted:
             self.lbl_status.setText("Load any native Cosmos Image checkpoint and click Generate Panels.")
@@ -653,12 +643,9 @@ class ComicTab(BaseWorkspaceTab):
         self._apply_device_defaults(status, force_gpu_restore=True)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
-        was_loaded = self._assets_loaded
         prev_mid = self.selected_model_id()
         self._local_assets = local_assets
         self._assets_loaded = True
-        if not was_loaded and is_builtin_model_id(prev_mid) and (local_assets.get("models") or []):
-            prev_mid = ""
         self._populate_models(preserve_selection=prev_mid)
 
     def _populate_models(self, preserve_selection: str = "") -> None:
@@ -671,12 +658,6 @@ class ComicTab(BaseWorkspaceTab):
         for m in cosmos_m + other_m:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
-        if self._assets_loaded:
-            if self.combo_model.count() > 0:
-                self.combo_model.insertSeparator(self.combo_model.count())
-            for bpreset in BUILTIN_MODEL_PRESETS:
-                self._preset_by_id[bpreset["id"]] = bpreset
-                self.combo_model.addItem(bpreset["name"], bpreset["id"])
         if preserve_selection:
             idx = self.combo_model.findData(preserve_selection)
             if idx >= 0:
@@ -986,9 +967,9 @@ class ComicTab(BaseWorkspaceTab):
                 self._sync_consistency_controls()
                 self.btn_to_vid.setEnabled(True)
                 dec_note = f" ({dec})" if dec else ""
-                if self._is_builtin or not self._supports_consistency:
+                if not self._supports_consistency:
                     self.lbl_status.setText(
-                        f"Done{dec_note} — {len(imgs)} Built-in CPU panels ready (independent offline renders). "
+                        f"Done{dec_note} — {len(imgs)} panels ready (independent renders). "
                         "Save the comic page PNG or load a local Cosmos Image model for cross-panel consistency."
                     )
                 else:

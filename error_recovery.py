@@ -165,7 +165,7 @@ def map_exception_to_recovery(
             title="Checkpoint format not natively supported",
             guidance=(
                 "This checkpoint uses a custom quantized/external format. Choose a native Cosmos/Anima, "
-                "SDXL/SD 1.5, Wan 2.2 Video, or Built-in CPU model — or set MAGIC_MIRROR_EXT_BACKEND."
+                "SDXL/SD 1.5, or Wan 2.2 Video model — or set MAGIC_MIRROR_EXT_BACKEND."
             ),
             category="unsupported_checkpoint",
             retry_label="Open Image Tab",
@@ -319,7 +319,7 @@ def map_exception_to_recovery(
         return RecoveryInfo(
             title="Model files not available offline",
             guidance=(
-                "Select a local checkpoint, use Built-in CPU, or connect online "
+                "Select a local checkpoint, or connect online "
                 "to use Model Hub (Get Models) and Hosted Cloud models."
             ),
             category="network_offline",

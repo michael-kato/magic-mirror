@@ -73,8 +73,6 @@ class LoaderDeps:
     is_native_supported: Callable[[str], bool]
     load_native_local_model: Callable[..., Any]
     should_enable_attention_slicing: Callable[[str, bool], bool]
-    is_builtin_model_id: Callable[[str], bool] | None = None
-    load_builtin_model: Callable[..., Any] | None = None
 
 
 def estimate_pipe_vram_gb(pipe: Any) -> float:
@@ -398,30 +396,6 @@ def _clear_engine_model_state_locked(engine: Any) -> None:
 def _reset_engine_before_load(engine: Any) -> None:
     _clear_engine_model_state_locked(engine)
     engine.active_offload = "cpu" if engine.device == "cpu" else "gpu"
-
-
-def _load_builtin_into_engine(
-    engine: Any,
-    model_id: str,
-    emit: Callable[[dict[str, Any]], None] | None,
-    offload_mode: str,
-    deps: LoaderDeps,
-) -> dict[str, Any]:
-    assert deps.load_builtin_model is not None
-    facade, caps = deps.load_builtin_model(model_id, emit=emit)
-    engine.pipe = facade
-    engine.model_id = model_id
-    engine.family = "cpu"
-    engine.offload_mode = offload_mode
-    engine.active_offload = "cpu"
-    engine.text_encoder_path = None
-    engine.vae_path = None
-    engine.capabilities = caps
-    engine.default_scheduler_cls = None
-    engine.default_scheduler_config = None
-    engine.loading = False
-    engine.status_message = f"Ready — {facade.short_name} (Offline CPU)"
-    return engine.get_status(query_cuda=False)
 
 
 def _load_hosted_into_engine(
@@ -849,8 +823,6 @@ def load_model_into_engine(
 
         try:
             _reset_engine_before_load(engine)
-            if deps.is_builtin_model_id is not None and deps.is_builtin_model_id(model_id):
-                return _load_builtin_into_engine(engine, model_id, emit, offload_mode, deps)
             if deps.is_hosted_model_id(model_id):
                 return _load_hosted_into_engine(engine, model_id, emit, offload_mode, allow_online, deps)
 

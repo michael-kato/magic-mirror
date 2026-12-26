@@ -34,7 +34,6 @@ from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
-from native_runtime.cpu_flow import BUILTIN_MODEL_PRESETS, is_builtin_model_id
 from prompt_probe import compose_motion_preset_prompt, extract_best_positive_prompt, get_family_presets
 
 from .common import (
@@ -612,11 +611,10 @@ class VideoGenTab(BaseWorkspaceTab):
     _FRAMES_TOOLTIP_ENABLED = "Number of video frames to synthesize"
     _FRAMES_TOOLTIP_DISABLED = "The active model does not support multi-frame video synthesis"
     _FPS_TOOLTIP_ENABLED = "Playback frame rate (FPS)"
-    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame CPU presets — load a local video model to configure FPS."
+    _FPS_TOOLTIP_DISABLED = "Playback FPS is disabled for single-frame models — load a local video model to configure FPS."
     _I2V_TOOLTIP_DISABLED = "Start-frame image conditioning (I2V) is unavailable for the active model — load a local I2V video model to enable it."
     _VIDEO_EXPORT_TOOLTIP_DISABLED = (
-        "Multi-frame MP4/GIF export requires a local video model (such as Wan 2.1 or Wan 2.2) — "
-        "Built-in CPU renders a single 1-frame preview."
+        "Multi-frame MP4/GIF export requires a local video model (such as Wan 2.1 or Wan 2.2)."
     )
 
     def _sync_video_export_buttons(self) -> None:
@@ -655,7 +653,7 @@ class VideoGenTab(BaseWorkspaceTab):
             lo = self._min_size if self._min_size is not None else min(min(w, h) for w, h in allowed)
             hi = self._max_size if self._max_size is not None else max(max(w, h) for w, h in allowed)
             self.combo_res.setToolTip(
-                f"Resolution is limited to {lo}–{hi}px for Built-in CPU — load a local video model for higher resolutions."
+                f"Resolution is limited to {lo}–{hi}px for the active model."
             )
         else:
             self.combo_res.setToolTip(self._RES_TOOLTIP_DEFAULT)
@@ -713,12 +711,10 @@ class VideoGenTab(BaseWorkspaceTab):
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved = self._settings_store.get_model_settings(mid) if mid else {}
-        caps = status.get("capabilities") or {}
-        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(mid)
 
         target_dec = PreviewDecoder.CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
-        target_res = ((512, 320) if is_builtin else (384, 256)) if is_cpu_default else (832, 480)
-        target_frames = (16 if is_builtin else 5) if is_cpu_default else 25
+        target_res = (384, 256) if is_cpu_default else (832, 480)
+        target_frames = 5 if is_cpu_default else 25
         target_steps = 8 if is_cpu_default else 24
 
         if "decoder" not in saved:
@@ -753,9 +749,8 @@ class VideoGenTab(BaseWorkspaceTab):
             self._last_loaded_model_id = model_id
             self._last_probe_report = None
         caps = status.get("capabilities") or {}
-        is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(str(status.get("model_id") or ""))
-        is_video = bool(caps.get("is_video", True)) or is_builtin
-        supports_image = bool(caps.get("supports_image", True)) or is_builtin
+        is_video = bool(caps.get("is_video", True))
+        supports_image = bool(caps.get("supports_image", True))
         supports_video_export = bool(caps.get("supports_video_export", is_video)) and is_video
         min_size = caps.get("min_size")
         max_size = caps.get("max_size")
@@ -784,14 +779,11 @@ class VideoGenTab(BaseWorkspaceTab):
         self._apply_device_defaults(status, force_gpu_restore=True)
 
     def set_local_assets(self, local_assets: dict[str, Any]) -> None:
-        was_loaded = self._assets_loaded
         prev_mid = self.selected_model_id()
         prev_te = self.combo_te.currentData()
         prev_vae = self.combo_vae.currentData()
         self._local_assets = local_assets
         self._assets_loaded = True
-        if not was_loaded and is_builtin_model_id(prev_mid) and (local_assets.get("models") or []):
-            prev_mid = ""
 
         self.combo_te.blockSignals(True)
         self.combo_te.clear()
@@ -830,16 +822,10 @@ class VideoGenTab(BaseWorkspaceTab):
         other_vid = [m for m in vid_models if not m.get("native_supported")]
         other_models = [m for m in all_m if not is_video_model_meta(m)]
 
-        # Order: manually browsed + native video models -> Built-in CPU (offline video) -> other local video -> other image models
+        # Order: manually browsed + native video models -> other local video -> other image models
         for m in manual_extra + native_vid:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
-        if self._assets_loaded or self.chk_online_presets.isChecked():
-            if self.combo_model.count() > 0:
-                self.combo_model.insertSeparator(self.combo_model.count())
-            for bpreset in BUILTIN_MODEL_PRESETS:
-                self._preset_by_id[bpreset["id"]] = bpreset
-                self.combo_model.addItem(bpreset["name"], bpreset["id"])
         if other_vid:
             if self.combo_model.count() > 0:
                 self.combo_model.insertSeparator(self.combo_model.count())
@@ -1108,12 +1094,7 @@ class VideoGenTab(BaseWorkspaceTab):
         family = str(preset.get("family", ModelFamily.WAN))
         fam_presets = get_family_presets(family)
         if preset:
-            is_builtin_preset = bool(preset.get("is_builtin")) or is_builtin_model_id(mid)
-            if is_builtin_preset:
-                self.spin_frames.blockSignals(True)
-                self.spin_frames.setValue(1)
-                self.spin_frames.blockSignals(False)
-            elif self.spin_frames.isEnabled():
+            if self.spin_frames.isEnabled():
                 self.spin_frames.setValue(int(preset.get("default_frames") or 25))
             if self.spin_fps.isEnabled():
                 self.spin_fps.setValue(int(preset.get("default_fps") or 24))
@@ -1212,9 +1193,9 @@ class VideoGenTab(BaseWorkspaceTab):
         for group, items in groups.items():
             if not items:
                 continue
-            menu.addSection(group)
+            menu.addSection(group.replace("&", "&&"))
             for label, cfg in items:
-                act = menu.addAction(label)
+                act = menu.addAction(label.replace("&", "&&"))
                 act.triggered.connect(lambda _c=False, name=label, c=cfg: self._apply_motion_preset(name, c))
         menu.exec(self.btn_motion_presets.mapToGlobal(self.btn_motion_presets.rect().bottomLeft()))
 
@@ -1608,7 +1589,7 @@ class VideoGenTab(BaseWorkspaceTab):
     def _export_video(self, fmt: str) -> None:
         if not (self._is_video and self._supports_video_export):
             self.toast_requested.emit(
-                "Multi-frame video export requires a local video model — Built-in CPU renders single-frame previews only."
+                "Multi-frame video export requires a local video model."
             )
             return
         if not self._active_run_id:

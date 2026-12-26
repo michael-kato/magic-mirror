@@ -62,7 +62,6 @@ from engine import DiffusionEngine
 from error_recovery import RecoveryInfo, RecoveryOperation, map_exception_to_recovery
 from help_guide import HelpAboutDialog
 from hosted_backend import is_hosted_model_id
-from native_runtime.cpu_flow import is_builtin_model_id
 from resource_guard import (
     GuardPolicy,
     PreflightParams,
@@ -607,7 +606,6 @@ class MagicMirrorWindow(QMainWindow):
         dlg = ModelHubDialog(self, initial_tab=initial_tab, settings_store=self.settings_store)
         dlg.models_changed.connect(self._on_hub_models_changed)
         dlg.use_hosted_requested.connect(self._on_use_hosted_from_hub)
-        dlg.use_builtin_requested.connect(self._on_use_builtin_from_hub)
         self._model_hub_dialog = dlg
         try:
             dlg.exec()
@@ -623,11 +621,6 @@ class MagicMirrorWindow(QMainWindow):
         self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         if self.image_tab.select_model_by_id(hosted_id):
             self._start_load_model(hosted_id, "auto", None, None, True)
-
-    def _on_use_builtin_from_hub(self, builtin_id: str) -> None:
-        self.switch_to_tab("image_gen")
-        if self.image_tab.select_model_by_id(builtin_id):
-            self._start_load_model(builtin_id, "auto", None, None, False)
 
     def _rescan_local_assets(self) -> None:
         if self._discovery_in_flight:
@@ -952,20 +945,13 @@ class MagicMirrorWindow(QMainWindow):
         caps = st.get("capabilities") or {}
         if mid:
             arch = caps.get("arch", st.get("family", ""))
-            if caps.get("is_builtin") or is_builtin_model_id(str(mid)):
-                display_name = str(caps.get("short_name") or mid)
-                self.lbl_active_model.setText(f"Loaded: ⚡ {display_name}  ({arch} · Offline)")
-            elif caps.get("is_hosted") or is_hosted_model_id(str(mid)):
+            if caps.get("is_hosted") or is_hosted_model_id(str(mid)):
                 display_name = str(caps.get("short_name") or mid)
                 self.lbl_active_model.setText(f"Loaded: ☁ {display_name}  ({arch} · No Sign-Up)")
             else:
                 self.lbl_active_model.setText(f"Loaded: {Path(str(mid)).name}  ({arch})")
         else:
-            self.lbl_active_model.setText("No model loaded — pick CPU, a local model, or Get Models")
-        if mid and (caps.get("is_builtin") or is_builtin_model_id(str(mid))):
-            short = str(caps.get("short_name") or "CPU")[:24]
-            self.pill_status.setText(f"● {short}  ·  Offline")
-            return True
+            self.lbl_active_model.setText("No model loaded — pick a local model or open Get Models")
         if mid and (caps.get("is_hosted") or is_hosted_model_id(str(mid))):
             short = str(caps.get("short_name") or "Hosted")[:24]
             self.pill_status.setText(f"☁ {short}  ·  Free Cloud")
@@ -1084,11 +1070,6 @@ class MagicMirrorWindow(QMainWindow):
                     "Model inspection requires a local model and cannot run on a remote hosted model. "
                     "Download a free local model via '⬇ Get Models' to inspect its weights."
                 )
-            elif getattr(pipe, "is_builtin", False) is True:
-                msg = (
-                    "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
-                    "Built-in CPU preset. Download a local model via '⬇ Get Models' to inspect its weights."
-                )
             else:
                 msg = (
                     "Model inspection requires a local model with weight inspection support. "
@@ -1108,15 +1089,6 @@ class MagicMirrorWindow(QMainWindow):
             info = map_exception_to_recovery(
                 "Model inspection requires a local model and cannot run on a remote hosted model. "
                 "Download a free local model via '⬇ Get Models' to inspect its weights.",
-                operation=operation,
-            )
-            self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
-            return False
-        if is_builtin_model_id(mid):
-            self._pending_post_load_cb = None
-            info = map_exception_to_recovery(
-                "Model inspection inspects local PyTorch checkpoint weights and is not available for the "
-                "Built-in CPU preset. Download a local model via '⬇ Get Models' to inspect its weights.",
                 operation=operation,
             )
             self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
@@ -1142,7 +1114,6 @@ class MagicMirrorWindow(QMainWindow):
             return
         self._pending_post_load_cb = None
         hosted = is_hosted_model_id(mid)
-        builtin = is_builtin_model_id(mid)
         effective_online = bool(allow_online or hosted)
         self._last_operation = RecoveryOperation.LOAD_MODEL
         self._last_retry_cb = (
@@ -1151,12 +1122,12 @@ class MagicMirrorWindow(QMainWindow):
             )
         )
         self._dismiss_recovery_banner()
-        if not hosted and not builtin and not self._preflight_or_notify(PreflightAction.LOAD_MODEL, model_path=mid):
+        if not hosted and not self._preflight_or_notify(PreflightAction.LOAD_MODEL, model_path=mid):
             self._pending_post_load_cb = None
             return
         if post_load_cb is not None:
             self._pending_post_load_cb = post_load_cb
-        elif not hosted and not builtin and getattr(self.engine, "device", "cpu") != "cpu":
+        elif not hosted and getattr(self.engine, "device", "cpu") != "cpu":
             self._pending_post_load_cb = self._run_background_auto_scan
         self._set_busy(True)
         self.sig_load.emit(mid, offload, te, vae, effective_online)
@@ -1169,7 +1140,7 @@ class MagicMirrorWindow(QMainWindow):
         self._last_retry_cb = lambda sp=sparsity: self._start_compress_cpu(sp)
         if getattr(self.engine, "pipe", None) is None:
             mid = self.image_tab.selected_model_id()
-            if not mid or is_builtin_model_id(mid) or is_hosted_model_id(mid):
+            if not mid or is_hosted_model_id(mid):
                 info = map_exception_to_recovery(
                     "Select and load a local image model (e.g. Anima or SDXL) before running Sparse CPU compression.",
                     operation=RecoveryOperation.LOAD_MODEL,
@@ -1213,14 +1184,11 @@ class MagicMirrorWindow(QMainWindow):
         req_kw = dict(kw)
         if tab_id == "video_gen":
             req_kw["is_video"] = True
-        is_builtin = is_builtin_model_id(req_mid) or (
-            not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
-        )
         action = PreflightAction.VIDEO_GEN if tab_id == WorkspaceTabId.VIDEO_GEN else PreflightAction.IMAGE_GEN
         sel_mid = self.video_tab.selected_model_id() if tab_id == WorkspaceTabId.VIDEO_GEN else req_mid
         stride_val = self.engine.resolve_spatial_stride(sel_mid, is_video=(tab_id == WorkspaceTabId.VIDEO_GEN))
         spatial_stride = stride_val if isinstance(stride_val, int) else 16
-        if not is_hosted and not is_builtin and not self._preflight_or_notify(
+        if not is_hosted and not self._preflight_or_notify(
             action,
             width=int(req_kw.get("width", 512)),
             height=int(req_kw.get("height", 512)),
@@ -1379,11 +1347,7 @@ class MagicMirrorWindow(QMainWindow):
         self._last_operation = RecoveryOperation.GENERATE_COMIC
         self._last_retry_cb = self.comic_tab.trigger_primary_action
         self._dismiss_recovery_banner()
-        req_mid = str(kw.get("model_id") or "")
-        is_builtin = is_builtin_model_id(req_mid) or (
-            not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
-        )
-        if not is_builtin and not self._preflight_or_notify(
+        if not self._preflight_or_notify(
             PreflightAction.IMAGE_GEN,
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),
