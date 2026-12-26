@@ -22,6 +22,9 @@ uv sync --extra cpu
 # Run Ruff lint checks (standalone, no ROCm/PyTorch environment required)
 uv run --no-sync ruff check .   # or: uvx ruff check .
 
+# Verify navigation docs stay synchronized with active Python modules (stdlib-only)
+uv run --no-sync python scripts/check_doc_inventory.py
+
 # Run App UI automation via the built-in Qt-native MCP server (offscreen, zero OS mouse hijack)
 uv run --no-sync python ui_mcp/server.py
 # Or drive a scripted click-through session over stdio MCP:
@@ -43,9 +46,9 @@ Two modules historically exported `MODEL_PRESETS` with incompatible schemas. Alw
 
 | Domain | Modules | Responsibility |
 | --- | --- | --- |
-| **Domain Types** | `domain_types.py` | Zero-dependency stdlib `StrEnum` definitions (`PreflightAction`, `ModelFamily`, `PreviewDecoder`, `StreamEventType`) and central model-family normalizers shared across UI, engine, and `native_runtime`. |
-| **UI Entry Point** | `magic_mirror.py` | Active 5-tab PySide6 main window, device selector, and worker orchestration. |
-| **Diffusion Backends & Hub** | `engine.py`, `ext_backend.py`, `hosted_backend.py`, `model_hub.py` | `DiffusionEngine`, `GenerateRequest`, `CATALOG_MODEL_PRESETS`, universal live step streaming (`diffusers` + `native_runtime`); optional external backend via `MAGIC_MIRROR_EXT_BACKEND`; free zero-signup hosted models (`HOSTED_MODEL_PRESETS`); anonymous model hub catalog & streaming downloader. |
+| **Domain Types & Contracts** | `domain_types.py`, `model_schema.py`, `backend_contracts.py`, `stream_contracts.py`, `forensics_contract.py` | Zero-dependency stdlib `StrEnum` vocabularies (`domain_types.py`), pure-Python `ModelSpec` metadata schema (`model_schema.py`), typed `BackendCapabilities` and pipeline facade protocols (`backend_contracts.py`), lightweight `StreamDispatchRequest` contract (`stream_contracts.py`), and the typed forensics capability descriptor and backend adapter boundary (`forensics_contract.py`). |
+| **UI Entry Point & Worker** | `magic_mirror.py`, `app_worker.py` | Active 5-tab PySide6 main window, device selector, and workspace shell (`magic_mirror.py`); background Qt worker (`MirrorWorker`) and startup asset discovery thread (`app_worker.py`). |
+| **Diffusion Backends & Hub** | `engine.py`, `ext_backend.py`, `hosted_backend.py`, `model_hub.py` | `DiffusionEngine`, `GenerateRequest`, `CATALOG_MODEL_PRESETS`, universal live step streaming (`diffusers` + `native_runtime`, backed by `engine_core/`); optional external backend via `MAGIC_MIRROR_EXT_BACKEND`; free zero-signup hosted models (`HOSTED_MODEL_PRESETS`); anonymous model hub catalog & streaming downloader. |
 | **Interpretability & Prompting** | `xray.py`, `lora_sculptor.py`, `reverse_lens.py`, `model_atlas.py`, `model_forensics.py`, `prompt_probe.py` | Cross-attention X-Ray (`discover_cross_attn_layers`, `encode_text_embeddings`, `SpatialAttentionCapture`, compatibility re-export of `NegativeLoRASculptor`); closed-form `NegativeLoRASculptor` weight editing, head dampening & `.safetensors` I/O (`lora_sculptor.py`); weight-space SVD `decode_model_dictionary`; 3D `EmbeddingAtlas`; `.safetensors`/live checkpoint forensics; text-activation probing & `PROMPT_FAMILY_PRESETS`. |
 | **3D Visualization** | `brain3d.py` | `Embedding3DCanvas` interactive PySide6 3D viewport for atlas heatmaps, concept galaxies, and Brain X-Ray. |
 | **Help Dialog** | `help_guide.py` | In-app Help, tuning cheat sheet, prompt blueprints, shortcuts, and About dialog (backed by `assets/help/`). |
@@ -53,13 +56,13 @@ Two modules historically exported `MODEL_PRESETS` with incompatible schemas. Alw
 
 ### Packages & Directories
 
+- **`engine_core/`** (internal domain modules backing the `engine.py` facade): `__init__.py`, `catalog.py` (`GenerateRequest`, `StreamRunMetadata`, `StreamStepEvent`, `StreamRunResult`), `labels.py` (class-label search & resolution), `loader.py` (family inference, capability inspection, dtype/VRAM heuristics & pipeline loading), `preview.py` (frame normalization, video export & latent previews), `single_file_loader.py` (offline single-file SDXL/SD 1.5 loader), `sparse_cpu.py` (in-memory Sparse CPU denoiser compression), `streaming.py` (multi-backend live step streaming orchestration).
 - **`resource_guard/`** (cross-platform VRAM/RAM telemetry, preflight policy, watchdog & GPU process eviction): `__init__.py` (public facade), `models.py`, `telemetry.py`, `policy.py`, `watchdog.py`, `eviction.py`.
-
 - **`assets/`** (static UI stylesheets & help HTML): `__init__.py`, `magic_mirror.qss` (tokenized dark-studio theme template), `help/help.css`, `help/model_cheat_sheet.html`, `help/prompt_blueprints.html`, `help/inspection_tools.html`, `help/about.html`.
-- **`tabs/`** (modular PySide6 workspace tabs & shared UI): `__init__.py`, `common.py` (compatibility facade, image helpers, `BaseWorkspaceTab`), `theme.py` (`THEME_TOKENS`, `build_magic_mirror_style`, `MAGIC_MIRROR_STYLE`), `task_runner.py` (`UiTaskRunner`, `get_shared_ui_task_runner`), `tile_widgets.py` (`PictureTile`, `RecoveryBanner`, `_SharedMorphClock`, `TILE_ACTIONS`), `export_service.py`, `widgets.py`, `image_tab.py`, `video_tab.py`, `comic_tab.py`, `model_viewer_tab.py`, `sculpt_tab.py`, `model_insights.py`, `guard_dialog.py`, `model_hub_dialog.py`.
-- **`native_runtime/`** (offline pure-PyTorch inference & quantized loaders): `__init__.py`, `backend.py`, `consistent_char.py`, `cosmos_dit.py`, `gguf_loader.py`, `liteca.py`, `nano_flow/` (`__init__.py`, `__main__.py`, `tensor.py`, `prompt.py`, `noise.py`, `model.py`, `pipeline.py`, `cli.py`), `qwen3.py`, `sampler.py`, `taew21.py`, `tiny_cpu_decode/` (`__init__.py`, `__main__.py`, `specs.py`, `buffers.py`, `micro_decoder.py`, `tae_decoder.py`, `tiered_decoder.py`, `cli.py`), `umt5.py`, `wan22_dit.py`, `wan22_vae.py`, `wan_vae.py`.
+- **`tabs/`** (modular PySide6 workspace tabs & shared UI): `__init__.py`, `common.py` (compatibility facade, image helpers, `BaseWorkspaceTab`), `theme.py` (`THEME_TOKENS`, `build_magic_mirror_style`, `MAGIC_MIRROR_STYLE`), `task_runner.py` (`UiTaskRunner`, `get_shared_ui_task_runner`), `tile_widgets.py` (`PictureTile`, `RecoveryBanner`, `_SharedMorphClock`, `TILE_ACTIONS`), `export_service.py`, `widgets.py`, `image_input_guard.py` (`ImageInputGuardController`), `settings_store.py` (`AppSettingsStore`, atomic JSON persistence & legacy migration), `image_tab.py`, `video_tab.py`, `comic_tab.py`, `model_viewer_tab.py`, `sculpt_tab.py`, `model_insights.py`, `guard_dialog.py`, `model_hub_dialog.py`.
+- **`native_runtime/`** (offline pure-PyTorch inference & quantized loaders): `__init__.py`, `asset_scan.py` (stdlib local asset scanner), `backend.py`, `consistent_char.py`, `cosmos_dit.py`, `gguf_loader.py`, `latent_tables.py` (stdlib latent RGB projection & normalization tables), `liteca.py`, `nano_flow/` (`__init__.py`, `__main__.py`, `tensor.py`, `prompt.py`, `noise.py`, `model.py`, `pipeline.py`, `cli.py`), `qwen3.py`, `safetensors_io.py` (stdlib safetensors header reader & Wan 2.2 shape probe), `sampler.py`, `taew21.py`, `tiny_cpu_decode/` (`__init__.py`, `__main__.py`, `specs.py`, `buffers.py`, `micro_decoder.py`, `tae_decoder.py`, `tiered_decoder.py`, `cli.py`), `torch_primitives.py` (shared Wan latent normalization, RMSNorm & tensor-to-PIL helpers), `umt5.py`, `wan22_dit.py`, `wan22_vae.py`, `wan_vae.py`.
 - **`ui_mcp/`** (App UI automation MCP server & CLI — synthetic Qt mouse/keyboard/screenshot testing without hijacking the OS mouse): `__init__.py`, `driver.py` (`MagicMirrorUIDriver`), `server.py` (Stdio JSON-RPC 2.0 MCP server; configured in `mcp_config.json`), `cli.py` (scriptable MCP stdio runner).
-- **`scripts/`** (developer utilities & benchmarks): `benchmark_discovery.py`.
+- **`scripts/`** (developer utilities, benchmarks & CI checks): `benchmark_discovery.py`, `benchmark_atlas_weight_energies.py`, `check_doc_inventory.py`.
 
 ## Working Rules
 
