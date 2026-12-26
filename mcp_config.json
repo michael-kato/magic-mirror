@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "magic-mirror-ui": {
+      "command": "/opt/git/magic-mirror/.venv/bin/python",
+      "args": ["/opt/git/magic-mirror/ui_mcp/server.py"],
+      "env": {
+        "QT_QPA_PLATFORM": "offscreen"
+      }
+    }
+  }
+}
