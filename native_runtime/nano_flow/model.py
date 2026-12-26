@@ -1,13 +1,26 @@
 """Flow-matching sigma schedule and Micro-DiT AdaLN-Zero velocity network."""
 from __future__ import annotations
 
+import array
 import math
 import random
 
 from PIL import Image
 
 from .prompt import NanoPromptConditioning
-from .tensor import NanoTensor, _eval_image_math, _f_planes_to_tensor_data, _tensor_to_f_planes
+from .tensor import (
+    NanoTensor,
+    _eval_image_math,
+    _f_strip_to_tensor_data,
+    _tensor_to_f_strip,
+)
+
+
+def _coeffs_to_f_strip(coeffs: list[float], lat_w: int, lat_h: int) -> Image.Image:
+    """Expand per-channel scalar coefficients into a (lat_w, C * lat_h) Pillow 'F' strip."""
+    channels = len(coeffs)
+    col = Image.frombytes("F", (1, channels), array.array("f", coeffs).tobytes())
+    return col.resize((lat_w, channels * lat_h), Image.Resampling.NEAREST)
 
 
 def build_flow_sigmas_pure(
@@ -127,18 +140,80 @@ class NanoFlowModel:
 
     def _spatial_laplacian_planes(
         self,
-        x_planes: list[Image.Image],
-        padded_scratch: Image.Image | None = None,
-    ) -> list[Image.Image]:
+        x_planes: Image.Image | list[Image.Image],
+        padded_scratch: Image.Image | tuple[Image.Image, Image.Image, Image.Image] | None = None,
+        *,
+        channels: int | None = None,
+    ) -> Image.Image | list[Image.Image]:
         """
         Compute the replicate-border-padded 5-point spatial Laplacian
         `x - (left + right + up + down + 4*x) / 8 = 0.5*x - 0.125*(left + right + up + down)`
-        for each channel plane using Pillow 'F'-mode C operations.
+        using Pillow 'F'-mode C operations.
+
+        Accepts either a single stacked `(lat_w, C * lat_h)` `'F'` channel strip
+        (fast path: one `_eval_image_math` call with seam-replicated vertical borders)
+        or a legacy list of `C` per-channel `'F'` plane images.
         """
+        if isinstance(x_planes, Image.Image):
+            x_strip = x_planes
+            lat_w, strip_h = x_strip.size
+            num_channels = self.latent_channels if channels is None else int(channels)
+            lat_h = strip_h // num_channels
+
+            h_padded: Image.Image | None = None
+            up_scratch: Image.Image | None = None
+            down_scratch: Image.Image | None = None
+            if isinstance(padded_scratch, tuple) and len(padded_scratch) == 3:
+                h_padded, up_scratch, down_scratch = padded_scratch
+            elif isinstance(padded_scratch, Image.Image):
+                h_padded = padded_scratch
+
+            if h_padded is None or h_padded.size != (lat_w + 2, strip_h) or h_padded.mode != "F":
+                h_padded = Image.new("F", (lat_w + 2, strip_h))
+
+            # Horizontal replicate padding in bulk across all channels
+            h_padded.paste(x_strip, (1, 0))
+            h_padded.paste(x_strip.crop((0, 0, 1, strip_h)), (0, 0))
+            h_padded.paste(x_strip.crop((lat_w - 1, 0, lat_w, strip_h)), (lat_w + 1, 0))
+            left = h_padded.crop((0, 0, lat_w, strip_h))
+            right = h_padded.crop((2, 0, lat_w + 2, strip_h))
+
+            # Vertical replicate shifts with per-channel seam replication (zero cross-channel bleed)
+            if lat_h <= 1:
+                up = x_strip
+                down = x_strip
+            else:
+                if up_scratch is None or up_scratch.size != (lat_w, strip_h) or up_scratch.mode != "F":
+                    up = Image.new("F", (lat_w, strip_h))
+                else:
+                    up = up_scratch
+                if down_scratch is None or down_scratch.size != (lat_w, strip_h) or down_scratch.mode != "F":
+                    down = Image.new("F", (lat_w, strip_h))
+                else:
+                    down = down_scratch
+
+                up.paste(x_strip.crop((0, 0, lat_w, strip_h - 1)), (0, 1))
+                down.paste(x_strip.crop((0, 1, lat_w, strip_h)), (0, 0))
+                for ch in range(num_channels):
+                    y0 = ch * lat_h
+                    y_last = y0 + lat_h - 1
+                    up.paste(x_strip.crop((0, y0, lat_w, y0 + 1)), (0, y0))
+                    down.paste(x_strip.crop((0, y_last, lat_w, y_last + 1)), (0, y_last))
+
+            return _eval_image_math(
+                lambda a: 0.5 * a["x"] - 0.125 * (a["l"] + a["r"] + a["u"] + a["d"]),
+                "0.5 * x - 0.125 * (l + r + u + d)",
+                x=x_strip,
+                l=left,
+                r=right,
+                u=up,
+                d=down,
+            )
+
         if not x_planes:
             return []
         lat_w, lat_h = x_planes[0].size
-        padded = padded_scratch
+        padded = padded_scratch if isinstance(padded_scratch, Image.Image) else None
         if padded is None or padded.size != (lat_w + 2, lat_h + 2) or padded.mode != "F":
             padded = Image.new("F", (lat_w + 2, lat_h + 2))
 
@@ -170,19 +245,21 @@ class NanoFlowModel:
 
     def predict_velocity_planes(
         self,
-        x_planes: list[Image.Image],
+        x_planes: Image.Image | list[Image.Image],
         sigma: float,
-        prior_pos_planes: list[Image.Image],
+        prior_pos_planes: Image.Image | list[Image.Image],
         cond_pos: NanoPromptConditioning,
         *,
-        prior_neg_planes: list[Image.Image] | None = None,
+        prior_neg_planes: Image.Image | list[Image.Image] | None = None,
         cond_neg: NanoPromptConditioning | None = None,
         eff_cfg: float = 1.0,
-        padded_scratch: Image.Image | None = None,
-    ) -> list[Image.Image]:
+        padded_scratch: Image.Image | tuple[Image.Image, Image.Image, Image.Image] | None = None,
+        channels: int | None = None,
+    ) -> Image.Image | list[Image.Image]:
         """
-        Predict rectified-flow velocity directly on Pillow 'F'-mode planes,
-        fusing positive and negative CFG passes into a single spatial Laplacian.
+        Predict rectified-flow velocity directly on Pillow 'F'-mode channel strips
+        or legacy plane lists, fusing positive and negative CFG passes into a
+        single spatial Laplacian.
         """
         use_cfg = cond_neg is not None and prior_neg_planes is not None and eff_cfg > 1.001
         x_coeffs, gate_coeffs, pos_prior_coeffs, neg_prior_coeffs = self._fused_cfg_coefficients(
@@ -191,10 +268,55 @@ class NanoFlowModel:
             cond_neg if use_cfg else None,
             eff_cfg if use_cfg else 1.0,
         )
+
+        if isinstance(x_planes, Image.Image):
+            num_channels = self.latent_channels if channels is None else int(channels)
+            lat_w, strip_h = x_planes.size
+            lat_h = strip_h // num_channels
+            lap_strip = self._spatial_laplacian_planes(
+                x_planes,
+                padded_scratch=padded_scratch,
+                channels=num_channels,
+            )
+            cx_strip = _coeffs_to_f_strip(x_coeffs[:num_channels], lat_w, lat_h)
+            cg_strip = _coeffs_to_f_strip(gate_coeffs[:num_channels], lat_w, lat_h)
+            cp_strip = _coeffs_to_f_strip(pos_prior_coeffs[:num_channels], lat_w, lat_h)
+            if use_cfg and prior_neg_planes is not None and neg_prior_coeffs is not None:
+                cm_strip = _coeffs_to_f_strip(neg_prior_coeffs[:num_channels], lat_w, lat_h)
+                return _eval_image_math(
+                    lambda a: (
+                        a["cx"] * a["x"]
+                        + a["cg"] * a["lap"]
+                        + a["cp"] * a["pp"]
+                        + a["cm"] * a["pn"]
+                    ),
+                    "cx * x + cg * lap + cp * pp + cm * pn",
+                    x=x_planes,
+                    lap=lap_strip,
+                    pp=prior_pos_planes,
+                    pn=prior_neg_planes,
+                    cx=cx_strip,
+                    cg=cg_strip,
+                    cp=cp_strip,
+                    cm=cm_strip,
+                )
+            return _eval_image_math(
+                lambda a: a["cx"] * a["x"] + a["cg"] * a["lap"] + a["cp"] * a["pp"],
+                "cx * x + cg * lap + cp * pp",
+                x=x_planes,
+                lap=lap_strip,
+                pp=prior_pos_planes,
+                cx=cx_strip,
+                cg=cg_strip,
+                cp=cp_strip,
+            )
+
         lap_planes = self._spatial_laplacian_planes(x_planes, padded_scratch=padded_scratch)
+        assert isinstance(lap_planes, list)
+        assert isinstance(prior_pos_planes, list)
 
         vel_planes: list[Image.Image] = []
-        if use_cfg and prior_neg_planes is not None and neg_prior_coeffs is not None:
+        if use_cfg and isinstance(prior_neg_planes, list) and neg_prior_coeffs is not None:
             for ch in range(len(x_planes)):
                 vel_planes.append(
                     _eval_image_math(
@@ -243,15 +365,17 @@ class NanoFlowModel:
         Combines exact flow direction (x_t - x0) / sigma with an AdaLN-gated
         spatial-channel smoothing residual so each step genuinely denoises.
         """
-        x_planes = _tensor_to_f_planes(latent_x)
-        prior_planes = _tensor_to_f_planes(prior_x0)
-        vel_planes = self.predict_velocity_planes(
-            x_planes,
+        x_strip = _tensor_to_f_strip(latent_x)
+        prior_strip = _tensor_to_f_strip(prior_x0)
+        vel_strip = self.predict_velocity_planes(
+            x_strip,
             sigma,
-            prior_planes,
+            prior_strip,
             cond,
+            channels=latent_x.shape[1],
         )
-        return NanoTensor(latent_x.shape, _f_planes_to_tensor_data(vel_planes))
+        assert isinstance(vel_strip, Image.Image)
+        return NanoTensor(latent_x.shape, _f_strip_to_tensor_data(vel_strip))
 
 
 # ---------------------------------------------------------------------------
