@@ -22,6 +22,7 @@ from stream_contracts import (
     _UnsetType as _UnsetType,
     StreamDispatchRequest,  # noqa: F401
     _resolve_stream_dispatch_request,  # noqa: F401
+    resolve_config_shim,
 )
 
 from .liteca import LiteCaConfig, LiteCaSchedule, LiteCaState, should_skip_step
@@ -141,70 +142,44 @@ def sample_flow_streaming(
     Run pure-PyTorch flow-matching sampling at native target resolution with full CFG
     on every step, returning final denoised latent in process_in space.
     """
-    legacy_config_args = {
-        "width": width,
-        "height": height,
-        "steps": steps,
-        "cfg": cfg,
-        "sampler_name": sampler_name,
-        "half_step_cfg": half_step_cfg,
-        "preview_stage": preview_stage,
-        "step_delay_ms": step_delay_ms,
-        "has_fast_tae": has_fast_tae,
-        "use_teacache": use_teacache,
-        "denoise_strength": denoise_strength,
-        "shift": shift,
-        "multiplier": multiplier,
-        "liteca_mode": liteca_mode,
-        "liteca_config": liteca_config,
-    }
-    if config is not None:
-        if not isinstance(config, FlowSamplingConfig):
-            raise TypeError(f"config must be a FlowSamplingConfig instance, got {type(config).__name__}")
-        provided = [k for k, v in legacy_config_args.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both 'config' and legacy sampling argument(s): {', '.join(provided)}"
-            )
-        resolved = config
-    else:
-        required = ("width", "height", "steps", "cfg", "sampler_name", "half_step_cfg", "preview_stage", "step_delay_ms")
-        missing = [k for k in required if legacy_config_args[k] is _UNSET]
-        if missing:
-            raise TypeError(
-                f"sample_flow_streaming() missing required argument(s): {', '.join(missing)}"
-            )
-        optional_kwargs = {
-            k: v
-            for k, v in legacy_config_args.items()
-            if k not in required and v is not _UNSET
-        }
-        resolved = FlowSamplingConfig(
-            width=width,
-            height=height,
-            steps=steps,
-            cfg=cfg,
-            sampler_name=sampler_name,
-            half_step_cfg=half_step_cfg,
-            preview_stage=preview_stage,
-            step_delay_ms=step_delay_ms,
-            **optional_kwargs,
-        )
-
-    missing_runtime = [
-        name
-        for name, val in (
-            ("device", device),
-            ("dtype", dtype),
-            ("cancel_event", cancel_event),
-            ("emit_preview", emit_preview),
-        )
-        if val is _UNSET
-    ]
-    if missing_runtime:
-        raise TypeError(
-            f"sample_flow_streaming() missing required runtime argument(s): {', '.join(missing_runtime)}"
-        )
+    resolved = resolve_config_shim(
+        "sample_flow_streaming",
+        config,
+        FlowSamplingConfig,
+        {
+            "width": width,
+            "height": height,
+            "steps": steps,
+            "cfg": cfg,
+            "sampler_name": sampler_name,
+            "half_step_cfg": half_step_cfg,
+            "preview_stage": preview_stage,
+            "step_delay_ms": step_delay_ms,
+            "has_fast_tae": has_fast_tae,
+            "use_teacache": use_teacache,
+            "denoise_strength": denoise_strength,
+            "shift": shift,
+            "multiplier": multiplier,
+            "liteca_mode": liteca_mode,
+            "liteca_config": liteca_config,
+        },
+        required_fields=(
+            "width",
+            "height",
+            "steps",
+            "cfg",
+            "sampler_name",
+            "half_step_cfg",
+            "preview_stage",
+            "step_delay_ms",
+        ),
+        runtime_required={
+            "device": device,
+            "dtype": dtype,
+            "cancel_event": cancel_event,
+            "emit_preview": emit_preview,
+        },
+    )
 
     width = resolved.width
     height = resolved.height
