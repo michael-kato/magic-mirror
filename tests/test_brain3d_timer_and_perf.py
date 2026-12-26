@@ -7,6 +7,7 @@ Run with:
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
@@ -17,11 +18,14 @@ import numpy as np
 import pytest
 import torch
 from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
 
+import brain3d
 from brain3d import CAT_COLORS, Embedding3DCanvas
 from magic_mirror import MagicMirrorWindow
 from model_atlas import EmbeddingAtlas
+from reverse_lens import AxisDecoding, HeadDictionaryEntry, ModelDictionaryResult
 from tabs.model_viewer_tab import ModelViewerTab
 
 
@@ -252,3 +256,288 @@ def test_project_batch_matches_scalar_and_caches_background(qapp: QApplication) 
             canvas.repaint()
     finally:
         canvas.hide()
+
+
+class _CountingWordList(list):
+    """List subclass that increments a counter each time it is iterated."""
+
+    def __init__(self, items, counter: list[int]) -> None:
+        super().__init__(items)
+        self._counter = counter
+
+    def __iter__(self):
+        self._counter[0] += 1
+        return super().__iter__()
+
+
+def _make_synthetic_dict(
+    n_layers: int = 6,
+    n_heads: int = 8,
+    scan_counter: list[int] | None = None,
+    keyword: str = "neon",
+) -> ModelDictionaryResult:
+    layer_names = [f"blocks.{li}.attn2" for li in range(n_layers)]
+    layer_heads = [n_heads] * n_layers
+    entries: list[HeadDictionaryEntry] = []
+    entry_map: dict[tuple[int, int], HeadDictionaryEntry] = {}
+    vec = np.zeros(4, dtype=np.float32)
+
+    for li in range(n_layers):
+        for hi in range(n_heads):
+            pos_raw = [(keyword if (li == 1 and hi == 2) else f"pos_{li}_{hi}", 0.2), ("aurora", 0.12)]
+            neg_raw = [("forest" if (li == 2 and hi == 3) else f"neg_{li}_{hi}", -0.15)]
+            pos_words = _CountingWordList(pos_raw, scan_counter) if scan_counter is not None else pos_raw
+            neg_words = _CountingWordList(neg_raw, scan_counter) if scan_counter is not None else neg_raw
+            ax = AxisDecoding(
+                axis_idx=0,
+                singular_value=1.0,
+                energy_fraction=1.0,
+                pos_words=pos_words,
+                neg_words=neg_words,
+                vector=vec,
+            )
+            entry = HeadDictionaryEntry(
+                layer_idx=li,
+                layer_name=layer_names[li],
+                head_idx=hi,
+                total_energy=0.5 + 0.1 * (li + hi),
+                axes=[ax],
+            )
+            entries.append(entry)
+            entry_map[(li, hi)] = entry
+
+    return ModelDictionaryResult(
+        mode="concept_atlas",
+        vocab_size=32,
+        text_dim=4,
+        layer_names=layer_names,
+        layer_heads=layer_heads,
+        entries=entries,
+        entry_map=entry_map,
+    )
+
+
+def test_orb_sprite_cache_reuses_pixmaps_and_allocates_zero_radial_gradients_steady_state(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(640, 480)
+
+    # Quantized RGB buckets reuse identical QPixmap instances
+    p1 = canvas._get_orb_pixmap(QColor(120, 114, 250))
+    p2 = canvas._get_orb_pixmap(QColor(125, 118, 244))
+    p3 = canvas._get_orb_pixmap(QColor(144, 114, 250))
+    assert p1 is p2
+    assert p3 is not p1
+
+    # Cache memory is bounded (capped at 256 quantized entries)
+    for r in range(0, 256, 16):
+        for g in range(0, 256, 16):
+            for b in (0, 16):
+                canvas._get_orb_pixmap(QColor(r, g, b))
+    assert len(canvas._orb_cache) <= 256
+
+    # Steady-state Layers mode repaints allocate zero QRadialGradient instances after warm-up
+    dict_res = _make_synthetic_dict(n_layers=6, n_heads=8)
+    canvas.set_scene_data(dict_res, None, None, {(0, 0): 0.4}, set())
+    canvas.set_search_text("neon")
+    canvas.set_view_mode("layers")
+    canvas.show()
+    try:
+        # Warm up background, halo, and orb caches
+        canvas.repaint()
+        assert len(canvas._orb_cache) > 0
+
+        grad_calls = 0
+        orig_grad = brain3d.QRadialGradient
+
+        def counting_grad(*args, **kwargs):
+            nonlocal grad_calls
+            grad_calls += 1
+            return orig_grad(*args, **kwargs)
+
+        monkeypatch.setattr(brain3d, "QRadialGradient", counting_grad)
+
+        for _ in range(3):
+            canvas.yaw += 0.05
+            canvas.repaint()
+        assert grad_calls == 0
+    finally:
+        canvas.hide()
+
+
+def test_layers_scene_uses_project_batch_and_matches_scalar_projection(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(800, 600)
+    canvas.yaw = 0.61
+    canvas.pitch = -0.28
+    canvas.distance = 3.4
+    canvas.pan_x = 11.0
+    canvas.pan_y = -7.5
+
+    dict_res = _make_synthetic_dict(n_layers=6, n_heads=8)
+    canvas.set_scene_data(dict_res, None, None, {}, set())
+    canvas.set_view_mode("layers")
+
+    batch_calls = 0
+    scalar_calls = 0
+    orig_batch = canvas._project_batch
+    orig_scalar = canvas._project
+
+    def wrapped_batch(*args, **kwargs):
+        nonlocal batch_calls
+        batch_calls += 1
+        return orig_batch(*args, **kwargs)
+
+    def wrapped_scalar(*args, **kwargs):
+        nonlocal scalar_calls
+        scalar_calls += 1
+        return orig_scalar(*args, **kwargs)
+
+    monkeypatch.setattr(canvas, "_project_batch", wrapped_batch)
+    monkeypatch.setattr(canvas, "_project", wrapped_scalar)
+
+    trig = canvas._camera_trig()
+    items, _hits = canvas._build_layers_scene(800.0, 600.0, trig)
+    assert batch_calls == 1
+    assert scalar_calls == 0
+
+    # Verify screen coordinates match scalar _project within floating-point tolerance
+    n_layers = len(dict_res.layer_names)
+    y_span = 1.95
+    segs = 44
+    ring_items = [it for it in items if it["kind"] == "ring"]
+    orb_items = [it for it in items if it["kind"] == "orb"]
+    assert len(ring_items) == n_layers
+    assert len(orb_items) == n_layers * 8
+
+    orb_idx = 0
+    for li in range(n_layers):
+        frac = li / max(1, n_layers - 1)
+        y = -y_span * 0.5 + frac * y_span
+        radius = 0.88 + 0.16 * math.cos(frac * math.pi * 2.0)
+
+        ring_pts = ring_items[li]["pts"]
+        assert len(ring_pts) == segs + 1
+        for si in range(segs + 1):
+            ang = (si / segs) * math.pi * 2.0
+            sx, sy, _sz, _sc = orig_scalar(math.cos(ang) * radius, y, math.sin(ang) * radius, 800.0, 600.0, trig)
+            assert ring_pts[si].x() == pytest.approx(sx, rel=1e-9, abs=1e-9)
+            assert ring_pts[si].y() == pytest.approx(sy, rel=1e-9, abs=1e-9)
+
+        for hi in range(dict_res.layer_heads[li]):
+            ang = (hi / max(1, dict_res.layer_heads[li])) * math.pi * 2.0 + li * 0.18
+            sx, sy, sz, _sc = orig_scalar(math.cos(ang) * radius, y, math.sin(ang) * radius, 800.0, 600.0, trig)
+            orb = orb_items[orb_idx]
+            assert orb["pos"].x() == pytest.approx(sx, rel=1e-9, abs=1e-9)
+            assert orb["pos"].y() == pytest.approx(sy, rel=1e-9, abs=1e-9)
+            assert orb["z"] == pytest.approx(sz, rel=1e-9, abs=1e-9)
+            orb_idx += 1
+
+
+def test_head_heat_caches_scans_and_invalidates_on_state_updates(qapp: QApplication) -> None:
+    scan_counter = [0]
+    dict_res = _make_synthetic_dict(n_layers=4, n_heads=6, scan_counter=scan_counter, keyword="neon")
+    canvas = Embedding3DCanvas()
+    canvas.set_scene_data(dict_res, None, None, {}, set())
+    canvas.set_view_mode("layers")
+    canvas.set_search_text("neon")
+
+    # First frame scans head keywords once
+    canvas._build_layers_scene(800.0, 600.0)
+    scans_after_first = scan_counter[0]
+    assert scans_after_first > 0
+    assert canvas._head_heat(1, 2, dict_res.entry_map[(1, 2)]) == pytest.approx(1.0)
+    assert canvas._head_heat(0, 0, dict_res.entry_map[(0, 0)]) == pytest.approx(0.0)
+
+    # Subsequent frames with unchanged query/dict perform zero keyword scans
+    canvas._build_layers_scene(800.0, 600.0)
+    canvas._build_layers_scene(800.0, 600.0)
+    assert scan_counter[0] == scans_after_first
+
+    # Updating search text invalidates cache and recomputes heat
+    canvas.set_search_text("forest")
+    assert canvas._head_heat(2, 3, dict_res.entry_map[(2, 3)]) == pytest.approx(0.4)
+    assert canvas._head_heat(1, 2, dict_res.entry_map[(1, 2)]) == pytest.approx(0.0)
+    assert scan_counter[0] > scans_after_first
+
+    # Updating heatmap query result invalidates cache
+    scans_before_query = scan_counter[0]
+    canvas.set_heatmap_query_result({"query": "neon", "heat": None})
+    assert canvas._head_heat(1, 2, dict_res.entry_map[(1, 2)]) == pytest.approx(1.0)
+    assert scan_counter[0] > scans_before_query
+
+    # Updating scene data invalidates cache and refreshes precomputed metadata
+    dict_res2 = _make_synthetic_dict(n_layers=4, n_heads=6, keyword="crimson")
+    canvas.set_scene_data(dict_res2, None, None, {}, set())
+    assert canvas._head_heat(1, 2, dict_res2.entry_map[(1, 2)]) == pytest.approx(0.0)
+    assert "crimson" in canvas._head_short_words[(1, 2)]
+
+
+def test_embedding_scene_reuses_cached_float64_coords_and_updates_on_switch(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(800, 600)
+    atlas1 = _make_synthetic_atlas(120)
+    canvas.set_atlas(atlas1)
+
+    assert canvas._atlas_coords_f64 is not None
+    assert canvas._atlas_coords_f64.dtype == np.float64
+    assert canvas._atlas_coords_f64.flags["C_CONTIGUOUS"]
+
+    nbr_indices = list(range(20))
+    nbr_coords = atlas1.global_coords[:20].copy()
+    canvas.set_heatmap_query_result(
+        {
+            "query": "concept_005",
+            "heat": atlas1.weight_energy,
+            "nbr_indices": nbr_indices,
+            "nbr_coords": nbr_coords,
+        }
+    )
+    assert canvas._nbr_coords_f64 is not None
+    assert canvas._nbr_coords_f64.dtype == np.float64
+    assert canvas._nbr_coords_f64.flags["C_CONTIGUOUS"]
+
+    # Track arrays passed to _project_batch and ensure np.asarray is not called on global_coords
+    passed_arrays: list[np.ndarray] = []
+    orig_batch = canvas._project_batch
+
+    def capturing_batch(coords, w, h, trig=None):
+        passed_arrays.append(coords)
+        return orig_batch(coords, w, h, trig)
+
+    orig_asarray = np.asarray
+    global_coords_asarray_calls = 0
+
+    def guarded_asarray(a, *args, **kwargs):
+        nonlocal global_coords_asarray_calls
+        if a is atlas1.global_coords or (isinstance(a, np.ndarray) and a.base is atlas1.global_coords):
+            global_coords_asarray_calls += 1
+        return orig_asarray(a, *args, **kwargs)
+
+    monkeypatch.setattr(canvas, "_project_batch", capturing_batch)
+    monkeypatch.setattr(brain3d.np, "asarray", guarded_asarray)
+
+    canvas.set_view_mode("embedding")
+    canvas._build_embedding_scene(800.0, 600.0)
+    canvas._build_embedding_scene(800.0, 600.0)
+    assert global_coords_asarray_calls == 0
+    assert passed_arrays[-1] is canvas._atlas_coords_f64
+
+    canvas.set_view_mode("neighborhood")
+    canvas._build_embedding_scene(800.0, 600.0)
+    assert passed_arrays[-1] is canvas._nbr_coords_f64
+
+    # Switching atlases updates cached coordinates immediately
+    atlas2 = _make_synthetic_atlas(60)
+    canvas.set_atlas(atlas2)
+    assert canvas._atlas_coords_f64 is not None
+    assert len(canvas._atlas_coords_f64) == 60
+    canvas.set_view_mode("embedding")
+    canvas._build_embedding_scene(800.0, 600.0)
+    assert passed_arrays[-1] is canvas._atlas_coords_f64
+

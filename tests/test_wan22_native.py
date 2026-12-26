@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from native_runtime import backend
+from native_runtime import backend, gguf_loader, wan22_dit
 from native_runtime.gguf_loader import (
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -21,15 +21,18 @@ from native_runtime.gguf_loader import (
     load_gguf_tensor_raw,
     read_gguf_header,
 )
-from native_runtime.umt5 import FP8Linear, T5LayerNorm
+from native_runtime.umt5 import FP8Linear, T5LayerNorm, UMT5Attention, UMT5Stack, UMT5XXLEncoder
 from native_runtime.wan22_dit import (
     Wan22Block,
     Wan22Head,
     Wan22TI2VDiT,
     _apply_per_frame_gate_residual,
     _apply_per_frame_shift_scale,
+    _batched_cfg_within_memory_budget,
+    _should_drain_gpu_ring,
     build_wan22_sigmas,
     detect_wan22_ti2v_arch,
+    sample_wan22_video_streaming,
 )
 from native_runtime.wan22_vae import (
     Wan22LatentFormat,
@@ -38,7 +41,13 @@ from native_runtime.wan22_vae import (
     patchify_5d,
     unpatchify_5d,
 )
-from resource_guard import compute_video_token_count
+from resource_guard import (
+    GuardPolicy,
+    MemorySafetyError,
+    ResourceGuard,
+    ResourceSnapshot,
+    compute_video_token_count,
+)
 
 
 def _pack_q8_0(arr: np.ndarray) -> bytes:
@@ -775,4 +784,884 @@ def test_wan22_video_stream_full_vae_live_preview_and_dit_restore(
     assert out_steps == 0
     assert cancel_emitted == []
     assert cancel_facade.moves == ["dit", "vae", "dit"]
+
+
+class TestShouldDrainGpuRing:
+    def _configure_env(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        platform: str = "linux",
+        hip_version: str | None = None,
+        display: str | None = None,
+        wayland_display: str | None = None,
+        override: str | None = None,
+    ) -> None:
+        monkeypatch.setattr(wan22_dit.sys, "platform", platform)
+        monkeypatch.setattr(torch.version, "hip", hip_version, raising=False)
+        for key, val in (
+            ("DISPLAY", display),
+            ("WAYLAND_DISPLAY", wayland_display),
+            ("MAGIC_MIRROR_WAN22_RING_DRAIN", override),
+        ):
+            if val is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, val)
+
+    def test_disabled_on_nvidia_cuda(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version=None, display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+    def test_disabled_on_headless_rocm(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display="   ", wayland_display="")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+    def test_disabled_on_non_linux_rocm(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="win32", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+    def test_enabled_on_linux_rocm_desktop_x11_and_wayland(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", wayland_display="wayland-0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+    def test_disabled_on_cpu_even_with_rocm_desktop_or_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cpu"), t_lat=4) is False
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0", override="1")
+        assert _should_drain_gpu_ring(torch.device("cpu"), t_lat=4) is False
+
+    @pytest.mark.parametrize("t_lat", [0, 1])
+    def test_disabled_on_single_frame_even_with_rocm_desktop_or_override(
+        self, monkeypatch: pytest.MonkeyPatch, t_lat: int
+    ) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=t_lat) is False
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0", override="1")
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=t_lat) is False
+
+    @pytest.mark.parametrize("val", ["1", "true", "TRUE", "yes", "on", " on "])
+    def test_env_override_enables_on_cuda_and_headless_rocm(
+        self, monkeypatch: pytest.MonkeyPatch, val: str
+    ) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version=None, display=":0", override=val)
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", override=val)
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is True
+
+    @pytest.mark.parametrize("val", ["0", "false", "FALSE", "no", "off", " off "])
+    def test_env_override_disables_on_rocm_desktop(self, monkeypatch: pytest.MonkeyPatch, val: str) -> None:
+        self._configure_env(monkeypatch, platform="linux", hip_version="6.4.0", display=":0", override=val)
+        assert _should_drain_gpu_ring(torch.device("cuda", 0), t_lat=4) is False
+
+
+def test_wan22_dit_forward_ring_drain_barriers(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(11)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=6, dtype=torch.float32)
+    x = torch.randn(1, 48, 3, 4, 4, dtype=torch.float32)
+    t = torch.tensor([500.0])
+    ctx = torch.randn(1, 4, 64, dtype=torch.float32)
+
+    sync_calls = 0
+    sleep_calls: list[float] = []
+    mem_calls: list[str] = []
+
+    def _fake_sync() -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+
+    def _fake_sleep(secs: float) -> None:
+        sleep_calls.append(secs)
+
+    def _fake_mem_safe(label: str, *args: Any, **kwargs: Any) -> None:
+        mem_calls.append(label)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _fake_sync)
+    monkeypatch.setattr(wan22_dit.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(wan22_dit, "assert_memory_safe", _fake_mem_safe)
+    monkeypatch.setattr(wan22_dit.sys, "platform", "linux")
+    monkeypatch.delenv("MAGIC_MIRROR_WAN22_RING_DRAIN", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+    # First verify real CPU path triggers zero barriers even on Linux ROCm desktop
+    monkeypatch.setattr(torch.version, "hip", "6.4.0", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 0
+    assert sleep_calls == []
+    assert mem_calls == []
+
+    # Simulate CUDA device while running real _should_drain_gpu_ring logic on CPU tensors
+    real_should_drain = _should_drain_gpu_ring
+    monkeypatch.setattr(
+        wan22_dit,
+        "_should_drain_gpu_ring",
+        lambda _dev, t_lat: real_should_drain(torch.device("cuda", 0), t_lat),
+    )
+
+    # 1. NVIDIA CUDA on Linux desktop -> zero sync, sleep, or assert_memory_safe
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 0
+    assert sleep_calls == []
+    assert mem_calls == []
+
+    # 2. Headless ROCm on Linux -> zero sync, sleep, or assert_memory_safe
+    monkeypatch.setattr(torch.version, "hip", "6.4.0", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 0
+    assert sleep_calls == []
+    assert mem_calls == []
+
+    # 3. Linux ROCm desktop -> sync + 3 ms sleep every 3rd block, zero assert_memory_safe
+    monkeypatch.setenv("DISPLAY", ":0")
+    with torch.no_grad():
+        dit(x, t, ctx)
+    assert sync_calls == 2  # 6 layers // 3
+    assert sleep_calls == [0.003, 0.003]
+    assert mem_calls == []
+
+
+class _CountingDiTWrapper:
+    """Thin proxy around a Wan22TI2VDiT (or callable) that records batch sizes per forward call."""
+
+    def __init__(self, dit: Any, *, fail_on_batch_exc: BaseException | None = None) -> None:
+        self._dit = dit
+        self._fail_on_batch_exc = fail_on_batch_exc
+        self.batch_sizes: list[int] = []
+        self.t_shapes: list[tuple[int, ...]] = []
+
+    def __call__(self, x_lat: torch.Tensor, timesteps: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        self.batch_sizes.append(int(x_lat.shape[0]))
+        self.t_shapes.append(tuple(timesteps.shape))
+        if self._fail_on_batch_exc is not None and x_lat.shape[0] > 1:
+            raise self._fail_on_batch_exc
+        return self._dit(x_lat, timesteps, context)
+
+
+def _disabled_guard() -> ResourceGuard:
+    return ResourceGuard(GuardPolicy(enabled=False))
+
+
+def test_wan22_batched_cfg_call_count_24_steps_and_parity_t2v_i2v(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    # 1) 24-step run with half_step_cfg=False invokes dit 24 times (B=2) instead of 48
+    fast_dit = _CountingDiTWrapper(lambda x, _t, c: x * 0.05 + c.mean(dim=(1, 2)).view(-1, 1, 1, 1, 1))
+    cond_pos_fast = torch.ones((1, 4, 8), dtype=torch.float32)
+    cond_neg_fast = -torch.ones((1, 4, 8), dtype=torch.float32)
+    out_24 = sample_wan22_video_streaming(
+        dit=fast_dit,  # type: ignore[arg-type]
+        cond_pos=cond_pos_fast,
+        cond_neg=cond_neg_fast,
+        seeds=[42],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=24,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+    assert out_24.shape == (1, 48, 2, 4, 4)
+    assert len(fast_dit.batch_sizes) == 24
+    assert all(b == 2 for b in fast_dit.batch_sizes)
+
+    # 2) Numerical parity with real Wan22TI2VDiT for T2V ((B,) timesteps) and I2V ((B, T_lat) timesteps)
+    torch.manual_seed(123)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=2, dtype=torch.float32)
+    cond_pos = torch.randn(1, 5, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 5, 64, dtype=torch.float32)
+    cond_f0 = torch.randn(1, 48, 2, 4, 4, dtype=torch.float32)
+
+    for mode, f0_lat, sampler_name in (
+        ("t2v_euler", None, "euler"),
+        ("i2v_euler", cond_f0, "euler"),
+        ("i2v_multistep", cond_f0, "res_multistep"),
+    ):
+        batched_proxy = _CountingDiTWrapper(dit)
+        out_batched = sample_wan22_video_streaming(
+            dit=batched_proxy,  # type: ignore[arg-type]
+            cond_pos=cond_pos,
+            cond_neg=cond_neg,
+            seeds=[7],
+            width=64,
+            height=64,
+            num_frames=5,
+            steps=3,
+            cfg=5.0,
+            half_step_cfg=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            cancel_event=threading.Event(),
+            emit_video_preview=lambda *_a: None,
+            cond_frame0_lat_in=f0_lat,
+            sampler_name=sampler_name,
+            guard=_disabled_guard(),
+        )
+        assert batched_proxy.batch_sizes == [2, 2, 2], mode
+        if f0_lat is not None:
+            assert all(ts == (2, 2) for ts in batched_proxy.t_shapes), mode
+            assert torch.allclose(out_batched[:, :, 0], f0_lat[:, :, 0], atol=1e-6), mode
+        else:
+            assert all(ts == (2,) for ts in batched_proxy.t_shapes), mode
+
+        # Force sequential CFG via budget guard to verify exact numerical parity
+        seq_proxy = _CountingDiTWrapper(dit)
+        with monkeypatch.context() as mp:
+            mp.setattr(wan22_dit, "_batched_cfg_within_memory_budget", lambda **_kw: False)
+            out_seq = sample_wan22_video_streaming(
+                dit=seq_proxy,  # type: ignore[arg-type]
+                cond_pos=cond_pos,
+                cond_neg=cond_neg,
+                seeds=[7],
+                width=64,
+                height=64,
+                num_frames=5,
+                steps=3,
+                cfg=5.0,
+                half_step_cfg=False,
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                cancel_event=threading.Event(),
+                emit_video_preview=lambda *_a: None,
+                cond_frame0_lat_in=f0_lat,
+                sampler_name=sampler_name,
+                guard=_disabled_guard(),
+            )
+        assert seq_proxy.batch_sizes == [1, 1, 1, 1, 1, 1], mode
+        assert torch.allclose(out_batched, out_seq, atol=1e-5, rtol=1e-5), mode
+
+
+def test_wan22_batched_cfg_half_step_previews_and_final_step_batching() -> None:
+    import threading
+
+    torch.manual_seed(11)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1, dtype=torch.float32)
+    proxy = _CountingDiTWrapper(dit)
+    previews: list[tuple[float, str]] = []
+
+    sample_wan22_video_streaming(
+        dit=proxy,  # type: ignore[arg-type]
+        cond_pos=torch.randn(1, 4, 64, dtype=torch.float32),
+        cond_neg=torch.randn(1, 4, 64, dtype=torch.float32),
+        seeds=[99],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=4,
+        cfg=5.0,
+        half_step_cfg=True,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda _lat, step, stage, _w, _h: previews.append((step, stage)),
+        guard=_disabled_guard(),
+    )
+
+    # Steps 0, 1, 2 run sequentially (2 calls each) with cfg½ previews; step 3 batches into 1 call (B=2)
+    assert proxy.batch_sizes == [1, 1, 1, 1, 1, 1, 2]
+    half_steps = [step for step, stage in previews if stage == "cfg½"]
+    assert half_steps == [0.5, 1.5, 2.5]
+    x0_steps = [step for step, stage in previews if stage == "x0"]
+    assert x0_steps == [1, 2, 3]
+
+
+def test_wan22_batched_cfg_fallbacks_mismatched_cond_budget_and_oom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    torch.manual_seed(55)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1, dtype=torch.float32)
+
+    # 1) Mismatched conditioning sequence lengths -> sequential fallback
+    mismatch_proxy = _CountingDiTWrapper(dit)
+    out_mismatch = sample_wan22_video_streaming(
+        dit=mismatch_proxy,  # type: ignore[arg-type]
+        cond_pos=torch.randn(1, 6, 64, dtype=torch.float32),
+        cond_neg=torch.randn(1, 4, 64, dtype=torch.float32),
+        seeds=[1],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=2,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+    assert out_mismatch.shape == (1, 48, 2, 4, 4)
+    assert mismatch_proxy.batch_sizes == [1, 1, 1, 1]
+
+    # 2) Token ceiling & VRAM headroom guard helper checks on CUDA
+    guard = ResourceGuard(
+        GuardPolicy(
+            enabled=True,
+            max_safe_video_tokens_16g=100,
+            min_vram_free_gb=2.5,
+            emergency_vram_free_gb=1.25,
+            emergency_gtt_spill_gb=3.0,
+        )
+    )
+    def _make_snap(*, vram_free_gb: float = 8.0, gtt_used_gb: float = 0.2) -> ResourceSnapshot:
+        return ResourceSnapshot(
+            timestamp=0.0,
+            vram_total_gb=16.0,
+            vram_used_gb=16.0 - vram_free_gb,
+            vram_free_gb=vram_free_gb,
+            gtt_used_gb=gtt_used_gb,
+            ram_total_gb=32.0,
+            ram_avail_gb=20.0,
+        )
+
+    cuda_dev = torch.device("cuda")
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=8.0, gtt_used_gb=0.2))
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=50, max_tokens=100) is True
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=51, max_tokens=100) is False
+
+    # Low VRAM headroom blocks batching
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=1.8, gtt_used_gb=0.2))
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=40, max_tokens=100) is False
+
+    # Elevated GTT spillover blocks batching
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=8.0, gtt_used_gb=2.5))
+    assert _batched_cfg_within_memory_budget(device=cuda_dev, active_guard=guard, n_tokens=40, max_tokens=100) is False
+
+    # End-to-end token ceiling > max_tokens // 2 falls back cleanly to sequential
+    monkeypatch.setattr(guard, "sample_now", lambda _execution_device=None: _make_snap(vram_free_gb=8.0, gtt_used_gb=0.2))
+    orig_budget_fn = wan22_dit._batched_cfg_within_memory_budget
+    # width=128, height=128, num_frames=5 -> t_lat=2, (128//32)*(128//32)=16 -> n_tokens=32; max_tokens=50 -> 2*32=64 > 50
+    budget_proxy = _CountingDiTWrapper(dit)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            wan22_dit,
+            "_batched_cfg_within_memory_budget",
+            lambda **kw: orig_budget_fn(
+                device=cuda_dev,
+                active_guard=guard,
+                n_tokens=kw["n_tokens"],
+                max_tokens=50,
+            ),
+        )
+        sample_wan22_video_streaming(
+            dit=budget_proxy,  # type: ignore[arg-type]
+            cond_pos=torch.randn(1, 4, 64, dtype=torch.float32),
+            cond_neg=torch.randn(1, 4, 64, dtype=torch.float32),
+            seeds=[2],
+            width=128,
+            height=128,
+            num_frames=5,
+            steps=2,
+            cfg=5.0,
+            half_step_cfg=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            cancel_event=threading.Event(),
+            emit_video_preview=lambda *_a: None,
+            guard=_disabled_guard(),
+        )
+    assert budget_proxy.batch_sizes == [1, 1, 1, 1]
+
+    # 3) Simulated torch.cuda.OutOfMemoryError and MemorySafetyError fall back, clear cache, and disable batching
+    cond_pos = torch.randn(1, 4, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 4, 64, dtype=torch.float32)
+    ref_proxy = _CountingDiTWrapper(dit)
+    ref_out = sample_wan22_video_streaming(
+        dit=ref_proxy,  # type: ignore[arg-type]
+        cond_pos=cond_pos,
+        cond_neg=cond_neg,
+        seeds=[3],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=3,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+
+    for exc in (torch.cuda.OutOfMemoryError("simulated CUDA OOM"), MemorySafetyError("simulated VRAM low")):
+        empty_cache_calls = 0
+
+        def _count_empty_cache() -> None:
+            nonlocal empty_cache_calls
+            empty_cache_calls += 1
+
+        oom_proxy = _CountingDiTWrapper(dit, fail_on_batch_exc=exc)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "empty_cache", _count_empty_cache)
+            out_oom = sample_wan22_video_streaming(
+                dit=oom_proxy,  # type: ignore[arg-type]
+                cond_pos=cond_pos,
+                cond_neg=cond_neg,
+                seeds=[3],
+                width=64,
+                height=64,
+                num_frames=5,
+                steps=3,
+                cfg=5.0,
+                half_step_cfg=False,
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                cancel_event=threading.Event(),
+                emit_video_preview=lambda *_a: None,
+                guard=_disabled_guard(),
+            )
+        # Step 0 attempts B=2 (fails), retries sequentially [1, 1]; steps 1 & 2 stay sequential [1, 1, 1, 1]
+        assert oom_proxy.batch_sizes == [2, 1, 1, 1, 1, 1, 1]
+        assert empty_cache_calls == 1
+        assert torch.allclose(out_oom, ref_out, atol=1e-5, rtol=1e-5)
+
+
+def test_wan22_batched_cfg_halves_gguf_dequantization_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    torch.manual_seed(77)
+    dit = _init_toy_wan22_dit(dim=32, ffn_dim=64, num_heads=4, num_layers=1, dtype=torch.float32)
+    # Quantize every GGUFLinear layer with in_features divisible by 32 into Q8_0
+    quantized_layers = 0
+    for mod in dit.modules():
+        if isinstance(mod, GGUFLinear) and mod.in_features % 32 == 0 and mod.weight is not None:
+            w_np = mod.weight.detach().float().numpy()
+            raw = _pack_q8_0(w_np)
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(mod.out_features, mod.in_features // 32, 34)
+            scales = torch.from_numpy(arr[:, :, :2].copy().view(np.float16).reshape(mod.out_features, mod.in_features // 32))
+            qdata = torch.from_numpy(arr[:, :, 2:].copy().view(np.int8).reshape(mod.out_features, mod.in_features))
+            mod.set_gguf_weight(qdata, scales, GGML_TYPE_Q8_0, torch.float32)
+            quantized_layers += 1
+    assert quantized_layers > 0
+
+    dequant_calls = 0
+    orig_dequant = gguf_loader.dequantize_gguf_tensor
+
+    def _counting_dequant(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return orig_dequant(*args, **kwargs)
+
+    monkeypatch.setattr(gguf_loader, "dequantize_gguf_tensor", _counting_dequant)
+
+    cond_pos = torch.randn(1, 4, 64, dtype=torch.float32)
+    cond_neg = torch.randn(1, 4, 64, dtype=torch.float32)
+
+    # Batched CFG (half_step_cfg=False)
+    dequant_calls = 0
+    out_batched = sample_wan22_video_streaming(
+        dit=dit,
+        cond_pos=cond_pos,
+        cond_neg=cond_neg,
+        seeds=[5],
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=4,
+        cfg=5.0,
+        half_step_cfg=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cancel_event=threading.Event(),
+        emit_video_preview=lambda *_a: None,
+        guard=_disabled_guard(),
+    )
+    batched_dequant_calls = dequant_calls
+
+    # Forced sequential CFG
+    dequant_calls = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(wan22_dit, "_batched_cfg_within_memory_budget", lambda **_kw: False)
+        out_seq = sample_wan22_video_streaming(
+            dit=dit,
+            cond_pos=cond_pos,
+            cond_neg=cond_neg,
+            seeds=[5],
+            width=64,
+            height=64,
+            num_frames=5,
+            steps=4,
+            cfg=5.0,
+            half_step_cfg=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            cancel_event=threading.Event(),
+            emit_video_preview=lambda *_a: None,
+            guard=_disabled_guard(),
+        )
+    seq_dequant_calls = dequant_calls
+
+    assert batched_dequant_calls == 4 * quantized_layers
+    assert seq_dequant_calls == 8 * quantized_layers
+    assert batched_dequant_calls * 2 == seq_dequant_calls
+    assert torch.allclose(out_batched, out_seq, atol=1e-5, rtol=1e-5)
+
+
+class _TinyWordTokenizer:
+    """Deterministic lightweight tokenizer matching _SPieceTokenizerAdapter interface."""
+
+    def __init__(self, vocab_size: int = 128) -> None:
+        self.vocab_size = vocab_size
+        self.eos_token_id = 1
+        self.pad_token_id = 0
+
+    def encode_ids(self, text: str, max_len: int = 512) -> list[int]:
+        words = [w for w in text.strip().split() if w]
+        ids = [2 + (sum(ord(ch) * (i + 1) for i, ch in enumerate(w)) % (self.vocab_size - 2)) for w in words]
+        if len(ids) >= max_len:
+            ids = ids[: max_len - 1]
+        ids.append(self.eos_token_id)
+        return ids
+
+    def tokenize(self, text: str) -> list[str]:
+        return [w for w in text.strip().split() if w]
+
+
+def _make_toy_umt5_encoder(
+    *,
+    d_model: int = 32,
+    d_ff: int = 64,
+    num_heads: int = 4,
+    num_layers: int = 2,
+    dtype: torch.dtype = torch.float32,
+    seed: int = 77,
+) -> UMT5XXLEncoder:
+    torch.manual_seed(seed)
+    enc = UMT5XXLEncoder(
+        d_model=d_model,
+        inner_dim=d_model,
+        d_ff=d_ff,
+        num_heads=num_heads,
+        num_layers=num_layers,
+        vocab_size=128,
+        sp_processor=None,
+    )
+    enc.tokenizer = _TinyWordTokenizer(vocab_size=128)  # type: ignore[assignment]
+    with torch.no_grad():
+        torch.nn.init.normal_(enc.shared.weight, mean=0.0, std=0.1)
+        for mod in enc.modules():
+            if isinstance(mod, FP8Linear):
+                w = torch.randn(mod.out_features, mod.in_features, dtype=torch.float32) * 0.05
+                mod.weight = torch.nn.Parameter(w.to(torch.float8_e4m3fn), requires_grad=False)
+                mod.register_buffer("scale_weight", torch.tensor(0.25, dtype=torch.float32), persistent=False)
+        enc.shared.weight.data = enc.shared.weight.data.to(dtype=dtype)
+        for p in enc.parameters():
+            if p.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+                p.data = p.data.to(dtype=dtype)
+    enc.eval()
+    return enc
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("input_dtype", "atol"),
+    [
+        (torch.float32, 1e-5),
+        (torch.bfloat16, 2e-2),
+        (torch.float16, 1e-2),
+    ],
+)
+@pytest.mark.parametrize(
+    "scale_kind",
+    ["none", "scalar_0d", "scalar_1d", "scalar_2d", "per_out_channel", "per_in_channel", "full"],
+)
+def test_umt5_fp8_linear_scaling_shapes_and_no_weight_mutation(
+    weight_dtype: torch.dtype,
+    input_dtype: torch.dtype,
+    atol: float,
+    scale_kind: str,
+) -> None:
+    torch.manual_seed(123)
+    in_features, out_features = 16, 12
+    lin = FP8Linear(in_features, out_features)
+    base_w = (torch.randn(out_features, in_features, dtype=torch.float32) * 0.5).to(weight_dtype)
+    lin.weight = torch.nn.Parameter(base_w.clone(), requires_grad=False)
+    weight_snapshot = lin.weight.detach().clone()
+
+    scale: torch.Tensor | None
+    if scale_kind == "none":
+        scale = None
+    elif scale_kind == "scalar_0d":
+        scale = torch.tensor(0.35, dtype=torch.float32)
+    elif scale_kind == "scalar_1d":
+        scale = torch.tensor([0.35], dtype=torch.float32)
+    elif scale_kind == "scalar_2d":
+        scale = torch.tensor([[0.35]], dtype=torch.float32)
+    elif scale_kind == "per_out_channel":
+        scale = torch.linspace(0.1, 0.9, out_features, dtype=torch.float32).view(out_features, 1)
+    elif scale_kind == "per_in_channel":
+        scale = torch.linspace(0.1, 0.9, in_features, dtype=torch.float32).view(1, in_features)
+    else:
+        scale = torch.rand(out_features, in_features, dtype=torch.float32) * 0.5 + 0.1
+
+    lin.register_buffer("scale_weight", scale, persistent=False)
+    x = torch.randn(2, 5, in_features, dtype=input_dtype)
+
+    out = lin(x)
+    ref_w = weight_snapshot.to(dtype=input_dtype)
+    if scale is not None:
+        ref_w = ref_w * scale.to(dtype=input_dtype)
+    ref = torch.nn.functional.linear(x, ref_w)
+
+    assert out.shape == (2, 5, out_features)
+    assert out.dtype == input_dtype
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out.float(), ref.float(), atol=atol, rtol=1e-2)
+    # Guardrail: self.weight must never be mutated in place
+    assert torch.equal(lin.weight.data, weight_snapshot)
+
+
+def test_umt5_fp8_linear_avoids_second_bf16_weight_allocation() -> None:
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _WeightAllocCounter(TorchDispatchMode):
+        def __init__(self, min_bytes: int, excluded_ptrs: set[int]) -> None:
+            super().__init__()
+            self.min_bytes = min_bytes
+            self.excluded_ptrs = excluded_ptrs
+            self.storage_ptrs: set[int] = set()
+
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.dtype == torch.bfloat16:
+                if out.numel() * out.element_size() >= self.min_bytes:
+                    ptr = out.untyped_storage().data_ptr()
+                    if ptr not in self.excluded_ptrs:
+                        self.storage_ptrs.add(ptr)
+            return out
+
+    lin = FP8Linear(256, 256)
+    lin.weight = torch.nn.Parameter(
+        (torch.randn(256, 256, dtype=torch.float32) * 0.1).to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    x = torch.randn(2, 8, 256, dtype=torch.bfloat16)
+    weight_bytes = 256 * 256 * 2  # 131,072 bytes for one BF16 weight matrix
+
+    for scale in (
+        torch.tensor(0.25, dtype=torch.float32),
+        torch.linspace(0.1, 0.5, 256, dtype=torch.float32).view(256, 1),
+        (torch.rand(256, 256, dtype=torch.float32) * 0.25).to(torch.bfloat16),
+    ):
+        lin.register_buffer("scale_weight", scale, persistent=False)
+        excluded = {
+            lin.weight.untyped_storage().data_ptr(),
+            scale.untyped_storage().data_ptr(),
+            x.untyped_storage().data_ptr(),
+        }
+        counter = _WeightAllocCounter(min_bytes=weight_bytes, excluded_ptrs=excluded)
+        with torch.inference_mode(), counter:
+            _ = lin(x)
+        assert len(counter.storage_ptrs) == 1, (
+            f"Expected 1 BF16 weight allocation for scale shape {tuple(scale.shape)}, got {len(counter.storage_ptrs)}"
+        )
+
+
+def test_umt5_stack_computes_relative_position_buckets_once_per_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(321)
+    stack = UMT5Stack(num_layers=4, d_model=16, inner_dim=16, d_ff=32, num_heads=4).eval()
+    for mod in stack.modules():
+        if isinstance(mod, FP8Linear):
+            torch.nn.init.normal_(mod.weight, mean=0.0, std=0.05)
+    stack.to(dtype=torch.float32)
+
+    x = torch.randn(2, 9, 16, dtype=torch.float32)
+
+    # Reference: run each block independently with position_buckets=None
+    with torch.inference_mode():
+        ref = x
+        for blk in stack.block:
+            ref = blk(ref, mask=None, position_buckets=None)
+        ref = stack.final_layer_norm(ref)
+
+    calls = 0
+    orig_bucket = UMT5Attention._relative_position_bucket
+
+    def spy_bucket(rel_pos: torch.Tensor, num_buckets: int = 32, max_distance: int = 128) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return orig_bucket(rel_pos, num_buckets=num_buckets, max_distance=max_distance)
+
+    monkeypatch.setattr(UMT5Attention, "_relative_position_bucket", staticmethod(spy_bucket))
+    with torch.inference_mode():
+        out = stack(x, attention_mask=None)
+
+    assert calls == 1, f"Expected _relative_position_bucket to run once across 4 layers, got {calls}"
+    assert torch.allclose(out, ref, atol=1e-6)
+
+
+def test_native_facade_encode_prompts_cached_batches_misses_and_preserves_order() -> None:
+    enc = _make_toy_umt5_encoder(d_model=32, d_ff=64, num_heads=4, num_layers=2, dtype=torch.bfloat16, seed=88)
+    facade = backend.NativeLocalPipelineFacade.__new__(backend.NativeLocalPipelineFacade)
+    facade.text_encoder = enc
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.bfloat16
+    facade.is_video_model = True
+    facade.is_wan22_video = True
+    facade._cond_cache = {}
+
+    stack_batch_sizes: list[int] = []
+    orig_fwd = enc.encoder.forward
+
+    def spy_fwd(x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        stack_batch_sizes.append(int(x.shape[0]))
+        return orig_fwd(x, attention_mask=attention_mask)
+
+    enc.encoder.forward = spy_fwd  # type: ignore[method-assign]
+
+    # 1) Cold batch with duplicate prompt deduplicates misses into 1 stack pass of size 2
+    first = facade.encode_prompts_cached(["sunlit ocean reef", "blurry artifacts", "sunlit ocean reef"])
+    assert stack_batch_sizes == [2]
+    assert len(first) == 3
+    assert first[0] is first[2]
+    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts", "sunlit ocean reef"], first):
+        assert tensor.shape == (1, 512, 32)
+        assert tensor.device.type == "cpu"
+        assert tensor.dtype == torch.bfloat16
+        active_len = len(enc.tokenizer.encode_ids(text, max_len=512))  # type: ignore[union-attr]
+        assert torch.equal(tensor[:, active_len:, :], torch.zeros_like(tensor[:, active_len:, :]))
+
+    # Compare numerical equivalence with single-prompt encode_prompt
+    enc.encoder.forward = orig_fwd  # type: ignore[method-assign]
+    for text, tensor in zip(["sunlit ocean reef", "blurry artifacts"], first[:2]):
+        ref = enc.encode_prompt(text, max_len=512, device=torch.device("cpu"), dtype=torch.bfloat16)
+        assert torch.allclose(tensor.float(), ref.float(), atol=2e-2, rtol=0.0)
+
+    # 2) Mixed cache hit + cache miss batches only the single miss
+    enc.encoder.forward = spy_fwd  # type: ignore[method-assign]
+    mixed = facade.encode_prompts_cached(["blurry artifacts", "glowing lantern night", "sunlit ocean reef"])
+    assert stack_batch_sizes == [2, 1]
+    assert mixed[0] is first[1]
+    assert mixed[2] is first[0]
+    assert mixed[1].shape == (1, 512, 32)
+
+    # 3) All cached -> 0 stack passes
+    warm = facade.encode_prompts_cached(["sunlit ocean reef", "glowing lantern night"])
+    assert stack_batch_sizes == [2, 1]
+    assert warm[0] is first[0]
+    assert warm[1] is mixed[1]
+
+
+def test_wan22_video_stream_batches_cold_prompt_pair_in_single_umt5_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    enc = _make_toy_umt5_encoder(d_model=16, d_ff=32, num_heads=4, num_layers=2, dtype=torch.float32, seed=99)
+
+    class _FakeVAE:
+        def decode(self, z: torch.Tensor) -> torch.Tensor:
+            b, _c, t_lat, h_lat, w_lat = z.shape
+            return torch.zeros((b, 3, t_lat, h_lat * 2, w_lat * 2), dtype=torch.float32)
+
+    facade = backend.NativeLocalPipelineFacade.__new__(backend.NativeLocalPipelineFacade)
+    facade.text_encoder = enc
+    facade.device = torch.device("cpu")
+    facade.dtype = torch.float32
+    facade.is_video_model = True
+    facade.is_wan22_video = True
+    facade.cpu_decode_default = False
+    facade.latent_fmt = Wan22LatentFormat()
+    facade.dit = Wan22TI2VDiT(
+        in_channels=48,
+        out_channels=48,
+        dim=32,
+        ffn_dim=64,
+        num_heads=4,
+        num_layers=1,
+        text_dim=16,
+        freq_dim=16,
+        patch_size=(1, 2, 2),
+    )
+    facade.vae = _FakeVAE()
+    facade._cond_cache = {}
+    facade._move_only = lambda _active: None  # type: ignore[method-assign]
+
+    captured: dict[str, torch.Tensor] = {}
+
+    def _fake_sampler(**kwargs: Any) -> torch.Tensor:
+        captured["cond_pos"] = kwargs["cond_pos"].detach().clone()
+        captured["cond_neg"] = kwargs["cond_neg"].detach().clone()
+        b = int(kwargs["cond_pos"].shape[0])
+        return torch.zeros((b, 48, 2, 4, 4), dtype=torch.float32)
+
+    monkeypatch.setattr(backend, "sample_wan22_video_streaming", _fake_sampler)
+
+    stack_batch_sizes: list[int] = []
+    orig_fwd = enc.encoder.forward
+
+    def spy_fwd(x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        stack_batch_sizes.append(int(x.shape[0]))
+        return orig_fwd(x, attention_mask=attention_mask)
+
+    enc.encoder.forward = spy_fwd  # type: ignore[method-assign]
+
+    req = SimpleNamespace(
+        run_id="wan22_batch_prompt_test",
+        steps=2,
+        num_frames=5,
+        guidance_scale=5.0,
+        negative_prompt="  blurry static artifacts  ",
+        half_step_cfg=False,
+        preview_decoder="vae",
+        scheduler="euler",
+    )
+
+    final_vids, steps = backend._run_wan22_video_stream(
+        facade=facade,
+        caps={},
+        req=req,
+        prompts=["a glowing underwater coral reef", "a glowing underwater coral reef"],
+        labels=["clip1", "clip2"],
+        seeds=[101, 102],
+        width=256,
+        height=256,
+        input_pil=None,
+        cancel_event=threading.Event(),
+        emit=lambda _ev: None,
+    )
+
+    assert steps == 2
+    assert len(final_vids) == 2
+    # Cold positive + negative prompt pair executes a single UMT5Stack.forward pass of batch size 2
+    assert stack_batch_sizes == [2], f"Expected 1 UMT5Stack.forward pass of batch 2, got {stack_batch_sizes}"
+    assert captured["cond_pos"].shape == (2, 512, 16)
+    assert captured["cond_neg"].shape == (2, 512, 16)
+
+    enc.encoder.forward = orig_fwd  # type: ignore[method-assign]
+    ref_pos = enc.encode_prompt("a glowing underwater coral reef", max_len=512, device=torch.device("cpu"), dtype=torch.float32)
+    ref_neg = enc.encode_prompt("blurry static artifacts", max_len=512, device=torch.device("cpu"), dtype=torch.float32)
+    assert torch.allclose(captured["cond_pos"], ref_pos.repeat(2, 1, 1), atol=1e-4)
+    assert torch.allclose(captured["cond_neg"], ref_neg.repeat(2, 1, 1), atol=1e-4)
+
 
