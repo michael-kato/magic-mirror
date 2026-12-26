@@ -28,6 +28,7 @@ os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
 from device_config import resolve_device_name
 from logging_utils import log_warning
+from model_schema import ModelSpec
 from prompt_probe import get_family_presets
 from resource_guard import (
     PreflightParams,
@@ -431,180 +432,192 @@ def classify_local_model(
     if native_arch == "wan22_video":
         te_search_dirs = [*LOCAL_TEXT_ENCODER_DIRS, path.parent] if text_encoder_files is None else LOCAL_TEXT_ENCODER_DIRS
         vae_search_dirs = [*LOCAL_VAE_DIRS, path.parent] if vae_files is None else LOCAL_VAE_DIRS
-        return {
-            "id": str(path),
-            "name": f"[Native Video] {stem}",
-            "family": "wan22_video",
-            "native_supported": True,
-            "local_kind": "diffusion_model",
-            "input_kind": "video",
-            "modality": "video",
-            "clip_type": "WAN",
-            "spatial_stride": 32,
-            "default_text_encoder": find_umt5_path(te_search_dirs, scanned_files=text_encoder_files),
-            "default_vae": find_wan22_vae_path(vae_search_dirs, scanned_files=vae_files),
-            "default_steps": 24,
-            "default_cfg": 5.0,
-            "default_size": 832,
-            "default_width": 832,
-            "default_height": 480,
-            "default_frames": 25,
-            "default_fps": 24,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("wan")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": (
+        return ModelSpec(
+            id=str(path),
+            name=f"[Native Video] {stem}",
+            family="wan22_video",
+            modality="video",
+            input_kind="video",
+            default_steps=24,
+            default_cfg=5.0,
+            default_size=832,
+            default_width=832,
+            default_height=480,
+            default_frames=25,
+            default_fps=24,
+            default_scheduler="euler",
+            notes=(
                 f"Standalone PyTorch Wan 2.2 TI2V-5B ({size_gb:.1f} GB) + UMT5-XXL (CPU RAM) + 48-ch Wan 2.2 VAE. "
                 "Supports both Image-to-Video and Text-to-Video comfortably on 16 GB VRAM."
             ),
-        }
+            extra={
+                "native_supported": True,
+                "local_kind": "diffusion_model",
+                "clip_type": "WAN",
+                "spatial_stride": 32,
+                "default_text_encoder": find_umt5_path(te_search_dirs, scanned_files=text_encoder_files),
+                "default_vae": find_wan22_vae_path(vae_search_dirs, scanned_files=vae_files),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets("wan")["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
 
     if native_arch == "cosmos_image":
-        return {
-            "id": str(path),
-            "name": f"[Native Cosmos] {stem}",
-            "family": "cosmos_image",
-            "native_supported": native_ok,
-            "local_kind": "diffusion_model",
-            "input_kind": "text",
-            "modality": "image",
-            "clip_type": "COSMOS",
-            "default_text_encoder": _find_matching_file(
-                LOCAL_TEXT_ENCODER_DIRS,
-                ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"],
-                scanned_files=text_encoder_files,
-            ),
-            "default_vae": _find_matching_file(
-                LOCAL_VAE_DIRS,
-                ["qwen_image_vae", "qwen_image_hdr_vae", "wan"],
-                scanned_files=vae_files,
-            ),
-            "default_steps": 24,
-            "default_cfg": 4.5,
-            "default_size": 768,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("cosmos_image")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": f"Standalone PyTorch Cosmos Image DiT ({size_gb:.1f} GB) + Qwen3-0.6B + WanVAE.",
-        }
+        return ModelSpec(
+            id=str(path),
+            name=f"[Native Cosmos] {stem}",
+            family="cosmos_image",
+            modality="image",
+            input_kind="text",
+            default_steps=24,
+            default_cfg=4.5,
+            default_size=768,
+            default_scheduler="euler",
+            notes=f"Standalone PyTorch Cosmos Image DiT ({size_gb:.1f} GB) + Qwen3-0.6B + WanVAE.",
+            extra={
+                "native_supported": native_ok,
+                "local_kind": "diffusion_model",
+                "clip_type": "COSMOS",
+                "default_text_encoder": _find_matching_file(
+                    LOCAL_TEXT_ENCODER_DIRS,
+                    ["qwen_3_06b", "qwen3_06b", "qwen3.5_0.8b", "qwen"],
+                    scanned_files=text_encoder_files,
+                ),
+                "default_vae": _find_matching_file(
+                    LOCAL_VAE_DIRS,
+                    ["qwen_image_vae", "qwen_image_hdr_vae", "wan"],
+                    scanned_files=vae_files,
+                ),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets("cosmos_image")["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
 
     if "krea" in name_l:
-        return {
-            "id": str(path),
-            "name": f"[Local Krea2] {stem}",
-            "family": "krea2",
-            "native_supported": False,
-            "local_kind": "diffusion_model",
-            "input_kind": "text",
-            "modality": "image",
-            "clip_type": "QWEN_IMAGE",
-            "default_text_encoder": _find_matching_file(
-                LOCAL_TEXT_ENCODER_DIRS,
-                ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"],
-                scanned_files=text_encoder_files,
-            ),
-            "default_vae": _find_matching_file(
-                LOCAL_VAE_DIRS,
-                ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"],
-                scanned_files=vae_files,
-            ),
-            "default_steps": 20,
-            "default_cfg": 1.0,
-            "default_size": 768,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("krea2")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": f"Local Krea 2 int4/convrot ({size_gb:.1f} GB).",
-        }
+        return ModelSpec(
+            id=str(path),
+            name=f"[Local Krea2] {stem}",
+            family="krea2",
+            modality="image",
+            input_kind="text",
+            default_steps=20,
+            default_cfg=1.0,
+            default_size=768,
+            default_scheduler="euler",
+            notes=f"Local Krea 2 int4/convrot ({size_gb:.1f} GB).",
+            extra={
+                "native_supported": False,
+                "local_kind": "diffusion_model",
+                "clip_type": "QWEN_IMAGE",
+                "default_text_encoder": _find_matching_file(
+                    LOCAL_TEXT_ENCODER_DIRS,
+                    ["qwen3vl_4b", "qwen3.5-4b", "qwen3_4b", "qwen"],
+                    scanned_files=text_encoder_files,
+                ),
+                "default_vae": _find_matching_file(
+                    LOCAL_VAE_DIRS,
+                    ["qwen_image_vae", "qwen_image_hdr_vae", "flux2-vae"],
+                    scanned_files=vae_files,
+                ),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets("krea2")["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
 
     if "wan" in name_l:
-        return {
-            "id": str(path),
-            "name": f"[Local Wan] {stem}",
-            "family": "wan",
-            "native_supported": False,
+        return ModelSpec(
+            id=str(path),
+            name=f"[Local Wan] {stem}",
+            family="wan",
+            modality="video",
+            input_kind="video",
+            default_steps=24,
+            default_cfg=5.5,
+            default_size=640,
+            default_width=640,
+            default_height=384,
+            default_frames=25,
+            default_fps=16,
+            default_scheduler="euler",
+            notes=f"Local Wan video diffusion model ({size_gb:.1f} GB).",
+            extra={
+                "native_supported": False,
+                "local_kind": "diffusion_model",
+                "clip_type": "WAN",
+                "default_text_encoder": _find_matching_file(
+                    LOCAL_TEXT_ENCODER_DIRS,
+                    ["umt5", "t5", "qwen"],
+                    scanned_files=text_encoder_files,
+                ),
+                "default_vae": _find_matching_file(
+                    LOCAL_VAE_DIRS,
+                    ["wan", "qwen_image_vae"],
+                    scanned_files=vae_files,
+                ),
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets("wan")["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
+
+    if path.parent.name == "checkpoints" or any(tok in name_l for tok in ("pony", "illustrious", "nova", "sdxl", "catalyst")):
+        return ModelSpec(
+            id=str(path),
+            name=f"[Local SDXL] {stem}",
+            family="sdxl",
+            modality="image",
+            input_kind="text",
+            default_steps=24,
+            default_cfg=5.5,
+            default_size=1024,
+            default_scheduler="euler",
+            notes=f"Local SDXL checkpoint ({size_gb:.1f} GB).",
+            extra={
+                "native_supported": False,
+                "local_kind": "checkpoint",
+                "clip_type": "STABLE_DIFFUSION",
+                "default_text_encoder": None,
+                "default_vae": None,
+                "default_teacache": False,
+                "default_negative_prompt": get_family_presets("sdxl")["default_negative"],
+                "size_gb": size_gb,
+            },
+        ).to_dict()
+
+    return ModelSpec(
+        id=str(path),
+        name=f"[Local] {stem}",
+        family="custom",
+        modality="image",
+        input_kind="text",
+        default_steps=20,
+        default_cfg=4.5,
+        default_size=768,
+        default_scheduler="euler",
+        notes=f"Local diffusion model ({size_gb:.1f} GB).",
+        extra={
+            "native_supported": native_ok,
             "local_kind": "diffusion_model",
-            "input_kind": "text",
-            "modality": "video",
-            "clip_type": "WAN",
+            "clip_type": "STABLE_DIFFUSION",
             "default_text_encoder": _find_matching_file(
                 LOCAL_TEXT_ENCODER_DIRS,
-                ["umt5", "t5", "qwen"],
+                ["qwen", "t5", "clip"],
                 scanned_files=text_encoder_files,
             ),
             "default_vae": _find_matching_file(
                 LOCAL_VAE_DIRS,
-                ["wan", "qwen_image_vae"],
+                ["qwen_image_vae", "flux2-vae"],
                 scanned_files=vae_files,
             ),
-            "default_steps": 24,
-            "default_cfg": 5.5,
-            "default_size": 640,
-            "default_width": 640,
-            "default_height": 384,
-            "default_frames": 25,
-            "default_fps": 16,
+            "default_cfg_cutoff": 1.0,
             "default_teacache": False,
-            "default_negative_prompt": get_family_presets("wan")["default_negative"],
-            "default_scheduler": "euler",
+            "default_negative_prompt": get_family_presets("custom")["default_negative"],
             "size_gb": size_gb,
-            "notes": f"Local Wan video diffusion model ({size_gb:.1f} GB).",
-        }
-
-    if path.parent.name == "checkpoints" or any(tok in name_l for tok in ("pony", "illustrious", "nova", "sdxl", "catalyst")):
-        return {
-            "id": str(path),
-            "name": f"[Local SDXL] {stem}",
-            "family": "sdxl",
-            "native_supported": False,
-            "local_kind": "checkpoint",
-            "input_kind": "text",
-            "modality": "image",
-            "clip_type": "STABLE_DIFFUSION",
-            "default_text_encoder": None,
-            "default_vae": None,
-            "default_steps": 24,
-            "default_cfg": 5.5,
-            "default_size": 1024,
-            "default_teacache": False,
-            "default_negative_prompt": get_family_presets("sdxl")["default_negative"],
-            "default_scheduler": "euler",
-            "size_gb": size_gb,
-            "notes": f"Local SDXL checkpoint ({size_gb:.1f} GB).",
-        }
-
-    return {
-        "id": str(path),
-        "name": f"[Local] {stem}",
-        "family": "custom",
-        "native_supported": native_ok,
-        "local_kind": "diffusion_model",
-        "input_kind": "text",
-        "modality": "image",
-        "clip_type": "STABLE_DIFFUSION",
-        "default_text_encoder": _find_matching_file(
-            LOCAL_TEXT_ENCODER_DIRS,
-            ["qwen", "t5", "clip"],
-            scanned_files=text_encoder_files,
-        ),
-        "default_vae": _find_matching_file(
-            LOCAL_VAE_DIRS,
-            ["qwen_image_vae", "flux2-vae"],
-            scanned_files=vae_files,
-        ),
-        "default_steps": 20,
-        "default_cfg": 4.5,
-        "default_size": 768,
-        "default_cfg_cutoff": 1.0,
-        "default_teacache": False,
-        "default_negative_prompt": get_family_presets("custom")["default_negative"],
-        "default_scheduler": "euler",
-        "size_gb": size_gb,
-        "notes": f"Local diffusion model ({size_gb:.1f} GB).",
-    }
+        },
+    ).to_dict()
 
 
 def _is_flat_text_encoder(name_l: str) -> bool:
@@ -687,27 +700,29 @@ def _classify_local_diffusers_dir(path: Path) -> dict[str, Any]:
         default_width = 512
         default_height = 512
 
-    return {
-        "id": str(path),
-        "name": f"[Local Diffusers] {name}",
-        "family": family,
-        "native_supported": False,
-        "local_kind": "diffusers_dir",
-        "input_kind": "video" if is_video else "text",
-        "modality": "video" if is_video else "image",
-        "default_text_encoder": None,
-        "default_vae": None,
-        "default_steps": default_steps,
-        "default_cfg": default_cfg,
-        "default_size": default_size,
-        "default_width": default_width,
-        "default_height": default_height,
-        "default_frames": 17 if is_video else 1,
-        "default_fps": 16,
-        "default_teacache": False,
-        "default_scheduler": "default",
-        "notes": f"Local Diffusers folder ({cls_name or family}).",
-    }
+    return ModelSpec(
+        id=str(path),
+        name=f"[Local Diffusers] {name}",
+        family=family,
+        modality="video" if is_video else "image",
+        input_kind="video" if is_video else "text",
+        default_steps=default_steps,
+        default_cfg=default_cfg,
+        default_size=default_size,
+        default_width=default_width,
+        default_height=default_height,
+        default_frames=17 if is_video else None,
+        default_fps=16 if is_video else None,
+        default_scheduler="default",
+        notes=f"Local Diffusers folder ({cls_name or family}).",
+        extra={
+            "native_supported": False,
+            "local_kind": "diffusers_dir",
+            "default_text_encoder": None,
+            "default_vae": None,
+            "default_teacache": False,
+        },
+    ).to_dict()
 
 
 def discover_local_models() -> dict[str, Any]:

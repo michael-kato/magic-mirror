@@ -914,8 +914,8 @@ class VideoGenTab(BaseWorkspaceTab):
         family = str(preset.get("family", "wan"))
         fam_presets = get_family_presets(family)
         if preset:
-            self.spin_frames.setValue(int(preset.get("default_frames", 25)))
-            self.spin_fps.setValue(int(preset.get("default_fps", 24)))
+            self.spin_frames.setValue(int(preset.get("default_frames") or 25))
+            self.spin_fps.setValue(int(preset.get("default_fps") or 24))
             self.spin_steps.setValue(int(preset.get("default_steps", 24)))
             self.spin_cfg.setValue(float(preset.get("default_cfg", 5.0)))
             dw = int(preset.get("default_width", 832))

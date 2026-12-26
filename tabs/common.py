@@ -361,10 +361,19 @@ def blend_attention(img: Image.Image, heat_map: np.ndarray, opacity: float = 0.6
 
 
 def is_video_model_meta(meta: dict[str, Any]) -> bool:
-    if meta.get("modality") == "video" or meta.get("input_kind") == "video" or meta.get("default_frames"):
+    modality = meta.get("modality")
+    if modality == "video":
         return True
-    if meta.get("modality") == "image":
+    if modality == "image":
         return False
+    if meta.get("input_kind") == "video":
+        return True
+    default_frames = meta.get("default_frames")
+    try:
+        if default_frames is not None and not isinstance(default_frames, bool) and int(default_frames) > 1:
+            return True
+    except (TypeError, ValueError):
+        pass
     blob = " ".join(str(meta.get(k, "")).lower() for k in ("id", "name", "family"))
     return any(tok in blob for tok in ("video", "wan", "t2v", "i2v", "ti2v"))
 
