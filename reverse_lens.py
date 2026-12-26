@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from forensics_contract import adapt_pipeline, require_capability
-from xray import discover_cross_attn_layers
+from xray import discover_cross_attn_layers, encode_concept_vectors_batch
 
 # Broad, balanced visual concept atlas (objects, colors, materials, lighting, moods,
 # styles, environments, camera/composition, and common unwanted artifacts) encoded through
@@ -129,21 +129,79 @@ def _extract_raw_vocab_embeddings(pipe: Any, target_dim: int) -> tuple[list[str]
     return adapter.extract_raw_vocab_embeddings(target_dim)
 
 
+def _index_precomputed_embeddings(
+    precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None,
+    expected_dim: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Normalize optional precomputed raw concept embeddings into `{word: 1D float32 CPU tensor}`."""
+    if precomputed_embeddings is None:
+        return {}
+    lookup: dict[str, torch.Tensor] = {}
+    items: list[tuple[str, torch.Tensor]]
+    if isinstance(precomputed_embeddings, dict):
+        items = list(precomputed_embeddings.items())
+    elif isinstance(precomputed_embeddings, tuple) and len(precomputed_embeddings) == 2:
+        pre_words, pre_mat = precomputed_embeddings
+        if not isinstance(pre_mat, torch.Tensor) or pre_mat.ndim != 2 or pre_mat.shape[0] != len(pre_words):
+            return {}
+        if expected_dim is not None and pre_mat.shape[1] != expected_dim:
+            return {}
+        pre_mat_cpu = pre_mat.detach().float().cpu()
+        items = [(w, pre_mat_cpu[i]) for i, w in enumerate(pre_words)]
+    else:
+        return {}
+
+    for raw_w, raw_vec in items:
+        if not isinstance(raw_vec, torch.Tensor):
+            continue
+        vec = raw_vec.detach().float().cpu()
+        if vec.ndim != 1:
+            continue
+        if expected_dim is not None and vec.shape[0] != expected_dim:
+            continue
+        key = str(raw_w).strip()
+        if key and key not in lookup:
+            lookup[key] = vec
+    return lookup
+
+
 @torch.inference_mode()
 def _build_concept_atlas_embeddings(
     pipe: Any,
     device: str = "cuda",
     extra_words: list[str] | None = None,
+    precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None = None,
+    expected_dim: int | None = None,
 ) -> tuple[list[str], torch.Tensor]:
     """
     Encode the curated Visual Concept Atlas (+ optional user words) through the model's own
     text encoder so the resulting embeddings live in the exact output space read by W_K and W_V.
+
+    When `precomputed_embeddings` (raw, uncentered concept vectors from an earlier stage such as
+    `build_or_load_embedding_atlas`) are provided, overlapping words are reused directly and only
+    missing words are batch-encoded. Centering and L2 normalization are always computed
+    independently over the resulting concept atlas matrix.
     """
     adapter = adapt_pipeline(pipe)
     require_capability(adapter, "text_encoding")
     words = list(dict.fromkeys([w.strip() for w in (VISUAL_CONCEPT_ATLAS + (extra_words or [])) if w.strip()]))
-    words, raw_mat = adapter.encode_concepts(words, device=device, max_fallback_words=64)
-    mat = raw_mat.detach().float().cpu()
+    pre_map = _index_precomputed_embeddings(precomputed_embeddings, expected_dim=expected_dim)
+
+    missing = [w for w in words if w not in pre_map]
+    encoded_map: dict[str, torch.Tensor] = {}
+    if missing:
+        enc_words, enc_mat = encode_concept_vectors_batch(
+            pipe,
+            missing,
+            device=device,
+            max_batch_size=16,
+        )
+        enc_cpu = enc_mat.detach().float().cpu()
+        for w, vec in zip(enc_words, enc_cpu):
+            encoded_map[w] = vec
+
+    vecs = [pre_map[w] if w in pre_map else encoded_map[w] for w in words]
+    mat = torch.stack(vecs, dim=0)  # [N, D]
     mat = mat - mat.mean(dim=0, keepdim=True)
     mat = mat / mat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
     return words, mat
@@ -165,6 +223,7 @@ class ReverseLensCache:
         mode: str,
         target_dim: int,
         device: str = "cuda",
+        precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None = None,
     ) -> tuple[str, list[str], torch.Tensor]:
         ck = (model_key, mode)
         if ck in self._cache:
@@ -180,7 +239,12 @@ class ReverseLensCache:
             # Fallback to concept_atlas if raw token table dims don't match cross-attn input
             mode = "concept_atlas"
 
-        words, mat = _build_concept_atlas_embeddings(pipe, device=device)
+        words, mat = _build_concept_atlas_embeddings(
+            pipe,
+            device=device,
+            precomputed_embeddings=precomputed_embeddings,
+            expected_dim=target_dim,
+        )
         if mat.shape[1] != target_dim:
             raise ValueError(
                 f"Text embedding dim ({mat.shape[1]}) does not match cross-attention input dim ({target_dim})."
@@ -299,6 +363,7 @@ def decode_model_dictionary(
     top_axes: int = 3,
     top_words: int = 6,
     device: str = "cuda",
+    precomputed_embeddings: tuple[list[str], torch.Tensor] | dict[str, torch.Tensor] | None = None,
 ) -> ModelDictionaryResult:
     """
     Reverse-map the model's internal attention heads & weights back into vocabulary words
@@ -313,7 +378,12 @@ def decode_model_dictionary(
 
     target_dim = layers[0].in_features
     actual_mode, words, vocab_mat = _LENS_CACHE.get_matrix(
-        pipe, model_key=model_key, mode=mode, target_dim=target_dim, device=device
+        pipe,
+        model_key=model_key,
+        mode=mode,
+        target_dim=target_dim,
+        device=device,
+        precomputed_embeddings=precomputed_embeddings,
     )
 
     compute_device = _resolve_compute_device(device)

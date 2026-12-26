@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,7 @@ def encode_text_embeddings_batch(
     texts: list[str],
     device: torch.device | str | None = None,
     max_batch_size: int = 16,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
     """
     Universally encode a list of text strings in bounded chunks across Diffusers pipelines,
@@ -197,7 +199,46 @@ def encode_text_embeddings_batch(
         return []
     adapter = adapt_pipeline(pipe)
     require_capability(adapter, "text_encoding")
-    return adapter.encode_text_batch(texts, device=device, max_batch_size=max_batch_size)
+    return adapter.encode_text_batch(
+        texts,
+        device=device,
+        max_batch_size=max_batch_size,
+        progress_cb=progress_cb,
+    )
+
+
+@torch.inference_mode()
+def encode_concept_vectors_batch(
+    pipe: Any,
+    words: list[str],
+    device: torch.device | str | None = "cuda",
+    *,
+    max_batch_size: int = 16,
+    clip_batch_size: int = 64,
+    status_cb: Callable[[str], None] | None = None,
+) -> tuple[list[str], torch.Tensor]:
+    """
+    Shared batched concept-vector encoder used by both `model_atlas` and `reverse_lens`.
+
+    Delegates to `ForensicsBackendAdapter.encode_concepts` so native (Cosmos Image & Wan 2.2),
+    single-encoder CLIP, multi-encoder Diffusers, and external backends each use their optimal
+    batched encoding path without ad-hoc attribute probing.
+
+    Returns `(words, raw_mat)` where `raw_mat` is an uncentered `(N, D)` float32 CPU tensor.
+    """
+    word_list = list(words)
+    if not word_list:
+        return [], torch.empty((0, 0), dtype=torch.float32)
+
+    adapter = adapt_pipeline(pipe)
+    require_capability(adapter, "text_encoding")
+    return adapter.encode_concepts(
+        word_list,
+        device=device,
+        max_batch_size=max_batch_size,
+        clip_batch_size=clip_batch_size,
+        status_cb=status_cb,
+    )
 
 
 def discover_cross_attn_layers(pipe: Any, text_dim: int | None = None) -> list[CrossAttnLayerInfo]:

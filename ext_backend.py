@@ -310,8 +310,14 @@ class ExternalPipelineFacade:
         texts: list[str],
         device: torch.device | str | None = None,
         max_batch_size: int = 16,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
-        return [self.encode_text(t, device=device) for t in texts]
+        results: list[tuple[torch.Tensor, list[str], list[bool]]] = []
+        for idx, t in enumerate(texts):
+            if progress_cb is not None:
+                progress_cb(idx, len(texts))
+            results.append(self.encode_text(t, device=device))
+        return results
 
     @torch.inference_mode()
     def encode_concepts(
@@ -320,9 +326,13 @@ class ExternalPipelineFacade:
         *,
         device: torch.device | str | None = None,
         max_fallback_words: int | None = None,
+        max_batch_size: int = 16,
+        clip_batch_size: int = 64,
         status_cb: Callable[[str], None] | None = None,
     ) -> tuple[list[str], torch.Tensor]:
         selected = list(words)
+        if not selected:
+            return [], torch.empty((0, 0), dtype=torch.float32)
         if max_fallback_words is not None and len(selected) > max_fallback_words:
             step = max(1, len(selected) // max_fallback_words)
             selected = selected[::step][:max_fallback_words]

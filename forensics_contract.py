@@ -113,6 +113,7 @@ class ForensicsBackendAdapter(Protocol):
         texts: list[str],
         device: torch.device | str | None = None,
         max_batch_size: int = 16,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> list[tuple[torch.Tensor, list[str], list[bool]]]: ...
 
     def encode_concepts(
@@ -121,6 +122,8 @@ class ForensicsBackendAdapter(Protocol):
         *,
         device: torch.device | str | None = None,
         max_fallback_words: int | None = None,
+        max_batch_size: int = 16,
+        clip_batch_size: int = 64,
         status_cb: Callable[[str], None] | None = None,
     ) -> tuple[list[str], torch.Tensor]: ...
 
@@ -442,7 +445,7 @@ class DiffusersForensicsAdapter:
         te = getattr(pipe, "text_encoder", None)
         tok = getattr(pipe, "tokenizer", None)
         has_encode_prompt = hasattr(pipe, "encode_prompt")
-        has_concept_batch = hasattr(pipe, "encode_concept_batch") and not is_video
+        has_concept_batch = hasattr(pipe, "encode_concept_batch")
         has_text_encoder = has_encode_prompt or has_concept_batch or te is not None
         has_vocab = bool(
             tok is not None
@@ -541,6 +544,7 @@ class DiffusersForensicsAdapter:
         texts: list[str],
         device: torch.device | str | None = None,
         max_batch_size: int = 16,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
         import torch
 
@@ -576,6 +580,8 @@ class DiffusersForensicsAdapter:
             batched_ok = True
 
             for start in range(0, len(texts), chunk_size):
+                if progress_cb is not None:
+                    progress_cb(start, len(texts))
                 chunk = texts[start : start + chunk_size]
                 if batched_ok:
                     try:
@@ -612,69 +618,86 @@ class DiffusersForensicsAdapter:
         *,
         device: torch.device | str | None = None,
         max_fallback_words: int | None = None,
+        max_batch_size: int = 16,
+        clip_batch_size: int = 64,
         status_cb: Callable[[str], None] | None = None,
     ) -> tuple[list[str], torch.Tensor]:
         import torch
+
+        word_list = list(words)
+        if not word_list:
+            return [], torch.empty((0, 0), dtype=torch.float32)
 
         pipe = self._pipe
         caps = self.capabilities()
 
         with torch.inference_mode():
-            # Fast batched concept path if pipeline exposes encode_concept_batch
+            # Path 1: Fast batched concept path if pipeline exposes encode_concept_batch
             if caps.supports_concept_batch and hasattr(pipe, "encode_concept_batch"):
                 try:
-                    if status_cb:
-                        status_cb(f"Encoding {len(words)} visual concepts through model text encoder…")
-                    mat_b, _ = pipe.encode_concept_batch(words)
-                    if isinstance(mat_b, torch.Tensor) and mat_b.ndim == 2 and mat_b.shape[0] == len(words):
-                        return words, mat_b.detach().float().cpu()
+                    if status_cb is not None:
+                        status_cb(f"Encoding {len(word_list)} visual concepts through model text encoder…")
+                    mat_b, _ = pipe.encode_concept_batch(word_list)
+                    if isinstance(mat_b, torch.Tensor) and mat_b.ndim == 2 and mat_b.shape[0] == len(word_list):
+                        return word_list, mat_b.detach().float().cpu()
                 except Exception:
                     pass
 
-            # Fast batched path for standard diffusers single CLIP text encoder
+            # Path 2: Single-encoder CLIP Diffusers pipeline (batched tokenizer + text_encoder)
             tok = getattr(pipe, "tokenizer", None)
             te = getattr(pipe, "text_encoder", None)
             te2 = getattr(pipe, "text_encoder_2", None)
-            if tok is not None and te is not None and te2 is None and hasattr(te, "parameters"):
+            if tok is not None and callable(tok) and te is not None and te2 is None and hasattr(te, "parameters"):
                 try:
-                    te_dev = next(te.parameters()).device
-                    batch_sz = 64
-                    pooled: list[torch.Tensor] = []
-                    special_ids = set(getattr(tok, "all_special_ids", []) or [])
-                    for start in range(0, len(words), batch_sz):
-                        chunk = words[start : start + batch_sz]
-                        enc = tok(
-                            chunk,
-                            padding=True,
-                            truncation=True,
-                            max_length=min(getattr(tok, "model_max_length", 77), 32),
-                            return_tensors="pt",
-                        )
-                        out = te(input_ids=enc["input_ids"].to(te_dev))
-                        hidden = out[0].float()
-                        ids_cpu = enc["input_ids"]
-                        for bi in range(hidden.shape[0]):
-                            valid = [
-                                j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids
-                            ]
-                            if not valid:
-                                valid = [min(1, hidden.shape[1] - 1)]
-                            pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
-                    return words, torch.stack(pooled, dim=0)
+                    te_param = next(te.parameters(), None)
+                    if te_param is not None:
+                        te_dev = te_param.device
+                        batch_sz = max(1, int(clip_batch_size))
+                        pooled: list[torch.Tensor] = []
+                        special_ids = set(getattr(tok, "all_special_ids", []) or [])
+                        for start in range(0, len(word_list), batch_sz):
+                            if status_cb is not None:
+                                status_cb(f"Encoding concepts ({start + 1}/{len(word_list)})…")
+                            chunk = word_list[start : start + batch_sz]
+                            enc = tok(
+                                chunk,
+                                padding=True,
+                                truncation=True,
+                                max_length=min(getattr(tok, "model_max_length", 77), 32),
+                                return_tensors="pt",
+                            )
+                            out = te(input_ids=enc["input_ids"].to(te_dev))
+                            hidden = out[0].float()
+                            ids_cpu = enc["input_ids"]
+                            for bi in range(hidden.shape[0]):
+                                valid = [
+                                    j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids
+                                ]
+                                if not valid:
+                                    valid = [min(1, hidden.shape[1] - 1)]
+                                pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
+                        return word_list, torch.stack(pooled, dim=0)
                 except Exception:
                     pass
 
-            # Universal fallback using encode_text
-            selected = list(words)
+            # Path 3: Multi-encoder Diffusers pipelines (SDXL, FLUX, SD3, PixArt, Sana) & fallback
+            selected = list(word_list)
             if max_fallback_words is not None and len(selected) > max_fallback_words:
                 step = max(1, len(selected) // max_fallback_words)
                 selected = selected[::step][:max_fallback_words]
 
+            def _on_progress(done: int, total: int) -> None:
+                if status_cb is not None:
+                    status_cb(f"Encoding concepts ({done + 1}/{total})…")
+
+            batch_results = self.encode_text_batch(
+                selected,
+                device=device,
+                max_batch_size=max_batch_size,
+                progress_cb=_on_progress if status_cb is not None else None,
+            )
             vecs: list[torch.Tensor] = []
-            for idx, w in enumerate(selected):
-                if status_cb and idx % 16 == 0:
-                    status_cb(f"Encoding concepts ({idx + 1}/{len(selected)})…")
-                emb, _, mask = self.encode_text(w, device=device)
+            for emb, _toks, mask in batch_results:
                 valid = [i for i, ok in enumerate(mask) if ok]
                 if not valid:
                     valid = [min(1, emb.shape[1] - 1)]

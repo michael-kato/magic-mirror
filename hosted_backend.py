@@ -196,6 +196,7 @@ class HostedPipelineFacade:
         texts: list[str],
         device: torch.device | str | None = None,
         max_batch_size: int = 16,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
         return self._fail_unsupported("text_encoding")
 
@@ -205,6 +206,8 @@ class HostedPipelineFacade:
         *,
         device: torch.device | str | None = None,
         max_fallback_words: int | None = None,
+        max_batch_size: int = 16,
+        clip_batch_size: int = 64,
         status_cb: Callable[[str], None] | None = None,
     ) -> tuple[list[str], torch.Tensor]:
         return self._fail_unsupported("text_encoding")
