@@ -294,6 +294,7 @@ class DiffusionEngine:
                 "Download a free local model via '⬇ Get Models' to generate consistent comic panels."
             )
         if getattr(pipe, "is_builtin", False):
+            from native_runtime.nano_flow import NanoGenerationConfig
             from native_runtime.sampler import CancelledError
 
             panel_prompts = tuple(kw["panel_prompts"])
@@ -350,13 +351,15 @@ class DiffusionEngine:
                             })
 
                     res = pipe.pipeline.generate(
-                        p_prompt,
-                        negative_prompt=neg,
-                        width=w,
-                        height=h,
-                        steps=steps,
-                        cfg=cfg,
-                        seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
+                        NanoGenerationConfig(
+                            prompt=p_prompt,
+                            negative_prompt=neg,
+                            width=w,
+                            height=h,
+                            steps=steps,
+                            cfg=cfg,
+                            seed=int(seeds[p_idx]) if p_idx < len(seeds) else (42 + p_idx * 101),
+                        ),
                         on_step=_on_panel_step,
                         cancel_event=self._cancel_event,
                     )

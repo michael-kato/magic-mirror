@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any
 
-from .pipeline import NanoFlowPipeline, generate_nano_image
+from .pipeline import NanoFlowPipeline, NanoGenerationConfig, generate_nano_image
 from .tensor import NanoTensor
 
 
@@ -40,24 +40,28 @@ def run_sandbox_benchmark() -> dict[str, Any]:
 
     # 2) End-to-end 256x256 (6 steps)
     res_256 = pipe.generate(
-        "golden sunset over alpine mountains and calm lake",
-        width=256,
-        height=256,
-        steps=6,
-        cfg=4.0,
-        seed=42,
-        sampler="euler",
+        NanoGenerationConfig(
+            prompt="golden sunset over alpine mountains and calm lake",
+            width=256,
+            height=256,
+            steps=6,
+            cfg=4.0,
+            seed=42,
+            sampler="euler",
+        )
     )
 
     # 3) End-to-end 512x512 (8 steps, Heun 2nd-order)
     res_512 = pipe.generate(
-        "cyberpunk neon city skyline at night with glowing reflections",
-        width=512,
-        height=512,
-        steps=8,
-        cfg=4.5,
-        seed=7,
-        sampler="heun",
+        NanoGenerationConfig(
+            prompt="cyberpunk neon city skyline at night with glowing reflections",
+            width=512,
+            height=512,
+            steps=8,
+            cfg=4.5,
+            seed=7,
+            sampler="heun",
+        )
     )
 
     return {

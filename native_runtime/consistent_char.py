@@ -23,6 +23,7 @@ import torch
 from PIL import Image, ImageDraw
 
 from domain_types import ModelFamily, PreviewDecoder, StreamEventType
+from stream_contracts import resolve_config_shim
 from .backend import (
     _AsyncFramePresenter,
     _ensure_facade_vae,
@@ -30,7 +31,7 @@ from .backend import (
     _resolve_native_cpu_decode,
 )
 from .cosmos_dit import CosmosImageDiT
-from .sampler import CancelledError, _UNSET, _make_seeded_noise, build_flow_sigmas
+from .sampler import CancelledError, _make_seeded_noise, build_flow_sigmas
 from .wan_vae import latent_to_rgb_uint8_gpu
 
 
@@ -162,75 +163,27 @@ def run_consistent_cosmos_panels(
     facade: Any,
     *,
     config: ConsistentPanelConfig | None = None,
-    panel_prompts: Sequence[str] = _UNSET,
-    character_prompt: str = _UNSET,
-    negative_prompt: str = _UNSET,
-    seeds: Sequence[int] = _UNSET,
-    width: int = _UNSET,
-    height: int = _UNSET,
-    steps: int = _UNSET,
-    cfg: float = _UNSET,
-    consistency: float = _UNSET,
-    layout_steps: int = _UNSET,
-    style: str = _UNSET,
-    position_free: bool | None = _UNSET,
     reference_pil: Image.Image | None = None,
-    chunk_size: int = _UNSET,
     preview_decoder: str | None = None,
     result_meta: dict[str, Any] | None = None,
     cancel_event: Any = None,
     emit: Callable[[dict[str, Any]], None] | None = None,
-    run_id: str = _UNSET,
+    **legacy_kwargs: Any,
 ) -> list[Image.Image]:
     """
     Generate N consistent comic panels / character sheet views on a loaded CosmosImageDiT facade.
     Streams live step previews via `emit` if provided and returns final PIL images using either
     Tiny CPU Decode or full 2D WanVAE depending on device and `preview_decoder`.
     """
-    legacy_config_args = {
-        "panel_prompts": panel_prompts,
-        "character_prompt": character_prompt,
-        "negative_prompt": negative_prompt,
-        "seeds": seeds,
-        "width": width,
-        "height": height,
-        "steps": steps,
-        "cfg": cfg,
-        "consistency": consistency,
-        "layout_steps": layout_steps,
-        "style": style,
-        "position_free": position_free,
-        "chunk_size": chunk_size,
-        "run_id": run_id,
-    }
-    if config is not None:
-        if not isinstance(config, ConsistentPanelConfig):
-            raise TypeError(f"config must be a ConsistentPanelConfig instance, got {type(config).__name__}")
-        provided = [k for k, v in legacy_config_args.items() if v is not _UNSET]
-        if provided:
-            raise TypeError(
-                f"Cannot specify both 'config' and legacy panel argument(s): {', '.join(provided)}"
-            )
-        resolved = config
-    else:
-        required = ("panel_prompts", "character_prompt", "negative_prompt", "seeds")
-        missing = [k for k in required if legacy_config_args[k] is _UNSET]
-        if missing:
-            raise TypeError(
-                f"run_consistent_cosmos_panels() missing required keyword-only argument(s): {', '.join(missing)}"
-            )
-        optional_kwargs = {
-            k: v
-            for k, v in legacy_config_args.items()
-            if k not in required and v is not _UNSET
-        }
-        resolved = ConsistentPanelConfig(
-            panel_prompts=panel_prompts,
-            character_prompt=character_prompt,
-            negative_prompt=negative_prompt,
-            seeds=seeds,
-            **optional_kwargs,
-        )
+    resolved = resolve_config_shim(
+        "run_consistent_cosmos_panels",
+        config,
+        ConsistentPanelConfig,
+        legacy_kwargs,
+        required_fields=("panel_prompts", "character_prompt", "negative_prompt", "seeds"),
+        legacy_label="panel",
+        missing_qualifier="required keyword-only",
+    )
 
     panel_prompts = resolved.panel_prompts
     character_prompt = resolved.character_prompt

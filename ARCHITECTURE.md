@@ -106,7 +106,7 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `tabs/guard_dialog.py` | System Guard & Diagnostics dialog opened from the global top-bar Guard pill. |
 | `tabs/model_hub_dialog.py` | Model Hub & Downloader dialog providing curated free no-sign-up downloads, hosting site links, and background download progress. |
 
-### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (13 Modules, 2 Subpackages)
+### `native_runtime/` — Standalone Pure-PyTorch Local Runtime (15 Modules, 2 Subpackages)
 
 | Module | Responsibility |
 | --- | --- |
@@ -122,7 +122,9 @@ magic-mirror.sh / app.sh / magic-mirror.ps1 / app.bat
 | `native_runtime/taew21.py` | Pure-PyTorch Tiny AutoEncoder for Wan 2.1 (`taew2_1.safetensors` / TAEHV) with `T=1` single-image fast path and GPU uint8 video decoding. |
 | `native_runtime/tiny_cpu_decode/` | Self-contained two-tier CPU latent decoder subpackage for GPU-less devices: `__init__.py` (thin facade with lazy Tier 2/CLI exports), `__main__.py`, `specs.py` (calibrated Wan 2.1/2.2 projection tables & `_FAMILY_SPECS`), `buffers.py` (device policy & pure-Python/NumPy tensor helpers), `micro_decoder.py` (Tier 1 `MicroCPUColorDecoder`), `tae_decoder.py` (Tier 2 lazy-torch INT8 `TinyCPUTAEDecoder` & `load_tiny_cpu_tae`), `tiered_decoder.py` (`TieredTinyCPUDecoder` orchestration), `cli.py` (latent file I/O, GIF export & `main`). |
 | `native_runtime/umt5.py` | Offline pure-PyTorch UMT5-XXL text encoder for Wan 2.x with embedded SentencePiece extraction and compact CPU FP8 weights. |
-| `native_runtime/wan22_dit.py` | Pure-PyTorch Wan 2.2 TI2V-5B Diffusion Transformer + flow-matching T2V/I2V video sampler (GGUF and `.safetensors`). |
+| `native_runtime/wan22_dit.py` | Pure-PyTorch Wan 2.2 TI2V-5B Diffusion Transformer layers & modulation helpers, plus backward-compatible re-exports from `wan22_loader` and `wan22_sampler`. |
+| `native_runtime/wan22_loader.py` | Wan 2.2 TI2V-5B checkpoint detection (`detect_wan22_ti2v_arch`) and unified GGUF/safetensors DiT loader (`load_wan22_ti2v_dit`). |
+| `native_runtime/wan22_sampler.py` | Pure-PyTorch Wan 2.2 TI2V-5B flow-matching T2V/I2V streaming video sampler (`sample_wan22_video_streaming`) and shifted sigma schedule (`build_wan22_sigmas`). |
 | `native_runtime/wan22_vae.py` | Pure-PyTorch Wan 2.2 48-channel 3D Causal VAE (`wan2.2_vae.safetensors`) with 2×2 spatial patchify/unpatchify. |
 | `native_runtime/wan_vae.py` | Pure-PyTorch Wan 2.1 / Qwen-Image 16-channel 3D Causal VAE and latent helper utilities. |
 
