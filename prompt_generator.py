@@ -257,7 +257,7 @@ def clear_prompt_bank_cache() -> None:
 def _cosine_list(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    return sum(x * y for x, y in zip(a, b))
+    return sum(x * y for x, y in zip(a, b, strict=True))
 
 
 def _pick_orthogonal_best(
