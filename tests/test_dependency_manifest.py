@@ -90,6 +90,8 @@ def test_pyproject_declares_requests_omits_torchvision_and_bounds_all_deps() -> 
 def test_pyproject_covers_all_top_level_runtime_imports() -> None:
     data = _load_pyproject()
     declared = {_parse_dep_name(spec) for spec in data["project"]["dependencies"]}
+    for extra_specs in data["project"].get("optional-dependencies", {}).values():
+        declared.update(_parse_dep_name(spec) for spec in extra_specs)
 
     top_imports = _collect_top_level_third_party_imports()
     assert "requests" in top_imports, "expected hosted_backend.py / model_hub.py to import requests"

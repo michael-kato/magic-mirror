@@ -11,10 +11,6 @@ import pytest
 import torch
 import torch.nn as nn
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
 import reverse_lens
 from reverse_lens import (
     AxisDecoding,

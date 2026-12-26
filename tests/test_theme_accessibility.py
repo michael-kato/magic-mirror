@@ -11,10 +11,6 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
 
 def _install_optional_ml_stubs() -> None:
     """Allow headless Qt tests to run in environments without torch/diffusers installed."""

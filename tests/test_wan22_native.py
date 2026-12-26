@@ -10,10 +10,6 @@ import numpy as np
 import pytest
 import torch
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 from native_runtime import backend, gguf_loader, wan22_dit
 from native_runtime.gguf_loader import (
     GGML_TYPE_F16,

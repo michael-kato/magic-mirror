@@ -17,10 +17,6 @@ import torch
 from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 from native_runtime import backend as backend_mod
 from native_runtime.sampler import (
     _make_seeded_noise,

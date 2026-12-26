@@ -61,9 +61,9 @@ Defined in `pyproject.toml`:
 
 ### Linux (AMD ROCm)
 1. Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) if you do not already have it.
-2. Sync the Python 3.12 environment from the repository root (`pyproject.toml` configures `uv` with the PyTorch ROCm 6.4 index for Linux `x86_64`):
+2. Sync the Python 3.12 environment from the repository root (`pyproject.toml` configures `uv` with the `rocm` PyTorch ROCm 6.4 extra for Linux `x86_64`, or use `--extra cpu` for CPU-only/CI environments):
    ```bash
-   uv sync
+   uv sync --extra rocm
    ```
 3. Launch the desktop studio using `./magic-mirror.sh` or its wrapper `./app.sh`:
    ```bash
@@ -77,18 +77,20 @@ Defined in `pyproject.toml`:
 - Magic Mirror scans `~/models` (`C:\Users\<your-user>\models` on Windows) for local checkpoints, VAEs, and LoRAs.
 - Launch scripts set `HF_HUB_OFFLINE=1` by default to prevent background network traffic. To download models from Hugging Face, use the in-app **Model Hub** or launch with `HF_HUB_OFFLINE=0`.
 
-### Run Tests (`pytest`)
+### Run Tests (`pytest`) & Linting (`ruff`)
 
-Run the automated unit, regression, and headless PySide6 test suite in `tests/`:
+`uv sync` installs the `dev` dependency group (`pytest` and `ruff`) automatically, and `tests/conftest.py` configures headless Qt (`QT_QPA_PLATFORM=offscreen`). Run linting and the full test suite in `tests/`:
 
 ```bash
-QT_QPA_PLATFORM=offscreen uv run --with pytest pytest
+uv sync --extra cpu   # or: uv sync --extra rocm
+uv run --no-sync ruff check .
+uv run --no-sync python -m pytest
 ```
 
 Or with an activated virtual environment:
 
 ```bash
-QT_QPA_PLATFORM=offscreen python -m pytest -v
+python -m pytest -v
 ```
 
 ## Repository Layout

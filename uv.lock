@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.12.*"
 resolution-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
@@ -9,24 +9,29 @@ supported-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "platform_machine == 'AMD64' and sys_platform == 'win32'",
 ]
+conflicts = [[
+    { package = "magic-mirror", extra = "cpu" },
+    { package = "magic-mirror", extra = "rocm" },
+]]
 
 [[package]]
 name = "accelerate"
-version = "1.15.0"
+version = "1.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "huggingface-hub" },
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "psutil" },
-    { name = "pyyaml" },
-    { name = "safetensors" },
-    { name = "torch", version = "2.9.1+rocm6.4", source = { registry = "https://download.pytorch.org/whl/rocm6.4" }, marker = "sys_platform != 'win32'" },
-    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },
+    { name = "huggingface-hub", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "packaging", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "psutil", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyyaml", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "safetensors", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "torch", version = "2.9.1+rocm6.4", source = { registry = "https://download.pytorch.org/whl/rocm6.4" }, marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f5/b5/1d3ed029ac71d3f2961346829a268da923698e9fd63f218f78841f216bfd/accelerate-1.15.0.tar.gz", hash = "sha256:5654f8c5eaa0d4fa68b33e287a97765da6849bf6d51dcac874e73fbbddfb6134", size = 422615, upload-time = "2026-09-09T13:04:49.078Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/dd/14c28a3918ae4d3e40d87e2edcb8737731e52c57f28f0980bb780f50dad6/accelerate-1.16.0.tar.gz", hash = "sha256:43c446b9affb145220946a63fe32e14e968fcfca645d25b5f1f3fdbc375657ae", size = 424969, upload-time = "2026-11-16T21:00:38.494Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8a/4c/34f0450479d01195027260da68d8a3880683f1640c3ca5adf64acb3185f1/accelerate-1.15.0-py3-none-any.whl", hash = "sha256:97eacca0b73e45cb867dbf8c5d5d4dc32219544300e0c8992c7334dc2ef33cec", size = 394295, upload-time = "2026-09-09T13:04:47.331Z" },
+    { url = "https://files.pythonhosted.org/packages/29/8e/d77aa769cf76472ede10e73e5c27ed22587ff12091fdd7408bc390f41af7/accelerate-1.16.0-py3-none-any.whl", hash = "sha256:180885b6d7b05a19dc2dd6f722c5ce930f615e81e9e5f79d3ca910ddb9e6859e", size = 389390, upload-time = "2026-11-16T21:00:36.979Z" },
 ]
 
 [[package]]
@@ -52,8 +57,8 @@ name = "anyio"
 version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "idna" },
-    { name = "typing-extensions" },
+    { name = "idna", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
 wheels = [
@@ -71,11 +76,17 @@ wheels = [
 
 [[package]]
 name = "charset-normalizer"
-version = "2.1.1"
+version = "3.5.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a1/34/44964211e5410b051e4b8d2869c470ae8a68ae274953b1c7de6d98bbcf94/charset-normalizer-2.1.1.tar.gz", hash = "sha256:5a3d016c7c547f69d6f81fb0db9449ce888b418b5b9952cc5e6e66843e9dd845", size = 82360, upload-time = "2022-08-19T22:13:48.372Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c2/c3/cae6d3bdefd96a941ffc247c714ac4babc488a69012e11c058f6c17c6c47/charset_normalizer-3.5.3.tar.gz", hash = "sha256:a250888753faa289e2997962fbb17c4960cbdb58575533ca6fceee68c224bdff", size = 189359, upload-time = "2026-11-23T02:46:51.755Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/db/51/a507c856293ab05cdc1db77ff4bc1268ddd39f29e7dc4919aa497f0adbec/charset_normalizer-2.1.1-py3-none-any.whl", hash = "sha256:83e9a75d1911279afd89352c68b45348559d1fc0506b054b346651b5e7fee29f", size = 39748, upload-time = "2022-08-19T22:13:46.702Z" },
+    { url = "https://files.pythonhosted.org/packages/67/92/6db11254f4009dd980e17473a0ee4a4b54945df4d8346af4bef8999ab85a/charset_normalizer-3.5.3-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6", size = 257134, upload-time = "2026-11-23T02:43:57.512Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/a1/172b880e2666371817666fff6b9e43cf0e50e8be91e38158fab8c83c29ba/charset_normalizer-3.5.3-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:366f5efe95a6149ecbcebf779c2594a6a4ff6fc116402826c72ed0eccd6aabe9", size = 259298, upload-time = "2026-11-23T02:44:11.73Z" },
+    { url = "https://files.pythonhosted.org/packages/82/78/7913aa5816c1606298274f47caf208efdd4245a0da1e309a13e518cc007b/charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl", hash = "sha256:40b2ba91f0851aa864994b3c7022e4d96d09026717e6a72e44410d6fb3a74a13", size = 214472, upload-time = "2026-11-23T02:44:14.041Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/02/b01868added37f27a6b0fd29e7fa19d0ae52b3fdbfc6fde6b9c98ef377ec/charset_normalizer-3.5.3-cp37-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:26c6ad87bb79628954b52f8f7b9e18ab5cd9667546712ded9689fb7677e630d6", size = 234407, upload-time = "2026-11-23T02:46:10.528Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/fe/aa2706988f2e4e46e79a488383dfd2f4d166728e046d8ae29cf8466d38e2/charset_normalizer-3.5.3-cp37-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:3e8da696ef1935a019c10ec16555a062183ddf6d5901e296edeca4b2a8f84e1d", size = 236268, upload-time = "2026-11-23T02:46:24.607Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/a5/cc188879ab8e8a36d295f888335f0a2875e39bcdacc6fe3207427c14036f/charset_normalizer-3.5.3-cp37-abi3-win_amd64.whl", hash = "sha256:a5a7e0326566759f9a7bc44f4b9a179cc40a297e09e759b0bc7c848c06347527", size = 200667, upload-time = "2026-11-23T02:46:27.221Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/0d/07ab8eb9b7015274353eac2add4067bde1ab1b51912bbae505392905eedd/charset_normalizer-3.5.3-py3-none-any.whl", hash = "sha256:96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132", size = 68878, upload-time = "2026-11-23T02:46:50.665Z" },
 ]
 
 [[package]]
@@ -97,18 +108,74 @@ wheels = [
 ]
 
 [[package]]
+name = "cuda-bindings"
+version = "13.5.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cuda-pathfinder", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/84/66/e9c8ab43f7ebeeb0dadf575f76d3a277b7b52157c88c0e1e74a0d9a61611/cuda_bindings-13.5.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fb2dc7ec757658eaa49cabb6cc940fef6c52e896dfd1c26e13f34f389240e31b", size = 8371525, upload-time = "2026-12-08T01:03:28.746Z" },
+    { url = "https://files.pythonhosted.org/packages/72/1a/bf0f94cc32e3285d75a59365574e824a3d2b9460c6e705c6a7ef58e250b9/cuda_bindings-13.5.1-cp312-cp312-win_amd64.whl", hash = "sha256:48f07db5c8b6181bfb6c8af29fecea42d2d854e99db86db50670f5a0874a16cd", size = 8490455, upload-time = "2026-12-08T01:03:30.424Z" },
+]
+
+[[package]]
+name = "cuda-pathfinder"
+version = "1.10.2"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/57/a1/f429c98a636585afdbfdbcc54b60572b5f355326e2e4d4137640d4fa8bb3/cuda_pathfinder-1.10.2-py3-none-any.whl", hash = "sha256:8852df4715c81592b3eda8aa51dc5c1303116507eda5f4e0250305628ae8c8af", size = 65121, upload-time = "2026-12-22T20:24:08.011Z" },
+]
+
+[[package]]
+name = "cuda-toolkit"
+version = "13.2.2"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3d/62/854e4a141f5e87e5425513bad2a742a6260acfe06ef148001b5362148f31/cuda_toolkit-13.2.2-py2.py3-none-any.whl", hash = "sha256:d12edc1aad1356236a2ee10c0d794b1aff5d3e79bfeca54867c3bb8e5afd87b0", size = 2607, upload-time = "2026-07-16T10:13:01.07Z" },
+]
+
+[package.optional-dependencies]
+cudart = [
+    { name = "nvidia-cuda-runtime", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+cufft = [
+    { name = "nvidia-cufft", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+cufile = [
+    { name = "nvidia-cufile", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+cupti = [
+    { name = "nvidia-cuda-cupti", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+cusparse = [
+    { name = "nvidia-cusparse", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+nvjitlink = [
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+nvrtc = [
+    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+nvtx = [
+    { name = "nvidia-nvtx", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+
+[[package]]
 name = "diffusers"
 version = "0.43.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "filelock" },
-    { name = "huggingface-hub" },
-    { name = "importlib-metadata" },
-    { name = "numpy" },
-    { name = "pillow" },
-    { name = "regex" },
-    { name = "requests" },
-    { name = "safetensors" },
+    { name = "filelock", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "huggingface-hub", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "importlib-metadata", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pillow", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "regex", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "requests", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "safetensors", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/70/73/5c04831659fc448c7cba0cc12b99c1dfed69c3069f93159589c91cee6840/diffusers-0.43.0.tar.gz", hash = "sha256:09b997c0e3ec775caf0604313613f7b64513dae1d54a9a083a4f2112072e539c", size = 5389433, upload-time = "2026-11-12T05:18:33.725Z" }
 wheels = [
@@ -117,11 +184,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.6.1"
+version = "4.7.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/33/44/5d37914469482422d81588e1fa7b887f4ce7766bff6cae20fa3c954f306e/filelock-4.6.1.tar.gz", hash = "sha256:b72b07931ad7e6033dd8c056d539727a97ada691de0b78cdc4c6cdc917fcc5c0", size = 771746, upload-time = "2026-12-15T00:35:53.187Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fd/31/6a97257d2f6c287adae314ac5cdaf20fd89d700497daacbb16b9fa415b73/filelock-4.7.0.tar.gz", hash = "sha256:e8bd243a446fc6d5b72beaf66ea9c8fe861b9c9282cd22866c41e9899182c076", size = 776112, upload-time = "2026-12-18T23:46:05.467Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/27/2d/cbdad25dc8ade52160e1fae87031eec54e819efe1e8d2ea59e7c48428c22/filelock-4.6.1-py3-none-any.whl", hash = "sha256:0f1ee9110f1af1516e3261b747b6b0e37329f441130399837c305e1d1344a091", size = 250431, upload-time = "2026-12-15T00:35:51.727Z" },
+    { url = "https://files.pythonhosted.org/packages/98/67/9a25620cfe8714d1cbc824dfa137726f51c3f96907d03481d59dc4b9a826/filelock-4.7.0-py3-none-any.whl", hash = "sha256:4683ff145006a0a568ae9ebcacedab5b7c36974ff1852beb8d24eb543b68769b", size = 250968, upload-time = "2026-12-18T23:46:03.958Z" },
 ]
 
 [[package]]
@@ -138,7 +205,7 @@ name = "ftfy"
 version = "6.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "wcwidth" },
+    { name = "wcwidth", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a5/d3/8650919bc3c7c6e90ee3fa7fd618bf373cbbe55dff043bd67353dbb20cd8/ftfy-6.3.1.tar.gz", hash = "sha256:9b3c3d90f84fb267fe64d375a07b7f8912d817cf86009ae134aa03e1819506ec", size = 308927, upload-time = "2024-10-26T00:50:35.149Z" }
 wheels = [
@@ -167,30 +234,31 @@ wheels = [
 
 [[package]]
 name = "httpcore2"
-version = "2.3.0"
+version = "2.18.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "h11" },
-    { name = "truststore" },
+    { name = "h11", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "truststore", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e6/34/18f1c596e677962f040284246f393b10a1f8ce440b3a7e69c637d0f1c7ad/httpcore2-2.3.0.tar.gz", hash = "sha256:07327e251560960eea8e969d92d4c6a325feb13cca39e25340731336c3baf924", size = 64300, upload-time = "2026-06-01T13:15:02.998Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/7d/326e14a6cefea596280dabd176cdd5c3dc81eb26e5df68105b74c6015661/httpcore2-2.18.2.tar.gz", hash = "sha256:a794e9d7aecebfa87b67cb0d1b4db07eb307ffb7775c6c95c7f9de2e7b1c791d", size = 72949, upload-time = "2026-12-23T19:01:52.039Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/dd/3357218c69360d1cecc196c230c9a1d5c9afd5dba362056e23e60a5e64e5/httpcore2-2.3.0-py3-none-any.whl", hash = "sha256:477e9e334f74e5240dcac002e890580f36a57d40ff0fb14cc9655731d23b8415", size = 80024, upload-time = "2026-06-01T13:15:00.001Z" },
+    { url = "https://files.pythonhosted.org/packages/83/18/be7c49a7aa79290e42d8458b6d011d6f10f08f5d2f610fe9a35ed973cf60/httpcore2-2.18.2-py3-none-any.whl", hash = "sha256:cd1679a427a9ae15145b8c5489d38f1a2e3eaf800c6172ad5047c4eb0fececf9", size = 87423, upload-time = "2026-12-23T19:01:49.031Z" },
 ]
 
 [[package]]
 name = "httpx2"
-version = "2.3.0"
+version = "2.18.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio" },
-    { name = "httpcore2" },
-    { name = "idna" },
-    { name = "truststore" },
+    { name = "anyio", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "httpcore2", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "idna", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "truststore", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/9a/cca0b9145f13d8ae34b885ae28d403a1469a433abc78e0f94f4ce94e650b/httpx2-2.3.0.tar.gz", hash = "sha256:227e7c41d95a76d4077a52640564132777215fc3394e07b66a3116c33d668fa9", size = 81115, upload-time = "2026-06-01T13:15:04.324Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/14/df83a1a4c537d28c33ad5aaa023e3bfb8d30ba362b11786c13e3424dcf82/httpx2-2.18.2.tar.gz", hash = "sha256:2efbda213d2f2d3dc92516b7269b18f038fde2abdaaec9a57f14fa169fee22db", size = 107336, upload-time = "2026-12-23T19:01:53.317Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/87/ce/ae2911859847f9ba1d6b23027e53481cbeb50b93234f355a968d300ca2cb/httpx2-2.3.0-py3-none-any.whl", hash = "sha256:6f393663bdf6dbe7fe90118e3eb5b2bd024a675cae0390ac08cec9198812d8b7", size = 74538, upload-time = "2026-06-01T13:15:01.566Z" },
+    { url = "https://files.pythonhosted.org/packages/89/cf/47238c5b6763fb4467dd13e2b5a2c17b95bf96838280421a8f9818655c9b/httpx2-2.18.2-py3-none-any.whl", hash = "sha256:fd5a5442460e9ee9ca8c20cb8a804353a6405b53ede0deb63eecc530e357acc9", size = 100319, upload-time = "2026-12-23T19:01:50.627Z" },
 ]
 
 [[package]]
@@ -198,15 +266,15 @@ name = "huggingface-hub"
 version = "2.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "click" },
-    { name = "filelock" },
-    { name = "fsspec" },
-    { name = "hf-xet" },
-    { name = "httpx2" },
-    { name = "packaging" },
-    { name = "pyyaml" },
-    { name = "tqdm" },
-    { name = "typing-extensions" },
+    { name = "click", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "filelock", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "fsspec", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "hf-xet", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "httpx2", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "packaging", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyyaml", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "tqdm", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/6a/8f/690d128b12a6b6fca6d296e503808bbcf39112ca89f374d524dfa186992e/huggingface_hub-2.8.0.tar.gz", hash = "sha256:4c14389247457225fa4f2eddbf59d39ec7fa5dcaec3d5d3aa641df19f443fa3e", size = 1098670, upload-time = "2026-12-17T11:32:06.878Z" }
 wheels = [
@@ -215,11 +283,11 @@ wheels = [
 
 [[package]]
 name = "idna"
-version = "3.4"
+version = "3.22"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/8b/e1/43beb3d38dba6cb420cefa297822eac205a277ab43e5ba5d5c46faf96438/idna-3.4.tar.gz", hash = "sha256:814f528e8dead7d329833b91c5faa87d60bf71824cd12a7530b5526063d02cb4", size = 183077, upload-time = "2022-09-14T00:24:27.719Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f4/93/83426e4c44739bb1a111a50d9bbb4a6153da9626b0a662a5abf646d95a02/idna-3.22.tar.gz", hash = "sha256:136575f565152762663bf6bd8c7f11b78fc2e31c9b7bc2305c5a7bc61b7788ed", size = 227462, upload-time = "2026-12-10T23:00:32.737Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fc/34/3030de6f1370931b9dbb4dad48f6ab1015ab1d32447850b9fc94e60097be/idna-3.4-py3-none-any.whl", hash = "sha256:90b77e79eaa3eba6de819a0c442c0b4ceefc341a7a2ab77d7562bf49f425c5c2", size = 61538, upload-time = "2022-09-14T00:24:23.22Z" },
+    { url = "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl", hash = "sha256:31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4", size = 70668, upload-time = "2026-12-10T23:00:31.536Z" },
 ]
 
 [[package]]
@@ -227,9 +295,9 @@ name = "imageio"
 version = "2.39.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "pillow" },
+    { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "packaging", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pillow", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/4d/50/309b525c908083c02bf50108a6d50b67915b867acbb22d03f542ccd84a11/imageio-2.39.0.tar.gz", hash = "sha256:964de3ec7f562f43f5bce8f8240da1bfca0b0d20f37883f2fe0fe10317ccf8c1", size = 407202, upload-time = "2026-12-21T08:03:17.606Z" }
 wheels = [
@@ -248,14 +316,24 @@ wheels = [
 
 [[package]]
 name = "importlib-metadata"
-version = "7.1.0"
+version = "10.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "zipp" },
+    { name = "lazy-importer", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "zipp", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a0/fc/c4e6078d21fc4fa56300a241b87eae76766aa380a23fc450fc85bb7bf547/importlib_metadata-7.1.0.tar.gz", hash = "sha256:b78938b926ee8d5f020fc4772d487045805a55ddbad2ecf21c6d60938dc7fcd2", size = 52120, upload-time = "2024-03-20T19:51:32.429Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a6/91/0ef39e4ef4407de276289a3759977ac3a8cc546f59c55d725750eae3f41b/importlib_metadata-10.2.0.tar.gz", hash = "sha256:9413a2029fd9ca5669d27f1386071bbfe3c7ebca0545692ec975088241fe1d79", size = 72457, upload-time = "2026-11-09T19:09:10.915Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2d/0a/679461c511447ffaf176567d5c496d1de27cbe34a87df6677d7171b2fbd4/importlib_metadata-7.1.0-py3-none-any.whl", hash = "sha256:30962b96c0c223483ed6cc7280e7f0199feb01a0e40cfae4d4450fc6fab1f570", size = 24409, upload-time = "2024-03-20T19:51:30.241Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/61/0c0fae37eb561d8fddb788cbae0f227051628d70d67498a8a116c1f547d7/importlib_metadata-10.2.0-py3-none-any.whl", hash = "sha256:c7a4bf1c7479601f6b8e437cfc14f4f77028ba62a8f34ae95cd93d9774dfba51", size = 34109, upload-time = "2026-11-09T19:09:09.942Z" },
+]
+
+[[package]]
+name = "iniconfig"
+version = "2.3.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/e1/2069291243c926a2ff1cd706c7f3eeb9b62144bf60f77c9fb9ff2fb26bd3/iniconfig-2.3.1.tar.gz", hash = "sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960", size = 21209, upload-time = "2026-10-06T22:48:38.076Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
 ]
 
 [[package]]
@@ -263,7 +341,7 @@ name = "jinja2"
 version = "3.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "markupsafe" },
+    { name = "markupsafe", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/df/bf/f7da0350254c0ed7c72f3e33cef02e048281fec7ecec5f032d4aac52226b/jinja2-3.1.6.tar.gz", hash = "sha256:0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d", size = 245115, upload-time = "2025-03-05T20:05:02.478Z" }
 wheels = [
@@ -275,10 +353,10 @@ name = "kernels"
 version = "0.19.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "huggingface-hub" },
-    { name = "packaging" },
-    { name = "pyyaml" },
-    { name = "tomlkit" },
+    { name = "huggingface-hub", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "packaging", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyyaml", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "tomlkit", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/4c/c4/c9b67aa50f759ff892011f03b5fbf8f277b253fc206b79e212961783a57b/kernels-0.19.3.tar.gz", hash = "sha256:44afa1845a95e9ecd4d85dc755a8b22a5d50fe14f329467686e76d6f64a6c3b5", size = 469113, upload-time = "2026-12-16T09:28:42.672Z" }
 wheels = [
@@ -291,27 +369,49 @@ wheels = [
 ]
 
 [[package]]
+name = "lazy-importer"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/23/d2c8308466a6831043ac3518e480c2e1a06b21a13e0a8f6542ab29cf592a/lazy_importer-0.1.0.tar.gz", hash = "sha256:b2e296716ce015c0cd80e57b940e52727c5b934b34b8656d5ce06bdd0ee5fbdd", size = 84008, upload-time = "2026-10-20T00:36:58.369Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0a/28/7ded071d0975dcc6d5d106ffbf7b3ca420f7caa3b8a235fa604b6e37032a/lazy_importer-0.1.0-py3-none-any.whl", hash = "sha256:bd93fab7bef18e842eea02b839410954d37889140dc64ca4d9680aec6880c739", size = 12580, upload-time = "2026-10-20T00:36:57.176Z" },
+]
+
+[[package]]
 name = "magic-mirror"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "accelerate" },
-    { name = "diffusers" },
-    { name = "ftfy" },
-    { name = "huggingface-hub" },
-    { name = "imageio" },
-    { name = "imageio-ffmpeg" },
-    { name = "numpy" },
-    { name = "pillow" },
-    { name = "protobuf" },
-    { name = "pyside6" },
-    { name = "pytorch-triton-rocm", marker = "sys_platform != 'win32'" },
-    { name = "requests" },
-    { name = "safetensors" },
-    { name = "sentencepiece" },
-    { name = "torch", version = "2.9.1+rocm6.4", source = { registry = "https://download.pytorch.org/whl/rocm6.4" }, marker = "sys_platform != 'win32'" },
-    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },
-    { name = "transformers" },
+    { name = "accelerate", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "diffusers", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "ftfy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "huggingface-hub", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "imageio", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "imageio-ffmpeg", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pillow", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "protobuf", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyside6", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "requests", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "safetensors", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "sentencepiece", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "transformers", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+
+[package.optional-dependencies]
+cpu = [
+    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+]
+rocm = [
+    { name = "pytorch-triton-rocm", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "torch", version = "2.9.1+rocm6.4", source = { registry = "https://download.pytorch.org/whl/rocm6.4" }, marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'AMD64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "ruff", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 
 [package.metadata]
@@ -326,13 +426,21 @@ requires-dist = [
     { name = "pillow", specifier = ">=10.0.0,<14.0.0" },
     { name = "protobuf", specifier = ">=5.0.0,<8.0.0" },
     { name = "pyside6", specifier = ">=6.7.0,<7.0.0" },
-    { name = "pytorch-triton-rocm", marker = "sys_platform == 'linux'", specifier = ">=3.4.0,<4.0.0", index = "https://download.pytorch.org/whl/rocm6.4" },
+    { name = "pytorch-triton-rocm", marker = "sys_platform == 'linux' and extra == 'rocm'", specifier = ">=3.4.0,<4.0.0", index = "https://download.pytorch.org/whl/rocm6.4", conflict = { package = "magic-mirror", extra = "rocm" } },
     { name = "requests", specifier = ">=2.31.0,<3.0.0" },
     { name = "safetensors", specifier = ">=0.4.5,<1.0.0" },
     { name = "sentencepiece", specifier = ">=0.2.0,<1.0.0" },
-    { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.8.0,<3.0.0" },
-    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.8.0,<3.0.0", index = "https://download.pytorch.org/whl/rocm6.4" },
+    { name = "torch", marker = "sys_platform == 'linux' and extra == 'rocm'", specifier = ">=2.8.0,<3.0.0", index = "https://download.pytorch.org/whl/rocm6.4", conflict = { package = "magic-mirror", extra = "rocm" } },
+    { name = "torch", marker = "sys_platform != 'linux' and extra == 'rocm'", specifier = ">=2.8.0,<3.0.0" },
+    { name = "torch", marker = "extra == 'cpu'", specifier = ">=2.8.0,<3.0.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "magic-mirror", extra = "cpu" } },
     { name = "transformers", specifier = ">=4.46.0,<6.0.0" },
+]
+provides-extras = ["rocm", "cpu"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.0.0" },
+    { name = "ruff", specifier = ">=0.8.0" },
 ]
 
 [[package]]
@@ -340,7 +448,7 @@ name = "markdown-it-py"
 version = "4.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "mdurl" },
+    { name = "mdurl", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d6/42/7307c420a8571c10f5a10ecc9f5cccbb433093f4ba69e03f32efb09e05e6/markdown_it_py-4.4.0.tar.gz", hash = "sha256:fd3818d620986c906b06e15cd8d2013a55fe58c948ce1fe6f2ebf926145a0503", size = 266697, upload-time = "2026-12-16T14:30:19.294Z" }
 wheels = [
@@ -349,13 +457,13 @@ wheels = [
 
 [[package]]
 name = "markupsafe"
-version = "3.0.3"
+version = "3.0.4"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7e/99/7690b6d4034fffd95959cbe0c02de8deb3098cc577c67bb6a24fe5d7caa7/markupsafe-3.0.3.tar.gz", hash = "sha256:722695808f4b6457b320fdc131280796bdceb04ab50fe1795cd540799ebe1698", size = 80313, upload-time = "2025-09-27T18:37:40.426Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/9b/e422a865e1d5d57d0e509b4e0bf1c1a70a7f6382c29a5aa428df994c8bc8/markupsafe-3.0.4.tar.gz", hash = "sha256:2e9ad7dd851bf45fab9f75cbff4cb493fee9979e8d8c7c9c3ee119022518edd6", size = 153777, upload-time = "2026-10-02T23:07:22.29Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3c/2e/8d0c2ab90a8c1d9a24f0399058ab8519a3279d1bd4289511d74e909f060e/markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d", size = 22947, upload-time = "2025-09-27T18:36:33.86Z" },
-    { url = "https://files.pythonhosted.org/packages/89/e0/4486f11e51bbba8b0c041098859e869e304d1c261e59244baa3d295d47b7/markupsafe-3.0.3-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:77f0643abe7495da77fb436f50f8dab76dbc6e5fd25d39589a0f1fe6548bfa2b", size = 23015, upload-time = "2025-09-27T18:36:37.868Z" },
-    { url = "https://files.pythonhosted.org/packages/aa/5b/bec5aa9bbbb2c946ca2733ef9c4ca91c91b6a24580193e891b5f7dbe8e1e/markupsafe-3.0.3-cp312-cp312-win_amd64.whl", hash = "sha256:26a5784ded40c9e318cfc2bdb30fe164bdb8665ded9cd64d500a34fb42067b1c", size = 15105, upload-time = "2025-09-27T18:36:39.701Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/a7/aeedb5140afa41fc74c225e9184ab96723a6e873b6ee1c9fede7283456d8/markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581", size = 22985, upload-time = "2026-10-02T23:04:57.521Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/fe/fb1e79be0fea60aa32602ebefc9c35a82bb42b4df157285ab7dfec12341a/markupsafe-3.0.4-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:c9a7f43c0b202b334cc9184af09bb8f21d3a209e038efaf106936fb69e6b026e", size = 23048, upload-time = "2026-10-02T23:05:04.479Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/bf/62495e180b7000aaf30000fff849e933f74264638057176cf46852500adc/markupsafe-3.0.4-cp312-cp312-win_amd64.whl", hash = "sha256:11935df9bf455ed0c04eb87bcd720f02b1fe5e02128a9430f23aed6f93336fc7", size = 14303, upload-time = "2026-10-02T23:05:06.538Z" },
 ]
 
 [[package]]
@@ -397,12 +505,163 @@ wheels = [
 ]
 
 [[package]]
-name = "packaging"
-version = "24.1"
+name = "nvidia-cublas"
+version = "13.4.3.11"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/51/65/50db4dda066951078f0a96cf12f4b9ada6e4b811516bf0262c0f4f7064d4/packaging-24.1.tar.gz", hash = "sha256:026ed72c8ed3fcce5bf8950572258698927fd1dbda10a5e981cdf0ac37f4f002", size = 148788, upload-time = "2024-06-09T23:19:24.956Z" }
+dependencies = [
+    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/aa/cc0199a5f0ad350994d660967a8efb233fe0416e4639146c089643407ce6/packaging-24.1-py3-none-any.whl", hash = "sha256:5b8f2217dbdbd2f7f384c41c628544e6d52f2d0f53c6d0c3ea61aa5d1d7ff124", size = 53985, upload-time = "2024-06-09T23:19:21.909Z" },
+    { url = "https://files.pythonhosted.org/packages/42/4c/88be5ab23a60197dce6c4af7098be80fde0bbd146186d4908e50cc5823ab/nvidia_cublas-13.4.3.11-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:56682374ec2a1c386b20308a834ebb346c438db29db143e6e75b70b1b0009eea", size = 404880902, upload-time = "2026-10-28T16:05:56.301Z" },
+]
+
+[[package]]
+name = "nvidia-cuda-cccl"
+version = "13.3.5.0.6"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a7/7e/4aa67cca14e0558b5a151a692f5ffe609930cdfc20d16c7a584de68424d4/nvidia_cuda_cccl-13.3.5.0.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d5230098fa2df5021e1a00c0c4eee41797671a91119d31e892463e5ccf3ee326", size = 4113651, upload-time = "2026-11-04T23:21:54.262Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/36/cda28cc973cc31c710d83256cc5b225922a04e3a361fa1a19c166206f805/nvidia_cuda_cccl-13.3.5.0.6-py3-none-win_amd64.whl", hash = "sha256:6e1f96b71d582171cebd9ae1d7ffbfc726e112a0a41aef77b9ead500aad7e0a2", size = 4113630, upload-time = "2026-11-04T23:34:33.947Z" },
+]
+
+[[package]]
+name = "nvidia-cuda-cupti"
+version = "13.2.86"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/76/a10d9fb5d9a0e46d5f95e5520bd1b2d8ad22a9c0a09d2f8c20c5ee842a96/nvidia_cuda_cupti-13.2.86-py3-none-manylinux_2_25_x86_64.whl", hash = "sha256:8fa29f15dd8336181f961764d9d95236fc6b931dd0c8fcf8cd70aab0c310b586", size = 11988600, upload-time = "2026-07-16T09:36:06.061Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/7a/7dadeb6faa141c07e608d9ed1dcb355c97b11b42f61106e41937e10da643/nvidia_cuda_cupti-13.2.86-py3-none-win_amd64.whl", hash = "sha256:10837e2910753a7726c0243aa113e2bd65c0edee6f6f3e097db1757a8eac2c9e", size = 8175943, upload-time = "2026-07-16T10:00:42.314Z" },
+]
+
+[[package]]
+name = "nvidia-cuda-nvrtc"
+version = "13.2.86"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1e/39/c58835ec8392a91b8d7bad83760eafc3085f64788b722ec2b44a27b3ca3e/nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:8111c5130e967b78222ea2124145f8efe9ce201b752b2579a2513100a53be1c5", size = 47018468, upload-time = "2026-07-16T09:40:35.085Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/4e/2a19f2aa79ffc822c0d2be7c161fcac5a8b43aebd554c79ff982bb44071e/nvidia_cuda_nvrtc-13.2.86-py3-none-win_amd64.whl", hash = "sha256:bf070582c2d8b03f681cea8d34a9de900d808607deb813a826ecb3a585606f9a", size = 40818138, upload-time = "2026-07-16T10:02:27.876Z" },
+]
+
+[[package]]
+name = "nvidia-cuda-runtime"
+version = "13.2.86"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/70/c6/8f8c5e893d183082ea78f973aebc7ebc845ee219d68bddac73b0f62490fe/nvidia_cuda_runtime-13.2.86-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:3498247680dfddce31bad102af7e3e26fc795342a3cac64722bb0fa95e7f60f0", size = 2323576, upload-time = "2026-07-16T09:33:28.652Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/7f/0849696e8ea074fd6c30864a235ab232683c71cb8e6a88186d48fc62120f/nvidia_cuda_runtime-13.2.86-py3-none-win_amd64.whl", hash = "sha256:b26f5dd86e67f0eb404ae679185e1c49fe546fa9a47b32dee31312f65ccfe764", size = 3154679, upload-time = "2026-07-16T10:00:09.778Z" },
+]
+
+[[package]]
+name = "nvidia-cudnn-cu13"
+version = "9.28.1.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-cublas", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ef/6f/94535c450d44a68ef0b43d7a5e54c0e5ecda2ca3db7daec5d54c8d94e0d8/nvidia_cudnn_cu13-9.28.1.4-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:a54f205b1db1f2895d99f398754db1369816f0569dd459731f925635cf7b65ec", size = 516817937, upload-time = "2026-11-06T21:52:16.695Z" },
+    { url = "https://files.pythonhosted.org/packages/48/9c/26e6bdd31c97c389aa565b49c916be0dec17dd61dad6cd33fee286d1b946/nvidia_cudnn_cu13-9.28.1.4-py3-none-win_amd64.whl", hash = "sha256:73d874c6bd8a1c75ca040228f77c4e163efe9bab3b65bd85914e2b7334ac68ee", size = 407065099, upload-time = "2026-11-06T21:55:30.291Z" },
+]
+
+[[package]]
+name = "nvidia-cufft"
+version = "12.2.0.57"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/41/28/868ed0c6ade5e6a75b25166b3cf191f4a2ff58ad618c1e40befb776c97c5/nvidia_cufft-12.2.0.57-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:34da27fadf3979b0b042c43823f0530be8408b86df31ee0108e1ca0b621d4ef6", size = 218258101, upload-time = "2026-07-16T09:47:50.978Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/48/4a943a66093ec0e9e077bf584462d35d9feed297a76078a78582841985f2/nvidia_cufft-12.2.0.57-py3-none-win_amd64.whl", hash = "sha256:89b78b2b60d6ca1fb7dab7d1a4af135d69d586d18a216ca84e51db5901cd41d0", size = 217463602, upload-time = "2026-07-16T10:06:13.575Z" },
+]
+
+[[package]]
+name = "nvidia-cufile"
+version = "1.17.1.22"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/23/c5/661a73a9042fc5f81cdd5fe6e89f4170b3b33f7962e709987e2b5e5f1381/nvidia_cufile-1.17.1.22-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:87feaf8c3ad20d3d03a01933181801ff6892bace5c8f0b1e4b48f319d3e62d36", size = 1387670, upload-time = "2026-04-13T09:52:57.783Z" },
+]
+
+[[package]]
+name = "nvidia-cusolver"
+version = "12.2.0.11"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-cublas", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-cusparse", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e4/a4/90f7ade9992190788658c3c285f196fdb9bcc3a5bb93a325c245121d22fd/nvidia_cusolver-12.2.0.11-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:fab5778f6769947389a1a6abc07e635576825a08c0ffc68c3ae7f1392c794b42", size = 227913465, upload-time = "2026-07-16T09:50:56.976Z" },
+    { url = "https://files.pythonhosted.org/packages/02/12/c5c52523ec7970b193837b79f4b892122c24dc5ee5a6b1fae26dae1a31ca/nvidia_cusolver-12.2.0.11-py3-none-win_amd64.whl", hash = "sha256:364511c9974ef1fcde2ca197caebfe0994ece2cb33bc27117eeb88b8cee5c46d", size = 217690140, upload-time = "2026-07-16T10:07:33.457Z" },
+]
+
+[[package]]
+name = "nvidia-cusparse"
+version = "12.7.10.12"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bc/46/3a9700cc13f30c9279af9a862363535c814fa27597199b21fd93cad66237/nvidia_cusparse-12.7.10.12-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:25907c75e4db1581685f06f61cc6cdecc04611765516a52373e0a18ebd69fa00", size = 150999307, upload-time = "2026-07-16T09:52:17.727Z" },
+    { url = "https://files.pythonhosted.org/packages/2c/28/355676e73dd07d1a41cc33904a8b4fbb22b6fe97662e5ec47c535fe7e9e3/nvidia_cusparse-12.7.10.12-py3-none-win_amd64.whl", hash = "sha256:6b1e82056a0865c5b4f5da6adbebb15244e9a2b8aeea0838a9cf725e16523c53", size = 149276551, upload-time = "2026-07-16T10:08:16.871Z" },
+]
+
+[[package]]
+name = "nvidia-cusparselt-cu13"
+version = "0.8.1.post1"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/eb/4d/84149aecfc0cc3c448e09494ba1a71b1667f3dc4179c79834a3c708046aa/nvidia_cusparselt_cu13-0.8.1.post1-py3-none-manylinux2014_x86_64.whl", hash = "sha256:0dd8522d704f8181f5fa60b14e350495096bc53990749b7685e82262ac53b48c", size = 170148641, upload-time = "2026-10-21T18:26:41.087Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/bd/c0841080fff5a356a16b553c3c2db2db50e69573add84ddf2f6bfccc1536/nvidia_cusparselt_cu13-0.8.1.post1-py3-none-win_amd64.whl", hash = "sha256:5b226f9048b1c3c0c91f11fb7733721b611ff5c4d77b7ee6c578ec12a238cfd9", size = 156885164, upload-time = "2026-10-21T18:27:12.665Z" },
+]
+
+[[package]]
+name = "nvidia-nccl-cu13"
+version = "2.32.3"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5b/29/6b277e63c92d91f9cb4d1a3a554e148983de39d54baa652bb52c798af78e/nvidia_nccl_cu13-2.32.3-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:1459723080ac889d73a26edfa3e04383a7928ab31ac8f0ec43b3ea9548b04ff3", size = 305100071, upload-time = "2026-09-22T08:30:53.705Z" },
+]
+
+[[package]]
+name = "nvidia-nvjitlink"
+version = "13.5.79"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/09/fe593f429d7ebd80c48f62c2f15b8d73020dff8323e7894aa6daec09653a/nvidia_nvjitlink-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:a5921ccc7a3b110952e60bfac6b4886d296f526d51c07beeef7e51113651dcf0", size = 47296552, upload-time = "2026-12-07T17:12:23.274Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/e0/386cbba6ed9cf24475c44c4e85275c5e3c07fdc7a398c5dc6468cacadb39/nvidia_nvjitlink-13.5.79-py3-none-win_amd64.whl", hash = "sha256:999db16f69b485ca0ce1c81fbdd28a308137662d8f6585790ab75b49510c83b8", size = 42267627, upload-time = "2026-12-07T17:17:07.146Z" },
+]
+
+[[package]]
+name = "nvidia-nvshmem-cu13"
+version = "3.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-cuda-cccl", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/74/5d/674525ba89232e9f7ae71f393ee97a7855e82728099ebda4c377901300e2/nvidia_nvshmem_cu13-3.8.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:81a4d1f666543e6d34df6d2ff940c7da1435e34e186aab6f3c2b48861b64ef38", size = 182092449, upload-time = "2026-09-22T19:29:13.847Z" },
+]
+
+[[package]]
+name = "nvidia-nvtx"
+version = "13.2.86"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/49/ee/16bde09927e7ffacd50b117cd7d1dc764d145f03249fc41fdf6dfba3301f/nvidia_nvtx-13.2.86-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:968ce72baee2a01791c7d3254000eac81f24677b0b91c62d21b449a1f309c245", size = 153463, upload-time = "2026-07-16T09:41:23.242Z" },
+    { url = "https://files.pythonhosted.org/packages/df/b3/00239b7a93d2f44dabce1c2b5579d275e83678d6699727ec43de427523ac/nvidia_nvtx-13.2.86-py3-none-win_amd64.whl", hash = "sha256:7f3f430a87bb1e2db3371832d21a5c1efcf77bef7cacfd772fd71649e121cd58", size = 142533, upload-time = "2026-07-16T10:03:02.777Z" },
+]
+
+[[package]]
+name = "packaging"
+version = "26.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/75/ffb1dc0ed12352139fb4ca0e3fde4325a23e3d0f3f40efe89717bc4f557b/packaging-26.4.tar.gz", hash = "sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a", size = 355877, upload-time = "2026-11-23T21:44:11.152Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl", hash = "sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2", size = 140049, upload-time = "2026-11-23T21:44:09.531Z" },
 ]
 
 [[package]]
@@ -416,6 +675,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ff/cd/73a79ecdc822076002eb24b5e1e4a530b0bb5310fcb6d239abbec877110b/pillow-13.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b", size = 7272166, upload-time = "2026-10-16T22:15:58.597Z" },
     { url = "https://files.pythonhosted.org/packages/7b/fe/a10aba5503ca13e9e009b8bd0a1a4ce5584bdce246245fd6f3a83701369c/pillow-13.0.0-pp312-pypy312_pp80-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e65dd6e75de67b2362a4fa3e16aa627595f65054dc4ec73d64680c84d592fa61", size = 6043514, upload-time = "2026-10-16T22:18:04.538Z" },
     { url = "https://files.pythonhosted.org/packages/c0/37/66b12dc476041fe523bca29c9d58fbf1ea92a4eaf73acfb9e993948f1191/pillow-13.0.0-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:567f20f1c75897d7663830da6ea8af719e03d712b1d9ee7f813319f9ece42e5a", size = 7366030, upload-time = "2026-10-16T22:18:06.638Z" },
+]
+
+[[package]]
+name = "pluggy"
+version = "1.7.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/bf/db/7fc19e6f2dc92a966727031389fc2e08b558f0f25eb7403c1119ad4713cd/pluggy-1.7.0.tar.gz", hash = "sha256:d1eaa46ebb595891b860ab086b4d09c8588af65ebd4361b8e8f4bb8920b90ba8", size = 123304, upload-time = "2026-10-15T09:50:58.343Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl", hash = "sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec", size = 27082, upload-time = "2026-10-15T09:50:56.808Z" },
 ]
 
 [[package]]
@@ -445,10 +713,10 @@ name = "pydantic"
 version = "2.14.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "annotated-types" },
-    { name = "pydantic-core" },
-    { name = "typing-extensions" },
-    { name = "typing-inspection" },
+    { name = "annotated-types", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pydantic-core", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-inspection", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/8e/25/3ec212432a6031b65f043eaca9c820ddf87c0d0aa330023e64f79fcb5db6/pydantic-2.14.4.tar.gz", hash = "sha256:7c19f1d46f8accf55a4617a6116e1ade64840870f397b846a2c53fb9019414ba", size = 927354, upload-time = "2026-11-19T12:57:39.767Z" }
 wheels = [
@@ -460,7 +728,7 @@ name = "pydantic-core"
 version = "2.50.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/fb/63/0ceb815a7762576027ce388544c573d440574f95afb1302a2496b96db548/pydantic_core-2.50.5.tar.gz", hash = "sha256:1e740886083ff95530d694e6a3f09ed914bcf92a496d16acd307c6c3484fc36d", size = 523285, upload-time = "2026-11-19T12:56:38.067Z" }
 wheels = [
@@ -484,10 +752,10 @@ name = "pyside6"
 version = "6.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pyside6-addons" },
-    { name = "pyside6-essentials" },
-    { name = "pyside6-pdf" },
-    { name = "pyside6-webengine" },
+    { name = "pyside6-addons", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyside6-essentials", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyside6-pdf", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyside6-webengine", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e8/1e/a4b27457219f540bf251de2ff51d5e13b613d0a66b278172700f60045101/pyside6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:f118b4e8867da9213c8a802e32db86ffd4a282059d853f04729c43c78620add9", size = 3066, upload-time = "2026-12-01T07:47:28.736Z" },
@@ -499,7 +767,7 @@ name = "pyside6-addons"
 version = "6.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pyside6-essentials" },
+    { name = "pyside6-essentials", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/dc/de/e479c2f6debdb365029c5e7270636732900d12fcecbe0d6ffb9b1cb0e511/pyside6_addons-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:c6a0f5f9a0b20ee3e90f0213ad91502d42d7537e462aa4f60b5ea4cd0c71acd3", size = 59355089, upload-time = "2026-12-01T07:43:29.748Z" },
@@ -511,7 +779,7 @@ name = "pyside6-essentials"
 version = "6.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "shiboken6" },
+    { name = "shiboken6", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/84/58/7ecca315073e1ef37bacc1d5afcf005cb91a9ca1c98224d17cfd7bb252f4/pyside6_essentials-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:a00502f8690532b30eb5a40fc2b9268cb43448c668030812f29b542c09f5cec2", size = 84588205, upload-time = "2026-12-01T07:44:21.52Z" },
@@ -523,7 +791,7 @@ name = "pyside6-pdf"
 version = "6.12.1.140"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pyside6-essentials" },
+    { name = "pyside6-essentials", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/89/a7/2336ce055db186452223548fbaa9a4f753bef36fb65fba8abbe102775f80/pyside6_pdf-6.12.1.140-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:e20fb5f050e7e9d18cbbf5bbd067d18d161085f84866d9103b911e08ca45296d", size = 2852138, upload-time = "2026-12-01T07:41:49.781Z" },
@@ -535,11 +803,27 @@ name = "pyside6-webengine"
 version = "6.12.1.140"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pyside6-addons" },
+    { name = "pyside6-addons", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e0/7b/73f8ff53d41a89348ab63a83699662bda365810c3fe975f8169e4a255cfb/pyside6_webengine-6.12.1.140-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:f45705ea632c2d54fab512cb158b98e33a6fa7c682c31b5680191c3d67507572", size = 117038031, upload-time = "2026-12-01T07:39:53.951Z" },
     { url = "https://files.pythonhosted.org/packages/ee/09/342258fc4f1aa13ac3e7052a83d5ad92fdc2bbbceca6a7f47963efee08f8/pyside6_webengine-6.12.1.140-cp310-abi3-win_amd64.whl", hash = "sha256:53e48784eb270d75e2f6551bcb7285a9774f2a645c75d9be1f001d45caea65b6", size = 131976157, upload-time = "2026-12-01T07:41:24.912Z" },
+]
+
+[[package]]
+name = "pytest"
+version = "9.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "colorama", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine != 'AMD64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "iniconfig", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "packaging", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pluggy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pygments", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/79/42/bb4641652e58dedeac2ec51abc1f8cae4fee4ec63899a0999016229a0f2a/pytest-9.2.0.tar.gz", hash = "sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b", size = 1797555, upload-time = "2026-10-27T21:30:20.728Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl", hash = "sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588", size = 411776, upload-time = "2026-10-27T21:30:19.131Z" },
 ]
 
 [[package]]
@@ -563,13 +847,13 @@ wheels = [
 
 [[package]]
 name = "regex"
-version = "2026.12.23"
+version = "2026.12.25"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/07/c4/4f9c38260e34c1c27d95a58e3a9df2e8a5718aa97a9d909e9bedcb134219/regex-2026.12.23.tar.gz", hash = "sha256:eb23d2a9bb8380da2fd1020325c225f4d1131e748e965fce793b84b6b002fbbd", size = 430387, upload-time = "2026-12-23T18:37:37.871Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/c3/93184f4accc22cb9d081fc298483da4d2d8be22c546933b423d806fef0e5/regex-2026.12.25.tar.gz", hash = "sha256:2a8f5a70259819ff8c10f2065eb28219e9ae30b2faffd85282203d331636bc4f", size = 430686, upload-time = "2026-12-25T23:22:35.567Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/73/f5/6e50e2f240833d35ddcbfec7eb226fb19fcd61f9221b26e24a688907276b/regex-2026.12.23-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9d93b0d92db32b85b124d2c00d48744485b9b82038fa7817722b647819424eab", size = 835278, upload-time = "2026-12-23T18:36:02.648Z" },
-    { url = "https://files.pythonhosted.org/packages/b2/d4/9eb1ece54594e597a2e6f9d6626326af2f80fd17d4c862449eb2fb4a3147/regex-2026.12.23-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:457e6c8eef99dcaceec24638e32820338ac5e72d8ebd43e6c5de3210385e6aa3", size = 823769, upload-time = "2026-12-23T18:36:09.488Z" },
-    { url = "https://files.pythonhosted.org/packages/15/ee/4efa8264ef25ce7d51d31ec8c5f116b7851ccc111d2d80ec7323a88072f8/regex-2026.12.23-cp312-cp312-win_amd64.whl", hash = "sha256:e9ec1bc6e7321f303a6230d53cf82cc384addd89f23ddcba55833a58c52dadc6", size = 286207, upload-time = "2026-12-23T18:36:12.084Z" },
+    { url = "https://files.pythonhosted.org/packages/29/4a/d6100e77af368de86058c65724cebcf4e9d2cc72461a496d3c999cac37b7/regex-2026.12.25-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:caf8167b290f5e0c6f23739a119ca06a3044874d15fd663212574f996f7db0c7", size = 837413, upload-time = "2026-12-25T23:21:00.603Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/bd/d9b5bb058a2a3ecf649ada25610843e01a409a88dcc4fc17f862ba90509c/regex-2026.12.25-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:c63588fe0c69ccef96c3391b574c7c98fefd032e40c8eff36585932e0f03e19b", size = 824167, upload-time = "2026-12-25T23:21:07.546Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/da/7bf8ae6cd913f64d60b9fbf0d14d4cf5308256896e8b8ae648b18ab68b3b/regex-2026.12.25-cp312-cp312-win_amd64.whl", hash = "sha256:e1514e93b742c76f0e124f23e8f15d6711dd0c923bd4237b2584c155f9ddc29b", size = 286591, upload-time = "2026-12-25T23:21:09.476Z" },
 ]
 
 [[package]]
@@ -577,10 +861,10 @@ name = "requests"
 version = "2.34.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "certifi" },
-    { name = "charset-normalizer" },
-    { name = "idna" },
-    { name = "urllib3" },
+    { name = "certifi", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "charset-normalizer", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "idna", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "urllib3", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ac/c3/e2a2b89f2d3e2179abd6d00ebd70bff6273f37fb3e0cc209f48b39d00cbf/requests-2.34.2.tar.gz", hash = "sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed", size = 142856, upload-time = "2026-05-14T19:25:27.735Z" }
 wheels = [
@@ -592,12 +876,23 @@ name = "rich"
 version = "15.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "markdown-it-py" },
-    { name = "pygments" },
+    { name = "markdown-it-py", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pygments", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/c0/8f/0722ca900cc807c13a6a0c696dacf35430f72e0ec571c4275d2371fca3e9/rich-15.0.0.tar.gz", hash = "sha256:edd07a4824c6b40189fb7ac9bc4c52536e9780fbbfbddf6f1e2502c31b068c36", size = 230680, upload-time = "2026-04-12T08:24:00.75Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl", hash = "sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb", size = 310654, upload-time = "2026-04-12T08:24:02.83Z" },
+]
+
+[[package]]
+name = "ruff"
+version = "0.17.8"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b5/fc/9faf7712666969381e815e9925bd8dccb8b21e81c1f8281de3c3ac0ad1dd/ruff-0.17.8.tar.gz", hash = "sha256:8e95a0096bebf3ac5d6eb70e10ec8c72be80d33591d6edd1c5c6bc999650f248", size = 6151529, upload-time = "2026-12-17T17:07:24.408Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7e/b2/8c90754ea9ee2adb2b91b2fcf9f38f5e2ca85b8f71c9dbc41f0c01c2fccb/ruff-0.17.8-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:c7bd5ecaa7d7546b337e0219be60a935b1bb9ef390fa337c7879b691bc022824", size = 10681754, upload-time = "2026-12-17T17:07:01.744Z" },
+    { url = "https://files.pythonhosted.org/packages/20/d7/a88b7bcc8c0c7420f5c024711ecab5069c48dedecb0c285da002afed4f3e/ruff-0.17.8-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:7e7c2dfccb55165da4030be2bef959aaf5e5d80aa8b4e47c6d37089ef3fcf909", size = 10852978, upload-time = "2026-12-17T17:07:14.307Z" },
+    { url = "https://files.pythonhosted.org/packages/78/5d/dea1523ad4c93242561f12253f1abf8007da8f065670190e1262fc6144a5/ruff-0.17.8-py3-none-win_amd64.whl", hash = "sha256:8113402adfdac5d658656755bc8c56f457d28a9396aa6668c97d14df7f6a46d2", size = 10492674, upload-time = "2026-12-17T17:07:19.532Z" },
 ]
 
 [[package]]
@@ -623,11 +918,11 @@ wheels = [
 
 [[package]]
 name = "setuptools"
-version = "78.1.0"
+version = "84.2.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a9/5a/0db4da3bc908df06e5efae42b44e75c81dd52716e10192ff36d0c1c8e379/setuptools-78.1.0.tar.gz", hash = "sha256:18fd474d4a82a5f83dac888df697af65afa82dec7323d09c3e37d1f14288da54", size = 1367827, upload-time = "2025-03-25T22:49:35.332Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/70/b3/c19426f783614d625699a4b247faf628ea9ab1db228674491767b417f9e1/setuptools-84.2.1.tar.gz", hash = "sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc", size = 1230289, upload-time = "2026-10-20T19:01:37.742Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/54/21/f43f0a1fa8b06b32812e0975981f4677d28e0f3271601dc88ac5a5b83220/setuptools-78.1.0-py3-none-any.whl", hash = "sha256:3e386e96793c8702ae83d17b853fb93d3e09ef82ec62722e61da5cd22376dcd8", size = 1256108, upload-time = "2025-03-25T22:49:33.13Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl", hash = "sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", size = 876263, upload-time = "2026-10-20T19:01:35.678Z" },
 ]
 
 [[package]]
@@ -653,7 +948,7 @@ name = "sympy"
 version = "1.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "mpmath" },
+    { name = "mpmath", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/83/d3/803453b36afefb7c2bb238361cd4ae6125a569b4db67cd9e79846ba2d68c/sympy-1.14.0.tar.gz", hash = "sha256:d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517", size = 7793921, upload-time = "2025-04-27T18:05:01.611Z" }
 wheels = [
@@ -665,7 +960,7 @@ name = "tokenizers"
 version = "0.23.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "huggingface-hub" },
+    { name = "huggingface-hub", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/e0/7c/2cabb2174e772636683008f2c5621949b645da7d303c596589e84516a184/tokenizers-0.23.3.tar.gz", hash = "sha256:cded33237c77caeef62944d32aa9a7ef42bdce2b3497e18d137e072a8c4be438", size = 385286, upload-time = "2026-10-09T10:16:55.759Z" }
 wheels = [
@@ -691,14 +986,14 @@ resolution-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 dependencies = [
-    { name = "filelock" },
-    { name = "fsspec" },
-    { name = "jinja2" },
-    { name = "networkx" },
-    { name = "pytorch-triton-rocm" },
-    { name = "setuptools" },
-    { name = "sympy" },
-    { name = "typing-extensions" },
+    { name = "filelock", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "fsspec", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "jinja2", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "networkx", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pytorch-triton-rocm", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "setuptools", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "sympy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-rocm') or (platform_machine != 'x86_64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 wheels = [
     { url = "https://download-r2.pytorch.org/whl/rocm6.4/torch-2.9.1%2Brocm6.4-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:43471c9e4520402b5feeebd6c6d180e8bf2314402925798fe219c32fecd1ef95", upload-time = "2026-01-26T16:08:29Z" },
@@ -709,31 +1004,64 @@ name = "torch"
 version = "2.16.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "platform_machine == 'AMD64' and sys_platform == 'win32'",
 ]
 dependencies = [
-    { name = "filelock" },
-    { name = "fsspec" },
-    { name = "jinja2" },
-    { name = "networkx" },
-    { name = "setuptools" },
-    { name = "sympy" },
-    { name = "typing-extensions" },
+    { name = "cuda-bindings", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "cuda-toolkit", extra = ["cudart", "cufft", "cufile", "cupti", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "filelock", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "fsspec", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "jinja2", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "networkx", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-cublas", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-cusolver", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-cusparselt-cu13", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-nccl-cu13", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "nvidia-nvshmem-cu13", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "setuptools", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "sympy", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "triton", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-extensions", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-12-magic-mirror-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-12-magic-mirror-cpu' and extra != 'extra-12-magic-mirror-rocm') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 wheels = [
+    { url = "https://files.pythonhosted.org/packages/9f/1a/932e9bdc4189c0546dd320f43c389e302da61e1432f63e138e03993397a9/torch-2.16.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:a65d916fa7979bbd29200201754b53eeda68d6028b3ba93cff1efb6aea5ac56d", size = 547194962, upload-time = "2026-12-17T15:30:30.79Z" },
     { url = "https://files.pythonhosted.org/packages/42/8d/a341a018b7f9d8ec5b67ae629936ace318968cd58b7cd0687388ca8adec0/torch-2.16.0-cp312-cp312-win_amd64.whl", hash = "sha256:72066914976cd55cb3a56e4f82674f01683fcfb1e53d3403565ee5720b93d893", size = 132153894, upload-time = "2026-12-17T15:30:42.172Z" },
 ]
 
 [[package]]
+name = "torch"
+version = "2.16.0+cpu"
+source = { registry = "https://download.pytorch.org/whl/cpu" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine == 'AMD64' and sys_platform == 'win32'",
+]
+dependencies = [
+    { name = "filelock", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "fsspec", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "jinja2", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "networkx", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "setuptools", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "sympy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+]
+wheels = [
+    { url = "https://download-r2.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:3fbb45061f100b1ecc181ae0f4cae84f485569b51b59d069dff1127e2afb199e", upload-time = "2026-12-16T14:42:17Z" },
+    { url = "https://download-r2.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp312-cp312-win_amd64.whl", hash = "sha256:3ad05a0f6755d26f741ef6433f69e3ce22a7ccb8e2a8a9ec96d1900fa0c49be8", upload-time = "2026-12-16T14:42:30Z" },
+]
+
+[[package]]
 name = "tqdm"
-version = "4.66.5"
+version = "4.70.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "colorama", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine != 'AMD64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/58/83/6ba9844a41128c62e810fddddd72473201f3eacde02046066142a2d96cc5/tqdm-4.66.5.tar.gz", hash = "sha256:e1020aef2e5096702d8a025ac7d16b1577279c9d63f8375b63083e9a5f0fcbad", size = 169504, upload-time = "2024-08-03T22:35:40.339Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/68/5d/76f17d96e65e5f163a14e16be5e52e6b86aab549c9fd36a016e731256081/tqdm-4.70.2.tar.gz", hash = "sha256:ade66c02b42aad5b97ae4ac56d6a3811e1bba404be081ae325e95d510f39079c", size = 167685, upload-time = "2026-12-15T20:49:40.688Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/48/5d/acf5905c36149bbaec41ccf7f2b68814647347b72075ac0b1fe3022fdc73/tqdm-4.66.5-py3-none-any.whl", hash = "sha256:90279a3770753eafc9194a0364852159802111925aa30eb3f9d85b0e805ac7cd", size = 78351, upload-time = "2024-08-03T22:35:36.644Z" },
+    { url = "https://files.pythonhosted.org/packages/62/3b/1be88874b4a3ba59026e1eb28bf3a1e9b56641162e86cbfd38baeb3282d9/tqdm-4.70.2-py3-none-any.whl", hash = "sha256:5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e", size = 80326, upload-time = "2026-12-15T20:49:39.306Z" },
 ]
 
 [[package]]
@@ -741,20 +1069,28 @@ name = "transformers"
 version = "5.27.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "huggingface-hub" },
-    { name = "kernels" },
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "pyyaml" },
-    { name = "regex" },
-    { name = "safetensors" },
-    { name = "tokenizers" },
-    { name = "tqdm" },
-    { name = "typer" },
+    { name = "huggingface-hub", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "kernels", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "packaging", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pyyaml", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "regex", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "safetensors", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "tokenizers", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "tqdm", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "typer", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ff/fd/cdf354c9faffe2f2f1b5b3bc083dd489131472918d5c3a9cca695429ef45/transformers-5.27.1.tar.gz", hash = "sha256:856be8089a0902c0f5e4fdeadd1b45ce214d91b1a4ade4fb7ad99d262e4e0c4f", size = 11146646, upload-time = "2026-12-11T15:38:14.535Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/07/b3/ddfec4c96dec0665e71b5d3df9137959e934888d392fa491532b90e8ba12/transformers-5.27.1-py3-none-any.whl", hash = "sha256:fa82934c056b7cbec8f5db14b2a9ed6ea80ca9e61594f35e434ce208ed5f3ca8", size = 14024846, upload-time = "2026-12-11T15:38:10.458Z" },
+]
+
+[[package]]
+name = "triton"
+version = "3.9.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3f/c9/af85b25e0d98bd921a7646ad1db1c8746250ee04b8f1595982d29b6283cf/triton-3.9.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5e52ab4e2f1d64f0ac494c9aa723697b793f81a91c4cae4c36608ca0bc4267bf", size = 285674620, upload-time = "2026-10-27T18:28:11.992Z" },
 ]
 
 [[package]]
@@ -771,11 +1107,11 @@ name = "typer"
 version = "0.29.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "annotated-doc" },
-    { name = "colorama", marker = "sys_platform == 'win32'" },
-    { name = "pydantic" },
-    { name = "rich" },
-    { name = "shellingham" },
+    { name = "annotated-doc", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "colorama", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine != 'AMD64' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "pydantic", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "rich", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
+    { name = "shellingham", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a8/84/3551659d0d3d54c329b8ac35754c17e4e1270f59910c2c1e5a13f7366d29/typer-0.29.5.tar.gz", hash = "sha256:10a9806f2b03a5579ab2ebce39c5daba9c268b61b1a3e485db040ea0e1342e68", size = 209246, upload-time = "2026-12-18T15:48:00.796Z" }
 wheels = [
@@ -796,7 +1132,7 @@ name = "typing-inspection"
 version = "0.4.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions" },
+    { name = "typing-extensions", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'linux' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm') or (sys_platform == 'win32' and extra == 'extra-12-magic-mirror-cpu' and extra == 'extra-12-magic-mirror-rocm')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ff/50/0195198eb1d75bab716bb0a813abea4cc394bfa17a92a189f021a34859af/typing_inspection-0.4.5.tar.gz", hash = "sha256:7f16c411e7930dc79596d42ab44672a3fe5f60eb34b781a1647e7872363120c7", size = 81194, upload-time = "2026-11-04T14:13:23.774Z" }
 wheels = [
@@ -805,11 +1141,11 @@ wheels = [
 
 [[package]]
 name = "urllib3"
-version = "1.26.13"
+version = "2.8.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/c2/51/32da03cf19d17d46cce5c731967bf58de9bd71db3a379932f53b094deda4/urllib3-1.26.13.tar.gz", hash = "sha256:c083dd0dce68dbfbe1129d5271cb90f9447dea7d52097c6e0126120c521ddea8", size = 300476, upload-time = "2022-11-23T22:34:32.145Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d4/a4/bbf89623456fed491a6620fb1983795ae40d3bdd29baa3816895f4047240/urllib3-2.8.1.tar.gz", hash = "sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95", size = 538743, upload-time = "2026-12-15T06:58:42.355Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/65/0c/cc6644eaa594585e5875f46f3c83ee8762b647b51fc5b0fb253a242df2dc/urllib3-1.26.13-py2.py3-none-any.whl", hash = "sha256:47cc05d99aaa09c9e72ed5809b60e7ba354e64b59c9c173ac3018642d8bb41fc", size = 140572, upload-time = "2022-11-23T22:34:29.785Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl", hash = "sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435", size = 137362, upload-time = "2026-12-15T06:58:41.065Z" },
 ]
 
 [[package]]
@@ -826,9 +1162,9 @@ wheels = [
 
 [[package]]
 name = "zipp"
-version = "3.19.2"
+version = "4.1.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d3/20/b48f58857d98dcb78f9e30ed2cfe533025e2e9827bbd36ea0a64cc00cbc1/zipp-3.19.2.tar.gz", hash = "sha256:bf1dcf6450f873a13e952a29504887c89e6de7506209e5b1bcc3460135d4de19", size = 22922, upload-time = "2024-06-04T17:21:09.042Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/18/05/ba1458dee0ac485b2a01071c1b88f5199fe878a485df482e10e1ef2205cc/zipp-4.1.2.tar.gz", hash = "sha256:cf474b90b07ea932637e17c6b9479de2b2882900b0d311bdaf4f5c000a15a97f", size = 27864, upload-time = "2026-10-21T18:57:04.743Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/20/38/f5c473fe9b90c8debdd29ea68d5add0289f1936d6f923b6b9cc0b931194c/zipp-3.19.2-py3-none-any.whl", hash = "sha256:f091755f667055f2d02b32c53771a7a6c8b47e1fdbc4b72a8b9072b3eef8015c", size = 9039, upload-time = "2024-06-04T17:21:07.146Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/44/7bd2007260da11cccca29ba2d4c345f1287aa663db38ee7cefeabf6386a5/zipp-4.1.2-py3-none-any.whl", hash = "sha256:b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d", size = 10581, upload-time = "2026-10-21T18:57:03.79Z" },
 ]

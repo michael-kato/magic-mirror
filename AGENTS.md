@@ -7,19 +7,25 @@ Concise map for coding agents working in `magic-mirror`. See `ARCHITECTURE.md` f
 - **Primary entry point**: `magic_mirror.py` (5-tab PySide6 desktop studio: Image Generation, Video Generation, Comic & Sheet, Model Viewer 3D, Negative Sculpt), launched via `./magic-mirror.sh` / `./app.sh` (Linux) or `.\magic-mirror.ps1` / `.\app.bat` (Windows).
 - **Retired**: `viewer.py` (classic monolithic desktop viewer, formerly `--classic`) has been deleted. `./magic-mirror.sh --classic` prints a retirement notice and launches `magic_mirror.py`.
 
-## Commands (`uv` & `pytest`)
+## Commands (`uv`, `ruff` & `pytest`)
 
 ```bash
-# Install / sync environment (Python 3.12, ROCm PyTorch index configured in pyproject.toml)
-uv sync
+# Install / sync environment (Python 3.12 + dev tools: pytest, ruff)
+# Linux AMD ROCm desktop:
+uv sync --extra rocm
+# CPU-only / CI environments:
+uv sync --extra cpu
 
 # Launch the desktop studio
-./magic-mirror.sh          # or ./app.sh, or: uv run python magic_mirror.py
+./magic-mirror.sh          # or ./app.sh, or: uv run --no-sync python magic_mirror.py
 
-# Run the full test suite headlessly (PySide6 offscreen)
-QT_QPA_PLATFORM=offscreen uv run python -m pytest
+# Run linting
+uv run --no-sync ruff check .
+
+# Run the full test suite headlessly (tests/conftest.py sets QT_QPA_PLATFORM=offscreen)
+uv run --no-sync python -m pytest
 # Or with an active virtualenv:
-QT_QPA_PLATFORM=offscreen python -m pytest -q
+python -m pytest -q
 ```
 
 ## Preset Naming Conventions (Avoid Symbol Collisions)

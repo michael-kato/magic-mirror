@@ -26,10 +26,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 
 def _import_magic_mirror() -> types.ModuleType:
     """Import magic_mirror, stubbing heavy ML modules only if absent."""
