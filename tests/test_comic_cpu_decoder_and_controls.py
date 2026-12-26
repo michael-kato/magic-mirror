@@ -283,8 +283,6 @@ def test_comic_tab_decoder_selection_panel_reset_double_click_and_empty_load(
     tab = ComicTab(
         engine=SimpleNamespace(),
         local_assets={"models": [], "text_encoders": [], "vaes": []},
-        model_settings={},
-        save_settings_cb=lambda: None,
     )
 
     # 1) Empty Load Model emits toast and updates status instead of silently returning

@@ -462,7 +462,7 @@ def sample_flow_streaming(
     finally:
         if lc_sched is not None:
             lc_sched.clear()
-        emergency_release_memory()
+        emergency_release_memory(execution_device=device.type)
 
     assert x is not None
     return x

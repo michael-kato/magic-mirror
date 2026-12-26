@@ -19,11 +19,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import model_hub
 from error_recovery import map_exception_to_recovery
 from logging_utils import record_diagnostic
 from model_forensics import CheckpointForensics, inspect_checkpoint
 
-from .common import get_shared_ui_task_runner
+from .common import get_shared_ui_task_runner, submit_save_text_report
 from .export_service import CATEGORY_REPORTS, build_export_path, set_export_dir
 
 
@@ -72,6 +73,7 @@ class ModelInsightsDrawer(QFrame):
         self.setMinimumWidth(300)
         self._last_probe_report: Any = None
         self._last_forensics: CheckpointForensics | None = None
+        self._has_valid_report: bool = False
         self._recommended_neg: str = ""
         self._recommended_combo: str = ""
         self._build_ui()
@@ -267,7 +269,11 @@ class ModelInsightsDrawer(QFrame):
             boosters = [str(tag) for tag, _cnt in forensics.top_trained_tags[:6]]
         self._set_boosters(boosters)
 
-        self.txt_report.setPlainText(getattr(report, "summary_text", str(report)))
+        raw_report = getattr(report, "summary_text", str(report))
+        report_text = "" if raw_report is None else str(raw_report)
+        self._has_valid_report = bool(report_text.strip())
+        self.txt_report.setPlainText(report_text)
+        self._update_report_actions_enabled()
 
         rec_neg = str(getattr(report, "recommended_negative", "") or "")
         if not rec_neg and forensics is not None:
@@ -288,7 +294,10 @@ class ModelInsightsDrawer(QFrame):
         self._update_metadata_cards(forensics)
         boosters = [str(tag) for tag, _cnt in (forensics.top_trained_tags or [])[:6]]
         self._set_boosters(boosters)
-        self.txt_report.setPlainText(forensics.format_report())
+        report_text = forensics.format_report()
+        self._has_valid_report = bool(report_text.strip())
+        self.txt_report.setPlainText(report_text)
+        self._update_report_actions_enabled()
 
         self._recommended_neg = str(forensics.negative_template or "")
         self._recommended_combo = str(forensics.positive_template or "")
@@ -296,11 +305,13 @@ class ModelInsightsDrawer(QFrame):
         self.btn_apply_combo.setEnabled(bool(self._recommended_combo))
 
     def _update_report_actions_enabled(self) -> None:
-        has_text = bool(self.txt_report.toPlainText().strip())
+        has_text = self._has_valid_report and bool(self.txt_report.toPlainText().strip())
         self.btn_copy_report.setEnabled(has_text)
         self.btn_export_report.setEnabled(has_text)
 
     def _on_copy_report(self) -> None:
+        if not self._has_valid_report:
+            return
         text = self.txt_report.toPlainText()
         if not text.strip():
             return
@@ -321,6 +332,8 @@ class ModelInsightsDrawer(QFrame):
         return "model_insights"
 
     def _on_export_report(self) -> None:
+        if not self._has_valid_report:
+            return
         text = self.txt_report.toPlainText()
         if not text.strip():
             return
@@ -338,15 +351,25 @@ class ModelInsightsDrawer(QFrame):
         )
         if not path:
             return
-        try:
-            Path(path).write_text(text, encoding="utf-8")
-        except Exception as exc:
-            record_diagnostic("file_save", type(exc).__name__, str(exc), level="error")
-            info = map_exception_to_recovery(exc, operation="save_report", context={"path": str(path)})
-            self.recovery_requested.emit(info, self._on_export_report)
-            return
-        set_export_dir(CATEGORY_REPORTS, path)
-        self.toast_requested.emit(f"Saved report: {Path(path).name}")
+        self.btn_export_report.setEnabled(False)
+
+        def _on_saved(dest: Path) -> None:
+            set_export_dir(CATEGORY_REPORTS, dest)
+            self.toast_requested.emit(f"Saved report: {dest.name}")
+
+        submit_save_text_report(
+            path,
+            text,
+            owner=self,
+            key="export_report",
+            on_success=_on_saved,
+            on_error=lambda info: self.recovery_requested.emit(info, self._on_export_report),
+            on_finally=self._update_report_actions_enabled,
+        )
+
+    def closeEvent(self, event: Any) -> None:
+        self.on_shutdown()
+        super().closeEvent(event)
 
     def _on_apply_neg(self) -> None:
         if self._recommended_neg:
@@ -356,9 +379,28 @@ class ModelInsightsDrawer(QFrame):
         if self._recommended_combo:
             self.append_prompt_requested.emit(self._recommended_combo)
 
+    def _resolve_inspect_start_dir(self) -> str:
+        models_dir = model_hub.default_models_dir()
+        if models_dir.is_dir():
+            return str(models_dir)
+        comfy_dir = Path.home() / ".comfy" / "ComfyUI" / "models"
+        if comfy_dir.is_dir():
+            return str(comfy_dir)
+        return str(Path.home())
+
+    def _on_inspect_safetensors_error(self, path: str, exc: Exception) -> None:
+        self._has_valid_report = False
+        self.txt_report.setPlainText(f"Failed to inspect {path}:\n{exc}")
+        self._update_report_actions_enabled()
+
+    def on_shutdown(self) -> None:
+        """Stop drawer timers and invalidate any in-flight UiTaskRunner callbacks."""
+        if hasattr(self, "_copy_reset_timer"):
+            self._copy_reset_timer.stop()
+        get_shared_ui_task_runner().invalidate_owner(self)
+
     def _on_inspect_safetensors(self) -> None:
-        default_dir = Path.home() / ".comfy" / "ComfyUI" / "models"
-        start_dir = str(default_dir) if default_dir.is_dir() else str(Path.home())
+        start_dir = self._resolve_inspect_start_dir()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Inspect Safetensors Checkpoint (Zero-VRAM Forensics)",
@@ -368,12 +410,14 @@ class ModelInsightsDrawer(QFrame):
         if not path:
             return
         self.btn_inspect_file.setEnabled(False)
+        self._has_valid_report = False
         self.txt_report.setPlainText(f"Inspecting {Path(path).name}…")
+        self._update_report_actions_enabled()
         get_shared_ui_task_runner().submit(
             lambda p=path: inspect_checkpoint(p, profile_weights=False),
             owner=self,
             key="inspect_safetensors",
             on_success=self.set_forensics_report,
-            on_error=lambda exc, p=path: self.txt_report.setPlainText(f"Failed to inspect {p}:\n{exc}"),
+            on_error=lambda exc, p=path: self._on_inspect_safetensors_error(p, exc),
             on_finally=lambda: self.btn_inspect_file.setEnabled(True),
         )

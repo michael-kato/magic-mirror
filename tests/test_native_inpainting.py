@@ -425,7 +425,7 @@ def _flush(qapp: QApplication, rounds: int = 3) -> None:
 
 
 def test_image_tab_capability_gating_and_drawer_toggle_sync(qapp: QApplication) -> None:
-    tab = ImageGenTab(engine=None, local_assets={}, model_settings={}, save_settings_cb=lambda: None)
+    tab = ImageGenTab(engine=None, local_assets={})
     tab.resize(1100, 720)
     tab.show()
     _flush(qapp)

@@ -15,10 +15,18 @@ _TINY_CPU_EXPORTS = frozenset(
 
 _NANO_FLOW_EXPORTS = frozenset(
     {
+        "BUILTIN_MODEL_PREFIX",
+        "BUILTIN_MODEL_PRESETS",
+        "NANOFLOW_MODEL_ID",
         "NanoFlowPipeline",
+        "NanoFlowPipelineFacade",
         "NanoGenerationResult",
         "NanoTensor",
         "generate_nano_image",
+        "get_builtin_preset",
+        "is_builtin_model_id",
+        "load_builtin_model",
+        "run_builtin_stream",
         "run_sandbox_benchmark",
     }
 )
@@ -56,8 +64,12 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "BUILTIN_MODEL_PREFIX",
+    "BUILTIN_MODEL_PRESETS",
     "MicroCPUColorDecoder",
+    "NANOFLOW_MODEL_ID",
     "NanoFlowPipeline",
+    "NanoFlowPipelineFacade",
     "NanoGenerationResult",
     "NanoTensor",
     "NativeLocalPipelineFacade",
@@ -67,9 +79,13 @@ __all__ = [
     "discover_local_models",
     "env_cpu_decode_enabled",
     "generate_nano_image",
+    "get_builtin_preset",
+    "is_builtin_model_id",
     "is_native_supported",
+    "load_builtin_model",
     "load_native_local_model",
     "load_tiny_cpu_tae",
+    "run_builtin_stream",
     "run_native_stream",
     "run_sandbox_benchmark",
     "should_use_tiny_cpu_decode",

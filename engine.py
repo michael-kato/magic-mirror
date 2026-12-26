@@ -8,10 +8,9 @@ from gpu_accel import configure_gpu_env, configure_torch_backends
 
 configure_gpu_env()
 
-from logging_utils import configure_logging, configure_logging_env, log_warning
+from logging_utils import configure_logging_env, log_warning
 
 configure_logging_env()
-configure_logging()
 
 import copy
 import gc
@@ -71,17 +70,18 @@ from hosted_backend import (
     run_hosted_stream,
 )
 from native_runtime import (
+    NanoFlowPipelineFacade,
     NativeLocalPipelineFacade,
     StreamDispatchRequest,
     discover_local_models,
+    is_builtin_model_id,
     is_native_supported,
+    load_builtin_model,
     load_native_local_model,
+    run_builtin_stream,
     run_native_stream,
 )
 from xray import NegativeLoRASculptor, SpatialAttentionCapture
-
-# Re-apply quiet logging after importing diffusers/transformers so their loggers & progress bars stay silent
-configure_logging()
 
 
 class _GenerationCancelled(Exception):
@@ -323,6 +323,7 @@ class GenerateRequest:
     height: int = 512
     num_frames: int = 17
     fps: int = 16
+    is_video: bool = False
     seed: int = -1
     preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
@@ -340,6 +341,7 @@ class GenerateRequest:
     teacache: bool = False
     liteca_mode: str = "balanced"  # "off" | "balanced" | "fast" (only active when teacache=True)
     crisp_stages: bool = True
+    allow_online: bool = False
 
 
 def _detect_device(requested_device: str | None = None) -> tuple[str, torch.dtype, bool, str]:
@@ -752,10 +754,11 @@ class DiffusionEngine:
             return st
 
     def set_device(self, device: str | None) -> dict[str, Any]:
-        """Switch compute device cleanly while idle, unloading any active model first."""
+        """Switch compute device cleanly while idle, unloading any active local model first."""
         if self.loading or self.generating:
             raise RuntimeError("Cannot switch compute device while a model load or generation is active.")
-        if self.pipe is not None or self.model_id is not None:
+        keep_hosted = isinstance(self.pipe, HostedPipelineFacade)
+        if not keep_hosted and (self.pipe is not None or self.model_id is not None):
             self.unload_model()
         with self._lock:
             if self.loading or self.generating:
@@ -764,13 +767,17 @@ class DiffusionEngine:
                 _detect_device() if device is None else _detect_device(device)
             )
             self.dtype = self.default_fp16
-            self.active_offload = "cpu" if self.device == "cpu" else "gpu"
             self._cached_vram_gb = (None, None)
-            self.status_message = (
-                "CPU Mode · Idle — select a model and enter a prompt"
-                if self.device == "cpu"
-                else f"{self.device_name} · Idle — select a model and enter a prompt"
-            )
+            if keep_hosted and isinstance(self.pipe, HostedPipelineFacade):
+                self.active_offload = "hosted"
+                self.status_message = f"Ready — {self.pipe.short_name} (Free Hosted · No Sign-Up)"
+            else:
+                self.active_offload = "cpu" if self.device == "cpu" else "gpu"
+                self.status_message = (
+                    "CPU Mode · Idle — select a model and enter a prompt"
+                    if self.device == "cpu"
+                    else f"{self.device_name} · Idle — select a model and enter a prompt"
+                )
             return self.get_status(query_cuda=(self.device == "cuda"))
 
     def load_model(
@@ -825,6 +832,22 @@ class DiffusionEngine:
                 if self.device == "cuda":
                     torch.cuda.empty_cache()
 
+                if is_builtin_model_id(model_id):
+                    facade, caps = load_builtin_model(model_id, emit=emit)
+                    self.pipe = facade
+                    self.model_id = model_id
+                    self.family = "nanoflow"
+                    self.offload_mode = offload_mode
+                    self.active_offload = "cpu"
+                    self.text_encoder_path = None
+                    self.vae_path = None
+                    self.capabilities = caps
+                    self.default_scheduler_cls = None
+                    self.default_scheduler_config = None
+                    self.loading = False
+                    self.status_message = f"Ready — {facade.short_name} (Offline CPU)"
+                    return self.get_status(query_cuda=False)
+
                 if is_hosted_model_id(model_id):
                     if not allow_online:
                         raise ValueError(
@@ -865,8 +888,9 @@ class DiffusionEngine:
                             text_encoder_path=text_encoder_path,
                             vae_path=vae_path,
                             emit=emit,
+                            device=self.device,
                         )
-                        offload_tag = "ext_fallback"
+                        offload_tag = "cpu" if self.device == "cpu" else "ext_fallback"
                     self.pipe = facade
                     self.model_id = model_id
                     self.family = caps["family"]
@@ -879,13 +903,13 @@ class DiffusionEngine:
                     self.default_scheduler_config = None
 
                     self.sculptor.clear_hooks()
-                    self.sculptor.lora_weights.clear()
+                    self.sculptor.clear_lora_weights()
                     self.sculptor.reset_head_scales()
                     self.sculptor.attach(facade)
 
                     self.loading = False
                     self.status_message = f"Ready — {model_path.name} ({caps['arch']})"
-                    return self.get_status(query_cuda=True)
+                    return self.get_status(query_cuda=(self.device == "cuda"))
 
                 if not allow_online and not model_path.exists():
                     raise ValueError(
@@ -1010,7 +1034,7 @@ class DiffusionEngine:
                 self.capabilities = self._inspect_capabilities(pipe, family, is_dit)
 
                 self.sculptor.clear_hooks()
-                self.sculptor.lora_weights.clear()
+                self.sculptor.clear_lora_weights()
                 self.sculptor.reset_head_scales()
                 self.sculptor.attach(self.pipe)
                 if getattr(pipe, "scheduler", None) is not None:
@@ -1432,19 +1456,25 @@ class DiffusionEngine:
 
     @contextmanager
     def _sculptor_context(self, pipe: Any, *, bypass: bool) -> Iterator[None]:
-        prev_lora_enabled = self.sculptor.lora_enabled
-        prev_dampen_enabled = self.sculptor.dampen_enabled
-        if bypass:
-            self.sculptor.lora_enabled = False
-            self.sculptor.dampen_enabled = False
-        self.sculptor.attach(pipe)
+        with self.sculptor._lock:
+            if bypass:
+                prev_lora_enabled, prev_dampen_enabled = self.sculptor.set_enabled_flags(
+                    lora_enabled=False,
+                    dampen_enabled=False,
+                )
+            else:
+                prev_lora_enabled, prev_dampen_enabled = self.sculptor.set_enabled_flags()
+            self.sculptor.attach(pipe)
         try:
             yield
         finally:
             if bypass:
-                self.sculptor.lora_enabled = prev_lora_enabled
-                self.sculptor.dampen_enabled = prev_dampen_enabled
-                self.sculptor.attach(pipe)
+                with self.sculptor._lock:
+                    self.sculptor.set_enabled_flags(
+                        lora_enabled=prev_lora_enabled,
+                        dampen_enabled=prev_dampen_enabled,
+                    )
+                    self.sculptor.attach(pipe)
 
     @staticmethod
     def _spatial_attention_context(
@@ -1506,6 +1536,7 @@ class DiffusionEngine:
         labels: list[str],
         stage: str,
         token_maps: list[dict[str, Any]] | None,
+        decoder: str = "vae",
     ) -> None:
         if is_video:
             self._last_run_videos[req.run_id] = media
@@ -1518,7 +1549,7 @@ class DiffusionEngine:
                 step=total_steps,
                 total_steps=total_steps,
                 stage="final",
-                decoder="vae",
+                decoder=decoder,
                 elapsed_ms=elapsed_ms,
                 step_ms=step_ms,
                 is_video=is_video,
@@ -1609,7 +1640,7 @@ class DiffusionEngine:
                 offload_mode=req.offload_mode,
                 text_encoder_path=req.text_encoder_path,
                 vae_path=req.vae_path,
-                allow_online=is_hosted_model_id(req.model_id),
+                allow_online=bool(req.allow_online or is_hosted_model_id(req.model_id)),
             )
         elif self.pipe is None:
             raise ValueError(
@@ -1621,7 +1652,100 @@ class DiffusionEngine:
             self._cancel_event.clear()
             self.generating = True
 
+            if isinstance(self.pipe, NanoFlowPipelineFacade):
+                grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
+                    req,
+                    default_size=int(self.capabilities.get("default_size", 128)),
+                    align=8,
+                    min_dim=64,
+                    max_dim=256,
+                )
+                base_prompt = req.prompt.strip()
+                try:
+                    if not base_prompt:
+                        raise ValueError("Enter a prompt to generate with Built-in NanoFlow CPU.")
+                    if batch_size > 1 and req.variation_mode == "lenses":
+                        lenses = STYLE_LENSES[:batch_size]
+                        prompts = [tpl.format(prompt=base_prompt) for _, tpl in lenses]
+                        labels = [name for name, _ in lenses]
+                    else:
+                        prompts = [base_prompt] * batch_size
+                        labels = [f"Seed {s}" for s in seeds]
+                except Exception as exc:
+                    self._abort_setup_error(emit, req.run_id, exc)
+                    return
+
+                self.status_message = f"{self.pipe.short_name}: generating offline on CPU…"
+                t_start = time.perf_counter()
+                self._emit_run_start(
+                    emit,
+                    req,
+                    display_prompt=base_prompt,
+                    grid=grid,
+                    batch_size=batch_size,
+                    total_steps=steps * batch_size,
+                    width=width,
+                    height=height,
+                    is_video=False,
+                    seeds=seeds,
+                    labels=labels,
+                )
+                try:
+                    final_pils, total_actual = run_builtin_stream(
+                        self.pipe,
+                        self.capabilities,
+                        req,
+                        prompts,
+                        labels,
+                        seeds,
+                        width,
+                        height,
+                        steps,
+                        self._cancel_event,
+                        emit,
+                    )
+                    if self._cancel_event.is_set():
+                        self._emit_cancelled(emit, req.run_id, t_start)
+                        return
+                    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                    step_ms = int(elapsed_ms / max(1, total_actual))
+                    self._finalize_stream_run(
+                        emit,
+                        req,
+                        is_video=False,
+                        media=final_pils,
+                        total_steps=total_actual,
+                        elapsed_ms=elapsed_ms,
+                        step_ms=step_ms,
+                        seeds=seeds,
+                        labels=labels,
+                        stage="nanoflow",
+                        token_maps=None,
+                        decoder="tiny_cpu",
+                    )
+                except InterruptedError:
+                    self._emit_cancelled(emit, req.run_id, t_start)
+                except Exception as exc:
+                    self._handle_stream_exception(emit, req.run_id, exc, t_start)
+                finally:
+                    self._finish_stream_status(
+                        emit,
+                        f"Ready — {self.pipe.short_name} (Offline CPU)",
+                    )
+                return
+
             if isinstance(self.pipe, HostedPipelineFacade):
+                if bool(getattr(req, "is_video", False)):
+                    self._abort_setup_error(
+                        emit,
+                        req.run_id,
+                        ValueError(
+                            "Video generation requires a local video model (such as Wan 2.1 or Wan 2.2) "
+                            "and cannot run on a free hosted image model. Download a local video model "
+                            "via '⬇ Get Models' or select one in the Video tab."
+                        ),
+                    )
+                    return
                 grid, batch_size, steps, width, height, seeds = self._prepare_grid_and_seeds(
                     req,
                     default_size=int(self.capabilities.get("default_size", 768)),
