@@ -445,6 +445,8 @@ def test_video_and_sculpt_tabs_propose_timestamped_paths_in_remembered_dirs(
     assert len(exported_vid) == 1
 
     # SculptTab
+    eng.pipe = object()
+    eng.sculptor.head_scales = {(0, 0): 0.5}
     ldir = tmp_path / "lora_out"
     ldir.mkdir()
     export_service.set_export_dir(export_service.CATEGORY_LORAS, ldir)
@@ -465,6 +467,90 @@ def test_video_and_sculpt_tabs_propose_timestamped_paths_in_remembered_dirs(
     assert "sdxl-turbo-fp16" in Path(lora_defaults[0]).name
     assert re.search(r"_\d{8}_\d{6}\.safetensors$", lora_defaults[0])
     assert saved_loras == [str(ldir / "neg.safetensors")]
+
+
+def test_sculpt_tab_export_filename_uses_rule_erase_and_label_fallback(
+    qapp: QApplication, tmp_path: Path, isolated_settings: QSettings
+) -> None:
+    from tabs.sculpt_tab import SculptTab
+    from xray import SuppressionRule
+
+    ldir = tmp_path / "lora_rules"
+    ldir.mkdir()
+    export_service.set_export_dir(export_service.CATEGORY_LORAS, ldir)
+
+    eng = _make_mock_engine(pipe=object())
+    eng.sculptor.lora_weights = {}
+    eng.sculptor.rules = [SuppressionRule(erase="watermark", label="watermark")]
+    sculpt_tab = SculptTab(eng)
+
+    captured_defaults: list[str] = []
+
+    def _capture_save(_p, _t, default_path, _f):
+        captured_defaults.append(default_path)
+        return str(ldir / "out.safetensors"), "SafeTensors (*.safetensors)"
+
+    with patch.object(QFileDialog, "getSaveFileName", side_effect=_capture_save):
+        sculpt_tab._on_save_clicked()
+
+    assert Path(captured_defaults[0]).parent == ldir
+    assert "watermark" in Path(captured_defaults[0]).name
+
+    # Carved-axis rule has empty erase and falls back to label
+    eng.sculptor.rules = [
+        SuppressionRule(erase="", axis_vector=[1.0, 0.0], label="Axis B1"),
+    ]
+    with patch.object(QFileDialog, "getSaveFileName", side_effect=_capture_save):
+        sculpt_tab._on_save_clicked()
+
+    assert Path(captured_defaults[1]).parent == ldir
+    assert "axis_b1" in Path(captured_defaults[1]).name
+
+
+def test_sculpt_tab_load_dialog_uses_and_updates_remembered_lora_dir(
+    qapp: QApplication, tmp_path: Path, isolated_settings: QSettings
+) -> None:
+    from tabs.sculpt_tab import SculptTab
+    from xray import SuppressionRule
+
+    ldir1 = tmp_path / "loras_one"
+    ldir2 = tmp_path / "loras_two"
+    ldir1.mkdir()
+    ldir2.mkdir()
+    export_service.set_export_dir(export_service.CATEGORY_LORAS, ldir1)
+
+    eng = _make_mock_engine(pipe=object())
+    eng.sculptor.rules = [SuppressionRule(erase="watermark", label="watermark")]
+    sculpt_tab = SculptTab(eng)
+
+    loaded_paths: list[str] = []
+    sculpt_tab.load_lora_requested.connect(loaded_paths.append)
+
+    captured_start_dirs: list[str] = []
+    chosen_file = ldir2 / "saved_neg.safetensors"
+
+    def _fake_open(_p, _t, start_dir, _f):
+        captured_start_dirs.append(start_dir)
+        return str(chosen_file), "SafeTensors (*.safetensors)"
+
+    with patch.object(QFileDialog, "getOpenFileName", side_effect=_fake_open):
+        sculpt_tab._on_load_clicked()
+
+    assert captured_start_dirs == [str(ldir1)]
+    assert loaded_paths == [str(chosen_file)]
+    assert export_service.get_export_dir(export_service.CATEGORY_LORAS) == ldir2
+
+    # Subsequent export opens in the updated remembered directory
+    captured_save_defaults: list[str] = []
+
+    def _fake_save(_p, _t, default_path, _f):
+        captured_save_defaults.append(default_path)
+        return "", ""
+
+    with patch.object(QFileDialog, "getSaveFileName", side_effect=_fake_save):
+        sculpt_tab._on_save_clicked()
+
+    assert Path(captured_save_defaults[0]).parent == ldir2
 
 
 # ---------------------------------------------------------------------------
