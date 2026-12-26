@@ -15,8 +15,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 import torch
-from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtGui import QColor
+from PIL import Image
+from PySide6.QtCore import QEvent, QEventLoop, QPointF, Qt, QTimer
+from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 import brain3d
@@ -25,6 +26,7 @@ from magic_mirror import MagicMirrorWindow
 from model_atlas import EmbeddingAtlas
 from reverse_lens import AxisDecoding, HeadDictionaryEntry, ModelDictionaryResult
 from tabs.model_viewer_tab import ModelViewerTab
+from xray import ConceptXRayResult
 
 
 @pytest.fixture(scope="module")
@@ -538,4 +540,282 @@ def test_embedding_scene_reuses_cached_float64_coords_and_updates_on_switch(
     canvas.set_view_mode("embedding")
     canvas._build_embedding_scene(800.0, 600.0)
     assert passed_arrays[-1] is canvas._atlas_coords_f64
+
+
+def _make_synthetic_xray(
+    n_layers: int = 4,
+    n_heads: int = 6,
+    *,
+    peak_score: float = 0.85,
+    search_word: str = "neon",
+) -> ConceptXRayResult:
+    scores_norm = np.full((n_layers, n_heads), min(0.2, peak_score), dtype=np.float32)
+    scores_norm[1, 2] = peak_score
+    return ConceptXRayResult(
+        search_word=search_word,
+        baseline_word="",
+        layer_names=[f"blocks.{li}.attn2" for li in range(n_layers)],
+        layer_heads=[n_heads] * n_layers,
+        scores_norm=scores_norm,
+        scores_raw=scores_norm.copy(),
+        layer_scores=scores_norm.max(axis=1),
+        top_regions=[],
+    )
+
+
+def test_static_embedding_and_neighborhood_scenes_stay_idle_after_search_query_and_xray(
+    qapp: QApplication,
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(640, 480)
+    atlas = _make_synthetic_atlas(80)
+    canvas.set_atlas(atlas)
+    canvas.set_auto_rotate(False)
+
+    tick_count = 0
+    paint_count = 0
+    orig_tick = canvas._on_tick
+    orig_paint = canvas.paintEvent
+
+    def counted_tick() -> None:
+        nonlocal tick_count
+        tick_count += 1
+        orig_tick()
+
+    def counted_paint(ev) -> None:
+        nonlocal paint_count
+        paint_count += 1
+        orig_paint(ev)
+
+    canvas._anim_timer.timeout.disconnect()
+    canvas._on_tick = counted_tick  # type: ignore[method-assign]
+    canvas._anim_timer.timeout.connect(canvas._on_tick)
+    canvas.paintEvent = counted_paint  # type: ignore[method-assign]
+
+    hot_xray = _make_synthetic_xray(peak_score=0.9)
+    nbr_indices = list(range(16))
+    nbr_coords = atlas.global_coords[:16].copy()
+
+    canvas.show()
+    qapp.processEvents()
+    try:
+        for mode in ("embedding", "neighborhood"):
+            canvas.set_view_mode(mode)
+            qapp.processEvents()
+            assert not canvas._anim_timer.isActive()
+
+            # 1) Search text update paints once and leaves timer stopped
+            paints_before = paint_count
+            canvas.set_search_text("concept_005")
+            qapp.processEvents()
+            assert paint_count >= paints_before + 1
+            assert not canvas._anim_timer.isActive()
+
+            # 2) Heatmap query update paints once and leaves timer stopped
+            paints_before = paint_count
+            canvas.set_heatmap_query_result(
+                {
+                    "query": "concept_005",
+                    "heat": atlas.weight_energy,
+                    "nbr_indices": nbr_indices,
+                    "nbr_coords": nbr_coords,
+                }
+            )
+            qapp.processEvents()
+            assert paint_count >= paints_before + 1
+            assert not canvas._anim_timer.isActive()
+
+            # 3) Loading X-Ray data via set_scene_data paints once and leaves timer stopped
+            paints_before = paint_count
+            canvas.set_scene_data(None, hot_xray, None, {}, set(), atlas=atlas)
+            qapp.processEvents()
+            assert paint_count >= paints_before + 1
+            assert not canvas._anim_timer.isActive()
+
+            # Spinning the event loop for 300 ms must produce 0 ticks and 0 extra repaints
+            tick_count = 0
+            paints_idle_start = paint_count
+            _spin_event_loop(300)
+            assert not canvas._anim_timer.isActive()
+            assert tick_count == 0
+            assert paint_count == paints_idle_start
+    finally:
+        canvas.hide()
+
+
+def test_layers_mode_timer_gates_on_hot_heads_generating_and_view_mode_switches(
+    qapp: QApplication,
+) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(640, 480)
+    atlas = _make_synthetic_atlas(40)
+    canvas.set_atlas(atlas)
+    canvas.set_auto_rotate(False)
+    canvas.set_view_mode("layers")
+
+    cold_xray = _make_synthetic_xray(peak_score=0.45)
+    hot_xray = _make_synthetic_xray(peak_score=0.75)
+
+    canvas.show()
+    qapp.processEvents()
+    try:
+        # Demo layers scene with auto_rotate=False and is_generating=False stays idle
+        assert not canvas._anim_timer.isActive()
+
+        # Demo layers scene with auto_rotate=True preserves orbit animation
+        canvas.set_auto_rotate(True)
+        assert canvas._anim_timer.isActive()
+        canvas.set_auto_rotate(False)
+        assert not canvas._anim_timer.isActive()
+
+        # Cold X-Ray scene (all head heats <= 0.45) keeps timer stopped
+        canvas.set_scene_data(None, cold_xray, None, {}, set(), atlas=atlas)
+        qapp.processEvents()
+        assert not canvas._anim_timer.isActive()
+
+        # Generation pulse activates timer in layers mode, stops when switching away, restarts on return
+        canvas.set_generating(True)
+        assert canvas._anim_timer.isActive()
+        canvas.set_view_mode("embedding")
+        assert not canvas._anim_timer.isActive()
+        canvas.set_view_mode("layers")
+        assert canvas._anim_timer.isActive()
+        canvas.set_generating(False)
+        assert not canvas._anim_timer.isActive()
+
+        # Hot X-Ray head (> 0.45) activates timer in layers mode
+        canvas.set_scene_data(None, hot_xray, None, {}, set(), atlas=atlas)
+        qapp.processEvents()
+        assert canvas._anim_timer.isActive()
+
+        # Switching to embedding or neighborhood immediately stops timer; returning to layers restarts it
+        canvas.set_view_mode("embedding")
+        assert not canvas._anim_timer.isActive()
+        canvas.set_view_mode("neighborhood")
+        assert not canvas._anim_timer.isActive()
+        canvas.set_view_mode("layers")
+        assert canvas._anim_timer.isActive()
+    finally:
+        canvas.hide()
+
+
+def test_pulsing_layer_heads_predicate_caches_and_invalidates_without_rescanning(
+    qapp: QApplication,
+) -> None:
+    scan_counter = [0]
+    dict_res = _make_synthetic_dict(n_layers=4, n_heads=6, scan_counter=scan_counter, keyword="neon")
+    canvas = Embedding3DCanvas()
+    canvas.set_auto_rotate(False)
+    canvas.set_scene_data(dict_res, None, None, {}, set())
+    canvas.set_view_mode("layers")
+    canvas.show()
+    qapp.processEvents()
+    try:
+        # No query and no X-Ray -> cold without scanning dictionary entries
+        assert not canvas._anim_timer.isActive()
+        assert scan_counter[0] == 0
+
+        # Positive keyword match (heat > 0.45) activates timer and caches predicate
+        canvas.set_search_text("neon")
+        assert canvas._anim_timer.isActive()
+        scans_after_neon = scan_counter[0]
+        assert scans_after_neon > 0
+
+        # Repeated timer/predicate checks perform zero additional dictionary scans
+        for _ in range(5):
+            assert canvas._has_pulsing_layer_heads()
+            assert canvas._needs_animation()
+            canvas._sync_anim_timer()
+        assert scan_counter[0] == scans_after_neon
+
+        # Negative keyword match (heat == 0.4 <= 0.45) invalidates cache and stops timer
+        canvas.set_search_text("forest")
+        assert not canvas._anim_timer.isActive()
+        scans_after_forest = scan_counter[0]
+        assert scans_after_forest > scans_after_neon
+        assert not canvas._has_pulsing_layer_heads()
+        assert scan_counter[0] == scans_after_forest
+
+        # Heatmap query result invalidates cache and reactivates timer for hot match
+        canvas.set_heatmap_query_result({"query": "neon", "heat": None})
+        assert canvas._anim_timer.isActive()
+        assert scan_counter[0] > scans_after_forest
+
+        # Replacing scene data invalidates cache and stops timer when new dict has no match
+        cold_dict = _make_synthetic_dict(n_layers=4, n_heads=6, keyword="crimson")
+        canvas.set_scene_data(cold_dict, None, None, {}, set())
+        assert not canvas._anim_timer.isActive()
+    finally:
+        canvas.hide()
+
+
+def test_resolving_keys_and_space_probe_activate_and_stop_timer(qapp: QApplication) -> None:
+    canvas = Embedding3DCanvas()
+    canvas.resize(640, 480)
+    atlas = _make_synthetic_atlas(40)
+    canvas.set_atlas(atlas)
+    canvas.set_auto_rotate(False)
+    canvas.set_view_mode("embedding")
+    canvas.show()
+    qapp.processEvents()
+
+    dummy_img = Image.new("RGB", (8, 8), (64, 128, 255))
+
+    try:
+        assert not canvas._anim_timer.isActive()
+
+        # mark_resolving activates timer and advances pulse_phase; set_snippet stops it once idle
+        canvas.mark_resolving("concept_001")
+        assert canvas._anim_timer.isActive()
+        phase_before = canvas.pulse_phase
+        canvas._on_tick()
+        assert canvas.pulse_phase > phase_before
+
+        canvas.set_snippet("concept_001", "glimpse", dummy_img)
+        assert not canvas._anim_timer.isActive()
+
+        # Multiple resolving keys cleared via clear_resolving_keys stops timer
+        canvas.mark_resolving(["concept_002", "concept_003"])
+        assert canvas._anim_timer.isActive()
+        canvas.clear_resolving_keys()
+        assert not canvas._anim_timer.isActive()
+
+        # Dropping an unresolved 3D Space Probe via mouseReleaseEvent activates timer
+        canvas.probe_mode = True
+        canvas._hit_targets = []
+        canvas._dragging = False
+        canvas._drag_moved = False
+        click_pos = QPointF(320.0, 240.0)
+        ev = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            click_pos,
+            click_pos,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        canvas.mouseReleaseEvent(ev)
+        assert canvas.probe_info is not None
+        assert canvas._anim_timer.isActive()
+
+        # Switching to cold layers mode stops timer; switching back restarts it for unresolved probe
+        canvas.set_view_mode("layers")
+        assert not canvas._anim_timer.isActive()
+        canvas.set_view_mode("embedding")
+        assert canvas._anim_timer.isActive()
+
+        # Resolving the probe snippet stops timer
+        pkey = str(canvas.probe_info["key"])
+        canvas.set_snippet(pkey, "glimpse", dummy_img)
+        assert not canvas._anim_timer.isActive()
+
+        # Dropping another unresolved probe and clearing via set_atlas stops timer
+        canvas._hit_targets = []
+        canvas.clear_snippets()
+        assert canvas._anim_timer.isActive()
+        canvas.set_atlas(_make_synthetic_atlas(30))
+        assert canvas.probe_info is None
+        assert not canvas._anim_timer.isActive()
+    finally:
+        canvas.hide()
 
