@@ -10,8 +10,9 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from domain_types import ModelFamily, StreamEventType
 from engine import DiffusionEngine, GenerateRequest
-from error_recovery import map_exception_to_recovery
+from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_model_id
 from logging_utils import record_diagnostic
 from model_atlas import (
@@ -90,7 +91,7 @@ class MirrorWorker(QObject):
             )
             self.model_loaded.emit(st)
         except Exception as exc:
-            self._emit_error("load_model", exc)
+            self._emit_error(RecoveryOperation.LOAD_MODEL, exc)
         finally:
             self.busy_done.emit()
 
@@ -101,7 +102,7 @@ class MirrorWorker(QObject):
             req = GenerateRequest(**kw)
             self.engine.generate_stream(req, emit=lambda ev: self.stream_ev.emit(target_tab, ev))
         except Exception as exc:
-            self._emit_error("generate", exc)
+            self._emit_error(RecoveryOperation.GENERATE, exc)
         finally:
             self.busy_done.emit()
 
@@ -129,7 +130,7 @@ class MirrorWorker(QObject):
             if not error_reported:
                 error_reported = True
                 record_diagnostic("worker:compare_ab", "StreamError", msg, level="error")
-                self.error.emit(map_exception_to_recovery(msg, operation="compare_ab"))
+                self.error.emit(map_exception_to_recovery(msg, operation=RecoveryOperation.COMPARE_AB))
 
         try:
             self.snippet_cancel.set()
@@ -150,10 +151,10 @@ class MirrorWorker(QObject):
             def _emit_a(ev: dict[str, Any]) -> None:
                 nonlocal cancelled, cancelled_side
                 ev_type = ev.get("type")
-                if ev_type == "cancelled":
+                if ev_type == StreamEventType.CANCELLED:
                     cancelled = True
                     cancelled_side = "base"
-                elif ev_type == "error":
+                elif ev_type == StreamEventType.ERROR:
                     msg = str(ev.get("message") or "Unknown error")
                     _report_stream_error("base", msg)
                 self.ab_ev.emit("base", ev)
@@ -172,10 +173,10 @@ class MirrorWorker(QObject):
             def _emit_b(ev: dict[str, Any]) -> None:
                 nonlocal cancelled, cancelled_side
                 ev_type = ev.get("type")
-                if ev_type == "cancelled":
+                if ev_type == StreamEventType.CANCELLED:
                     cancelled = True
                     cancelled_side = "edited"
-                elif ev_type == "error":
+                elif ev_type == StreamEventType.ERROR:
                     msg = str(ev.get("message") or "Unknown error")
                     _report_stream_error("edited", msg)
                 self.ab_ev.emit("edited", ev)
@@ -190,8 +191,8 @@ class MirrorWorker(QObject):
         except Exception as exc:
             if not error_reported:
                 error_reported = True
-                self._emit_error("compare_ab", exc)
-                self.ab_ev.emit(current_side, {"type": "error", "message": str(exc)})
+                self._emit_error(RecoveryOperation.COMPARE_AB, exc)
+                self.ab_ev.emit(current_side, {"type": StreamEventType.ERROR, "message": str(exc)})
             _emit_ab_done("error", side=error_side or current_side, message=error_msg or str(exc))
         finally:
             self.busy_done.emit()
@@ -265,7 +266,7 @@ class MirrorWorker(QObject):
             cached = self.resolver.load_all_cached_for_model(key, atlas.words)
             self.scan_3d_done.emit(atlas, dict_res, galaxy, cached)
         except Exception as exc:
-            self._emit_error("scan_3d", exc)
+            self._emit_error(RecoveryOperation.SCAN_3D, exc)
         finally:
             self.busy_done.emit()
 
@@ -293,7 +294,7 @@ class MirrorWorker(QObject):
                     xray_res = None
             self.heatmap_done.emit(heat_res, xray_res)
         except Exception as exc:
-            self._emit_error("search_heatmap", exc)
+            self._emit_error(RecoveryOperation.SEARCH_HEATMAP, exc)
         finally:
             self.busy_done.emit()
 
@@ -314,7 +315,7 @@ class MirrorWorker(QObject):
                 guard=self.guard,
             )
         except Exception as exc:
-            self._emit_error("resolve_snippets", exc)
+            self._emit_error(RecoveryOperation.RESOLVE_SNIPPETS, exc)
         finally:
             self.busy_done.emit()
 
@@ -372,7 +373,7 @@ class MirrorWorker(QObject):
             summary = self.engine.sculptor.rebuild_negative_lora(pipe, device=self.engine.device)
             self.lora_rebuilt.emit(summary)
         except Exception as exc:
-            self._emit_error("rebuild_lora", exc)
+            self._emit_error(RecoveryOperation.REBUILD_LORA, exc)
         finally:
             self.busy_done.emit()
 
@@ -382,7 +383,7 @@ class MirrorWorker(QObject):
             saved = self.engine.sculptor.save_lora(path, model_id=model_id, bake_head_dampening=True)
             self.lora_saved.emit(str(saved))
         except Exception as exc:
-            self._emit_error("save_lora", exc)
+            self._emit_error(RecoveryOperation.SAVE_LORA, exc)
         finally:
             self.busy_done.emit()
 
@@ -393,7 +394,7 @@ class MirrorWorker(QObject):
             info = self.engine.sculptor.load_lora(path, pipe)
             self.lora_loaded.emit(info)
         except Exception as exc:
-            self._emit_error("load_lora", exc)
+            self._emit_error(RecoveryOperation.LOAD_LORA, exc)
         finally:
             self.busy_done.emit()
 
@@ -403,7 +404,7 @@ class MirrorWorker(QObject):
             out = self.engine.export_video(run_id, tile_idx, path, fps=fps)
             self.video_exported.emit(out)
         except Exception as exc:
-            self._emit_error("export_video", exc)
+            self._emit_error(RecoveryOperation.EXPORT_VIDEO, exc)
         finally:
             self.busy_done.emit()
 
@@ -429,7 +430,7 @@ class MirrorWorker(QObject):
         except (CancelledError, InterruptedError):
             self.status_msg.emit("Comic panel run cancelled")
         except Exception as exc:
-            self._emit_error("generate_comic", exc)
+            self._emit_error(RecoveryOperation.GENERATE_COMIC, exc)
         finally:
             self.busy_done.emit()
 
@@ -441,7 +442,7 @@ class MirrorWorker(QObject):
             res = scan_concept_xray(pipe, search_word=word, baseline_word=baseline, device=self.engine.device)
             self.xray_2d_done.emit(res)
         except Exception as exc:
-            self._emit_error("scan_xray_2d", exc)
+            self._emit_error(RecoveryOperation.SCAN_XRAY_2D, exc)
         finally:
             self.busy_done.emit()
 
@@ -456,7 +457,7 @@ class MirrorWorker(QObject):
             )
             self.dict_done.emit(res)
         except Exception as exc:
-            self._emit_error("decode_dictionary", exc)
+            self._emit_error(RecoveryOperation.DECODE_DICTIONARY, exc)
         finally:
             self.busy_done.emit()
 
@@ -468,14 +469,14 @@ class MirrorWorker(QObject):
             rep = probe_model_text_activations(
                 pipe,
                 model_id=str(st.get("model_id") or ""),
-                family=str(st.get("family") or "custom"),
+                family=str(st.get("family") or ModelFamily.CUSTOM),
                 use_cache=False,
                 status_cb=lambda m: self.status_msg.emit(m),
                 device=self.engine.device,
             )
             self.probe_done.emit(rep)
         except Exception as exc:
-            self._emit_error("probe_activations", exc)
+            self._emit_error(RecoveryOperation.PROBE_ACTIVATIONS, exc)
         finally:
             self.busy_done.emit()
 

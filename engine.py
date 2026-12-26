@@ -65,6 +65,7 @@ from backend_contracts import (
     build_backend_capabilities,
 )
 from device_config import resolve_compute_device
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from model_schema import ModelSpec
 from hosted_backend import (
     HOSTED_MODEL_PRESETS,
@@ -145,7 +146,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
         name="Wan 2.2 TI2V 5B (Video + I2V DiT)",
-        family="wan",
+        family=ModelFamily.WAN,
         arch="Video DiT",
         modality="video",
         input_kind="video",
@@ -163,7 +164,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
         name="Wan 2.1 T2V 1.3B (Fast Video DiT)",
-        family="wan",
+        family=ModelFamily.WAN,
         arch="Video DiT",
         modality="video",
         input_kind="video",
@@ -181,7 +182,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="stable-diffusion-v1-5/stable-diffusion-v1-5",
         name="Stable Diffusion 1.5 (UNet)",
-        family="sd15",
+        family=ModelFamily.SD15,
         arch="UNet",
         modality="image",
         input_kind="text",
@@ -195,7 +196,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="facebook/DiT-XL-2-256",
         name="DiT-XL-2 256 (Class-Conditional DiT)",
-        family="dit",
+        family=ModelFamily.DIT,
         arch="DiT",
         modality="image",
         input_kind="class_labels",
@@ -209,7 +210,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="facebook/DiT-XL-2-512",
         name="DiT-XL-2 512 (Class-Conditional DiT)",
-        family="dit",
+        family=ModelFamily.DIT,
         arch="DiT",
         modality="image",
         input_kind="class_labels",
@@ -223,7 +224,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="PixArt-alpha/PixArt-Sigma-XL-2-512-MS",
         name="PixArt-Σ 512 (Text DiT)",
-        family="pixart",
+        family=ModelFamily.PIXART,
         arch="DiT",
         modality="image",
         input_kind="text",
@@ -237,7 +238,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="Efficient-Large-Model/Sana_600M_512px_diffusers",
         name="Sana 0.6B 512 (Linear DiT, 32-ch)",
-        family="sana",
+        family=ModelFamily.SANA,
         arch="DiT",
         modality="image",
         input_kind="text",
@@ -251,7 +252,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="stabilityai/sdxl-turbo",
         name="SDXL-Turbo (UNet)",
-        family="sdxl",
+        family=ModelFamily.SDXL,
         arch="UNet",
         modality="image",
         input_kind="text",
@@ -265,7 +266,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="stabilityai/sd-turbo",
         name="SD-Turbo (UNet)",
-        family="sd15",
+        family=ModelFamily.SD15,
         arch="UNet",
         modality="image",
         input_kind="text",
@@ -279,7 +280,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="stabilityai/stable-diffusion-3.5-medium",
         name="SD 3.5 Medium (MMDiT, 16-ch Flow)",
-        family="sd3",
+        family=ModelFamily.SD3,
         arch="MMDiT",
         modality="image",
         input_kind="text",
@@ -293,7 +294,7 @@ CATALOG_MODEL_PRESETS: list[dict[str, Any]] = [
     ModelSpec(
         id="black-forest-labs/FLUX.1-schnell",
         name="FLUX.1-schnell (12B Packed DiT)",
-        family="flux",
+        family=ModelFamily.FLUX,
         arch="DiT",
         modality="image",
         input_kind="text",
@@ -396,7 +397,7 @@ class GenerateRequest:
     fps: int = 16
     is_video: bool = False
     seed: int = -1
-    preview_decoder: str = "taesd"  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
+    preview_decoder: str = PreviewDecoder.TAESD  # "taesd" | "latent_rgb" | "vae" | "tiny_cpu"
     preview_stage: str = "x0"  # "x0" (predicted clean) | "xt" (noisy latent)
     scheduler: str = "default"
     variation_mode: str = "seeds"  # "seeds" | "lenses"
@@ -542,7 +543,7 @@ class DiffusionEngine:
         self.taesd: AutoencoderTiny | None = None
         self.taesd_id: str | None = None
         self.model_id: str | None = None
-        self.family: str = "sd15"
+        self.family: str = ModelFamily.SD15
         self.offload_mode: str = "auto"
         self.active_offload: str = "cpu" if self.device == "cpu" else "gpu"
         self.text_encoder_path: str | None = None
@@ -833,24 +834,24 @@ class DiffusionEngine:
         latent_ch = getattr(vae_cfg, "latent_channels", 4) if vae_cfg is not None else 3
 
         if "wan" in cls_name or "wan" in mid:
-            return "wan", None, True
+            return ModelFamily.WAN, None, True
         if "flux" in cls_name or "flux" in mid:
-            return "flux", "madebyollin/taef1", True
+            return ModelFamily.FLUX, "madebyollin/taef1", True
         if "stablediffusion3" in cls_name or "sd3" in mid or "stable-diffusion-3" in mid:
-            return "sd3", "madebyollin/taesd3", True
+            return ModelFamily.SD3, "madebyollin/taesd3", True
         if "dit" in cls_name and "hunyuan" not in cls_name:
-            return "dit", "madebyollin/taesd", True
+            return ModelFamily.DIT, "madebyollin/taesd", True
         if "pixart" in cls_name or "pixart" in mid:
-            return "pixart", "madebyollin/taesdxl", True
+            return ModelFamily.PIXART, "madebyollin/taesdxl", True
         if "sana" in cls_name or "sana" in mid:
-            return "sana", None, True
+            return ModelFamily.SANA, None, True
         if "auraflow" in cls_name or "auraflow" in mid:
-            return "auraflow", "madebyollin/taesdxl", True
+            return ModelFamily.AURAFLOW, "madebyollin/taesdxl", True
         if "hunyuan" in cls_name or "hunyuan" in mid:
-            return "hunyuan", "madebyollin/taesdxl", True
+            return ModelFamily.HUNYUAN, "madebyollin/taesdxl", True
         if "lumina" in cls_name or "lumina" in mid:
             tae = "madebyollin/taef1" if latent_ch == 16 else "madebyollin/taesdxl"
-            return "lumina", tae, True
+            return ModelFamily.LUMINA, tae, True
         if "cogview" in cls_name or "qwen" in cls_name or has_transformer:
             if latent_ch == 16:
                 return "dit16", "madebyollin/taef1", True
@@ -858,9 +859,9 @@ class DiffusionEngine:
                 return "dit4", "madebyollin/taesdxl", True
             return "dit_other", None, True
         if "xl" in cls_name or "sdxl" in mid:
-            return "sdxl", "madebyollin/taesdxl", False
+            return ModelFamily.SDXL, "madebyollin/taesdxl", False
         if latent_ch == 4:
-            return "sd15", "madebyollin/taesd", False
+            return ModelFamily.SD15, "madebyollin/taesd", False
         return "other", None, has_transformer
 
     def _inspect_capabilities(self, pipe: Any, family: str, is_dit: bool) -> BackendCapabilities:
@@ -874,7 +875,7 @@ class DiffusionEngine:
 
         sched_name = pipe.scheduler.__class__.__name__ if getattr(pipe, "scheduler", None) else ""
         is_flow_match = "flowmatch" in sched_name.lower() or "rectified" in sched_name.lower()
-        is_video = bool("num_frames" in params or "wan" in family)
+        is_video = bool("num_frames" in params or ModelFamily.WAN in family)
 
         native_img2img = "image" in params or "input_images" in params
         native_inpaint = "mask_image" in params
@@ -882,11 +883,11 @@ class DiffusionEngine:
 
         can_auto_img2img = native_img2img
         can_auto_inpaint = native_inpaint
-        if not native_img2img and family == "wan":
+        if not native_img2img and family == ModelFamily.WAN:
             can_auto_img2img = WanImageToVideoPipeline is not None and hasattr(WanImageToVideoPipeline, "from_pipe")
         elif not native_img2img and "prompt" in params:
             can_auto_img2img = hasattr(AutoPipelineForImage2Image, "from_pipe")
-        if not native_inpaint and "prompt" in params and family != "wan":
+        if not native_inpaint and "prompt" in params and family != ModelFamily.WAN:
             can_auto_inpaint = hasattr(AutoPipelineForInpainting, "from_pipe")
 
         labels_map = getattr(pipe, "labels", None)
@@ -953,7 +954,19 @@ class DiffusionEngine:
         if self.device != "cuda":
             return self.default_fp16
         mid = model_id.lower()
-        dit_hints = ("wan", "flux", "sd3", "stable-diffusion-3", "pixart", "sana", "auraflow", "lumina", "cogview", "qwen", "dit")
+        dit_hints = (
+            ModelFamily.WAN,
+            ModelFamily.FLUX,
+            ModelFamily.SD3,
+            "stable-diffusion-3",
+            ModelFamily.PIXART,
+            ModelFamily.SANA,
+            ModelFamily.AURAFLOW,
+            ModelFamily.LUMINA,
+            "cogview",
+            "qwen",
+            ModelFamily.DIT,
+        )
         if self.bf16_ok and any(h in mid for h in dit_hints):
             return torch.bfloat16
         return torch.float16
@@ -996,7 +1009,7 @@ class DiffusionEngine:
             self.status_message = "Model unloaded · RAM freed" if self.device == "cpu" else "Model unloaded · VRAM freed"
             st = self.get_status()
             if emit:
-                emit({"type": "status", "message": self.status_message, "status": st})
+                emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": st})
             return st
 
     def set_device(self, device: str | None) -> dict[str, Any]:
@@ -1062,7 +1075,7 @@ class DiffusionEngine:
             self.loading = True
             self.status_message = f"Loading {model_id}..."
             if emit:
-                emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
             try:
                 self.sculptor.clear_hooks()
@@ -1103,7 +1116,7 @@ class DiffusionEngine:
                     facade, caps = load_hosted_model(model_id, emit=emit)
                     self.pipe = facade
                     self.model_id = model_id
-                    self.family = "hosted"
+                    self.family = ModelFamily.HOSTED
                     self.offload_mode = offload_mode
                     self.active_offload = "hosted"
                     self.text_encoder_path = None
@@ -1245,7 +1258,7 @@ class DiffusionEngine:
                     pipe = pipe.to(self.device)
 
                 # SDXL VAE overflows in fp16; upcast VAE to fp32
-                if family == "sdxl" and hasattr(pipe, "vae") and pipe.vae is not None and target_dtype == torch.float16:
+                if family == ModelFamily.SDXL and hasattr(pipe, "vae") and pipe.vae is not None and target_dtype == torch.float16:
                     pipe.vae.to(dtype=torch.float32)
 
                 # Keep Diffusers default AttnProcessor2_0 fused SDPA active when CUDA SDPA or ROCm AOTriton is enabled;
@@ -1294,7 +1307,7 @@ class DiffusionEngine:
                 if taesd_id:
                     self.status_message = f"Loading live preview decoder ({taesd_id})..."
                     if emit:
-                        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                        emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
                     try:
                         taesd = AutoencoderTiny.from_pretrained(taesd_id, dtype=target_dtype, local_files_only=True)
                         self.taesd = taesd.to(self.device)
@@ -1315,7 +1328,7 @@ class DiffusionEngine:
             finally:
                 self.loading = False
                 if emit:
-                    emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+                    emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
     def _get_active_pipeline(self, has_image: bool, has_mask: bool) -> Any:
         """Select native pipeline or zero-copy Img2Img / Inpainting view sharing weights."""
@@ -1338,7 +1351,7 @@ class DiffusionEngine:
         if has_image:
             if "image" in params or "input_images" in params:
                 return pipe
-            if self.family == "wan" and WanImageToVideoPipeline is not None:
+            if self.family == ModelFamily.WAN and WanImageToVideoPipeline is not None:
                 if self._i2v_pipe is None:
                     try:
                         self._i2v_pipe = WanImageToVideoPipeline.from_pipe(pipe)
@@ -1363,7 +1376,19 @@ class DiffusionEngine:
             return
         # Flow-matching and specialized DiT schedulers should preserve native scheduler when "default"
         is_flow = self.capabilities.get("is_flow_match", False)
-        if is_flow or self.family in ("wan", "sd3", "flux", "sana", "auraflow", "lumina") or scheduler_name == "default":
+        if (
+            is_flow
+            or self.family
+            in (
+                ModelFamily.WAN,
+                ModelFamily.SD3,
+                ModelFamily.FLUX,
+                ModelFamily.SANA,
+                ModelFamily.AURAFLOW,
+                ModelFamily.LUMINA,
+            )
+            or scheduler_name == "default"
+        ):
             active_pipe.scheduler = self.default_scheduler_cls.from_config(self.default_scheduler_config)
             return
 
@@ -1486,10 +1511,14 @@ class DiffusionEngine:
 
     def _get_latent_rgb_matrix(self, channels: int, device: torch.device) -> torch.Tensor:
         if channels == 4:
-            vals = LATENT_RGB_SDXL if self.family in ("sdxl", "pixart", "auraflow", "hunyuan") else LATENT_RGB_SD15
+            vals = (
+                LATENT_RGB_SDXL
+                if self.family in (ModelFamily.SDXL, ModelFamily.PIXART, ModelFamily.AURAFLOW, ModelFamily.HUNYUAN)
+                else LATENT_RGB_SD15
+            )
             return torch.tensor(vals, device=device, dtype=torch.float32)
         if channels == 16:
-            vals = LATENT_RGB_FLUX if self.family == "flux" else LATENT_RGB_SD3
+            vals = LATENT_RGB_FLUX if self.family == ModelFamily.FLUX else LATENT_RGB_SD3
             return torch.tensor(vals, device=device, dtype=torch.float32)
         # Deterministic orthogonal projection for arbitrary channel DiTs (e.g. 32-ch Sana DC-AE)
         cached = self._fallback_rgb_cache.get(channels)
@@ -1518,11 +1547,11 @@ class DiffusionEngine:
         prev_h = max(32, int(round(height * scale)))
 
         mode = decoder_mode
-        if mode in ("taesd", "tiny_cpu"):
-            mode = "latent_rgb"
+        if mode in (PreviewDecoder.TAESD, PreviewDecoder.TINY_CPU):
+            mode = PreviewDecoder.LATENT_RGB
 
         vae = getattr(active_pipe, "vae", None)
-        if mode == "vae" and vae is not None:
+        if mode == PreviewDecoder.VAE and vae is not None:
             vae_cfg = getattr(vae, "config", None)
             vae_dev = getattr(vae, "device", torch.device(self.device))
             if getattr(vae_dev, "type", "") == "meta":
@@ -1583,12 +1612,12 @@ class DiffusionEngine:
             return _tensor_to_pils(rgb)
 
         mode = decoder_mode
-        if mode == "tiny_cpu":
-            mode = "latent_rgb"
-        if mode == "taesd" and self.taesd is None:
-            mode = "latent_rgb"
+        if mode == PreviewDecoder.TINY_CPU:
+            mode = PreviewDecoder.LATENT_RGB
+        if mode == PreviewDecoder.TAESD and self.taesd is None:
+            mode = PreviewDecoder.LATENT_RGB
 
-        if mode == "latent_rgb":
+        if mode == PreviewDecoder.LATENT_RGB:
             mat = self._get_latent_rgb_matrix(latents.shape[1], latents.device)
             rgb = torch.einsum("bchw,cd->bdhw", latents.float(), mat)
             rgb = (rgb * 0.5 + 0.5).clamp(0.0, 1.0)
@@ -1597,7 +1626,7 @@ class DiffusionEngine:
             )
             return _tensor_to_pils(rgb)
 
-        if mode == "taesd" and self.taesd is not None:
+        if mode == PreviewDecoder.TAESD and self.taesd is not None:
             tae_ch = getattr(self.taesd.config, "latent_channels", latents.shape[1])
             if latents.shape[1] == tae_ch:
                 sf = getattr(self.taesd.config, "scaling_factor", 1.0) or 1.0
@@ -1660,8 +1689,8 @@ class DiffusionEngine:
         exc: Exception,
     ) -> None:
         self.generating = False
-        emit({"type": "error", "run_id": run_id, "message": str(exc)})
-        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+        emit({"type": StreamEventType.ERROR, "run_id": run_id, "message": str(exc)})
+        emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
     def _emit_run_start(
         self,
@@ -1720,7 +1749,7 @@ class DiffusionEngine:
             )
         emit(
             {
-                "type": "run_start",
+                "type": StreamEventType.RUN_START,
                 "run_id": req.run_id,
                 "prompt": resolved.display_prompt,
                 "grid": resolved.grid,
@@ -1828,7 +1857,7 @@ class DiffusionEngine:
                 fps=(None if fps is _UNSET else fps),
             )
         payload: dict[str, Any] = {
-            "type": "step",
+            "type": StreamEventType.STEP,
             "run_id": resolved.run_id,
             "step": resolved.step,
             "total_steps": resolved.total_steps,
@@ -1914,7 +1943,7 @@ class DiffusionEngine:
                     step=resolved.total_steps,
                     total_steps=resolved.total_steps,
                     stage="final",
-                    decoder=resolved.decoder,
+                    decoder=resolved.decoder or PreviewDecoder.VAE,
                     elapsed_ms=resolved.elapsed_ms,
                     step_ms=resolved.step_ms,
                     is_video=resolved.is_video,
@@ -1925,7 +1954,7 @@ class DiffusionEngine:
         )
 
         complete_payload: dict[str, Any] = {
-            "type": "run_complete",
+            "type": StreamEventType.RUN_COMPLETE,
             "run_id": req.run_id,
             "total_steps": resolved.total_steps,
             "elapsed_ms": resolved.elapsed_ms,
@@ -1947,7 +1976,7 @@ class DiffusionEngine:
     ) -> None:
         emit(
             {
-                "type": "cancelled",
+                "type": StreamEventType.CANCELLED,
                 "run_id": run_id,
                 "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
             }
@@ -1969,7 +1998,7 @@ class DiffusionEngine:
         else:
             emit(
                 {
-                    "type": "error",
+                    "type": StreamEventType.ERROR,
                     "run_id": run_id,
                     "message": str(exc),
                 }
@@ -1982,7 +2011,7 @@ class DiffusionEngine:
     ) -> None:
         self.generating = False
         self.status_message = status_message
-        emit({"type": "status", "message": self.status_message, "status": self.get_status()})
+        emit({"type": StreamEventType.STATUS, "message": self.status_message, "status": self.get_status()})
 
     def generate_stream(
         self,

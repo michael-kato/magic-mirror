@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
@@ -44,6 +45,7 @@ from .common import (
     TILE_ACTION_SEND_VIDEO,
     BaseWorkspaceTab,
     PictureTile,
+    WorkspaceTabId,
     get_shared_ui_task_runner,
     is_video_model_meta,
     pil_to_qpixmap,
@@ -61,7 +63,7 @@ from .settings_store import AppSettingsStore, coerce_tab_settings_args
 class VideoGenTab(BaseWorkspaceTab):
     """Spacious dedicated Video Generation & I2V temporal streaming workspace."""
 
-    tab_id = "video_gen"
+    tab_id = WorkspaceTabId.VIDEO_GEN
     tab_title = "Video Generation"
 
     load_model_requested = Signal(str, str, object, object, bool)  # (model_id, offload, te, vae, allow_online)
@@ -474,9 +476,9 @@ class VideoGenTab(BaseWorkspaceTab):
 
         self.combo_decoder = QComboBox()
         self.combo_decoder.setAccessibleName("Video preview decoder selector")
-        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU Decode)", "latent_rgb")
-        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", "tiny_cpu")
-        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU Decode)", PreviewDecoder.LATENT_RGB)
+        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         self.combo_decoder.setToolTip("Selects the latent decoder only (use the top-bar device toggle for full CPU execution).")
 
         lbl_seed = QLabel("Seed")
@@ -595,7 +597,7 @@ class VideoGenTab(BaseWorkspaceTab):
         was_cpu_default = self._cpu_decode_default
         self._cpu_decode_default = is_cpu_default
 
-        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.TINY_CPU:
             return
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
@@ -603,7 +605,7 @@ class VideoGenTab(BaseWorkspaceTab):
         caps = status.get("capabilities") or {}
         is_builtin = bool(caps.get("is_builtin")) or is_builtin_model_id(mid)
 
-        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
         target_res = ((128, 128) if is_builtin else (128, 192)) if is_cpu_default else (832, 480)
         target_frames = 1 if is_cpu_default else 25
         target_steps = 6 if is_cpu_default else 24
@@ -866,7 +868,7 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def handle_stream_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
-        if t == "run_start":
+        if t == StreamEventType.RUN_START:
             self._stop_replay()
             self._stop_vid()
             self._frame_pixmap_cache.clear()
@@ -877,7 +879,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self._active_seeds = [int(s) for s in (ev.get("seeds") or [])]
             self._history = []
             self._step_idx = -1
-        elif t == "step":
+        elif t == StreamEventType.STEP:
             self._history.append(ev)
             self.slider_step.blockSignals(True)
             self.slider_step.setRange(0, len(self._history) - 1)
@@ -886,7 +888,7 @@ class VideoGenTab(BaseWorkspaceTab):
             self._render_step(len(self._history) - 1)
             if not self._vid_playing and ev.get("pil_videos") and ev["pil_videos"][0] and len(ev["pil_videos"][0]) > 1:
                 self._start_vid_play()
-        elif t == "run_complete":
+        elif t == StreamEventType.RUN_COMPLETE:
             if self._history:
                 vids = self._history[-1].get("pil_videos") or []
                 if vids and len(vids[0]) > 1:
@@ -911,7 +913,7 @@ class VideoGenTab(BaseWorkspaceTab):
         self.edit_custom_model.setVisible(is_custom and self.chk_online_presets.isChecked())
         mid = self.selected_model_id()
         preset = self._preset_by_id.get(mid) or {}
-        family = str(preset.get("family", "wan"))
+        family = str(preset.get("family", ModelFamily.WAN))
         fam_presets = get_family_presets(family)
         if preset:
             self.spin_frames.setValue(int(preset.get("default_frames") or 25))
@@ -952,9 +954,9 @@ class VideoGenTab(BaseWorkspaceTab):
 
     def _show_motion_presets_menu(self) -> None:
         mid = self.selected_model_id()
-        family = str((self._preset_by_id.get(mid) or {}).get("family", "wan"))
+        family = str((self._preset_by_id.get(mid) or {}).get("family", ModelFamily.WAN))
         fam_presets = get_family_presets(family)
-        m_list = fam_presets.get("motion_presets") or get_family_presets("wan")["motion_presets"]
+        m_list = fam_presets.get("motion_presets") or get_family_presets(ModelFamily.WAN)["motion_presets"]
         menu = QMenu(self)
         for label, cfg in m_list:
             act = menu.addAction(label)
@@ -1070,7 +1072,7 @@ class VideoGenTab(BaseWorkspaceTab):
             "fps": int(self.spin_fps.value()),
             "is_video": True,
             "seed": int(self.spin_seed.value()),
-            "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
+            "preview_decoder": str(self.combo_decoder.currentData() or PreviewDecoder.LATENT_RGB),
             "preview_stage": "x0",
             "scheduler": str(preset.get("default_scheduler") or "euler"),
             "model_id": mid,

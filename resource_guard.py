@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import logging
 import os
 import shutil
 import signal
@@ -27,6 +28,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from domain_types import PreflightAction
+
+_logger = logging.getLogger(__name__)
+_VALID_PREFLIGHT_ACTIONS: frozenset[str] = frozenset(PreflightAction)
 
 
 class MemorySafetyError(RuntimeError):
@@ -518,8 +524,14 @@ class ResourceGuard:
     ) -> PreflightDecision:
         """
         Estimate VRAM & System RAM needed for `action` and compare against live system headroom.
-        actions: "load_model" | "image_gen" | "video_gen" | "scan_3d" | "resolve_snippets" | "rebuild_lora"
+        Valid actions are defined by ``domain_types.PreflightAction``.
         """
+        if action not in _VALID_PREFLIGHT_ACTIONS:
+            _logger.warning(
+                "Unrecognized preflight action %r; falling back to permissive PreflightDecision (valid: %s)",
+                action,
+                ", ".join(a.value for a in PreflightAction),
+            )
         legacy_args = {
             "model_path": model_path,
             "model_loaded": model_loaded,
@@ -579,7 +591,7 @@ class ResourceGuard:
 
         # CPU mode enforces System RAM limits only and bypasses DRM sysfs VRAM, GTT, and GPU-busy gates
         if cpu_mode:
-            if action == "load_model":
+            if action == PreflightAction.LOAD_MODEL:
                 file_gb = 4.0
                 if model_path:
                     mp = Path(model_path)
@@ -651,7 +663,7 @@ class ResourceGuard:
         est_vram = 0.0
         est_ram = 0.0
 
-        if action == "load_model":
+        if action == PreflightAction.LOAD_MODEL:
             file_gb = 4.0
             if model_path:
                 mp = Path(model_path)
@@ -686,7 +698,7 @@ class ResourceGuard:
                     )
             return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, estimated_ram_gb=est_ram, snapshot=snap)
 
-        if action == "image_gen":
+        if action == PreflightAction.IMAGE_GEN:
             batch = max(1, int(grid) * int(grid))
             mpix = (max(64, int(width)) * max(64, int(height))) / (1024.0 * 1024.0)
             # Activation + attention + VAE decode footprint for batch at (width, height)
@@ -704,7 +716,7 @@ class ResourceGuard:
                 )
             return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
 
-        if action == "video_gen":
+        if action == PreflightAction.VIDEO_GEN:
             frames = max(1, int(num_frames))
             tokens = compute_video_token_count(width, height, frames, spatial_stride=spatial_stride)
             max_toks = get_safe_video_token_limit(snap.vram_total_gb, default_16g=p.max_safe_video_tokens_16g)
@@ -737,8 +749,8 @@ class ResourceGuard:
                 )
             return PreflightDecision(True, "ok", "Preflight OK", estimated_vram_gb=est_vram, snapshot=snap)
 
-        if action in ("scan_3d", "resolve_snippets", "rebuild_lora"):
-            est_vram = 0.8 if action != "resolve_snippets" else (0.7 + 0.35 * min(2, max(1, snippet_count)))
+        if action in (PreflightAction.SCAN_3D, PreflightAction.RESOLVE_SNIPPETS, PreflightAction.REBUILD_LORA):
+            est_vram = 0.8 if action != PreflightAction.RESOLVE_SNIPPETS else (0.7 + 0.35 * min(2, max(1, snippet_count)))
             if snap.vram_free_gb is not None and (snap.vram_free_gb - est_vram) < p.min_vram_free_gb:
                 return PreflightDecision(
                     False,
@@ -955,7 +967,7 @@ def assert_memory_safe(
 
 def assert_ram_for_file(
     path: str | Path,
-    context: str = "load_model",
+    context: str = PreflightAction.LOAD_MODEL,
     *,
     multiplier: float = 1.6,
     min_ram_avail_gb: float = 6.0,

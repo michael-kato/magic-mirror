@@ -22,18 +22,18 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from error_recovery import map_exception_to_recovery
+from error_recovery import RecoveryOperation, map_exception_to_recovery
 from hosted_backend import HostedPipelineFacade, is_hosted_status
 from xray import NegativeLoRASculptor, SuppressionRule
 
-from .common import BaseWorkspaceTab
+from .common import BaseWorkspaceTab, WorkspaceTabId
 from .export_service import CATEGORY_LORAS, ExportNameSpec, build_export_path, get_export_dir, set_export_dir
 
 
 class SculptTab(BaseWorkspaceTab):
     """Manage closed-form Negative Concept LoRA rules and strictly-negative attention head dampening."""
 
-    tab_id = "sculpt"
+    tab_id = WorkspaceTabId.SCULPT
     tab_title = "Negative Sculpt"
 
     rebuild_requested = Signal()
@@ -353,7 +353,7 @@ class SculptTab(BaseWorkspaceTab):
         self.slider_scale.blockSignals(False)
         self.lbl_scale.setText(f"Global Erase Strength: {pct}%")
 
-    def _emit_model_required(self, operation: str = "rebuild_lora") -> None:
+    def _emit_model_required(self, operation: str = RecoveryOperation.REBUILD_LORA) -> None:
         if self._is_hosted_active():
             msg = (
                 "Negative Sculpt requires a local model and cannot run on a remote hosted model. "
@@ -366,7 +366,7 @@ class SculptTab(BaseWorkspaceTab):
 
     def _on_rebuild_clicked(self) -> None:
         if not self._has_loaded_model():
-            self._emit_model_required("rebuild_lora")
+            self._emit_model_required(RecoveryOperation.REBUILD_LORA)
             return
         self.rebuild_requested.emit()
 
@@ -374,7 +374,7 @@ class SculptTab(BaseWorkspaceTab):
         if self._busy:
             return
         if not self._has_loaded_model():
-            self._emit_model_required("rebuild_lora")
+            self._emit_model_required(RecoveryOperation.REBUILD_LORA)
             return
         erase = self.edit_erase.text().strip()
         if not erase:

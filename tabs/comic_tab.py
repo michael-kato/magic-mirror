@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from error_recovery import RecoveryInfo, map_exception_to_recovery
 from hosted_backend import is_hosted_model_id, is_hosted_status
 from logging_utils import record_diagnostic
@@ -416,7 +417,7 @@ class ComicTab(BaseWorkspaceTab):
 
         neg_lbl = QLabel("Avoid (Negative Prompt)")
         neg_lbl.setObjectName("MutedText")
-        self.edit_neg = QLineEdit(get_family_presets("cosmos_image")["default_negative"])
+        self.edit_neg = QLineEdit(get_family_presets(ModelFamily.COSMOS_IMAGE)["default_negative"])
         self.edit_neg.setAccessibleName("Comic negative prompt")
         neg_lbl.setBuddy(self.edit_neg)
         ll.addWidget(neg_lbl)
@@ -427,9 +428,9 @@ class ComicTab(BaseWorkspaceTab):
         dec_lbl = QLabel("Decoder")
         dec_lbl.setObjectName("MutedText")
         self.combo_decoder = QComboBox()
-        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", "latent_rgb")
-        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", "tiny_cpu")
-        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        self.combo_decoder.addItem("Auto (Full VAE on GPU / Tiny CPU)", PreviewDecoder.LATENT_RGB)
+        self.combo_decoder.addItem("Tiny CPU (No GPU / No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         dec_row.addWidget(dec_lbl)
         dec_row.addWidget(self.combo_decoder, 1)
         ll.addLayout(dec_row)
@@ -505,13 +506,13 @@ class ComicTab(BaseWorkspaceTab):
         was_cpu_default = self._cpu_decode_default
         self._cpu_decode_default = is_cpu_default
 
-        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.TINY_CPU:
             return
 
         mid = str(status.get("model_id") or self.selected_model_id() or "")
         saved = self._settings_store.get_model_settings(mid) if mid else {}
 
-        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
         target_res = (128, 128) if is_cpu_default else (512, 512)
         target_steps = 4 if is_cpu_default else 16
         target_panels = 1 if is_cpu_default else 4
@@ -572,8 +573,8 @@ class ComicTab(BaseWorkspaceTab):
         self.combo_model.clear()
         self._preset_by_id.clear()
         all_m = list(self._local_assets.get("models") or [])
-        cosmos_m = [m for m in all_m if m.get("family") == "cosmos_image"]
-        other_m = [m for m in all_m if m.get("family") != "cosmos_image" and not is_video_model_meta(m)]
+        cosmos_m = [m for m in all_m if m.get("family") == ModelFamily.COSMOS_IMAGE]
+        other_m = [m for m in all_m if m.get("family") != ModelFamily.COSMOS_IMAGE and not is_video_model_meta(m)]
         for m in cosmos_m + other_m:
             self.combo_model.addItem(m["name"], m["id"])
             self._preset_by_id[m["id"]] = m
@@ -833,7 +834,7 @@ class ComicTab(BaseWorkspaceTab):
             "cfg": float(self.spin_cfg.value()),
             "consistency": float(self.slider_cons.value()) / 100.0,
             "style": str(self.combo_style.currentData() or "concat_rope"),
-            "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
+            "preview_decoder": str(self.combo_decoder.currentData() or PreviewDecoder.LATENT_RGB),
             "reference_pil": self._ref_pil,
         }
         self._final_pils = []
@@ -867,12 +868,12 @@ class ComicTab(BaseWorkspaceTab):
 
     def handle_comic_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
-        if t == "status":
+        if t == StreamEventType.STATUS:
             msg = str(ev.get("message") or "").strip()
             if msg:
                 self.lbl_status.setText(msg)
             return
-        if t == "step":
+        if t == StreamEventType.STEP:
             imgs = ev.get("pil_images") or []
             step = ev.get("step", 0)
             tot = ev.get("total_steps", 0)

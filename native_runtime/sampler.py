@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from domain_types import ModelFamily, PreviewDecoder
 from resource_guard import MemoryWatchdogContext, ResourceGuard, emergency_release_memory
 from stream_contracts import (
     _UNSET,
@@ -272,7 +273,7 @@ def sample_flow_streaming(
     try:
         with MemoryWatchdogContext(
             cancel_event=cancel_event,
-            context="cosmos_image",
+            context=ModelFamily.COSMOS_IMAGE,
             check_gpu=(device.type == "cuda"),
             guard=guard,
         ) as watchdog, torch.inference_mode():
@@ -447,7 +448,7 @@ def sample_flow_streaming(
                         target = preview_x0 if use_x0 else x
                         lbl = "x0" if use_x0 else "xt"
                         if emit_crisp_stage is not None and max(width, height) >= 512:
-                            tag = "tae" if has_fast_tae else "vae"
+                            tag = PreviewDecoder.TAE if has_fast_tae else PreviewDecoder.VAE
                             emit_crisp_stage(target, step_done, f"{tag}·{lbl}", width, height)
                             crisp_reached = True
                         elif not crisp_reached:

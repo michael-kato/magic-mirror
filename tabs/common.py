@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from string import Template
 from typing import Any
@@ -37,8 +38,25 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from assets import load_text_asset
+from domain_types import ModelFamily
 from error_recovery import RecoveryInfo, map_exception_to_recovery
 from logging_utils import record_diagnostic
+
+
+class WorkspaceTabId(StrEnum):
+    """
+    UI tab identifiers for ``MagicMirrorWindow`` workspace registration and routing.
+
+    Intentionally separate from ``domain_types.PreflightAction``: although
+    ``"image_gen"`` and ``"video_gen"`` share wire strings with preflight actions,
+    tab IDs identify UI panels rather than resource-guard admission checks.
+    """
+
+    IMAGE_GEN = "image_gen"
+    VIDEO_GEN = "video_gen"
+    COMIC_SHEET = "comic_sheet"
+    MODEL_VIEWER = "model_viewer"
+    SCULPT = "sculpt"
 
 
 TILE_ACTION_SAVE = "save"
@@ -375,7 +393,7 @@ def is_video_model_meta(meta: dict[str, Any]) -> bool:
     except (TypeError, ValueError):
         pass
     blob = " ".join(str(meta.get(k, "")).lower() for k in ("id", "name", "family"))
-    return any(tok in blob for tok in ("video", "wan", "t2v", "i2v", "ti2v"))
+    return any(tok in blob for tok in ("video", ModelFamily.WAN, "t2v", "i2v", "ti2v"))
 
 
 class _SharedMorphClock:

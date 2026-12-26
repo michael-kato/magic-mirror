@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from engine import CATALOG_MODEL_PRESETS
 from hosted_backend import HOSTED_MODEL_PRESETS, get_hosted_preset, is_hosted_model_id, is_hosted_status
 from native_runtime.backend import classify_local_model
@@ -53,6 +54,7 @@ from .common import (
     BaseWorkspaceTab,
     BatchSaveResult,
     PictureTile,
+    WorkspaceTabId,
     blend_attention,
     get_shared_ui_task_runner,
     is_video_model_meta,
@@ -80,7 +82,7 @@ from .widgets import MaskCanvasWidget
 class ImageGenTab(BaseWorkspaceTab):
     """Spacious dedicated Image Generation workspace (1x1..NxN grid, live streaming, attention glow, A/B compare)."""
 
-    tab_id = "image_gen"
+    tab_id = WorkspaceTabId.IMAGE_GEN
     tab_title = "Image Generation"
 
     load_model_requested = Signal(str, str, object, object, bool)
@@ -102,12 +104,12 @@ class ImageGenTab(BaseWorkspaceTab):
     _COMPARE_TOOLTIP_ENABLED = "Side-by-side: Original vs Sculpted, same random seed (Ctrl+D)"
     _COMPARE_TOOLTIP_DISABLED = "A/B Compare requires a local model with Negative Sculpt support — download one via '⬇ Get Models'."
     _WORKFLOW_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
-        ("Draft  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 3.5, "width": 512, "height": 512, "grid": 1, "decoder": "latent_rgb"}),
-        ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": "latent_rgb"}),
-        ("Balanced  (18 steps · 768px · 1×1)", {"steps": 18, "cfg": 4.5, "width": 768, "height": 768, "grid": 1, "decoder": "latent_rgb"}),
-        ("Detail  (32 steps · 1024px · 1×1)", {"steps": 32, "cfg": 5.5, "width": 1024, "height": 1024, "grid": 1, "decoder": "latent_rgb"}),
-        ("Tiny CPU 64px  (4 steps · 64px · 1×1)", {"steps": 4, "cfg": 3.0, "width": 64, "height": 64, "grid": 1, "decoder": "tiny_cpu"}),
-        ("Micro CPU 128px  (6 steps · 128px · 1×1)", {"steps": 6, "cfg": 3.5, "width": 128, "height": 128, "grid": 1, "decoder": "tiny_cpu"}),
+        ("Draft  (8 steps · 512px · 1×1)", {"steps": 8, "cfg": 3.5, "width": 512, "height": 512, "grid": 1, "decoder": PreviewDecoder.LATENT_RGB}),
+        ("Survey  (10 steps · 512px · 3×3)", {"steps": 10, "cfg": 4.0, "width": 512, "height": 512, "grid": 3, "decoder": PreviewDecoder.LATENT_RGB}),
+        ("Balanced  (18 steps · 768px · 1×1)", {"steps": 18, "cfg": 4.5, "width": 768, "height": 768, "grid": 1, "decoder": PreviewDecoder.LATENT_RGB}),
+        ("Detail  (32 steps · 1024px · 1×1)", {"steps": 32, "cfg": 5.5, "width": 1024, "height": 1024, "grid": 1, "decoder": PreviewDecoder.LATENT_RGB}),
+        ("Tiny CPU 64px  (4 steps · 64px · 1×1)", {"steps": 4, "cfg": 3.0, "width": 64, "height": 64, "grid": 1, "decoder": PreviewDecoder.TINY_CPU}),
+        ("Micro CPU 128px  (6 steps · 128px · 1×1)", {"steps": 6, "cfg": 3.5, "width": 128, "height": 128, "grid": 1, "decoder": PreviewDecoder.TINY_CPU}),
     )
 
     def __init__(
@@ -338,10 +340,10 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_fast_dec = QComboBox()
         self.combo_fast_dec.setAccessibleName("Live preview decoder mode")
-        self.combo_fast_dec.addItem("Fast RGB Stream", "latent_rgb")
-        self.combo_fast_dec.addItem("Tiny CPU Decode", "tiny_cpu")
-        self.combo_fast_dec.addItem("Crisp Preview (TAESD)", "taesd")
-        self.combo_fast_dec.addItem("Full VAE (Slower)", "vae")
+        self.combo_fast_dec.addItem("Fast RGB Stream", PreviewDecoder.LATENT_RGB)
+        self.combo_fast_dec.addItem("Tiny CPU Decode", PreviewDecoder.TINY_CPU)
+        self.combo_fast_dec.addItem("Crisp Preview (TAESD)", PreviewDecoder.TAESD)
+        self.combo_fast_dec.addItem("Full VAE (Slower)", PreviewDecoder.VAE)
         self.combo_fast_dec.setToolTip("Selects the latent preview/final decoder only (use the top-bar device toggle for full CPU execution).")
         self.combo_fast_dec.setMinimumWidth(148)
         self.combo_fast_dec.currentIndexChanged.connect(self._on_fast_dec_changed)
@@ -592,10 +594,10 @@ class ImageGenTab(BaseWorkspaceTab):
 
         self.combo_decoder = QComboBox()
         self.combo_decoder.setAccessibleName("Image preview decoder")
-        self.combo_decoder.addItem("Fast Preview (Latent RGB)", "latent_rgb")
-        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", "tiny_cpu")
-        self.combo_decoder.addItem("Crisp Preview (TAESD)", "taesd")
-        self.combo_decoder.addItem("Full VAE (Exact)", "vae")
+        self.combo_decoder.addItem("Fast Preview (Latent RGB)", PreviewDecoder.LATENT_RGB)
+        self.combo_decoder.addItem("Tiny CPU Decode (No VAE)", PreviewDecoder.TINY_CPU)
+        self.combo_decoder.addItem("Crisp Preview (TAESD)", PreviewDecoder.TAESD)
+        self.combo_decoder.addItem("Full VAE (Exact)", PreviewDecoder.VAE)
         self.combo_decoder.setToolTip("Selects the latent decoder only (use the top-bar device toggle for full CPU execution).")
 
         self.combo_sampler = QComboBox()
@@ -998,7 +1000,7 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def handle_stream_event(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
-        if t == "run_start":
+        if t == StreamEventType.RUN_START:
             self._stop_replay()
             self._clear_step_pixmap_cache()
             for tile in getattr(self, "tiles", ()):
@@ -1012,14 +1014,14 @@ class ImageGenTab(BaseWorkspaceTab):
             self._active_attn_token = None
             self._rebuild_word_strip()
             self._rebuild_tiles(int(ev.get("grid", 1)), ab_mode=False)
-        elif t == "step":
+        elif t == StreamEventType.STEP:
             self._history.append(ev)
             self.slider_step.blockSignals(True)
             self.slider_step.setRange(0, len(self._history) - 1)
             self.slider_step.setValue(len(self._history) - 1)
             self.slider_step.blockSignals(False)
             self._render_step(len(self._history) - 1)
-        elif t == "run_complete":
+        elif t == StreamEventType.RUN_COMPLETE:
             self._token_maps = ev.get("token_maps") or []
             for k in [k for k in self._step_pixmap_cache if k[3] is not None]:
                 del self._step_pixmap_cache[k]
@@ -1029,18 +1031,18 @@ class ImageGenTab(BaseWorkspaceTab):
         ev_type = ev.get("type")
         idx = 0 if side == "base" else 1
         cap = "Original" if side == "base" else "Sculpted"
-        if ev_type == "step":
+        if ev_type == StreamEventType.STEP:
             imgs = ev.get("pil_images") or []
             if imgs and idx < len(self.tiles):
                 self.tiles[idx].set_content(imgs[0], f"{cap} · {ev['step']}/{ev['total_steps']}")
-        elif ev_type == "error":
+        elif ev_type == StreamEventType.ERROR:
             if idx < len(self.tiles):
                 self.tiles[idx].set_content(None)
                 self.tiles[idx].set_placeholder(f"{cap} — failed")
             if side == "base" and len(self.tiles) > 1:
                 self.tiles[1].set_content(None)
                 self.tiles[1].set_placeholder("Sculpted — skipped (Original failed)")
-        elif ev_type == "cancelled":
+        elif ev_type == StreamEventType.CANCELLED:
             if idx < len(self.tiles):
                 self.tiles[idx].set_content(None)
                 self.tiles[idx].set_placeholder(f"{cap} — cancelled")
@@ -1122,8 +1124,8 @@ class ImageGenTab(BaseWorkspaceTab):
 
     def _apply_preset(self, name: str, cfg: dict[str, Any]) -> None:
         effective_cfg = dict(cfg)
-        if self._is_cpu_only_host() and effective_cfg.get("decoder") == "latent_rgb":
-            effective_cfg["decoder"] = "tiny_cpu"
+        if self._is_cpu_only_host() and effective_cfg.get("decoder") == PreviewDecoder.LATENT_RGB:
+            effective_cfg["decoder"] = PreviewDecoder.TINY_CPU
         self._apply_settings_dict(effective_cfg)
         if not self._busy:
             self._rebuild_tiles(self._grid)
@@ -1135,7 +1137,7 @@ class ImageGenTab(BaseWorkspaceTab):
         grid = max(1, min(8, int(cfg_dict.get("grid", 1))))
         w = int(cfg_dict.get("width", cfg_dict.get("default_width", cfg_dict.get("default_size", 768))))
         h = int(cfg_dict.get("height", cfg_dict.get("default_height", cfg_dict.get("default_size", 768))))
-        dec = str(cfg_dict.get("decoder", "latent_rgb"))
+        dec = str(cfg_dict.get("decoder", PreviewDecoder.LATENT_RGB))
         stage = str(cfg_dict.get("stage", "x0"))
 
         self.spin_steps.setValue(steps)
@@ -1222,7 +1224,7 @@ class ImageGenTab(BaseWorkspaceTab):
                 "grid": int(self.spin_grid.value()),
                 "width": int(w),
                 "height": int(h),
-                "decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
+                "decoder": str(self.combo_decoder.currentData() or PreviewDecoder.LATENT_RGB),
                 "stage": str(self.combo_stage.currentData() or "x0"),
                 "text_encoder_path": self.combo_te.currentData(),
                 "vae_path": self.combo_vae.currentData(),
@@ -1264,7 +1266,7 @@ class ImageGenTab(BaseWorkspaceTab):
             self._apply_settings_dict(preset)
             if self._cpu_decode_default:
                 self._apply_device_defaults({"cpu_decode_default": True, "model_id": mid})
-        fam_presets = get_family_presets(str(preset.get("family", "custom")))
+        fam_presets = get_family_presets(str(preset.get("family", ModelFamily.CUSTOM)))
 
         self.combo_neg_preset.blockSignals(True)
         self.combo_neg_preset.clear()
@@ -1556,10 +1558,10 @@ class ImageGenTab(BaseWorkspaceTab):
                 )
             return
 
-        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != "tiny_cpu":
+        if not is_cpu_default and not was_cpu_default and not force_gpu_restore and self.combo_decoder.currentData() != PreviewDecoder.TINY_CPU:
             return
 
-        target_dec = "tiny_cpu" if is_cpu_default else "latent_rgb"
+        target_dec = PreviewDecoder.TINY_CPU if is_cpu_default else PreviewDecoder.LATENT_RGB
         target_res = (128, 128) if is_cpu_default else (768, 768)
         target_size = target_res[0]
         target_steps = 6 if is_cpu_default else 24
@@ -1690,7 +1692,7 @@ class ImageGenTab(BaseWorkspaceTab):
             "num_frames": 1,
             "fps": 16,
             "seed": int(self.spin_seed.value()),
-            "preview_decoder": str(self.combo_decoder.currentData() or "latent_rgb"),
+            "preview_decoder": str(self.combo_decoder.currentData() or PreviewDecoder.LATENT_RGB),
             "preview_stage": str(self.combo_stage.currentData() or "x0"),
             "scheduler": str(self.combo_sampler.currentData() or "euler"),
             "model_id": self.selected_model_id(),

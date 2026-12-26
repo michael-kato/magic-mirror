@@ -57,8 +57,9 @@ from PySide6.QtWidgets import (
 
 from app_worker import MirrorWorker, _AssetDiscoveryThread
 from device_config import parse_device_cli_args
+from domain_types import ModelFamily, PreflightAction, PreviewDecoder, StreamEventType
 from engine import DiffusionEngine
-from error_recovery import RecoveryInfo, map_exception_to_recovery
+from error_recovery import RecoveryInfo, RecoveryOperation, map_exception_to_recovery
 from help_guide import HelpAboutDialog
 from hosted_backend import HostedPipelineFacade, is_hosted_model_id
 from model_atlas import EmbeddingAtlas
@@ -86,6 +87,7 @@ from tabs import (
     SystemGuardDialog,
     TabSpec,
     VideoGenTab,
+    WorkspaceTabId,
     get_shared_ui_task_runner,
     set_shared_settings_store,
     shutdown_qthread,
@@ -384,11 +386,11 @@ class MagicMirrorWindow(QMainWindow):
         self.viewer_tab = ModelViewerTab(self.engine)
         self.sculpt_tab = SculptTab(self.engine)
 
-        self.register_tab(TabSpec("image_gen", "🖼 Image Generation", self.image_tab))
-        self.register_tab(TabSpec("video_gen", "🎬 Video Generation", self.video_tab))
-        self.register_tab(TabSpec("comic_sheet", "📖 Comic & Sheet", self.comic_tab))
-        self.register_tab(TabSpec("model_viewer", "🧠 Model Viewer 3D", self.viewer_tab))
-        self.register_tab(TabSpec("sculpt", "✂ Negative Sculpt", self.sculpt_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.IMAGE_GEN, "🖼 Image Generation", self.image_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.VIDEO_GEN, "🎬 Video Generation", self.video_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.COMIC_SHEET, "📖 Comic & Sheet", self.comic_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.MODEL_VIEWER, "🧠 Model Viewer 3D", self.viewer_tab))
+        self.register_tab(TabSpec(WorkspaceTabId.SCULPT, "✂ Negative Sculpt", self.sculpt_tab))
 
         self._wire_tab_signals()
         root.addWidget(self.tabs, 1)
@@ -410,7 +412,7 @@ class MagicMirrorWindow(QMainWindow):
     def _wire_tab_signals(self) -> None:
         # Image Generation tab
         self.image_tab.load_model_requested.connect(self._start_load_model)
-        self.image_tab.generate_requested.connect(lambda kw: self._start_generate("image_gen", kw))
+        self.image_tab.generate_requested.connect(lambda kw: self._start_generate(WorkspaceTabId.IMAGE_GEN, kw))
         self.image_tab.compare_requested.connect(self._start_compare)
         self.image_tab.cancel_requested.connect(self._cancel_active)
         self.image_tab.send_frame_to_video_requested.connect(self._handoff_image_to_video)
@@ -420,7 +422,7 @@ class MagicMirrorWindow(QMainWindow):
 
         # Video Generation tab
         self.video_tab.load_model_requested.connect(self._start_load_model)
-        self.video_tab.generate_requested.connect(lambda kw: self._start_generate("video_gen", kw))
+        self.video_tab.generate_requested.connect(lambda kw: self._start_generate(WorkspaceTabId.VIDEO_GEN, kw))
         self.video_tab.cancel_requested.connect(self._cancel_active)
         self.video_tab.export_video_requested.connect(self._start_export_video)
         self.video_tab.grab_from_image_requested.connect(self._grab_image_for_video)
@@ -608,7 +610,7 @@ class MagicMirrorWindow(QMainWindow):
         self._rescan_local_assets()
 
     def _on_use_hosted_from_hub(self, hosted_id: str) -> None:
-        self.switch_to_tab("image_gen")
+        self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         if self.image_tab.select_model_by_id(hosted_id):
             self._start_load_model(hosted_id, "auto", None, None, True)
 
@@ -923,7 +925,7 @@ class MagicMirrorWindow(QMainWindow):
         rec = info if isinstance(info, RecoveryInfo) else map_exception_to_recovery(str(info))
         cb = retry_cb if callable(retry_cb) else None
         if cb is None and rec.category == "model_missing":
-            cb = lambda: self.switch_to_tab("image_gen")
+            cb = lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         self._show_recovery_banner(rec, retry_cb=cb)
 
     def _refresh_hw_pill(self, status: dict[str, Any] | None = None) -> bool:
@@ -989,7 +991,7 @@ class MagicMirrorWindow(QMainWindow):
     def _run_background_auto_scan(self) -> None:
         if self._busy or getattr(self.engine, "pipe", None) is None:
             return
-        if self._preflight_or_notify("scan_3d", is_background=True):
+        if self._preflight_or_notify(PreflightAction.SCAN_3D, is_background=True):
             self._set_busy(True)
             self.sig_scan_3d.emit()
 
@@ -1006,7 +1008,7 @@ class MagicMirrorWindow(QMainWindow):
         if not mid:
             self._pending_post_load_cb = None
             info = map_exception_to_recovery("Load a model first.", operation=operation)
-            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab("image_gen"))
+            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
             return False
         self._start_load_model(mid, "auto", None, None, post_load_cb=on_ready_cb)
         return False
@@ -1031,14 +1033,14 @@ class MagicMirrorWindow(QMainWindow):
         hosted = is_hosted_model_id(mid)
         builtin = is_builtin_model_id(mid)
         effective_online = bool(allow_online or hosted)
-        self._last_operation = "load_model"
+        self._last_operation = RecoveryOperation.LOAD_MODEL
         self._last_retry_cb = (
             lambda m=mid, o=offload, t=te, v=vae, ao=effective_online: self._start_load_model(
                 m, o, t, v, allow_online=ao
             )
         )
         self._dismiss_recovery_banner()
-        if not hosted and not builtin and not self._preflight_or_notify("load_model", model_path=mid):
+        if not hosted and not builtin and not self._preflight_or_notify(PreflightAction.LOAD_MODEL, model_path=mid):
             self._pending_post_load_cb = None
             return
         if post_load_cb is not None:
@@ -1052,9 +1054,9 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             self._cancel_active()
             return
-        self._last_operation = "generate"
+        self._last_operation = RecoveryOperation.GENERATE
         self._last_retry_cb = (
-            self.video_tab.trigger_primary_action if tab_id == "video_gen" else self.image_tab.trigger_primary_action
+            self.video_tab.trigger_primary_action if tab_id == WorkspaceTabId.VIDEO_GEN else self.image_tab.trigger_primary_action
         )
         self._dismiss_recovery_banner()
         req_mid = str(kw.get("model_id") or "")
@@ -1076,9 +1078,9 @@ class MagicMirrorWindow(QMainWindow):
         is_builtin = is_builtin_model_id(req_mid) or (
             not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
         )
-        action = "video_gen" if tab_id == "video_gen" else "image_gen"
-        sel_mid = self.video_tab.selected_model_id() if tab_id == "video_gen" else req_mid
-        stride_val = self.engine.resolve_spatial_stride(sel_mid, is_video=(tab_id == "video_gen"))
+        action = PreflightAction.VIDEO_GEN if tab_id == WorkspaceTabId.VIDEO_GEN else PreflightAction.IMAGE_GEN
+        sel_mid = self.video_tab.selected_model_id() if tab_id == WorkspaceTabId.VIDEO_GEN else req_mid
+        stride_val = self.engine.resolve_spatial_stride(sel_mid, is_video=(tab_id == WorkspaceTabId.VIDEO_GEN))
         spatial_stride = stride_val if isinstance(stride_val, int) else 16
         if not is_hosted and not is_builtin and not self._preflight_or_notify(
             action,
@@ -1086,7 +1088,7 @@ class MagicMirrorWindow(QMainWindow):
             height=int(req_kw.get("height", 512)),
             grid=int(req_kw.get("grid", 1)),
             num_frames=int(req_kw.get("num_frames", 1)),
-            is_video=(tab_id == "video_gen"),
+            is_video=(tab_id == WorkspaceTabId.VIDEO_GEN),
             use_liteca=bool(req_kw.get("teacache", False)),
             spatial_stride=spatial_stride,
         ):
@@ -1097,7 +1099,7 @@ class MagicMirrorWindow(QMainWindow):
     def _start_compare(self, kw: dict[str, Any]) -> None:
         if self._busy:
             return
-        self._last_operation = "compare_ab"
+        self._last_operation = RecoveryOperation.COMPARE_AB
         self._last_retry_cb = self.image_tab.trigger_compare
         self._dismiss_recovery_banner()
         req_mid = str(kw.get("model_id") or "")
@@ -1113,7 +1115,7 @@ class MagicMirrorWindow(QMainWindow):
             self._show_recovery_banner(info, retry_cb=self._show_model_hub_dialog)
             return
         if not self._preflight_or_notify(
-            "image_gen",
+            PreflightAction.IMAGE_GEN,
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),
             grid=1,
@@ -1125,12 +1127,12 @@ class MagicMirrorWindow(QMainWindow):
     def _start_scan_3d(self) -> None:
         if self._busy:
             return
-        self._last_operation = "scan_3d"
+        self._last_operation = RecoveryOperation.SCAN_3D
         self._last_retry_cb = self._start_scan_3d
         self._dismiss_recovery_banner()
-        if not self._ensure_model_loaded("scan_3d", self._start_scan_3d):
+        if not self._ensure_model_loaded(RecoveryOperation.SCAN_3D, self._start_scan_3d):
             return
-        if not self._preflight_or_notify("scan_3d"):
+        if not self._preflight_or_notify(PreflightAction.SCAN_3D):
             return
         self._set_busy(True)
         self.sig_scan_3d.emit()
@@ -1138,12 +1140,12 @@ class MagicMirrorWindow(QMainWindow):
     def _start_search_heatmap(self, query: str, heat_mode: str) -> None:
         if self._busy:
             return
-        self._last_operation = "search_heatmap"
+        self._last_operation = RecoveryOperation.SEARCH_HEATMAP
         self._last_retry_cb = lambda q=query, m=heat_mode: self._start_search_heatmap(q, m)
         self._dismiss_recovery_banner()
-        if not self._ensure_model_loaded("search_heatmap", self._last_retry_cb):
+        if not self._ensure_model_loaded(RecoveryOperation.SEARCH_HEATMAP, self._last_retry_cb):
             return
-        if not self._preflight_or_notify("scan_3d"):
+        if not self._preflight_or_notify(PreflightAction.SCAN_3D):
             return
         self._set_busy(True)
         self.sig_search_heatmap.emit(query, heat_mode)
@@ -1156,7 +1158,7 @@ class MagicMirrorWindow(QMainWindow):
         self._dismiss_recovery_banner()
         if not self._ensure_model_loaded("scan_xray_2d", self._last_retry_cb):
             return
-        if not self._preflight_or_notify("scan_3d"):
+        if not self._preflight_or_notify(PreflightAction.SCAN_3D):
             return
         self._set_busy(True)
         self.sig_scan_xray_2d.emit(word, baseline)
@@ -1169,7 +1171,7 @@ class MagicMirrorWindow(QMainWindow):
         self._dismiss_recovery_banner()
         if not self._ensure_model_loaded("decode_dictionary", self._last_retry_cb):
             return
-        if not self._preflight_or_notify("scan_3d"):
+        if not self._preflight_or_notify(PreflightAction.SCAN_3D):
             return
         self._set_busy(True)
         self.sig_decode_dictionary.emit(mode)
@@ -1179,10 +1181,10 @@ class MagicMirrorWindow(QMainWindow):
             self.viewer_tab.clear_pending_resolving()
             return
         if not is_background:
-            self._last_operation = "resolve_snippets"
+            self._last_operation = RecoveryOperation.RESOLVE_SNIPPETS
             self._last_retry_cb = lambda it=list(items), t=tier: self._start_resolve_snippets(it, t, False)
             self._dismiss_recovery_banner()
-        if not self._preflight_or_notify("resolve_snippets", is_background=is_background, snippet_count=len(items)):
+        if not self._preflight_or_notify(PreflightAction.RESOLVE_SNIPPETS, is_background=is_background, snippet_count=len(items)):
             self.viewer_tab.clear_pending_resolving()
             return
         self._set_busy(True)
@@ -1199,13 +1201,13 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             return
         if getattr(self.engine, "pipe", None) is None:
-            info = map_exception_to_recovery("Load a model first.", operation="rebuild_lora")
-            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab("image_gen"))
+            info = map_exception_to_recovery("Load a model first.", operation=RecoveryOperation.REBUILD_LORA)
+            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
             return
-        self._last_operation = "rebuild_lora"
+        self._last_operation = RecoveryOperation.REBUILD_LORA
         self._last_retry_cb = self._start_rebuild_lora
         self._dismiss_recovery_banner()
-        if not self._preflight_or_notify("rebuild_lora"):
+        if not self._preflight_or_notify(PreflightAction.REBUILD_LORA):
             return
         self._set_busy(True)
         self.sig_rebuild_lora.emit()
@@ -1213,7 +1215,7 @@ class MagicMirrorWindow(QMainWindow):
     def _start_save_lora(self, path: str) -> None:
         if self._busy:
             return
-        self._last_operation = "save_lora"
+        self._last_operation = RecoveryOperation.SAVE_LORA
         self._last_retry_cb = lambda p=path: self._start_save_lora(p)
         self._dismiss_recovery_banner()
         self._set_busy(True)
@@ -1223,10 +1225,10 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             return
         if getattr(self.engine, "pipe", None) is None:
-            info = map_exception_to_recovery("Load a model first.", operation="load_lora")
-            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab("image_gen"))
+            info = map_exception_to_recovery("Load a model first.", operation=RecoveryOperation.LOAD_LORA)
+            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
             return
-        self._last_operation = "load_lora"
+        self._last_operation = RecoveryOperation.LOAD_LORA
         self._last_retry_cb = lambda p=path: self._start_load_lora(p)
         self._dismiss_recovery_banner()
         self._set_busy(True)
@@ -1245,7 +1247,7 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             self._cancel_active()
             return
-        self._last_operation = "generate_comic"
+        self._last_operation = RecoveryOperation.GENERATE_COMIC
         self._last_retry_cb = self.comic_tab.trigger_primary_action
         self._dismiss_recovery_banner()
         req_mid = str(kw.get("model_id") or "")
@@ -1253,7 +1255,7 @@ class MagicMirrorWindow(QMainWindow):
             not req_mid and bool(getattr(self.engine.pipe, "is_builtin", False))
         )
         if not is_builtin and not self._preflight_or_notify(
-            "image_gen",
+            PreflightAction.IMAGE_GEN,
             width=int(kw.get("width", 512)),
             height=int(kw.get("height", 512)),
             grid=1,
@@ -1270,10 +1272,10 @@ class MagicMirrorWindow(QMainWindow):
         if self._busy:
             return
         if getattr(self.engine, "pipe", None) is None:
-            info = map_exception_to_recovery("Load an image or video model first.", operation="probe_activations")
-            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab("image_gen"))
+            info = map_exception_to_recovery("Load an image or video model first.", operation=RecoveryOperation.PROBE_ACTIVATIONS)
+            self._show_recovery_banner(info, retry_cb=lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
             return
-        self._last_operation = "probe_activations"
+        self._last_operation = RecoveryOperation.PROBE_ACTIVATIONS
         self._last_retry_cb = self._start_probe_activations
         self._dismiss_recovery_banner()
         self._set_busy(True)
@@ -1307,19 +1309,19 @@ class MagicMirrorWindow(QMainWindow):
 
     @Slot(str, object)
     def _on_stream_ev(self, target_tab: str, ev: dict[str, Any]) -> None:
-        if ev.get("type") == "error":
+        if ev.get("type") == StreamEventType.ERROR:
             msg = str(ev.get("message", "Unknown error"))
             record_diagnostic(f"stream:{target_tab}", "StreamError", msg, level="error")
-            self._on_error(map_exception_to_recovery(msg, operation="generate"))
+            self._on_error(map_exception_to_recovery(msg, operation=RecoveryOperation.GENERATE))
             return
-        if ev.get("type") == "status":
+        if ev.get("type") == StreamEventType.STATUS:
             msg = str(ev.get("message") or "")
             if msg:
                 self._set_status_text(msg)
             if isinstance(ev.get("status"), dict):
                 self._refresh_hw_pill(ev["status"])
             return
-        if target_tab == "video_gen" or ev.get("is_video"):
+        if target_tab == WorkspaceTabId.VIDEO_GEN or ev.get("is_video"):
             self.video_tab.handle_stream_event(ev)
         else:
             self.image_tab.handle_stream_event(ev)
@@ -1424,7 +1426,7 @@ class MagicMirrorWindow(QMainWindow):
         else:
             info = map_exception_to_recovery(err, operation=self._last_operation)
         retry_cb = (
-            (lambda: self.switch_to_tab("image_gen"))
+            (lambda: self.switch_to_tab(WorkspaceTabId.IMAGE_GEN))
             if info.category == "model_missing"
             else self._last_retry_cb
         )
@@ -1436,22 +1438,22 @@ class MagicMirrorWindow(QMainWindow):
 
     def _handoff_prompt_to_image(self, prompt: str) -> None:
         self.image_tab.set_prompt(prompt)
-        self.switch_to_tab("image_gen")
+        self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         self._show_toast(f"Sent “{prompt[:28]}” → Image Generation")
 
     def _handoff_prompt_to_video(self, prompt: str) -> None:
         self.video_tab.set_prompt(prompt)
-        self.switch_to_tab("video_gen")
+        self.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
         self._show_toast(f"Sent “{prompt[:28]}” → Video Generation")
 
     def _handoff_image_to_video(self, pil_img: Any, label: str) -> None:
         self.video_tab.set_start_frame(pil_img, label)
-        self.switch_to_tab("video_gen")
+        self.switch_to_tab(WorkspaceTabId.VIDEO_GEN)
         self._show_toast("Loaded start frame in Video Generation (I2V)")
 
     def _handoff_video_frame_to_image(self, pil_img: Any, label: str) -> None:
         self.image_tab.set_input_image(pil_img, label)
-        self.switch_to_tab("image_gen")
+        self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         self._show_toast(f"Loaded {label} as img2img input")
 
     def _grab_image_for_video(self) -> None:
@@ -1463,13 +1465,13 @@ class MagicMirrorWindow(QMainWindow):
         self._show_toast("Grabbed image from Image tab as I2V start frame")
 
     def _handoff_compare_in_image(self) -> None:
-        self.switch_to_tab("image_gen")
+        self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         self.image_tab.trigger_compare()
 
     def _handoff_comic_compare_in_image(self, panel_prompt: str) -> None:
         if panel_prompt.strip():
             self.image_tab.set_prompt(panel_prompt.strip())
-        self.switch_to_tab("image_gen")
+        self.switch_to_tab(WorkspaceTabId.IMAGE_GEN)
         self.image_tab.trigger_compare()
 
     def _sync_sculpt_across_tabs(self) -> None:

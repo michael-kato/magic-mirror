@@ -21,6 +21,7 @@ from PIL import Image
 
 from backend_contracts import BackendCapabilities, build_backend_capabilities
 from device_config import resolve_device_name
+from domain_types import ModelFamily, PreviewDecoder, StreamEventType
 from forensics_contract import (
     CrossAttnLayerInfo,
     ForensicsCapabilities,
@@ -231,8 +232,8 @@ class ExternalPipelineFacade:
         )
 
         dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
-        self.transformer = dm if meta["family"] != "sdxl" else None
-        self.unet = dm if meta["family"] == "sdxl" else None
+        self.transformer = dm if meta["family"] != ModelFamily.SDXL else None
+        self.unet = dm if meta["family"] == ModelFamily.SDXL else None
         self.tokenizer = None
         self.is_video_model: bool = meta["family"] == "wan"
         self.is_ext_local: bool = True
@@ -405,7 +406,7 @@ class ExternalPipelineFacade:
         if cond_tensor.ndim == 2:
             cond_tensor = cond_tensor.unsqueeze(0)
         dm = self.denoiser
-        if self.meta.get("family") == "cosmos_image" and dm is not None and hasattr(dm, "llm_adapter"):
+        if self.meta.get("family") == ModelFamily.COSMOS_IMAGE and dm is not None and hasattr(dm, "llm_adapter"):
             adapter = dm.llm_adapter
             try:
                 p_dev = next(adapter.parameters()).device
@@ -483,7 +484,7 @@ def load_external_local_model(
     try:
         if meta["local_kind"] == "checkpoint":
             if emit:
-                emit({"type": "status", "message": f"Loading local checkpoint {path.name}..."})
+                emit({"type": StreamEventType.STATUS, "message": f"Loading local checkpoint {path.name}..."})
             with suppress_stdio():
                 out = sd.load_checkpoint_guess_config(
                     str(path),
@@ -493,7 +494,7 @@ def load_external_local_model(
                 )
             model_patcher, clip, vae = out[0], out[1], out[2]
             # Match Illustrious / Pony checkpoint training (CLIPSetLastLayer = -2)
-            if clip is not None and meta.get("family") == "sdxl" and any(
+            if clip is not None and meta.get("family") == ModelFamily.SDXL and any(
                 tok in path.name.lower() for tok in ("illustrious", "pony", "noobai", "wai")
             ):
                 if hasattr(clip, "clone") and hasattr(clip, "clip_layer"):
@@ -510,12 +511,12 @@ def load_external_local_model(
                 raise FileNotFoundError(f"VAE required for {path.name} not found.")
 
             if emit:
-                emit({"type": "status", "message": f"Loading diffusion model {path.name}..."})
+                emit({"type": StreamEventType.STATUS, "message": f"Loading diffusion model {path.name}..."})
             with suppress_stdio():
                 model_patcher = sd.load_diffusion_model(str(path))
 
             if emit:
-                emit({"type": "status", "message": f"Loading text encoder {Path(te_path).name}..."})
+                emit({"type": StreamEventType.STATUS, "message": f"Loading text encoder {Path(te_path).name}..."})
             clip_type_name = meta.get("clip_type", "STABLE_DIFFUSION")
             clip_type_enum = getattr(sd.CLIPType, clip_type_name, sd.CLIPType.STABLE_DIFFUSION)
             with suppress_stdio():
@@ -526,7 +527,7 @@ def load_external_local_model(
                 )
 
             if emit:
-                emit({"type": "status", "message": f"Loading VAE {Path(v_path).name}..."})
+                emit({"type": StreamEventType.STATUS, "message": f"Loading VAE {Path(v_path).name}..."})
             with suppress_stdio():
                 vae_sd = utils.load_torch_file(str(v_path))
                 vae = sd.VAE(sd=vae_sd)
@@ -545,13 +546,13 @@ def load_external_local_model(
     facade = ExternalPipelineFacade(model_patcher, clip, vae, meta, te_used, vae_used, device=target_device)
 
     latent_fmt = getattr(model_patcher.model, "latent_format", None)
-    latent_ch = int(getattr(latent_fmt, "latent_channels", 16 if meta["family"] in ("cosmos_image", "krea2", "wan") else 4))
-    is_5d_latent = meta["family"] in ("cosmos_image", "wan") and hasattr(latent_fmt, "latent_dimensions") and getattr(latent_fmt, "latent_dimensions", 2) == 3
+    latent_ch = int(getattr(latent_fmt, "latent_channels", 16 if meta["family"] in (ModelFamily.COSMOS_IMAGE, ModelFamily.KREA2, ModelFamily.WAN) else 4))
+    is_5d_latent = meta["family"] in (ModelFamily.COSMOS_IMAGE, ModelFamily.WAN) and hasattr(latent_fmt, "latent_dimensions") and getattr(latent_fmt, "latent_dimensions", 2) == 3
 
     caps: BackendCapabilities = build_backend_capabilities(
         pipeline_class=f"ExternalLocal({meta.get('arch', meta['family'])})",
-        is_dit=meta["family"] != "sdxl",
-        is_video=meta["family"] == "wan",
+        is_dit=meta["family"] != ModelFamily.SDXL,
+        is_video=meta["family"] == ModelFamily.WAN,
         is_local=True,
         cpu_decode_default=target_device == "cpu",
         is_5d_latent=is_5d_latent,
@@ -559,7 +560,7 @@ def load_external_local_model(
         family=meta["family"],
         latent_channels=latent_ch,
         scheduler_class="ExternalSampler",
-        is_flow_match=meta["family"] in ("cosmos_image", "krea2", "wan"),
+        is_flow_match=meta["family"] in (ModelFamily.COSMOS_IMAGE, ModelFamily.KREA2, ModelFamily.WAN),
         supports_prompt=True,
         supports_negative_prompt=True,
         supports_class_labels=False,
@@ -585,7 +586,7 @@ def load_external_local_model(
 
 def _map_external_sampler(scheduler_name: str, family: str) -> tuple[str, str]:
     if scheduler_name == "euler_a":
-        return "euler_ancestral", "simple" if family in ("cosmos_image", "krea2", "wan") else "karras"
+        return "euler_ancestral", "simple" if family in (ModelFamily.COSMOS_IMAGE, ModelFamily.KREA2, ModelFamily.WAN) else "karras"
     if scheduler_name == "er_sde":
         return "er_sde", "simple"
     if scheduler_name == "dpmpp_2m":
@@ -715,21 +716,21 @@ def run_external_stream(
             return
         try:
             cw, ch = state["cur_w"], state["cur_h"]
-            if dec_override == "vae" or (dec_override is None and req.preview_decoder == "vae" and stage_label in ("x0", "xt")):
+            if dec_override == PreviewDecoder.VAE or (dec_override is None and req.preview_decoder == PreviewDecoder.VAE and stage_label in ("x0", "xt")):
                 with torch.inference_mode():
                     z = x_tensor.detach()
                     if latent_fmt is not None and hasattr(latent_fmt, "process_out"):
                         z = latent_fmt.process_out(z)
                     dec = vae.decode(z)
-                    u8_gpu, dec_used = _ext_image_to_uint8_gpu(dec), "vae"
+                    u8_gpu, dec_used = _ext_image_to_uint8_gpu(dec), PreviewDecoder.VAE
             else:
                 u8_gpu = _latent_rgb_preview_uint8_gpu(x_tensor, cw, ch, latent_fmt=latent_fmt, max_preview_side=256)
-                dec_used = "latent_rgb"
+                dec_used = PreviewDecoder.LATENT_RGB
             now = time.perf_counter()
             step_ms = int((now - last_emit_t) * 1000)
             last_emit_t = now
             ev: dict[str, Any] = {
-                "type": "step",
+                "type": StreamEventType.STEP,
                 "run_id": req.run_id,
                 "step": step_num,
                 "total_steps": steps,
@@ -779,7 +780,7 @@ def run_external_stream(
         out_pos = cs.calc_cond_batch(model, [cond_pos], x_in, sigma, m_opts)[0]
 
         if isinstance(out_pos, torch.Tensor) and state["global_step"] < steps:
-            _emit_preview_tensor(out_pos, state["global_step"] + 0.5, "cfg½", dec_override="latent_rgb")
+            _emit_preview_tensor(out_pos, state["global_step"] + 0.5, "cfg½", dec_override=PreviewDecoder.LATENT_RGB)
 
         if cancel_event.is_set():
             raise mm.InterruptProcessingException()
@@ -801,7 +802,7 @@ def run_external_stream(
 
     sampler_name, ext_sched = _map_external_sampler(req.scheduler, family)
     is_5d = bool(caps.get("is_5d_latent", False)) or (
-        getattr(vae, "latent_dim", 2) == 3 and family in ("cosmos_image", "wan")
+        getattr(vae, "latent_dim", 2) == 3 and family in (ModelFamily.COSMOS_IMAGE, ModelFamily.WAN)
     )
 
     def _make_noise(shape: tuple[int, ...], dtype: torch.dtype, offset: int = 0) -> torch.Tensor:
@@ -850,7 +851,7 @@ def run_external_stream(
 
     presenter = _AsyncFramePresenter(emit)
     try:
-        _emit_preview_tensor(init_noise, 0, "noise", dec_override="latent_rgb")
+        _emit_preview_tensor(init_noise, 0, "noise", dec_override=PreviewDecoder.LATENT_RGB)
         with suppress_stdio():
             samples = sample.sample(
                 work_patcher,

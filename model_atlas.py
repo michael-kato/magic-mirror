@@ -26,6 +26,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from domain_types import PreviewDecoder, StreamEventType
 from forensics_contract import adapt_pipeline, require_capability
 from reverse_lens import (
     VISUAL_CONCEPT_ATLAS,
@@ -728,7 +729,7 @@ class SnippetResolver:
             last_img: list[Image.Image] = []
 
             def _cap(ev: dict[str, Any]) -> None:
-                if ev.get("type") == "step":
+                if ev.get("type") == StreamEventType.STEP:
                     imgs = ev.get("pil_images") or []
                     if imgs:
                         last_img[:] = [imgs[0]]
@@ -751,7 +752,7 @@ class SnippetResolver:
                 height=256,
                 num_frames=5,
                 seed=seed,
-                preview_decoder="taesd" if has_taesd else "latent_rgb",
+                preview_decoder=PreviewDecoder.TAESD if has_taesd else PreviewDecoder.LATENT_RGB,
                 preview_stage="x0",
                 model_id=model_key,
                 capture_spatial_attn=False,

@@ -43,6 +43,14 @@ except ImportError:  # pragma: no cover - numpy-free sandbox fallback
 
 from PIL import Image, ImageFilter
 
+try:
+    from domain_types import ModelFamily, PreviewDecoder, normalize_native_latent_family
+except ImportError:  # pragma: no cover - direct script execution fallback
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from domain_types import ModelFamily, PreviewDecoder, normalize_native_latent_family
+
 # ---------------------------------------------------------------------------
 # Calibrated native latent space constants (self-contained; zero torch import)
 # ---------------------------------------------------------------------------
@@ -180,7 +188,7 @@ def _build_family_spec(
 
 
 _FAMILY_SPECS: dict[str, dict[str, Any]] = {
-    "wan21": _build_family_spec(
+    ModelFamily.WAN21: _build_family_spec(
         16,
         8,
         4,
@@ -189,7 +197,7 @@ _FAMILY_SPECS: dict[str, dict[str, Any]] = {
         WAN21_LATENTS_MEAN,
         WAN21_LATENTS_STD,
     ),
-    "wan22": _build_family_spec(
+    ModelFamily.WAN22: _build_family_spec(
         48,
         16,
         4,
@@ -226,9 +234,9 @@ def should_use_tiny_cpu_decode(
       - Non-CUDA / GPU-less device (`device_type != "cuda"`) -> True automatically
     """
     req = str(requested_decoder or "").strip().lower()
-    if req == "tiny_cpu":
+    if req == PreviewDecoder.TINY_CPU:
         return True
-    if req == "vae":
+    if req == PreviewDecoder.VAE:
         return False
     if env_cpu_decode_enabled():
         return True
@@ -236,14 +244,7 @@ def should_use_tiny_cpu_decode(
 
 
 def _normalize_family_name(family: str | None) -> str:
-    f = str(family or "auto").strip().lower()
-    if f in ("auto", ""):
-        return "auto"
-    if f in ("wan21", "wan2.1", "cosmos", "cosmos_image", "qwen", "16", "16ch"):
-        return "wan21"
-    if f in ("wan22", "wan2.2", "wan22_video", "ti2v", "48", "48ch"):
-        return "wan22"
-    raise ValueError(f"Unsupported native latent family: {family!r} (expected 'auto', 'wan21', or 'wan22')")
+    return normalize_native_latent_family(family)
 
 
 class _PureLatentBuffer:
@@ -389,9 +390,9 @@ class MicroCPUColorDecoder:
                 )
             return self.family, spec
         if channels == 16:
-            return "wan21", _FAMILY_SPECS["wan21"]
+            return ModelFamily.WAN21, _FAMILY_SPECS[ModelFamily.WAN21]
         if channels == 48:
-            return "wan22", _FAMILY_SPECS["wan22"]
+            return ModelFamily.WAN22, _FAMILY_SPECS[ModelFamily.WAN22]
         raise ValueError(
             f"Unsupported native latent channel count: {channels} (expected 16 for Cosmos/Wan 2.1 or 48 for Wan 2.2)"
         )
@@ -1315,7 +1316,7 @@ class TieredTinyCPUDecoder:
     ) -> None:
         self.family = _normalize_family_name(family)
         self.tier = str(tier or "auto").strip().lower()
-        if self.tier not in ("auto", "micro", "tae"):
+        if self.tier not in ("auto", "micro", PreviewDecoder.TAE):
             raise ValueError(f"Unsupported tier {tier!r} (expected 'auto', 'micro', or 'tae')")
         self.tae_path = str(tae_path) if tae_path else None
         self.quantize_int8 = bool(quantize_int8)
@@ -1325,9 +1326,9 @@ class TieredTinyCPUDecoder:
         self.tae: TinyCPUTAEDecoder | None = None
         self._tae_load_attempted = False
 
-        if self.tier == "tae":
+        if self.tier == PreviewDecoder.TAE:
             self._ensure_tae(required=True)
-        elif self.tier == "auto" and not lazy_tae and self.tae_path and self.family != "wan22":
+        elif self.tier == "auto" and not lazy_tae and self.tae_path and self.family != ModelFamily.WAN22:
             self._ensure_tae(required=False)
 
     def _ensure_tae(self, *, required: bool = False) -> TinyCPUTAEDecoder | None:
@@ -1361,7 +1362,7 @@ class TieredTinyCPUDecoder:
     def _can_use_tae_for_channels(self, channels: int) -> bool:
         if self.tier == "micro" or channels != 16:
             return False
-        return self._ensure_tae(required=(self.tier == "tae")) is not None
+        return self._ensure_tae(required=(self.tier == PreviewDecoder.TAE)) is not None
 
     @property
     def has_tae(self) -> bool:
@@ -1369,7 +1370,7 @@ class TieredTinyCPUDecoder:
             return True
         return bool(
             self.tier != "micro"
-            and self.family != "wan22"
+            and self.family != ModelFamily.WAN22
             and self.tae_path
             and Path(self.tae_path).is_file()
         )
@@ -1588,8 +1589,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("input", nargs="?", help="Path to latent file (.npy, .npz, .safetensors, .pt)")
     parser.add_argument("-o", "--output", help="Output path (.png for image, .gif or dir for video)")
     parser.add_argument("--key", default=None, help="Tensor key inside .npz / .safetensors / .pt dict")
-    parser.add_argument("--family", default="auto", choices=("auto", "wan21", "cosmos", "wan22"))
-    parser.add_argument("--tier", default="auto", choices=("auto", "micro", "tae"))
+    parser.add_argument("--family", default="auto", choices=("auto", ModelFamily.WAN21, "cosmos", ModelFamily.WAN22))
+    parser.add_argument("--tier", default="auto", choices=("auto", "micro", PreviewDecoder.TAE))
     parser.add_argument("--tae-path", default=None, help="Path to local taew2_1.safetensors for Tier 2 neural decode")
     parser.add_argument("--width", type=int, default=None, help="Override output width in pixels")
     parser.add_argument("--height", type=int, default=None, help="Override output height in pixels")

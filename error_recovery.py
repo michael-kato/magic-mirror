@@ -3,9 +3,40 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from logging_utils import format_diagnostics_summary, sanitize_message
+
+
+class RecoveryOperation(StrEnum):
+    """
+    Error-recovery operation keys for ``map_exception_to_recovery``.
+
+    Intentionally separate from ``domain_types.PreflightAction``: while several
+    names overlap (e.g. ``load_model``, ``scan_3d``), recovery operations also
+    cover UI/file/LoRA actions (``generate``, ``generate_comic``, ``save_lora``,
+    ``open_image``, etc.) that are not preflight guard actions.
+    """
+
+    LOAD_MODEL = "load_model"
+    GENERATE = "generate"
+    COMPARE_AB = "compare_ab"
+    SCAN_3D = "scan_3d"
+    SEARCH_HEATMAP = "search_heatmap"
+    RESOLVE_SNIPPETS = "resolve_snippets"
+    REBUILD_LORA = "rebuild_lora"
+    SAVE_LORA = "save_lora"
+    LOAD_LORA = "load_lora"
+    EXPORT_VIDEO = "export_video"
+    GENERATE_COMIC = "generate_comic"
+    SCAN_XRAY_2D = "scan_xray_2d"
+    DECODE_DICTIONARY = "decode_dictionary"
+    PROBE_ACTIVATIONS = "probe_activations"
+    OPEN_IMAGE = "open_image"
+    SAVE_IMAGE = "save_image"
+    PREFLIGHT = "preflight"
+    UI_ACTION = "ui_action"
 
 
 # HelpAboutDialog tab indices (kept decoupled from PySide6 imports)
@@ -53,24 +84,24 @@ class RecoveryInfo:
 
 
 _OP_TITLES: dict[str, str] = {
-    "load_model": "Couldn't load model",
-    "generate": "Generation paused",
-    "compare_ab": "Compare run paused",
-    "scan_3d": "3D model scan failed",
-    "search_heatmap": "3D heatmap search failed",
-    "resolve_snippets": "3D snippet preview paused",
-    "rebuild_lora": "Couldn't update Negative LoRA",
-    "save_lora": "Couldn't save Negative LoRA",
-    "load_lora": "Couldn't load Negative LoRA",
-    "export_video": "Video export failed",
-    "generate_comic": "Comic panel run paused",
-    "scan_xray_2d": "2D Brain X-Ray failed",
-    "decode_dictionary": "Model Dictionary decode failed",
-    "probe_activations": "Prompt activation probe failed",
-    "open_image": "Couldn't open image file",
-    "save_image": "Couldn't save image file",
-    "preflight": "Safety Guard paused run",
-    "ui_action": "Unexpected workspace error",
+    RecoveryOperation.LOAD_MODEL: "Couldn't load model",
+    RecoveryOperation.GENERATE: "Generation paused",
+    RecoveryOperation.COMPARE_AB: "Compare run paused",
+    RecoveryOperation.SCAN_3D: "3D model scan failed",
+    RecoveryOperation.SEARCH_HEATMAP: "3D heatmap search failed",
+    RecoveryOperation.RESOLVE_SNIPPETS: "3D snippet preview paused",
+    RecoveryOperation.REBUILD_LORA: "Couldn't update Negative LoRA",
+    RecoveryOperation.SAVE_LORA: "Couldn't save Negative LoRA",
+    RecoveryOperation.LOAD_LORA: "Couldn't load Negative LoRA",
+    RecoveryOperation.EXPORT_VIDEO: "Video export failed",
+    RecoveryOperation.GENERATE_COMIC: "Comic panel run paused",
+    RecoveryOperation.SCAN_XRAY_2D: "2D Brain X-Ray failed",
+    RecoveryOperation.DECODE_DICTIONARY: "Model Dictionary decode failed",
+    RecoveryOperation.PROBE_ACTIVATIONS: "Prompt activation probe failed",
+    RecoveryOperation.OPEN_IMAGE: "Couldn't open image file",
+    RecoveryOperation.SAVE_IMAGE: "Couldn't save image file",
+    RecoveryOperation.PREFLIGHT: "Safety Guard paused run",
+    RecoveryOperation.UI_ACTION: "Unexpected workspace error",
 }
 
 
@@ -106,10 +137,10 @@ def map_exception_to_recovery(
         or ("allocat" in lower and ("cuda" in lower or "hip" in lower or "gpu" in lower or "mps" in lower))
     ):
         title = "Generation paused: GPU memory limit reached"
-        if op == "load_model":
+        if op == RecoveryOperation.LOAD_MODEL:
             title = "Model load paused: GPU memory limit reached"
             guidance = "Enable CPU offload or choose a smaller checkpoint, then retry."
-        elif op == "generate_comic":
+        elif op == RecoveryOperation.GENERATE_COMIC:
             title = "Comic run paused: GPU memory limit reached"
             guidance = "Lower panel resolution or panel count, then retry."
         else:
@@ -279,13 +310,13 @@ def map_exception_to_recovery(
         or "state_dict" in lower
         or "size mismatch" in lower
         or "invalid header" in lower
-        or op in ("rebuild_lora", "load_lora", "save_lora")
+        or op in (RecoveryOperation.REBUILD_LORA, RecoveryOperation.LOAD_LORA, RecoveryOperation.SAVE_LORA)
     ):
         title = _OP_TITLES.get(op, "Model or LoRA error")
-        if op == "save_lora":
+        if op == RecoveryOperation.SAVE_LORA:
             guidance = "Choose a writable path and make sure at least one LoRA rule is built."
             retry_label = "Choose Another Path"
-        elif op == "load_lora":
+        elif op == RecoveryOperation.LOAD_LORA:
             guidance = "Verify the .safetensors LoRA matches the currently loaded model architecture."
             retry_label = "Retry"
         else:
