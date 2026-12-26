@@ -138,12 +138,12 @@ def _extract_caps_and_flags(
     mid_norm = resolved_mid.strip().lower() if isinstance(resolved_mid, str) else ""
     is_hosted = (
         bool(caps.get("is_hosted", False))
-        or bool(getattr(pipe, "is_hosted", False))
+        or getattr(pipe, "is_hosted", False) is True
         or mid_norm.startswith("hosted:")
     )
     is_builtin = (
         bool(caps.get("is_builtin", False))
-        or bool(getattr(pipe, "is_builtin", False))
+        or getattr(pipe, "is_builtin", False) is True
         or mid_norm.startswith("builtin:")
     )
     return caps, is_hosted, is_builtin
