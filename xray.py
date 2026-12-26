@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -284,6 +285,7 @@ def encode_text_embeddings_batch(
     texts: list[str],
     device: torch.device | str | None = None,
     max_batch_size: int = 16,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> list[tuple[torch.Tensor, list[str], list[bool]]]:
     """
     Universally encode a list of text strings in bounded chunks across Diffusers pipelines,
@@ -316,6 +318,8 @@ def encode_text_embeddings_batch(
     batched_ok = True
 
     for start in range(0, len(texts), chunk_size):
+        if progress_cb is not None:
+            progress_cb(start, len(texts))
         chunk = texts[start : start + chunk_size]
         if batched_ok:
             try:
@@ -346,6 +350,99 @@ def encode_text_embeddings_batch(
             results.append(encode_text_embeddings(pipe, text, device=device))
 
     return results
+
+
+@torch.inference_mode()
+def encode_concept_vectors_batch(
+    pipe: Any,
+    words: list[str],
+    device: torch.device | str | None = "cuda",
+    *,
+    max_batch_size: int = 16,
+    clip_batch_size: int = 64,
+    status_cb: Callable[[str], None] | None = None,
+) -> tuple[list[str], torch.Tensor]:
+    """
+    Shared batched concept-vector encoder used by both `model_atlas` and `reverse_lens`.
+
+    Routing order:
+      1. Native pipelines (Cosmos Image and Wan 2.2) via `pipe.encode_concept_batch`.
+      2. Single-encoder CLIP Diffusers pipelines via batched tokenizer + `text_encoder`.
+      3. Multi-encoder Diffusers pipelines (SDXL, FLUX, SD3, PixArt, Sana) and custom
+         pipelines via `encode_text_embeddings_batch` (bounded chunks of `max_batch_size=16`
+         with automatic per-word fallback).
+
+    Returns `(words, raw_mat)` where `raw_mat` is an uncentered `(N, D)` float32 CPU tensor.
+    """
+    word_list = list(words)
+    if not word_list:
+        return [], torch.empty((0, 0), dtype=torch.float32)
+
+    # Path 1: Native pipelines (Cosmos Image & Wan 2.2) exposing encode_concept_batch
+    if hasattr(pipe, "encode_concept_batch"):
+        try:
+            if status_cb is not None:
+                status_cb(f"Encoding {len(word_list)} visual concepts through model text encoder…")
+            mat_b, _ = pipe.encode_concept_batch(word_list)
+            if isinstance(mat_b, torch.Tensor) and mat_b.ndim == 2 and mat_b.shape[0] == len(word_list):
+                return word_list, mat_b.detach().float().cpu()
+        except Exception:
+            pass
+
+    # Path 2: Single-encoder CLIP Diffusers pipeline (batched tokenizer + text_encoder)
+    tok = getattr(pipe, "tokenizer", None)
+    te = getattr(pipe, "text_encoder", None)
+    te2 = getattr(pipe, "text_encoder_2", None)
+    if tok is not None and callable(tok) and te is not None and te2 is None and hasattr(te, "parameters"):
+        try:
+            te_param = next(te.parameters(), None)
+            if te_param is not None:
+                te_dev = te_param.device
+                batch_sz = max(1, int(clip_batch_size))
+                pooled: list[torch.Tensor] = []
+                special_ids = set(getattr(tok, "all_special_ids", []) or [])
+                for start in range(0, len(word_list), batch_sz):
+                    if status_cb is not None:
+                        status_cb(f"Encoding concepts ({start + 1}/{len(word_list)})…")
+                    chunk = word_list[start : start + batch_sz]
+                    enc = tok(
+                        chunk,
+                        padding=True,
+                        truncation=True,
+                        max_length=min(getattr(tok, "model_max_length", 77), 32),
+                        return_tensors="pt",
+                    )
+                    out = te(input_ids=enc["input_ids"].to(te_dev))
+                    hidden = out[0].float()
+                    ids_cpu = enc["input_ids"]
+                    for bi in range(hidden.shape[0]):
+                        valid = [j for j, tid in enumerate(ids_cpu[bi].tolist()) if tid not in special_ids]
+                        if not valid:
+                            valid = [min(1, hidden.shape[1] - 1)]
+                        pooled.append(hidden[bi, valid, :].mean(dim=0).cpu())
+                return word_list, torch.stack(pooled, dim=0)
+        except Exception:
+            pass
+
+    # Path 3: Multi-encoder Diffusers pipelines (SDXL, FLUX, SD3, PixArt, Sana) & fallback
+    def _on_progress(done: int, total: int) -> None:
+        if status_cb is not None:
+            status_cb(f"Encoding concepts ({done + 1}/{total})…")
+
+    batch_results = encode_text_embeddings_batch(
+        pipe,
+        word_list,
+        device=device,
+        max_batch_size=max_batch_size,
+        progress_cb=_on_progress if status_cb is not None else None,
+    )
+    vecs: list[torch.Tensor] = []
+    for emb, _toks, mask in batch_results:
+        valid = [i for i, ok in enumerate(mask) if ok]
+        if not valid:
+            valid = [min(1, emb.shape[1] - 1)]
+        vecs.append(emb[0, valid, :].float().mean(dim=0).cpu())
+    return word_list, torch.stack(vecs, dim=0)
 
 
 def discover_cross_attn_layers(pipe: Any, text_dim: int | None = None) -> list[CrossAttnLayerInfo]:
